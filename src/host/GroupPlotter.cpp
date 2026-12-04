@@ -175,6 +175,18 @@ void clear_progress(Arguments const& args)
     if (args.dashboard && args.dashboard->active()) args.dashboard->suspend();
     else if (progress_in_place(args)) std::cerr << "\r\033[K" << std::flush;
 }
+void construction_notice(Arguments const& args, std::string const& message)
+{
+    if (args.command.empty() || args.quiet || args.json) return;
+    auto print = [&]
+    {
+        std::osyncstream out(std::cerr);
+        if (progress_in_place(args)) out << "\r\033[K";
+        out << '[' << args.command << "] " << message << '\n';
+    };
+    if (args.dashboard) args.dashboard->while_hidden(print);
+    else print();
+}
 void print_progress(Arguments const& args, uint64_t members, uint64_t published = 0)
 {
     if (!args.progress || args.command.empty() || (args.dashboard && args.dashboard->active())) return;
@@ -1073,6 +1085,7 @@ public:
     {
         std::shared_ptr<group_grow::WorkerService> service;
         int selector = 0;
+        std::string label;
         group_grow::WorkerLocalOffer offer;
         Resources held{0, 0, 0, 0};
         uint64_t standing_at_start = 0, assignments = 0;
@@ -1099,6 +1112,7 @@ public:
     std::function<bool()> worker_handoff_requested;
     bool job_owns_reservation = false;
     std::function<void(int, group_grow::WorkerLocalOffer const&)> gpu_health_changed;
+    std::function<void(std::string)> local_producers_changed;
     void refresh(Device& lane, uint8_t k, uint8_t strength, unsigned members)
     {
         auto offer = lane.service->local_generation_offer(k, strength, members);
@@ -1120,7 +1134,15 @@ public:
     }
     void publish_devices()
     {
-        std::lock_guard lock(mutex_); published_ = true; released_.notify_all();
+        std::lock_guard lock(mutex_);
+        published_ = true;
+        if (local_producers_changed)
+        {
+            std::string names;
+            for (auto const& lane : devices) { if (!names.empty()) names += ", "; names += lane.label; }
+            local_producers_changed(std::move(names));
+        }
+        released_.notify_all();
     }
     void start_devices(std::function<void()> start)
     {
@@ -1356,6 +1378,7 @@ private:
             std::vector<Device> retiring;
             {
                 std::lock_guard state(mutex_);
+                if (published_ && local_producers_changed) local_producers_changed({});
                 published_ = false; hint_until_ = {};
                 if (probe_cpus_ || std::any_of(devices.begin(), devices.end(), [](auto const& lane) { return lane.held.slots; }))
                     return false;
@@ -1675,6 +1698,8 @@ struct Backend
             "selected local producers have no shared CPU and RAM allowance");
         configure_private_generation(client, args);
         auto const& schedule = private_schedule;
+        schedule->local_producers_changed = [job=args.dashboard_job](std::string names)
+        { if (job) job->local_producers(std::move(names)); };
         schedule->gpu_health_changed = [job=args.dashboard_job, display=args.dashboard, progress=args.progress](
             int selector, group_grow::WorkerLocalOffer const& offer)
         {
@@ -1703,7 +1728,7 @@ struct Backend
 #endif
         schedule->start_devices([owner=schedule.get(), base=std::move(base), devices=args.generation_devices(),
             certificate=std::move(certificate), reserved=args.compute_worker_reservation,
-            automatic=args.local_devices.empty(), quiet=args.quiet, vram=args.pool_offer_vram,
+            automatic=args.local_devices.empty(), quiet=args.quiet, display=args.dashboard, vram=args.pool_offer_vram,
             k=uint8_t(args.k.value_or(18)), strength=uint8_t(args.strength.value_or(2))]
         {
             auto reservation = reserved || certificate.empty() ? reserved : group_grow::WorkerService::reserve_identity(certificate);
@@ -1738,8 +1763,14 @@ struct Backend
                         if (minimum > room - bytes || (!minimum && minimum_task > room - bytes)) continue;
                         if (minimum && (!minimum_task || minimum < minimum_task)) minimum_task = minimum;
                     }
-                    if (!cpu && vram) remaining_vram -= std::min(remaining_vram, service->status().hardware.partition.gpu_bytes);
                     auto& lane = lanes.emplace_back(); lane.selector = device.device; lane.service = std::move(service);
+                    lane.label = pos2gpu::device_label(lane.selector);
+                    if (!cpu)
+                    {
+                        auto const status = lane.service->status();
+                        if (vram) remaining_vram -= std::min(remaining_vram, status.hardware.partition.gpu_bytes);
+                        if (!status.local_gpu.empty()) lane.label = status.local_gpu;
+                    }
                     standing += bytes;
                 }
                 catch (std::exception const& error)
@@ -1754,9 +1785,14 @@ struct Backend
             owner->publish_devices();
             if (!quiet && !owner->devices.empty())
             {
-                std::osyncstream out(std::cerr); out << "Local producers:";
-                for (auto const& lane : owner->devices) out << ' ' << pos2gpu::device_label(lane.selector);
-                out << ", " << owner->host_bytes << " shared buffer bytes, " << owner->cpus << " shared CPU threads\n";
+                auto print = [&]
+                {
+                    std::osyncstream out(std::cerr); out << "Local producers:";
+                    for (auto const& lane : owner->devices) out << ' ' << group_grow::DashboardTerminal::label(lane.label);
+                    out << ", " << owner->host_bytes << " shared buffer bytes, " << owner->cpus << " shared CPU threads\n";
+                };
+                if (display) display->while_hidden(print);
+                else print();
             }
         });
     }
@@ -2079,7 +2115,14 @@ struct Backend
         return {};
 #endif
     }
-    std::string mode = "idle", tier, fallback;
+    std::string mode = "idle", tier, fallback, gpu_label;
+    std::string producer_description(Arguments const& args) const
+    {
+        if (mode == "gpu") return gpu_label;
+        if (mode == "pool") return args.pool_broker.empty() && args.local_compute ? "local workers" : "compute pool";
+        if (mode == "cpu") return "CPU";
+        return mode == "fixture" ? "fixture" : "generation pending";
+    }
     bool generation_overlap = false;
     uint64_t fallback_retained = 0;
     uint64_t generation_ns = 0, generated_members = 0;
@@ -2196,6 +2239,7 @@ struct Backend
                         generation_peak(identity, args, true), available_host_bytes(), retained()),
                     "GPU producer model exceeds --max-host-ram or available host memory");
             mode = "gpu";
+            gpu_label = pos2gpu::gpu_display_label(gpu->device_id());
             tier = gpu->tier();
             fallback_retained = 0;
         }
@@ -4243,9 +4287,10 @@ struct ConstructionTarget
 };
 
 void construction_decision(Arguments const& args, ConstructionTarget const& target, Identity const& identity, Metrics const& metrics,
-    uint64_t members, size_t width, size_t roots, uint64_t grant_bytes,
-    group_grow::ExternalConfig const* scratch = nullptr, group_grow::ExecutionEstimate const* estimate = nullptr)
+    uint64_t members, uint64_t batch, size_t width, uint64_t grant_bytes, std::string_view method,
+    Backend const& backend, group_grow::ExternalConfig const* scratch, group_grow::ExecutionEstimate const* estimate = nullptr)
 {
+    size_t const roots = scratch ? scratch->scratch.size() : 0;
     auto const mode = metrics.construction_choice.external ? "scratch" : "RAM";
     auto const mode_finish = metrics.construction_choice.external ? metrics.scratch_finish_ns : metrics.ram_finish_ns;
     auto const release = !estimate ? mode_finish : estimate->known ? estimate->target_release : 0;
@@ -4259,6 +4304,7 @@ void construction_decision(Arguments const& args, ConstructionTarget const& targ
         out << " group_id=" << group_tools::hex(identity.params.get_plot_group_id().span())
             << " collection=" << identity.params.get_meta_group()
             << " members=" << members << " mode=" << mode << " scratch_roots=" << roots
+            << " construction=" << method << " batch_limit=" << batch
             << " workspace_bytes=" << grant_bytes << " target_release_ns=" << release
             << " ram_finish_ns=" << metrics.ram_finish_ns << " scratch_finish_ns=" << metrics.scratch_finish_ns
             << " dated_route_prior=" << bool(estimate && estimate->dated_route_prior);
@@ -4308,18 +4354,22 @@ void construction_decision(Arguments const& args, ConstructionTarget const& targ
     if (estimate && estimate->dated_route_prior)
         detail += ", dated worker delivery estimate from at least " + std::to_string(estimate->route_prior_min_samples) +
             " cached deliveries per route, oldest " + prior_age(estimate->route_prior_oldest_utc);
-    std::string grant = std::string(mode)+" construction   "+std::to_string(grant_bytes/mib)+" MiB owner workspace";
+    group_grow::DashboardJob::Construction grant{std::string(method),
+        group_grow::DashboardTerminal::label(backend.producer_description(args)), {}, batch, members, grant_bytes};
     if (scratch)
     {
         for (auto const& part : scratch->scratch)
         {
-            if (grant.size() >= 1800) { grant += "   more scratch volumes"; break; }
-            grant += "   "+part.directory+" ("+std::to_string(part.capacity_bytes/mib)+" MiB reserved)";
+            if (grant.scratch.size() >= 1800) { grant.scratch += ", more volumes"; break; }
+            if (!grant.scratch.empty()) grant.scratch += ", ";
+            grant.scratch += group_grow::DashboardTerminal::label(part.directory) + " (" +
+                group_grow::dashboard_bytes(part.capacity_bytes) + " reserved)";
         }
     }
     auto const label = target.label();
+    construction_notice(args, grant.detail() + "   Output " + group_grow::DashboardTerminal::label(label));
     args.dashboard_job->granted(label, std::move(grant), double(release/1e9L), target.ordinal);
-    args.dashboard_job->decision(std::string(mode) + " construction",
+    args.dashboard_job->decision(std::string(method) + " construction",
         group_grow::dashboard_group_prefix(target.ordinal) + detail + "   " + label);
 }
 
@@ -4718,6 +4768,15 @@ struct Construction
         if (reopen) unchanged(before, path);
         same_saved(saved, identity()); confirm_identity();
     }
+    std::function<void(std::string_view)> method_changed;
+    void observe_method(Arguments const& args, ConstructionTarget const& target)
+    {
+        if (args.dashboard_job) method_changed = [&args, key=target.label()](std::string_view method)
+        {
+            auto const changed = args.dashboard_job->change_construction(key, method);
+            if (!changed.empty()) construction_notice(args, changed + "   Output " + group_grow::DashboardTerminal::label(key));
+        };
+    }
     void select_merged(bool report = true)
     {
         require(can_select(), "automatic merge selection needs a complete ordinary group");
@@ -4731,7 +4790,8 @@ struct Construction
         merged = std::make_unique<group_grow::MergeEngine>(path, config, reopen, saved);
         if (reopen) unchanged(before, path);
         same_saved(saved, identity()); confirm_identity(); ++automatic_merges;
-        if (report) std::cerr << path << ": automatic construction selected merged\n";
+        if (method_changed) method_changed(mode());
+        else if (report) std::cerr << path << ": automatic construction selected merged\n";
     }
     int* publication_handle()
     {
@@ -4914,6 +4974,7 @@ struct Construction
         if (reopen) unchanged(before, path);
         same_saved(saved, identity());
         confirm_identity();
+        if (method_changed) method_changed(mode());
         return result;
     }
     group_grow::Result resume(group_grow::Members members, group_grow::MemberBatchHash const* hash = nullptr)
@@ -6317,7 +6378,6 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         else inherited_peak = construction;
     }
     bool scratch_live = scratch.has_value();
-    size_t const scratch_roots = scratch ? scratch->scratch.size() : 0;
     if (scratch) scratch->target_gate = target_gate;
     // Scratch selection is part of an external phase's physical context.
     // Resolve it before sharing completed CPU or storage observations.
@@ -6424,7 +6484,9 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     metrics.ram_finish_ns = ram_duration; metrics.scratch_finish_ns = scratch_duration;
     if (mode_history) mode_history->publication.begin(publication_shape);
     auto const assignment = directory_target.value_or(ConstructionTarget{target, {}});
-    construction_decision(args, assignment, identity, metrics, maximum, 1, scratch_roots, fixed);
+    construction_decision(args, assignment, identity, metrics, maximum, batch_cap, 1, fixed, engine.mode(), *backend,
+        engine.external ? &engine.external->scratch_config() : nullptr);
+    engine.observe_method(args, assignment);
     metrics.peak_modeled_bytes = inherited_peak;
     metrics.capacity_bytes = capacity;
     metrics.peak_file_bytes = sum(saved.bytes, auxiliary.retired);
@@ -7011,13 +7073,16 @@ void print_durable_summary(Arguments const& args)
     std::cerr << '[' << args.command << "] ";
     if (p.fresh)
     {
-        std::cerr << p.fresh << " new durable members in " << group_grow::dashboard_number(p.elapsed_seconds)
-                  << " s (" << group_grow::dashboard_number(p.elapsed_seconds / p.fresh) << " s/member, last publication at "
-                  << group_grow::dashboard_number(p.last_seconds) << " s)";
+        std::cerr << p.fresh << " new durable members in " << group_grow::dashboard_number(p.last_seconds)
+                  << " s (" << group_grow::dashboard_number(p.last_seconds / p.fresh) << " s/member to publication)";
         if (p.inherited) std::cerr << ", " << p.inherited << " inherited members";
     }
     else std::cerr << p.inherited << " inherited members, no new publication";
     std::cerr << '\n';
+    if (auto plan = args.dashboard_job->completed_plan())
+        std::cerr << '[' << args.command << "] " << plan->description("Previous fills predicted") << '\n';
+    if (auto schedule = args.dashboard_job->completed_schedule())
+        std::cerr << '[' << args.command << "] " << schedule->description("Scheduler predicted") << '\n';
 }
 
 void print_metrics(Arguments const& args, Metrics const& metrics, Backend const& backend,
@@ -7184,7 +7249,15 @@ void print_metrics(Arguments const& args, Metrics const& metrics, Backend const&
             << ",\"last_new_publication_seconds\":" << (p.fresh ? std::to_string(p.last_seconds) : "null")
             << ",\"seconds_per_new_durable_member\":" << (p.fresh ? std::to_string(p.last_seconds/p.fresh) : "null");
         if (auto prediction = args.dashboard_job->fill_prediction())
-        { std::cout << ",\"completion_forecast\":"; prediction->json(std::cout); }
+        {
+            std::cout << ",\"completion_forecast\":"; prediction->json(std::cout);
+            std::cout << ",\"plan_comparison\":";
+            if (auto plan = args.dashboard_job->completed_plan()) plan->json(std::cout);
+            else std::cout << "null";
+            std::cout << ",\"schedule_comparison\":";
+            if (auto schedule = args.dashboard_job->completed_schedule()) schedule->json(std::cout);
+            else std::cout << "null";
+        }
     }
     std::cout << ",\"devices_requested\":";
     pos2gpu::write_json_text(std::cout, args.devices);
@@ -12944,7 +13017,7 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
     limit("--group-members", args.group_members, 0);
     if (args.backend != "auto") command.insert(command.end(), {"--backend", args.backend});
     if (!args.devices.empty()) command.insert(command.end(), {"--devices", args.devices});
-    else if (args.backend != "cpu" && args.device_set) command.insert(command.end(), {"--device", std::to_string(args.device)});
+    else if (args.backend != "cpu" && args.device_set) command.insert(command.end(), {"--device", args.device_pci.empty() ? std::to_string(args.device) : args.device_pci});
     if (args.tier != "auto") command.insert(command.end(), {"--tier", args.tier});
     if (args.collection) command.insert(command.end(), {"-g", std::to_string(*args.collection)});
     if (args.construction != "auto") command.insert(command.end(), {"--construction", args.construction});
@@ -13151,7 +13224,8 @@ group_grow::farm::FarmInventory prepare_replot_setup(Arguments const& args)
         if (profile.native.backend == "gpu" && profile.native.compute_owner_identity.empty())
         {
             auto const devices = pos2gpu::list_gpu_devices();
-            auto const id = args.device_set ? int(args.device) : pos2gpu::default_gpu_device();
+            auto const id = !args.device_pci.empty() ? pos2gpu::gpu_at_pci(args.device_pci, devices) :
+                args.device_set ? int(args.device) : pos2gpu::default_gpu_device();
             auto const selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) { return device.id == size_t(id); });
             if (selected != devices.end() && !selected->physical_identity.empty() && selected->vram_bytes)
             {
@@ -17347,7 +17421,7 @@ void forecast_farming_fill(FarmingRun& run, Arguments const& args)
         << profile_detail::logical_cpus() << ' ' << ram << ' ' << args.max_ram_set << ' ' << args.workers
         << ' ' << args.batch << ' ' << args.window << ' ' << args.checkpoint_bytes << ' ' << args.cache_release
         << ' ' << args.generation_overlap << ' ' << args.generation_overlap_auto << ' ' << args.io_overlap << ' ' << args.member_storage
-        << ' ' << args.backend << ' ' << args.device << ' ' << args.tier << ' ' << std::quoted(args.devices)
+        << ' ' << args.backend << ' ' << (args.device_pci.empty() ? std::to_string(args.device) : args.device_pci) << ' ' << args.tier << ' ' << std::quoted(args.devices)
         << ' ' << std::quoted(args.pool_directory) << ' ' << std::quoted(args.pool_broker) << ' ' << forecast.conditional_pool
         << ' ' << args.automatic_local_compute << ' ' << args.pool_writers << ' ' << args.pool_inflight
         << ' ' << args.pool_offer_backend << ' ' << args.pool_offer_slots << ' ' << args.pool_offer_cpus
@@ -20402,8 +20476,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             farm->performance.constraint_members = total.execution_estimate.remaining_members;
             farm->performance.limiting_resource = total.execution_estimate.limit;
         }
-        construction_decision(args, assignment(d), d.requested, d.metrics, d.maximum, plan.active, d.scratch ? d.scratch->scratch.size() : 0,
-            actual, d.scratch ? &*d.scratch : nullptr, &total.execution_estimate);
+        construction_decision(args, assignment(d), d.requested, d.metrics, d.maximum, batch, plan.active, actual, engine->mode(), *backend,
+            engine->external ? &engine->external->scratch_config() : nullptr, &total.execution_estimate);
+        engine->observe_method(args, assignment(d));
         if (d.mode_history || !d.publication_cache_key.empty())
         {
             load.width = plan.active; d.publication_shape = load; d.mode_started = execution_now();
@@ -29657,6 +29732,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
     }
     if (!args.max_ram && !args.max_ram_set) args.max_ram = group_grow::profile_detail::available_memory();
     require(args.max_ram >= 16 * mib, "available RAM is below 16 MiB; set --max-host-ram when memory is available");
+    uint64_t requested_members = 0;
     std::vector<NamedGroup> named; named.reserve(entries.size());
     check_unique_batch_outputs(entries);
     std::map<fs::path, BatchEntry const*> outputs;
@@ -29677,7 +29753,9 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
             uint8_t(entry.strength), uint8_t(entry.collection)), entry.memo};
         validate(identity);
         named.push_back({std::move(identity), uint16_t(entry.group_members)});
+        requested_members = sum(requested_members, uint64_t(entry.group_members));
     }
+    args.dashboard_job->named_target(requested_members);
     args.on_output = [&](fs::path const& path, uint16_t members, uint64_t bytes, bool existing)
     {
         auto const& entry = *outputs.at(path);
@@ -29705,6 +29783,7 @@ pos2gpu::BatchResult pos2gpu::run_group_batch(std::vector<BatchEntry> const& ent
     { clear_progress(args); std::cerr << error.what() << '\n'; }
     catch (...) { clear_progress(args); throw; }
 
+    if (result.plots_written + result.plots_skipped == entries.size()) args.dashboard_job->completed_fill();
     args.compute_session.reset();
     result.total_wall_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - args.command_started).count();
     print_durable_summary(args);

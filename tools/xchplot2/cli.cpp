@@ -245,6 +245,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                        gpu       — every visible GPU\n"
         << "                                        cpu       — every CPU node\n"
         << "                                        gpu0,gpu2 — those GPUs\n"
+        << "                                        pci:0000:01:00.0 — GPU at this PCI address\n"
         << "                                        cpu1      — that CPU (NUMA) node only\n"
         << "                                        0,1,3     — explicit GPU ids (== gpu0,..)\n"
         << "                                      e.g. gpu,cpu == all. This flag names\n"
@@ -382,7 +383,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "  -p, --pool-pk HEX     OG pool public key\n"
             "  -n, --num N           number of output files\n"
             "  -o, --out DIR         output directory (default current directory)\n"
-            "  -d, --devices SPEC    cpu, gpu, all, or selected device IDs\n"
+            "  -d, --devices SPEC    cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
             "  -M, --max-host-ram N  host RAM budget (for example, 14G)\n"
             "  -r, --resume          continue a saved job\n"
             "  --manifest FILE       choose the saved job file\n";
@@ -390,7 +391,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
         out << " MANIFEST [OPTIONS]\n"
             "Run or resume a saved plotting job.\n"
             "  -r, --resume          preserve completed plots and recover unfinished work\n"
-            "  -d, --devices SPEC    cpu, gpu, all, or selected device IDs\n"
+            "  -d, --devices SPEC    cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
             "  -M, --max-host-ram N  host RAM budget (for example, 14G)\n";
     else if (command == "bench")
         out << " [OPTIONS]\n"
@@ -398,7 +399,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "  -k N                 test size, default 28; only k=28 represents farming\n"
             "  -n N                 measured queue allowance per worker, default 10\n"
             "  --warmup N           warmup plots per worker, default 1\n"
-            "  -d, --devices SPEC   cpu, gpu, all, or selected device IDs\n"
+            "  -d, --devices SPEC   cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
             "  -o, --out DIR        benchmark output directory\n"
             "  --keep               retain benchmark files\n"
             "  --compute-only       also measure a RAM-backed pass when available\n"
@@ -1718,7 +1719,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (!inventory.error.empty()) std::printf("CUDA driver: %s\n", inventory.error.c_str());
             std::printf("Check the NVIDIA driver and CUDA_VISIBLE_DEVICES. Use --devices cpu for CPU plotting.\n");
         } else if (verbose) {
-            std::printf("\nUse `--devices gpu0` (or bare `0`) for a specific GPU,\n"
+            std::printf("\nUse `--devices gpu0` (or bare `0`) for the current index,\n"
+                        "     `--devices pci:DOMAIN:BUS:DEVICE.FUNCTION` to select the same PCI slot,\n"
                         "     `--devices gpu` for every plottable GPU (tiny iGPUs skipped),\n"
                         "     `--devices cpu` for every CPU node (opt-in),\n"
                         "     `--devices cpu0` for one CPU node,\n"
@@ -1858,6 +1860,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 
         std::size_t worker_count;
         try {
+            if (!opts.pci_device_tiers.empty()) pos2gpu::bind_batch_pci_devices(opts, pos2gpu::list_gpu_devices());
             worker_count = pos2gpu::batch_worker_count(opts, k, strength);
         } catch (std::exception const& e) {
             std::cerr << "[bench] FAILED: " << e.what() << '\n';
@@ -2232,8 +2235,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
             else if ((a == "--devices" || a == "-d") && i + 1 < argc) {
                 if (!pos2gpu::parse_devices_arg(argv[++i], opts)) {
-                    std::cerr << "Error: --devices expects 'all', 'cpu', or a "
-                                 "comma-separated list of device ids "
+                    std::cerr << "Error: --devices expects cpu, gpu, all, or a list of GPU indices, CPU nodes or PCI addresses "
                                  "(got '" << argv[i] << "')\n";
                     return 1;
                 }
@@ -2481,6 +2483,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         std::string seed_hex;
         std::string manifest_path;
         std::vector<int> plot_device_ids;
+        std::map<std::string, std::string> plot_pci_device_tiers;
         std::string recovery_devices;
         bool plot_use_all_devices = false;
         bool plot_devices_specified = false;
@@ -2634,12 +2637,13 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 pos2gpu::BatchOptions tmp;
                 if (!pos2gpu::parse_devices_arg(argv[++i], tmp)) {
                     std::cerr << "Error: --devices expects 'all', 'gpu', 'cpu', "
-                                 "'gpu<n>', 'cpu<n>', or a comma-separated list "
+                                 "'gpu<n>', 'cpu<n>', 'pci:DOMAIN:BUS:DEVICE.FUNCTION', or a comma-separated list "
                                  "of device ids (got '" << argv[i] << "')\n";
                     return 1;
                 }
                 recovery_devices = argv[i];
                 plot_device_ids       = std::move(tmp.device_ids);
+                plot_pci_device_tiers = std::move(tmp.pci_device_tiers);
                 plot_use_all_devices  = tmp.use_all_devices;
                 plot_devices_specified = true;
                 // The CPU SELECTION is --devices' to replace; the count is not,
@@ -2763,6 +2767,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             opts.skip_existing     = skip_existing;
             opts.continue_on_error = continue_on_error;
             opts.device_ids        = plot_device_ids;
+            opts.pci_device_tiers  = plot_pci_device_tiers;
             opts.use_all_devices   = plot_use_all_devices;
             opts.devices_specified = plot_devices_specified;
             opts.cpu_workers       = plot_cpu_workers;
@@ -3602,7 +3607,7 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l broker -r -d 'B
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l tls-ca -r -d 'Trusted certificate authority file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l tls-cert -r -d 'Service certificate file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l tls-key -r -d 'Service private key file'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l device -r -d 'GPU device index'
+complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l device -r -d 'GPU index or PCI address'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l timeout-ms -r -d 'Query or connection timeout in milliseconds'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l lease-ms -r -d 'Renewable task assignment duration in milliseconds'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute' -l worker-ms -r -d 'Worker registration expiry in milliseconds'

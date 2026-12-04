@@ -19,32 +19,7 @@
 
 namespace pos2gpu {
 
-std::string gpu_pci_identity(std::array<unsigned, 4> const& fields)
-{
-    if (fields[0] > 65535 || fields[1] > 255 || fields[2] > 31 || fields[3] > 7) return {};
-    std::ostringstream out;
-    out << "pci:" << std::hex << std::setfill('0') << std::setw(4) << fields[0] << ':'
-        << std::setw(2) << fields[1] << ':' << std::setw(2) << fields[2] << '.' << fields[3];
-    return out.str();
-}
-
 namespace {
-std::string pci_identity(std::string_view address)
-{
-    // CUDA and HIP use domain:bus:device.function. Normalize optional wider
-    // domain padding and reject incomplete/overflowed responses.
-    std::array<unsigned, 4> fields{};
-    for (size_t i = 0; i < fields.size(); ++i) {
-        auto const separator = i < 2 ? ':' : '.';
-        auto const end = i == 3 ? address.size() : address.find(separator);
-        if (end == address.npos || !end) return {};
-        auto const result = std::from_chars(address.data(), address.data() + end, fields[i], 16);
-        if (result.ec != std::errc{} || result.ptr != address.data() + end) return {};
-        address.remove_prefix(end + (i != 3));
-    }
-    return address.empty() ? gpu_pci_identity(fields) : std::string{};
-}
-
 #ifdef _WIN32
 std::string activity_luid(cudaDeviceProp const& properties)
 {
@@ -61,6 +36,14 @@ std::string activity_luid(cudaDeviceProp const& properties)
 }
 #endif
 } // namespace
+
+std::string gpu_display_label(int device)
+{
+    auto label = "gpu" + std::to_string(device);
+    cudaDeviceProp properties{};
+    if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) label += std::string(" ") + properties.name;
+    return label;
+}
 
 std::string gpu_physical_identity(int device)
 {

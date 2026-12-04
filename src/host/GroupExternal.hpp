@@ -134,6 +134,7 @@ public:
     ExternalEngine(std::string path, Config config, ExternalConfig external,
                    bool resume = false, std::optional<Identity> initial = {});
     ~ExternalEngine();
+    ExternalConfig const& scratch_config() const { return external_; }
     ExternalEngine(ExternalEngine const&) = delete;
     ExternalEngine& operator=(ExternalEngine const&) = delete;
     struct FileIdentity

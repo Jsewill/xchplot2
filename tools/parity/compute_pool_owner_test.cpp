@@ -2005,14 +2005,16 @@ void owner_dashboard_feed()
     require(middle == file_io::path_text(directory) + "   group 2" && next == file_io::path_text(directory) + "   group 3" &&
         grow_controller_test::ConstructionTarget{literal, {}}.label() == file_io::path_text(literal),
         "construction labels lost the assigned ordinal or changed an explicitly named file");
-    healed.granted(middle, "RAM", 1, 1);
+    healed.granted(middle, {"incremental", "CPU", {}, 1, 3, 4096}, 1, 1);
     healed.waiting(next, "a free disk writer", middle);
     auto const peer = grow_controller_test::ConstructionTarget{fs::path("/farm/b"), 0}.label();
     healed.waiting(peer, "controller RAM", middle);
     DashboardFrame queued; healed.fill(queued, false);
+    require(queued.panels[0].rows[2].detail.starts_with("RAM batch, up to 1 member"),
+        "the Operations panel hid the current construction method and batch limit");
     auto const& admissions = queued.rows[DashboardFrame::decisions];
     require(std::any_of(admissions.begin(), admissions.end(), [&](auto const& row)
-        { return row.section == DashboardFrame::Section::active && row.value == middle && row.detail.starts_with("RAM   active for "); }) &&
+        { return row.section == DashboardFrame::Section::active && row.value == middle && row.detail.starts_with("RAM batch, up to 1 member") && row.detail.find("active for") != row.detail.npos; }) &&
         std::any_of(admissions.begin(), admissions.end(), [&](auto const& row)
         { return row.section == DashboardFrame::Section::waiting && row.value == next && row.detail.starts_with("Waiting for a free disk writer.") &&
             row.detail.find("In use by " + middle + ".") != std::string::npos; }) &&
@@ -2020,11 +2022,18 @@ void owner_dashboard_feed()
         { return row.section == DashboardFrame::Section::waiting && row.value == peer && row.detail.starts_with("Waiting for controller RAM.") &&
             row.detail.find("In use by " + middle + ".") != std::string::npos; }),
         "a waiting or held grant lost its group, destination, reason or holder");
+    for (auto view : {DashboardFrame::overview, DashboardFrame::resources})
+        require(std::any_of(queued.rows[view].begin(), queued.rows[view].end(), [&](auto const& row) {
+            return row.detail.find(middle) != row.detail.npos && row.detail.find("Producer CPU") != row.detail.npos &&
+                row.detail.find("Group limit 3") != row.detail.npos;
+        }), "the current construction allocation is missing from the dashboard");
+    require(healed.change_construction(middle, "merged").starts_with("Merge on destination") &&
+        healed.change_construction(middle, "merged").empty(), "a method change was lost or repeated");
     healed.published(3, 0, DashboardJob::LaneFile{0, 1}, "/farm/a/middle", "group-limit");
     healed.released(middle, "/farm/a/middle");
-    healed.granted(next, "RAM", 0, 2);
+    healed.granted(next, {"incremental", "CPU", {}, 1, 3, 4096}, 0, 2);
     healed.released(next, {});
-    healed.granted(next, "RAM", 0, 2);
+    healed.granted(next, {"incremental", "CPU", {}, 1, 3, 4096}, 0, 2);
     healed.waiting(middle, "storage lease", next);
     healed.finish_admissions();
     for (size_t i = 0; i < 3; ++i) healed.published(i ? 3 : 2, i ? 3 : 2, DashboardJob::LaneFile{0, i});
@@ -2117,6 +2126,39 @@ void owner_dashboard_feed()
     progress.completed_fill();
     require(progress.fill_prediction()->seconds == 0 && progress.fill_prediction()->members.expected == 0,
         "a completed open fill retained a projected remainder");
+    require(!progress.completed_schedule(), "a different worker roster retained an unmatched forecast");
+    DashboardJob matched;
+    FillCompletionForecast exact;
+    exact.members.expected = exact.members.minimum = 4; exact.members.maximum = 4;
+    exact.history[0] = {1, 1, 1};
+    matched.plan_fill(exact);
+    matched.schedule_fill(2, 99, 0, "storage", 0, false, {}, true);
+    matched.schedule_fill(4, 10, 0, "storage", 0, false, {}, false);
+    matched.published(2, 0);
+    matched.schedule_fill(2, 1, 0, "storage", 0, false, {}, false);
+    require(!matched.completed_schedule(), "an unfinished fill reported measured completion");
+    matched.published(3, 1);
+    matched.completed_fill();
+    auto history = matched.completed_plan();
+    require(history && history->remaining == 4 && history->predicted_seconds <= 4 && *history->actual_seconds >= 0,
+        "the initial history estimate was lost when a measured schedule became available");
+    auto comparison = matched.completed_schedule();
+    auto const times = matched.progress();
+    require(comparison && comparison->published == 0 && comparison->remaining == 4 && comparison->predicted_seconds == 10 &&
+        comparison->actual_seconds && *comparison->actual_seconds == times.last_seconds - comparison->issued_seconds,
+        "a partial schedule, inherited output or later grant changed the comparable final publication measurement");
+    matched.plan_fill(exact);
+    matched.schedule_fill(4, 5, 0, "storage", 0, false, {}, false);
+    matched.published(1, 0);
+    matched.completed_fill();
+    require(!matched.completed_schedule(), "a short fill was scored as a complete schedule");
+    DashboardJob named;
+    named.named_target(5);
+    named.published(2, 2);
+    named.schedule_fill(3, 4, 0, "storage", 0, false, {}, false);
+    named.published(3, 0); named.completed_fill();
+    require(named.completed_schedule() && named.completed_schedule()->remaining == 3,
+        "a named group batch counted resumed members against the prediction");
     auto gpu_status = [&](std::string const& cause, bool waiting) {
         progress.local_gpu_health("gpu0", cause, waiting);
         DashboardFrame frame; progress.fill(frame, false);

@@ -299,7 +299,7 @@ struct WorkerStatus
     bool broker_saturated = false;
     // An authenticated broker still has the previous instance registered.
     bool registration_conflict = false;
-    std::string gpu_recovery;
+    std::string gpu_recovery, local_gpu; // Model and ordinal on the worker host.
     pool::WorkerHardware hardware;
     std::optional<bool> farming_pressure, waiting_for_idle;
     WorkerHold hold = WorkerHold::Unknown;

@@ -3093,7 +3093,10 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts, int k, int stre
     std::string* gate_note, std::vector<std::string>* rejected)
 {
     GpuHostReservations gpus;
-    return resolve_batch_devices(opts, k, strength, gate_note, rejected, gpus);
+    if (opts.pci_device_tiers.empty()) return resolve_batch_devices(opts, k, strength, gate_note, rejected, gpus);
+    auto bound = opts;
+    bind_batch_pci_devices(bound, list_gpu_devices());
+    return resolve_batch_devices(bound, k, strength, gate_note, rejected, gpus);
 }
 
 // Drop selected GPUs that cannot actually run kernels, so one bad device does
@@ -3176,7 +3179,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         auto screen = opts.dashboard ? opts.dashboard : std::make_shared<group_grow::DashboardTerminal>(false,
                 group_grow::DashboardTerminal::PoolPicker::Dashboard, group_grow::resolve_dashboard_appearance(opts.appearance), opts.tui);
         auto& terminal = *screen;
-        auto run_opts=opts; run_opts.tui=group_grow::DashboardStart::off; run_opts.progress=true;
+        auto run_opts=opts; run_opts.dashboard = screen; run_opts.tui=group_grow::DashboardStart::off; run_opts.progress=true;
         if (!terminal.can_display()) return run_batch(entries,run_opts);
         std::mutex mutex;
         group_grow::DashboardFrame frame; frame.title="local plotting";
@@ -3282,6 +3285,11 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     // Free: the pool would be constructed by the first write regardless.
     warm_writer_pool();
 
+    std::optional<BatchOptions> bound;
+    if (!opts.pci_device_tiers.empty()) {
+        bound = opts;
+        bind_batch_pci_devices(*bound, list_gpu_devices());
+    }
     preflight_disk_space({entries, indices}, opts);
     std::map<int, std::vector<size_t>> worker_slots;
     std::span<size_t const> pending(indices);
@@ -3310,7 +3318,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
         // Drain this run and its writers before claiming the next manifest entry.
         BatchResult part;
         try {
-            part = run_batch_shape({entries, pending.first(count)}, opts, t_start, entries.size(), result);
+            part = run_batch_shape({entries, pending.first(count)}, bound ? *bound : opts, t_start, entries.size(), result);
         } catch (BatchAdmissionError const& e) {
             if (cancel_requested()) break;
             if (!opts.continue_on_error) throw;
@@ -3360,9 +3368,10 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
     return result;
 }
 
-static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opts,
+static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& requested,
     std::chrono::steady_clock::time_point t_start, size_t total, BatchResult const& prior)
 {
+    auto opts = requested;
     int const pool_k = entries[0].k, pool_strength = entries[0].strength;
 
     // Resolve the target device list (see resolve_batch_devices):
@@ -3421,6 +3430,33 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
     if (opts.use_all_devices && device_ids.empty())
         throw BatchGpuUnavailable("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
 
+    if (!opts.quiet || opts.display_progress) {
+        std::string producers;
+        std::set<int> seen;
+        for (auto id : device_ids) {
+            if (!seen.insert(id).second) continue;
+            if (!producers.empty()) producers += ", ";
+            producers += is_cpu_device(id) ? device_label(id) : gpu_display_label(id);
+        }
+        if (producers.empty()) producers = "default GPU";
+        producers = group_grow::DashboardTerminal::label(producers);
+        if (!opts.quiet) {
+            auto print = [&] { std::fprintf(stderr, "[batch] Selected producers: %s\n", producers.c_str()); };
+            if (opts.dashboard) opts.dashboard->while_hidden(print);
+            else print();
+        }
+        if (requested.display_progress) {
+            using Frame = group_grow::DashboardFrame;
+            opts.display_progress = [display=requested.display_progress, producers](Frame frame) {
+                frame.add(Frame::overview, "Selected producers", producers);
+                frame.add(Frame::resources, "Selected producers", producers);
+                return display(std::move(frame));
+            };
+            Frame frame; frame.title = "local plotting"; frame.sharing = Frame::Sharing::local;
+            frame.summary = "Preparing to generate";
+            opts.display_progress(std::move(frame));
+        }
+    }
     if (opts.verbose) {
         char const* name = "work-queue";
         switch (resolved_strategy) {
@@ -3483,7 +3519,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& opt
         return std::make_unique<CpuMemoryGate>(cpu_worker_peak_bytes(pool_k, pool_strength), physical, ceiling, available);
     };
     auto run_selected_cpus = [&] {
-        auto cpu_opts = opts;
+        auto cpu_opts = requested;
         cpu_opts.device_ids.clear();
         cpu_opts.devices_specified = true;
         cpu_opts.use_all_devices = false;

@@ -34,10 +34,16 @@ void bind_replot_gpu(pos2gpu::GroupOptions& options, std::vector<pos2gpu::GpuDev
         return std::find_if(options.replot_gpu_devices.begin(), options.replot_gpu_devices.end(),
             [&](auto const& selected) { return size_t(selected.device) == id; });
     };
+    std::optional<int> pci_device;
+    if (!options.device_pci.empty() && std::any_of(devices.begin(), devices.end(), [&](auto const& device)
+        { return device.physical_identity == options.device_pci; }))
+        pci_device = pos2gpu::gpu_at_pci(options.device_pci, devices);
     auto allowed = [&](auto const& device)
     {
-        return !device.physical_identity.empty() && matches(device.physical_identity) && (options.replot_gpu_devices.empty() ?
-            !options.device_set || options.device == device.id : candidate(device.id) != options.replot_gpu_devices.end());
+        if (device.physical_identity.empty() || !matches(device.physical_identity)) return false;
+        if (!options.replot_gpu_devices.empty()) return candidate(device.id) != options.replot_gpu_devices.end();
+        if (!options.device_pci.empty()) return pci_device && int(device.id) == *pci_device;
+        return !options.device_set || options.device == device.id;
     };
     auto selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) { return device.auto_dispatchable && allowed(device); });
     if (selected == devices.end()) selected = std::find_if(devices.begin(), devices.end(), [&](auto const& device) {

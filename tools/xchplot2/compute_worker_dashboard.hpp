@@ -119,6 +119,8 @@ struct WorkerDashboard
         resources.rows[1] = {"CPU offer", count(status.capacity.cpu_threads, "thread")};
         resources.rows[2] = {"Host RAM offer", group_grow::dashboard_bytes(status.capacity.host_bytes)};
         resources.rows[3] = {"GPU offer", status.capacity.gpu_bytes ? group_grow::dashboard_bytes(status.capacity.gpu_bytes) + " VRAM" : "None"};
+        auto const& gpu = status.local_gpu.empty() ? status.hardware.gpu_identity : status.local_gpu;
+        if (!gpu.empty()) resources.rows[3].detail = gpu + "   " + resources.rows[3].detail;
         frame.add(Frame::stages, "In flight", frame.metrics[0].detail);
         frame.add(Frame::stages, observing ? "Worker accepted" : "Accepted this session",
             status.progress ? work(current.accepted_members, current.accepted_chunks) : "Unreported");

@@ -12,9 +12,9 @@
 #ifdef XCHPLOT2_GROUP_COMMANDS
 #include "host/NumaTopology.hpp"
 #include "gpu/DeviceIds.hpp"
+#endif
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
 #include "gpu/CudaDeviceList.hpp"
-#endif
 #endif
 #include <algorithm>
 #include <climits>
@@ -53,7 +53,7 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     }
     pos2gpu::BatchOptions selection;
     require(pos2gpu::parse_devices_arg(result.devices, selection), "invalid --devices selection");
-    bool const selects_gpu = selection.use_all_devices || !selection.device_ids.empty();
+    bool const selects_gpu = selection.use_all_devices || !selection.device_ids.empty() || !selection.pci_device_tiers.empty();
     result.backend = selection.cpu_selected() ? (selects_gpu ? "auto" : "cpu") : "gpu";
     result.backend_set = true;
     result.local_device_backend = result.backend;
@@ -61,12 +61,19 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     // with no matching local GPU, or with several NUMA nodes.
     if (!result.automatic_local_compute && result.compute_mode != "off")
     {
-        require(selection.device_ids.empty() && selection.cpu_node_ids.empty(), "--compute-local off conflicts with selected local devices");
+        require(selection.device_ids.empty() && selection.pci_device_tiers.empty() && selection.cpu_node_ids.empty(), "--compute-local off conflicts with selected local devices");
         return;
     }
     // A single explicit GPU keeps the existing deferred admission: saved
     // plans and publication-only recovery need not initialize that device.
-    if (!selection.use_all_devices && !selection.cpu_selected() && selection.device_ids.size() == 1)
+    if (!selection.use_all_devices && !selection.cpu_selected() && selection.device_ids.empty() && selection.pci_device_tiers.size() == 1)
+    {
+        auto const& [pci, tier] = *selection.pci_device_tiers.begin();
+        result.device_pci = pci;
+        if (!tier.empty()) result.tier = tier;
+        return;
+    }
+    if (!selection.use_all_devices && !selection.cpu_selected() && selection.device_ids.size() == 1 && selection.pci_device_tiers.empty())
     {
         result.device = uint64_t(selection.device_ids.front());
         if (auto const tier = selection.per_device_tier.find(int(result.device)); tier != selection.per_device_tier.end()) result.tier = tier->second;
@@ -77,9 +84,14 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     bool const cpu_nodes_explicit = !selection.cpu_node_ids.empty();
     auto gpu_ids = selection.device_ids;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-    if (selection.use_all_devices || !gpu_ids.empty())
+    if (selects_gpu)
     {
         auto const available = pos2gpu::list_gpu_devices();
+        if (!selection.pci_device_tiers.empty())
+        {
+            pos2gpu::bind_batch_pci_devices(selection, available);
+            gpu_ids = selection.device_ids;
+        }
         if (selection.use_all_devices)
             for (auto const& device : available)
                 if (device.auto_dispatchable) gpu_ids.push_back(int(device.id));
@@ -95,7 +107,7 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
         }
     }
 #else
-    require(gpu_ids.empty(), "selected GPU is unavailable in this build");
+    require(gpu_ids.empty() && selection.pci_device_tiers.empty(), "selected GPU is unavailable in this build");
 #endif
     for (int id : gpu_ids)
     {
@@ -125,7 +137,7 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     }
     else result.local_devices = std::move(devices);
 #else
-    require(!selection.use_all_devices && selection.device_ids.size() <= 1 && selection.cpu_node_ids.empty() &&
+    require(selection.pci_device_tiers.empty() && !selection.use_all_devices && selection.device_ids.size() <= 1 && selection.cpu_node_ids.empty() &&
         !(selection.cpu_selected() && !selection.device_ids.empty()), "multiple local producers require the installed xchplot2 command");
     if (!selection.device_ids.empty())
     {
@@ -232,7 +244,7 @@ void reference_help()
         "  --max-groups N            per-directory rollover file limit; default fills capacity\n"
         "  --max-total-members N     per-directory total member limit; default fills capacity\n"
         "  --backend cpu|gpu|auto    producer selection (GPU needs a GPU-enabled build)\n"
-        "  --device N                GPU device index, default 0\n"
+        "  --device ID               GPU index or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
         "  --tier T                  pool|plain|compact|minimal|tiny|auto, default auto\n"
         "  --member-storage raw|compact  retained member representation, default compact\n"
         "  --construction auto|incremental|staged|merged|external  assembly method, default auto\n"
@@ -269,6 +281,19 @@ void reference_help()
         "The RAM budget models app buffers; physical memory qualification is separate.\n";
 }
 } // namespace
+
+int pos2gpu::GroupOptions::gpu_device_id() const
+{
+    if (!protected_resources && !device_pci.empty())
+    {
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        return gpu_at_pci(device_pci, list_gpu_devices());
+#else
+        throw std::runtime_error("PCI device selection requires a GPU-enabled build");
+#endif
+    }
+    return device_set || protected_resources ? int(device) : -1;
+}
 
 void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
 {
@@ -751,14 +776,23 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--backend")
             {
                 result.backend = value; result.backend_set = true;
-                if (!result.devices.empty()) { result.device_set = false; result.devices.clear(); }
+                if (!result.devices.empty()) { result.device_set = false; result.devices.clear(); result.device_pci.clear(); }
             }
-            else if (key == "--device") { result.device = number(value.c_str(), argv[i - 1]); result.device_set = true; result.devices.clear(); }
+            else if (key == "--device")
+            {
+                result.devices.clear(); result.device_pci.clear(); result.device_set = true;
+                if (value.starts_with("pci:"))
+                {
+                    result.device_pci = pci_identity(std::string_view(value).substr(4));
+                    require(!result.device_pci.empty(), "--device expects an index or pci:DOMAIN:BUS:DEVICE.FUNCTION");
+                }
+                else result.device = number(value.c_str(), argv[i - 1]);
+            }
             else if (key == "--devices" || key == "-d")
             {
                 BatchOptions selection;
                 require(parse_devices_arg(value, selection), "invalid --devices selection");
-                result.devices = value;
+                result.devices = value; result.device_pci.clear();
                 result.device_set = true;
             }
             else if (key == "--tier") result.tier = value;

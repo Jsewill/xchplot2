@@ -497,6 +497,7 @@ uint64_t GpuProducer::device_resident_bytes() const
     return pool ? pool->required_device_bytes + pool->frags_dedicated_bytes +
         impl_->packed_scratch_words * sizeof(uint64_t) : 0;
 }
+int GpuProducer::device_id() const { return impl_->options.device_id; }
 std::string const& GpuProducer::tier() const { return impl_->selected; }
 bool GpuProducer::profile_enabled() const { return impl_->profile; }
 

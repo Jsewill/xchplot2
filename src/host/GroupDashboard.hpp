@@ -380,6 +380,51 @@ class DashboardPoolHistory
 class DashboardJob
 {
   public:
+    struct Construction
+    {
+        std::string method, producer, scratch;
+        uint64_t batch = 0, members = 0, workspace_bytes = 0;
+        std::string summary() const
+        {
+            auto const where = method == "external" ? "Scratch assembly" : method == "merged" ? "Merge on destination" :
+                method == "staged" ? "Stage on destination" : "RAM batch";
+            return std::string(where) + ", up to " + std::to_string(batch) + (batch == 1 ? " member" : " members") +
+                (method == "incremental" ? "" : " per batch");
+        }
+        std::string detail() const
+        {
+            auto text = summary() + "   Group limit " + std::to_string(members) +
+                "   Workspace " + dashboard_bytes(workspace_bytes) + "   Producer " + producer;
+            if (!scratch.empty()) text += "   Scratch " + scratch;
+            return text;
+        }
+    };
+    struct CompletionComparison
+    {
+        uint64_t published, remaining;
+        double issued_seconds, predicted_seconds;
+        std::optional<double> actual_seconds;
+        std::string description(std::string const& label) const
+        {
+            auto text = label + " " + dashboard_number(predicted_seconds) + " s for the final " + std::to_string(remaining) +
+                (remaining == 1 ? " member" : " members") + (published ? " after " + std::to_string(published) +
+                (published == 1 ? " member reached disk" : " members reached disk") : " before the first new publication");
+            if (actual_seconds)
+            {
+                auto const difference = *actual_seconds - predicted_seconds;
+                text += ". Actual " + dashboard_number(*actual_seconds) + " s (" + dashboard_number(std::abs(difference)) +
+                    (difference < 0 ? " s earlier)" : " s later)");
+            }
+            return text;
+        }
+        void json(std::ostream& out) const
+        {
+            out << "{\"durable_members_at_prediction\":" << published << ",\"remaining_members\":" << remaining
+                << ",\"issued_seconds\":" << issued_seconds << ",\"predicted_remaining_seconds\":" << predicted_seconds
+                << ",\"actual_remaining_seconds\":" << *actual_seconds
+                << ",\"actual_minus_predicted_seconds\":" << *actual_seconds - predicted_seconds << '}';
+        }
+    };
     struct Farm
     {
         std::vector<DashboardFrame::Ledger> destinations;
@@ -427,9 +472,10 @@ class DashboardJob
     std::map<std::string, DashboardFrame::Row> local_gpu_status_;
     std::optional<unsigned> registered_;
     std::string roster_state_;
+    std::string local_producers_;
     struct Grant
     {
-        std::string description;
+        Construction construction;
         Clock::time_point since;
         double expected;
         std::optional<uint64_t> ordinal;
@@ -449,6 +495,8 @@ class DashboardJob
     std::map<size_t, std::map<uint64_t, PublishedRange>> lane_publications_;
     Farm farm_;
     bool fill_exact_ = false;
+    std::optional<CompletionComparison> plan_comparison_, schedule_comparison_;
+    uint64_t named_target_ = 0;
     std::optional<FillCompletionForecast> fill_forecast_;
     uint64_t forecast_start_members_ = 0;
     Clock::time_point forecast_start_{}, schedule_at_{};
@@ -459,6 +507,20 @@ class DashboardJob
     size_t schedule_unmeasured_ = 0;
     bool storage_unmeasured_ = false;
     bool fill_pool_changed_ = false;
+
+    void observe_schedule(uint64_t expected, uint64_t remaining, double seconds, bool complete_extent)
+    {
+        // Freeze the first complete prediction under this plan and supply.
+        // Later admissions shorten the horizon; replacing it would measure
+        // only the last writer and hide an expensive early assignment.
+        for (auto sample : {&plan_comparison_, &schedule_comparison_})
+            if (*sample && (*sample)->remaining - std::min((*sample)->remaining, fresh_ - (*sample)->published) != expected)
+                sample->reset();
+        if (!schedule_comparison_ && complete_extent && remaining && remaining == expected &&
+            seconds > 0 && std::isfinite(seconds))
+            schedule_comparison_ = CompletionComparison{fresh_, remaining,
+                std::chrono::duration<double>(schedule_at_ - started_).count(), seconds, {}};
+    }
 
     FillCompletionForecast remaining_fill(Clock::time_point now) const
     {
@@ -565,16 +627,37 @@ class DashboardJob
     {
         std::lock_guard lock(mutex_);
         farm_ = std::move(farm);
+        schedule_comparison_.reset();
         fill_exact_ = !forecast.members.open && !forecast.members.waiting;
         fill_forecast_ = std::move(forecast); forecast_start_members_ = fresh_;
         forecast_start_ = fresh_ ? Clock::now() : started_; schedule_at_ = {}; fill_pool_changed_ = false;
+        plan_comparison_.reset();
+        auto const now = Clock::now();
+        auto const plan = remaining_fill(now);
+        if (!plan.conditional_pool && !plan.members.waiting && plan.seconds && *plan.seconds > 0 && std::isfinite(*plan.seconds))
+            plan_comparison_ = CompletionComparison{fresh_, plan.members.expected,
+                std::chrono::duration<double>(now - started_).count(), *plan.seconds, {}};
+    }
+    void named_target(uint64_t members)
+    {
+        std::lock_guard lock(mutex_);
+        named_target_ = members;
     }
     void schedule_fill(uint64_t remaining, double seconds, double lower_bound, char const* resource,
                        size_t unmeasured, bool storage_unmeasured, std::string missing, bool open_extent)
     {
         std::lock_guard lock(mutex_);
-        if (!fill_forecast_) return;
-        schedule_at_ = Clock::now(); scheduled_at_members_ = fresh_; scheduled_members_ = remaining;
+        schedule_at_ = Clock::now();
+        if (!fill_forecast_)
+        {
+            if (named_target_)
+            {
+                auto const new_target = named_target_ - std::min(named_target_, inherited_);
+                observe_schedule(new_target - std::min(new_target, fresh_), remaining, seconds, !open_extent);
+            }
+            return;
+        }
+        scheduled_at_members_ = fresh_; scheduled_members_ = remaining;
         scheduled_seconds_ = seconds; schedule_bound_ = lower_bound; schedule_resource_ = resource;
         schedule_unmeasured_ = unmeasured; storage_unmeasured_ = storage_unmeasured;
         schedule_missing_ = std::move(missing);
@@ -586,12 +669,33 @@ class DashboardJob
             if ((!open_extent || revised > target.expected) && revised >= target.minimum &&
                 (!target.maximum || revised <= *target.maximum)) target.expected = revised;
         }
+        observe_schedule(target.after(published).expected, remaining, seconds, !open_extent && !target.waiting);
     }
     void completed_fill()
     {
         std::lock_guard lock(mutex_);
-        if (!fill_forecast_) return;
-        fill_forecast_->members = {}; forecast_start_members_ = fresh_; schedule_at_ = {};
+        for (auto sample : {&plan_comparison_, &schedule_comparison_})
+        {
+            if (!*sample) continue;
+            auto& prediction = **sample;
+            if (fresh_ - prediction.published == prediction.remaining)
+                prediction.actual_seconds = std::chrono::duration<double>(last_publication_ - started_).count() - prediction.issued_seconds;
+            else sample->reset();
+        }
+        if (fill_forecast_) fill_forecast_->members = {};
+        forecast_start_members_ = fresh_; schedule_at_ = {};
+    }
+    std::optional<CompletionComparison> completed_plan() const
+    {
+        std::lock_guard lock(mutex_);
+        if (plan_comparison_ && plan_comparison_->actual_seconds) return plan_comparison_;
+        return {};
+    }
+    std::optional<CompletionComparison> completed_schedule() const
+    {
+        std::lock_guard lock(mutex_);
+        if (schedule_comparison_ && schedule_comparison_->actual_seconds) return schedule_comparison_;
+        return {};
     }
     std::optional<FillCompletionForecast> fill_prediction() const
     {
@@ -693,13 +797,30 @@ class DashboardJob
         inherited_ += members;
         files_ += files;
     }
-    void granted(std::string target, std::string description, double expected_seconds, std::optional<uint64_t> ordinal = {})
+    void local_producers(std::string names)
+    {
+        std::lock_guard lock(mutex_);
+        local_producers_ = std::move(names);
+    }
+    void granted(std::string target, Construction construction, double expected_seconds, std::optional<uint64_t> ordinal = {})
     {
         std::lock_guard lock(mutex_);
         waiting_.erase(target);
-        event("Construction admitted", dashboard_group_prefix(ordinal) + description + "   " + target);
-        if (grants_.size() < 256)
-            grants_.insert_or_assign(std::move(target), Grant{std::move(description), Clock::now(), expected_seconds, ordinal});
+        event("Construction admitted", dashboard_group_prefix(ordinal) + construction.detail() + "   " + target);
+        if (grants_.size() < 256 || grants_.contains(target))
+            grants_.insert_or_assign(std::move(target), Grant{std::move(construction), Clock::now(), expected_seconds, ordinal});
+    }
+    std::string change_construction(std::string const& target, std::string_view method)
+    {
+        std::lock_guard lock(mutex_);
+        auto const it = grants_.find(target);
+        if (it == grants_.end() || it->second.construction.method == method) return {};
+        auto& construction = it->second.construction;
+        construction.method = method;
+        if (method != "external") construction.scratch.clear();
+        auto text = construction.detail();
+        event("Construction changed", text + "   " + target);
+        return text;
     }
     void waiting(std::string target, std::string resource, std::string holder)
     {
@@ -796,6 +917,7 @@ class DashboardJob
                 change += (change.empty() ? "" : ". ") + std::to_string(left) +
                           (left == 1 ? " worker left the eligible pool" : " workers left the eligible pool");
         }
+        if (changed_supply) { schedule_comparison_.reset(); plan_comparison_.reset(); }
         if (fill_forecast_ && changed_supply)
         {
             // Preserve durable progress when a route changes or a complete
@@ -879,7 +1001,7 @@ class DashboardJob
         auto const files = std::max(files_, farm_.observed_files);
         auto const limit = fill_forecast_ ? farm_.member_limit : target ? std::optional{target} : std::nullopt;
         if (fill_forecast_) exact_target = fill_exact_;
-        frame.metrics[0] = {"Per new member", fresh_ ? dashboard_number(elapsed / fresh_, 1) + " s/member" : "Awaiting publication"};
+        frame.metrics[0] = {"Per new member", fresh_ ? dashboard_number(last / fresh_, 1) + " s/member" : "Awaiting publication"};
         frame.metrics[1] = {"Members on disk", std::to_string(durable)};
         frame.progress.reset(); frame.member_limit_progress.reset();
         if (limit && *limit && durable <= *limit)
@@ -906,13 +1028,21 @@ class DashboardJob
         }
         else compute.rows[0] = {"Source", !shared ? "Local plotting" : roster_complete_ ?
             std::to_string(previous_routes_.size()) + " eligible workers" : "Awaiting full worker roster"};
+        if (!shared && !local_producers_.empty()) compute.rows[0] = {"Local producers", local_producers_};
+        else if (!shared && !grants_.empty()) compute.rows[0] = {"Producer", grants_.begin()->second.construction.producer};
         compute.rows[1] = {"Last delivery", latest_delivery_.empty() ? "None observed" : latest_delivery_};
-        compute.rows[2] = {"Construction", std::to_string(grants_.size()) + (grants_.size() == 1 ? " active group" : " active groups")};
+        compute.rows[2] = {"Construction", grants_.size() == 1 ? grants_.begin()->second.construction.summary() :
+            std::to_string(grants_.size()) + " active groups"};
         if (!waiting_.empty()) compute.rows[2].detail += "   " + std::to_string(waiting_.size()) + " waiting";
         if (shared) compute.rows[3] = {"Pool capacity", !pool_wait_.value.empty() ? pool_wait_.value :
             roster_state_.empty() ? "Awaiting capacity observation" : roster_state_};
         else if (!local_gpu_status_.empty())
             compute.rows[3] = {local_gpu_status_.begin()->first, local_gpu_status_.begin()->second.value};
+        if (!local_producers_.empty())
+        {
+            frame.add(DashboardFrame::resources, "Local producers", local_producers_);
+            frame.add(DashboardFrame::workers, "Local producers", local_producers_, DashboardFrame::Section::local);
+        }
         auto& destination = frame.panels[1]; destination.heading = "Destination";
         auto const count = farm_.destinations.size() + farm_.omitted;
         if (count) destination.rows[0] = {"Storage", count == 1 && !farm_.destinations.empty() ?
@@ -952,7 +1082,7 @@ class DashboardJob
         else if (frame.state.empty()) frame.state = !grants_.empty() ? "Constructing" :
             !waiting_.empty() ? "Waiting for admission" : "Running";
         frame.summary = std::to_string(fresh_) + " new durable members   " +
-                        (fresh_ ? dashboard_number(elapsed / fresh_) + " s/member since start"
+                        (fresh_ ? dashboard_number(last / fresh_) + " s/member through last publication"
                                 : "Waiting for first new publication");
         frame.add(DashboardFrame::overview,
                   std::to_string(files) + " published files   " + std::to_string(durable - fresh_) + " inherited members");
@@ -990,6 +1120,12 @@ class DashboardJob
             for (auto const& [other, entry] : waiting_)
                 if (other != target) frame.add(DashboardFrame::decisions, other, describe_wait(entry), DashboardFrame::Section::waiting);
         }
+        if (plan_comparison_)
+            frame.add(DashboardFrame::decisions, "Initial fill estimate", plan_comparison_->description("Previous fills predicted"),
+                plan_comparison_->actual_seconds ? DashboardFrame::Section::published : DashboardFrame::Section::choices);
+        if (schedule_comparison_)
+            frame.add(DashboardFrame::decisions, "Final publication forecast", schedule_comparison_->description("Scheduler predicted"),
+                schedule_comparison_->actual_seconds ? DashboardFrame::Section::published : DashboardFrame::Section::choices);
         size_t shown_grants = 0;
         for (auto const& [target, grant] : grants_)
         {
@@ -998,7 +1134,11 @@ class DashboardJob
                 frame.add(DashboardFrame::decisions, std::to_string(grants_.size() - 32) + " more active grants", {}, DashboardFrame::Section::active);
                 break;
             }
-            frame.add(DashboardFrame::decisions, target, grant.description + "   active for " +
+            auto const details = grant.construction.detail();
+            if (shown_grants == 1)
+                frame.add(DashboardFrame::overview, grant.construction.summary(), details + "   Output " + target);
+            frame.add(DashboardFrame::resources, grant.construction.summary(), details + "   Output " + target);
+            frame.add(DashboardFrame::decisions, target, details + "   active for " +
                 dashboard_number(std::chrono::duration<double>(now - grant.since).count(), 1) + " s. " +
                 release(grant), DashboardFrame::Section::active);
         }
@@ -1706,6 +1846,11 @@ class DashboardTerminal
     {
         std::lock_guard lock(mutex_);
         leave();
+    }
+    template <class Print> void while_hidden(Print print)
+    {
+        std::lock_guard lock(mutex_);
+        if (!enabled_) print();
     }
     template <class Print> void output(Print print)
     {
@@ -2595,7 +2740,7 @@ class DashboardTerminal
                 auto const& work = frame.rows[DashboardFrame::decisions];
                 auto wait = std::find_if(work.begin(), work.end(), [](auto const& r) { return r.section == DashboardFrame::Section::waiting; });
                 auto group = std::find_if(work.begin(), work.end(), [](auto const& r) { return r.section == DashboardFrame::Section::active; });
-                if (group != work.end()) cells({{pad, excerpt(group->value + "    " + group->detail, inside), emphasis}});
+                if (group != work.end()) cells({{pad, excerpt(group->detail + "    " + group->value, inside), emphasis}});
                 else if (!frame.panels[0].rows[1].detail.empty()) cells({{pad, "Last delivery", muted},
                     {pad + 15, frame.panels[0].rows[1].detail, emphasis}});
                 if (wait != work.end())

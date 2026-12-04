@@ -178,6 +178,8 @@ struct BatchOptions {
     // a later batch failure. Workers may call concurrently.
     std::function<void(BatchEntry const&)> on_plot_ready;
     std::vector<int> device_ids;
+    // Preserve physical selections until this job actually needs a plotting device.
+    std::map<std::string, std::string> pci_device_tiers;
     bool use_all_devices   = false;
     // Set by the CLI whenever --devices was given at all — even --devices cpu,
     // which leaves device_ids empty. It is the ONLY thing that tells an explicit

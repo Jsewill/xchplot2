@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include <array>
+#include "gpu/GpuPci.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -59,6 +59,6 @@ struct GpuDeviceInfo {
 std::vector<GpuDeviceInfo> list_gpu_devices();
 int default_gpu_device();
 std::string gpu_physical_identity(int device_id);
-std::string gpu_pci_identity(std::array<unsigned, 4> const& address);
+std::string gpu_display_label(int device_id);
 
 } // namespace pos2gpu
