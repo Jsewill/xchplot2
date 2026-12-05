@@ -177,6 +177,11 @@ struct OwnerSession
     std::string owner_id, token, epoch;
     uint64_t generation = 0;
 };
+struct SlowTransferTiming
+{
+    // Full payload at the observed receive rate and time from Work to the first output.
+    uint64_t whole_wire_ns = 0, startup_ns = 0;
+};
 struct Lease
 {
     std::string token, epoch, owner_identity, owner_id, owner_session;
@@ -429,7 +434,8 @@ public:
     void delivered(Lease const&, DeliveryObservation const&, std::string const& generation_path = {});
     // Owner withdraws a singleton before accepting its output. The projected
     // wire time is scoped to this owner and path, separate from receipts.
-    bool decline_slow_transfer(Lease const&, uint64_t remaining_ns, uint32_t valid_ms, std::string const& generation_path);
+    bool decline_slow_transfer(Lease const&, uint64_t remaining_ns, uint32_t valid_ms, std::string const& generation_path,
+        SlowTransferTiming timing = {});
     // Worker rejects unsupported admission before starting compute or output.
     // A retry of this logical task skips that concrete worker/backend pair.
     void reject(Lease const&, FailureCode, std::optional<CapacityUpdate> const& update = {});

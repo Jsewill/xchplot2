@@ -2734,12 +2734,14 @@ The host can split or reassign unfinished work under its original deadline.
 Validated members keep their positions in the group. The host can move a
 member when the start of a transfer shows that an established worker can
 finish sooner. When assembling individual members in RAM, it keeps checking
-as data arrives or a link stalls. If another worker can take over, regenerate
-the same member and deliver it sooner after accounting for other queued
-work, the host discards the partial copy and retries under the original
-deadline. The broker remembers the slow link briefly,
-even if the worker changes how many CPU threads it offers. A successful
-delivery on that path clears the estimate. Only validated deliveries count.
+as data arrives or a link stalls. If another worker can regenerate and
+deliver the member sooner after accounting for queued work, the host
+discards the partial copy and retries. For a transfer already in progress,
+it estimates how long the remaining bytes will take. A new member must
+send its entire output. If the worker gets the same resources, the broker
+also includes the time it took to produce the first output. The link
+estimate still applies if the CPU allocation changes. A successful
+delivery on that path clears it.
 When a faster worker has delivered individual members but has yet to
 deliver a batch of that size, the broker can estimate an independent
 batch from those individual timings.
