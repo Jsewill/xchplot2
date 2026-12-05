@@ -1882,6 +1882,88 @@ void finite_generation(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     next(GenerationOutput::Packed, 3);
     require(!owner.finite_packed_route(session, job), "a moved worker inherited its former finite placement");
 }
+void finite_packed_service_estimate(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls,
+                                    TlsOptions const& slow_tls)
+{
+    using Clock = std::chrono::steady_clock;
+    options.lease_ms = options.worker_ms = 20000; options.max_tasks = 16;
+    RunningBroker running(options); auto endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), fast(endpoint, fast_tls), slow(endpoint, slow_tls);
+    auto a = offer("packed-fast", 49456); auto gpu = profile(Kind::GenerateGpu);
+    a.generation_threads = gpu.cpu_threads = gpu.resources.cpu_threads = 2;
+    gpu.max_batch_members = 3; gpu.member_host_bytes = 512;
+    a.capabilities |= capability(gpu.kind); a.capacity.gpu_bytes = gpu.resources.gpu_bytes; a.generation_profiles = {gpu};
+    auto b = a; b.instance = "packed-slow"; ++b.endpoint.port;
+    auto const session = owner.open_owner("finite-packed-estimate");
+    auto const fast_id = certificate_identity(fast_tls.cert_file), slow_id = certificate_identity(slow_tls.cert_file);
+    std::string const fast_path(64, 'a'), slow_path(64, 'b'), changed_path(64, 'c');
+    auto bind = [&](std::string const& path)
+    {
+        BrokerClient::GenerationPaths paths{{fast_id, path}, {slow_id, slow_path}};
+        std::sort(paths.begin(), paths.end()); require(owner.generation_paths(session, paths), "missing signed generation paths");
+    };
+    bind(fast_path);
+    uint64_t sequence = 0;
+    auto request = [&](unsigned members)
+    {
+        ++sequence; auto result = task("estimate-" + std::to_string(sequence), sequence);
+        result.kind = gpu.kind; result.resources.cpu_threads = 0; result.work_units = members;
+        return result;
+    };
+    auto start = [&](BrokerClient& worker, Task const& work, Clock::time_point horizon = {})
+    {
+        auto lease = owner.acquire(session, work, horizon);
+        require(lease && worker.begin(*lease, lease->owner_identity), "packed estimate fixture missed the expected worker");
+        return *lease;
+    };
+    auto learn = [&](BrokerClient& worker, unsigned members, uint64_t service, std::string const& path)
+    {
+        auto lease = start(worker, request(members));
+        worker.finish(lease); owner.delivered(lease, {service, 32 * members, 1024 * members}, path);
+    };
+    auto expect_slow = [&](char const* failure)
+    {
+        auto const lease = owner.acquire(session, request(3), Clock::now());
+        require(lease && lease->worker_identity == slow_id && slow.begin(*lease, lease->owner_identity), failure);
+        slow.finish(*lease);
+    };
+    fast.register_worker(a);
+    learn(fast, 2, 5000000000ULL, fast_path);
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    slow.register_worker(b);
+    learn(slow, 3, 16000000000ULL, slow_path);
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    expect_slow("a pair alone priced an odd width");
+
+    slow.worker_admission(b.instance, WorkerAdmission::Paused);
+    learn(fast, 1, 4000000000ULL, fast_path);
+    auto const terminal = request(3);
+    require(!owner.finite_packed_route(session, terminal), "an estimated width was advertised as a measured packed route");
+    auto const active = start(fast, request(2));
+    slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+    // The measured pair plus a singleton can finish earlier after the fast GPU
+    // releases. Three singletons after the same release would take longer.
+    auto const waiting = request(3);
+    require(!owner.acquire(session, waiting, Clock::now()), "a slower idle GPU displaced the earlier packed release");
+    fast.finish(active);
+    auto const packed = start(fast, waiting, Clock::now());
+    require(packed.task.work_units == 3 && packed.task.resources.cpu_threads == 2 &&
+        packed.task.resources.host_bytes == gpu.resources.host_bytes + 2 * gpu.member_host_bytes,
+        "forecasting packed service changed the original grant");
+    fast.finish(packed);
+
+    bind(changed_path);
+    expect_slow("a changed data path inherited the packed estimate");
+    bind(fast_path);
+    a.generation_profiles.front().resources.host_bytes += 256; ++a.capacity_revision;
+    fast.register_worker(a);
+    expect_slow("changed host demand inherited the packed estimate");
+    a.generation_profiles = {gpu}; ++a.capacity_revision; fast.register_worker(a);
+    slow.worker_admission(b.instance, WorkerAdmission::Paused);
+    learn(fast, 3, 18000000000ULL, fast_path);
+    slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+    expect_slow("a split estimate displaced a direct measurement on its own route");
+}
 void measured_singleton_before_unpriced_batch(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls,
                                               TlsOptions const& slow_tls, bool finite)
 {
@@ -3062,6 +3144,7 @@ int main() try
     generation_pending_delivery(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
     declined_generation_transfer(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
     finite_generation(options, a_tls, tls(ca, wa), tls(ca, wb));
+    finite_packed_service_estimate(options, a_tls, tls(ca, wa), tls(ca, wb));
     measured_singleton_before_unpriced_batch(options, a_tls, tls(ca, wa), tls(ca, wb), true);
     measured_singleton_before_unpriced_batch(options, a_tls, tls(ca, wa), tls(ca, wb), false);
     dated_finite_generation(options, a_tls, tls(ca, wa), tls(ca, wb));
