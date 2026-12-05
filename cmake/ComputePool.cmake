@@ -19,10 +19,12 @@ function(pos2_pool_targets upstream_dir grow_include)
         FetchContent_Declare(xchplot2_mdns
             GIT_REPOSITORY https://github.com/mjansson/mdns
             GIT_TAG a569c4759bd47e0f2a7bfc4d4c19620445782806
-            SOURCE_DIR "${repo_dir}/third_party/mdns"
             SOURCE_SUBDIR ".no-cmakelists-here")
         FetchContent_MakeAvailable(xchplot2_mdns)
         set(XCHPLOT2_MDNS_DIR "${xchplot2_mdns_SOURCE_DIR}")
+    endif()
+    if(NOT EXISTS "${XCHPLOT2_MDNS_DIR}/mdns.h")
+        message(FATAL_ERROR "mdns.h is missing from ${XCHPLOT2_MDNS_DIR}. Set XCHPLOT2_MDNS_DIR to an mDNS source checkout or remove the override to fetch it.")
     endif()
     set(XCHPLOT2_MDNS_DIR "${XCHPLOT2_MDNS_DIR}" PARENT_SCOPE)
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ComputeWorker.cmake")
