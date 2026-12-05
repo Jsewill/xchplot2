@@ -2734,6 +2734,9 @@ part of a new transfer shows that an established worker can finish sooner,
 the host can move that member. The broker remembers the slow link briefly,
 even if the worker changes how many CPU threads it offers. A successful
 delivery on that path clears the estimate. Only validated deliveries count.
+When a faster worker has delivered individual members but has yet to
+deliver a batch of that size, the broker can estimate an independent
+batch from those individual timings.
 A waiting batch keeps its place while an idle worker handles another job
 it can finish sooner.
 
