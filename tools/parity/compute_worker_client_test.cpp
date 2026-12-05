@@ -194,7 +194,7 @@ void planning_feedback()
         { return output_modes.estimate(18, 2, fresh.kind, output, 1, batch, now); };
         train(output_modes, fresh, route);
         require(estimate(Output::Fresh, 1).member_ns == 400 && !estimate(Output::Fresh, 2).receivers &&
-            !estimate(Output::Contributions, 1).receivers && output_modes.probe_contribution_route(18, 2, now) &&
+            !estimate(Output::Contributions, 1).receivers && output_modes.contribution_probe(18, 2, now) == ContributionProbe::ColdPool &&
             output_modes.suggested(18, 2, fresh.kind, Output::Contributions, now).batch == 1 &&
             output_modes.dispatch_width(18, 2, fresh.kind, Output::Contributions, 3, 2, 1, 3, 2, now) == 2,
             "fresh group observations changed ordinary contribution sizing or priced an unmeasured group size");
@@ -363,16 +363,16 @@ void planning_feedback()
         "a failed route must leave the other worker's measured service available");
 
     auto& fleet = new_planner();
-    require(fleet.probe_contribution_route(18, 2, now), "a cold GPU route was assumed to have a delivery sample");
+    require(fleet.contribution_probe(18, 2, now) == ContributionProbe::ColdPool, "a cold GPU route was assumed to have a delivery sample");
     auto pipeline = pair; pipeline.kind = pool::Kind::GenerateGpu; pipeline.work_units = 3;
     pipeline.independent_members = true; pipeline.generation = {750, 150, 75, 50};
     auto width = [&] { return fleet.dispatch_width(18, 2, pool::Kind::GenerateGpu, Output::Contributions, 3, 2, 2, 3, 2, now); };
     auto packed = pipeline; packed.independent_members = false;
     packed.generation_output = Output::Packed; packed.work_units = 1;
     train(fleet, packed, route);
-    require(fleet.probe_contribution_route(18, 2, now), "packed delivery suppressed an unmeasured contribution probe");
+    require(fleet.contribution_probe(18, 2, now) == ContributionProbe::ColdPool, "packed delivery suppressed an unmeasured contribution probe");
     auto& legacy = new_planner(); auto untimed = pipeline; untimed.generation = {}; observe(legacy, untimed, route);
-    require(!legacy.probe_contribution_route(18, 2, now) && !legacy.estimate(18, 2, pipeline.kind, Output::Contributions, 2, 3, now).receivers,
+    require(legacy.contribution_probe(18, 2, now) == ContributionProbe::None && !legacy.estimate(18, 2, pipeline.kind, Output::Contributions, 2, 3, now).receivers,
         "an untimed delivery kept probing or supplied an unmeasured link rate");
     train(fleet, pipeline, route);
     auto& whole_group = new_planner();
@@ -381,12 +381,12 @@ void planning_feedback()
         whole_group.joint_contribution_members(18, 2, 3, now, 3) == 3 &&
         !whole_group.joint_contribution_members(18, 2, 3, now, 3),
         "independent destinations fragmented a whole-group trial or duplicated its assignment");
-    require(!fleet.probe_contribution_route(18, 2, now) && fleet.probe_contribution_route(20, 2, now) &&
-        fleet.probe_contribution_route(18, 2, now + std::chrono::milliseconds(1001)),
+    require(fleet.contribution_probe(18, 2, now) == ContributionProbe::None && fleet.contribution_probe(20, 2, now) == ContributionProbe::ColdPool &&
+        fleet.contribution_probe(18, 2, now + std::chrono::milliseconds(1001)) == ContributionProbe::ColdPool,
         "a GPU route sample crossed workload or lifetime boundaries");
     auto failed = fleet.selected(pipeline, route, now);
     fleet.failed(pipeline, route, failed, now); fleet.released(pipeline.worker_identity, failed);
-    require(fleet.probe_contribution_route(18, 2, now), "a failed route kept a cold contribution batch open");
+    require(fleet.contribution_probe(18, 2, now) == ContributionProbe::ColdPool, "a failed route kept a cold contribution batch open");
     train(fleet, pipeline, route);
     require(width() == 2 && fleet.estimate(18, 2, pipeline.kind, Output::Contributions, 2, 3, now).member_ns == 300 &&
         !fleet.estimate(18, 2, pipeline.kind, Output::Contributions, 2, 1, now).receivers &&
@@ -471,6 +471,33 @@ void planning_feedback()
             !assigned.repartition_contributions(slow_pair, now + std::chrono::nanoseconds(901)),
             "a busy pipeline needs a known remaining service time to displace an actual lease");
         auto slow_stream = slow_single; slow_stream.independent_members = true; slow_stream.work_units = 3;
+        auto& narrow_link = new_planner();
+        auto& finite_batch = new_planner();
+        train(finite_batch, pipeline, route);
+        require(!finite_batch.joint_contribution_members(18, 2, 3, now, 3, now) &&
+            !finite_batch.joint_contribution_members(18, 2, 3, now, 3, now + std::chrono::nanoseconds(1)) &&
+            finite_batch.joint_contribution_members(18, 2, 3, now, 3, now + std::chrono::milliseconds(1)) == 3,
+            "an unpriced joint trial displaced a measured pipeline outside the owner's independent work");
+        auto transferred = slow_single; transferred.generation.frame_read_ns = 500;
+        observe(narrow_link, transferred, route);
+        auto ns = [&](int n) { return now + std::chrono::nanoseconds(n); };
+        require(!narrow_link.repartition_contributions(slow_stream, now, ns(1200)),
+            "a sole measured route was split for a competing receiver that did not exist");
+        observe(narrow_link, pipeline, route);
+        require(narrow_link.repartition_contributions(slow_stream, now) == 1 &&
+            narrow_link.repartition_contributions(slow_stream, now, ns(1200)) == 2 &&
+            !narrow_link.repartition_contributions(slow_stream, now, ns(6000)),
+            "a new independent batch ignored the measured link and available parallel work");
+        auto quicker_transfer = transferred;
+        quicker_transfer.generation.frame_read_ns = 50;
+        observe(narrow_link, quicker_transfer, route);
+        require(!narrow_link.repartition_contributions(slow_stream, now, ns(1200)),
+            "a quicker return path still restricted an independent batch");
+        train(narrow_link, transferred, route);
+        require(narrow_link.repartition_contributions(slow_stream, now, ns(1200)) == 2,
+            "a past fast transfer continued to admit long batches after the link slowed");
+        require(narrow_link.repartition_contributions(slow_stream, now, ns(6000), ns(4000)) == 2,
+            "a wide stream was sent even though it could not finish within the remaining request deadline");
         require(assigned.repartition_contributions(slow_stream, now) == 1 &&
             !assigned.repartition_contributions(slow_stream, now + std::chrono::nanoseconds(901)),
             "a slow worker held the full independent batch when another GPU could finish the remainder sooner");
@@ -607,7 +634,7 @@ void planning_feedback()
         roster->routes.push_back({worker.worker_identity, worker.worker_instance, route, {}, {}, 0, 1});
     {
         auto& pair = new_planner();
-        pair.capacity(18, 2, roster, 0, now);
+        auto const topology = pair.capacity(18, 2, roster, 0, now);
         auto quick = fast_packed, second_route = slow_packed;
         quick.execution_ns = 300; quick.transfer_ns = 100;
         second_route.execution_ns = 4000; second_route.transfer_ns = 4000;
@@ -625,6 +652,33 @@ void planning_feedback()
         ordinary(0);
         auto whole = quick; whole.work_units = 3; whole.execution_ns = 750;
         observe(pair, whole, route); ordinary(3);
+
+        auto shrunk = std::make_shared<pool::GenerationRoster>(*roster);
+        shrunk->routes.front().gpu_packed_batch = 1;
+        shrunk->routes.back().gpu_packed_batch = 3;
+        auto sized_for_release = [&](auto const& capacity, WorkerPackedRoute& target)
+        {
+            require(pair.capacity(18, 2, capacity, pair.selections(), now) == topology,
+                "a changed packed limit invalidated the existing worker cohort");
+            target = {};
+            auto const active = pair.selected(quick, route, now);
+            auto const width = pair.dispatch_width(18, 2, quick.kind, Output::Packed, 3, 3, 2, 3, 1, now, 0, &target, true);
+            pair.released(quick.worker_identity, active);
+            return width;
+        };
+        WorkerPackedRoute narrow;
+        require(sized_for_release(shrunk, narrow) == 1 && narrow.route.identity.empty() &&
+            !pair.packed_before_singletons(18, 2, quick.kind, 3, narrow, now),
+            "a measured triple waited for a worker that only had room for one member");
+        auto partial = std::make_shared<pool::GenerationRoster>(*shrunk);
+        partial->routes.front().gpu_packed_batch = 2;
+        require(sized_for_release(partial, narrow) == 2 && narrow.route.identity == quick.worker_identity && !narrow.paid_width,
+            "a fitting packed pair inherited the withdrawn triple's price");
+        auto restored = std::make_shared<pool::GenerationRoster>(*partial);
+        restored->routes.front().gpu_packed_batch = 3;
+        require(sized_for_release(restored, narrow) == 3 && narrow.route.identity == quick.worker_identity && narrow.paid_width == 3,
+            "restored capacity lost an already measured packed triple");
+
         auto hybrid = std::make_shared<pool::GenerationRoster>(*roster); hybrid->routes.back().cpu_slots = 1;
         pair.capacity(18, 2, hybrid, pair.selections(), now);
         WorkerPackedRoute unpriced;
@@ -903,32 +957,177 @@ void live_generation_routes()
         auto const selection = planning.selected(task, route, now);
         planning.observed(task, route, selection, now); planning.released(task.worker_identity, selection);
     };
-    auto probe = [&] { return planning.probe_contribution_route(18, 2, now); };
+    auto probe = [&] { return planning.contribution_probe(18, 2, now); };
     auto measured = [&] { return planning.estimate(18, 2, value.kind, value.generation_output, 3, 1, now, 6).measured_slots; };
-    offers({first}); observe(value, old);
-    require(!probe() && measured() == 1, "one delivery did not price the existing GPU");
+    auto fresh = value; fresh.work_units = 3; fresh.generation_output = pool::GenerationOutput::Fresh;
+    auto const deadline = now + std::chrono::nanoseconds(600);
     offers({first, second});
-    require(probe() && measured() == 1, "adding a GPU borrowed the established worker's delivery history");
+    require(planning.needs_first_member(fresh, now, deadline) && !planning.needs_first_member(fresh, now),
+        "a cold optional whole group went to an unmeasured worker or blocked explicitly requested output");
+    // The roster already reflects the owner's requested backends. A CPU-only
+    // worker can receive the ordinary members of a mixed-backend request.
+    auto cpu = second; cpu.gpu_slots = 0; cpu.cpu_slots = 1; offers({first, cpu});
+    require(planning.needs_first_member(fresh, now, deadline), "an eligible CPU peer could not receive an unpriced GPU group's members");
+    offers({first, second});
+    pool::GenerationRoster confirmed; confirmed.routes = {first, second};
+    auto selection = planning.selected(fresh, old, now);
+    require(!planning.needs_first_member(fresh, now, deadline, &confirmed), "a matching measured fill lost its early whole group");
+    auto moved = old; ++moved.port; auto replaced = planning.selected(fresh, moved, now);
+    require(planning.needs_first_member(fresh, now, deadline, &confirmed), "a changed worker endpoint inherited a measured whole group");
+    planning.released(fresh.worker_identity, replaced);
+    selection = planning.selected(fresh, old, now);
+    auto truncated = confirmed; truncated.complete = false;
+    require(planning.needs_first_member(fresh, now, deadline, &truncated), "a partial history priced a whole group");
+    planning.released(fresh.worker_identity, selection);
+    offers({first});
+    require(!planning.needs_first_member(fresh, now, deadline), "a lone worker had to measure a route with no alternative");
+    observe(value, old);
+    require(probe() == ContributionProbe::None && measured() == 1, "one delivery did not price the existing GPU");
+    offers({first, second});
+    require(!planning.needs_first_member(fresh, now, deadline) &&
+        planning.needs_first_member(fresh, now, deadline - std::chrono::nanoseconds(1), &confirmed),
+        "the first complete group ignored the selected worker's member delivery time or remaining deadline");
+    fresh.elapsed_ns = 350; observe(fresh, old);
+    require(!planning.needs_first_member(fresh, now, now + std::chrono::nanoseconds(350)) &&
+        planning.needs_first_member(fresh, now, now + std::chrono::nanoseconds(349)),
+        "a measured complete group lost its exact-width delivery time");
+    {
+        auto newcomer = value; newcomer.worker_identity = second.identity; newcomer.worker_instance = second.instance;
+        newcomer.ingress_interface = 7;
+        auto take = planning.selected(newcomer, added, now);
+        auto reconsider = [&](std::optional<long double> wire, Clock::time_point until)
+        { return planning.reoffer_transfer(newcomer, wire, until, now); };
+        require(!reconsider({}, deadline), "a new route inherited a first-transfer estimate");
+        auto preferred = planning.reoffer_transfer(newcomer, 1000, deadline, now, std::chrono::milliseconds(5));
+        require(preferred && preferred->identity == first.identity && preferred->instance == first.instance &&
+            preferred->endpoint == first.endpoint && preferred->until == now + std::chrono::nanoseconds(800),
+            "a reoffered member lost its measured alternative or its useful wait bound");
+        auto short_trial = std::make_unique<Planning>(planning);
+        short_trial->released(newcomer.worker_identity, take);
+        require(short_trial->contribution_probe(18, 2, now) == ContributionProbe::None &&
+            short_trial->contribution_probe(18, 2, now + std::chrono::milliseconds(5)) == ContributionProbe::NewWorker,
+            "a measured slow route kept probing scratch or outlived its broker feedback");
+        require(!short_trial->reoffer_transfer(newcomer, {}, now, now + std::chrono::milliseconds(5)),
+            "an expired broker hint kept redirecting members on the owner");
+        WorkerGenerationWindow cold{now, 3};
+        auto shared = planning.reoffer_transfer(newcomer, 1000, cold, now);
+        require(cold.priced_until() == Clock::time_point{} && shared &&
+            shared->until == now + std::chrono::nanoseconds(200) &&
+            !planning.reoffer_transfer(newcomer, 950, {now, 4}, now) &&
+            !planning.reoffer_transfer(newcomer, 1000, {now, 4}, now) &&
+            !planning.reoffer_transfer(newcomer, 1000, {now + std::chrono::nanoseconds(1000), 1}, now),
+            "a transfer retry did not leave enough time to deliver the other members and the reoffered member");
+        require(!reconsider(600, deadline) && !reconsider(1000, {}) && !reconsider(200, now),
+            "a new singleton did not compare its real transfer with independent work and the measured alternative");
+        require(reconsider({}, deadline) && !reconsider({}, now + std::chrono::nanoseconds(1500)),
+            "a second singleton ignored the route's recent transfer or its new overlap window");
+        auto expired = std::make_unique<Planning>(planning);
+        require(!expired->reoffer_transfer(newcomer, {}, deadline, now + std::chrono::seconds(11)),
+            "a provisional transfer estimate outlived the timing history");
+        newcomer.ingress_interface = 8;
+        require(!reconsider({}, deadline), "a different network interface inherited a first-transfer estimate");
+        newcomer.ingress_interface = 7;
+        newcomer.generation_output = pool::GenerationOutput::Packed;
+        require(!reconsider({}, deadline), "a packed member reused a contribution transfer");
+        newcomer.generation_output = pool::GenerationOutput::Contributions;
+        auto held = planning.selected(value, old, now);
+        require(!reconsider(300, now), "a first transfer displaced a member already owed by the priced GPU");
+        require(!planning.reoffer_transfer(newcomer, 1000, cold, now),
+            "a busy GPU displaced a transfer without shortening time to the last member");
+        planning.released(value.worker_identity, held);
+        offers({second});
+        require(!reconsider(1000, now) && !reconsider({}, now), "an offline alternative discarded a useful first transfer");
+        offers({first, second});
+        require(!planning.reoffer_transfer(value, 1000, now, now), "a measured worker paid for another first-transfer trial");
+        planning.released(newcomer.worker_identity, take);
+        auto relocated = added; ++relocated.port;
+        take = planning.selected(newcomer, relocated, now);
+        planning.released(newcomer.worker_identity, take);
+        take = planning.selected(newcomer, added, now);
+        require(!reconsider({}, deadline), "a worker that moved endpoints kept an old transfer estimate");
+        planning.released(newcomer.worker_identity, take);
+    }
+    auto concurrent_reoffer = [&](uint32_t other_interface, unsigned receivers, WorkerGenerationWindow window = {})
+    {
+        auto lanes = std::make_unique<Planning>(10000);
+        auto extra = first; extra.identity = "other"; extra.instance = "instance-c"; extra.endpoint.port += 2;
+        auto roster = std::make_shared<pool::GenerationRoster>(); roster->routes = {first, second, extra};
+        lanes->capacity(18, 2, roster, lanes->selections(), now);
+        auto deliver = [&](pool::GenerationRoute const& route, uint32_t interface)
+        {
+            auto sample = value; sample.worker_identity = route.identity; sample.worker_instance = route.instance;
+            sample.ingress_interface = interface;
+            auto const token = lanes->selected(sample, route.endpoint, now);
+            lanes->observed(sample, route.endpoint, token, now); lanes->released(route.identity, token);
+        };
+        deliver(first, 11); deliver(extra, other_interface);
+        auto newcomer = value; newcomer.worker_identity = second.identity; newcomer.worker_instance = second.instance;
+        newcomer.ingress_interface = 7;
+        auto const token = lanes->selected(newcomer, added, now);
+        if (window.until == Clock::time_point{}) window = {now, 5, receivers};
+        auto result = lanes->reoffer_transfer(newcomer, 950, window, now);
+        lanes->released(second.identity, token);
+        return result;
+    };
+    auto parallel = concurrent_reoffer(12, 2);
+    require(parallel && parallel->until == now + std::chrono::nanoseconds(550) &&
+        !concurrent_reoffer(12, 1) && !concurrent_reoffer(11, 2) && !concurrent_reoffer(0, 2),
+        "reoffered work ignored funded receivers or counted the same or an unknown interface twice");
+    {
+        auto left = std::make_shared<WorkerGenerationProgress>(5);
+        auto right = std::make_shared<WorkerGenerationProgress>(5);
+        left->admit(0, 5); right->admit(0, 5);
+        WorkerGenerationWindow window{now, 10, 2};
+        window.covered = std::make_shared<std::vector<WorkerGenerationWindow::Covered>>(
+            std::initializer_list<WorkerGenerationWindow::Covered>{{left, 0, 5}, {right, 0, 5}});
+        require(!concurrent_reoffer(12, 2, window), "the route discarded a first transfer while the admitted backlog still needed it");
+        left->received(0, 3); right->received(0, 3);
+        require(bool(concurrent_reoffer(12, 2, window)), "accepted independent receipts failed to shorten the first-transfer window");
+        left->admit(3, 2, now + std::chrono::nanoseconds(950));
+        WorkerGenerationAssignment held; held.start({left, 3}, 2);
+        require(!concurrent_reoffer(12, 2, window), "the transfer trial displaced a funded receipt still covering it");
+    }
+    uint64_t trial = 0;
+    require(planning.contribution_probe(18, 2, now, &trial) == ContributionProbe::NewWorker && trial && measured() == 1,
+        "adding a GPU borrowed the established worker's delivery history");
+    observe(value, old);
+    require(probe() == ContributionProbe::NewWorker, "an ordinary grant spent a dedicated scratch trial");
+    planning.completed_contribution_trial(trial, now);
+    offers({first, second});
+    require(probe() == ContributionProbe::None && measured() == 1,
+        "a heartbeat reserved another spindle after the broker returned the trial on the established GPU");
+    auto third = second; third.identity = "third"; ++third.endpoint.port;
+    offers({first, second, third});
+    uint64_t next = 0;
+    require(planning.contribution_probe(18, 2, now, &next) == ContributionProbe::NewWorker && next != trial,
+        "a newly joined GPU inherited a completed spare-disk trial");
+    planning.completed_contribution_trial(trial, now);
+    require(probe() == ContributionProbe::NewWorker, "a late receipt spent a different roster's scratch trial");
+    planning.completed_contribution_trial(next, now);
+    require(probe() == ContributionProbe::None, "a completed trial left the same candidates eligible for another spindle");
     auto newcomer = value; newcomer.worker_identity = second.identity; newcomer.worker_instance = second.instance;
     auto wide = newcomer; wide.work_units = 3; wide.independent_members = true;
-    auto selection = planning.selected(wide, added, now);
+    selection = planning.selected(wide, added, now);
     require(planning.repartition_contributions(wide, now) == 1, "a late GPU was given an entire unmeasured pipeline");
     planning.released(wide.worker_identity, selection);
     selection = planning.selected(newcomer, added, now);
-    require(!probe(), "a pending first delivery kept throttling established GPU pipelines");
+    require(probe() == ContributionProbe::None, "an in-flight ordinary grant repeated the completed scratch trial");
     planning.observed(newcomer, added, selection, now); planning.released(newcomer.worker_identity, selection);
-    require(!probe() && measured() == 2, "a useful first delivery did not price the new route");
+    require(probe() == ContributionProbe::NewWorker && measured() == 2,
+        "learning one worker failed to offer the remaining GPU its own scratch trial");
+    offers({first, second});
+    require(probe() == ContributionProbe::None && measured() == 2, "a useful first delivery did not price the new route");
     for (size_t i = 0; i <= Planning::maximum; ++i) observe(value, old);
-    require(!probe() && measured() == 2, "other assignments repeatedly retried a slow but currently offered worker");
+    require(probe() == ContributionProbe::None && measured() == 2, "other assignments repeatedly retried a slow but currently offered worker");
     offers({second}, false);
     require(measured() == 2, "a truncated listing evicted an unlisted measured worker");
     offers({second});
     require(measured() == 1, "withdrawn generation capacity stayed in the forecast");
     offers({first, second});
-    require(!probe() && measured() == 2, "resuming the same route forced an unnecessary cold trial");
+    require(probe() == ContributionProbe::None && measured() == 2, "resuming the same route forced an unnecessary cold trial");
     auto late = planning.selected(value, old, now);
     ++first.endpoint.port; offers({first, second});
-    require(probe() && measured() == 1, "an equal-slot endpoint replacement kept the old delivery cost");
+    require(probe() == ContributionProbe::NewWorker && measured() == 1, "an equal-slot endpoint replacement kept the old delivery cost");
     planning.observed(value, old, late, now); planning.released(value.worker_identity, late);
     require(measured() == 1, "an old route's late receipt reactivated its cost");
 }
@@ -1506,6 +1705,19 @@ void temporary_worker_refusal()
         config.generation_path = [&](auto const&, auto const&, uint32_t) { return std::string(64, moved ? 'b' : 'a'); };
         config.selected = [&](auto const&) { if (std::exchange(pressure_at_grant, false)) io->observe_pressure(true); };
         WorkerClient client(config); auto const competing = worker_control.open_owner("contending-writer");
+        auto const capacity = client.generation_capacity(18, 2);
+        require(capacity.roster && capacity.roster->complete && capacity.roster->routes.size() == 1,
+            "packed reprice fixture did not discover its live worker");
+        WorkerPackedRoute departed;
+        departed.route = capacity.roster->routes.front();
+        departed.route.identity.front() = departed.route.identity.front() == '0' ? '1' : '0';
+        departed.kind = pool::Kind::GenerateCpu; departed.paid_width = 2;
+        std::array<std::array<uint8_t, 32>, 2> packed_ids{}; packed_ids[1][0] = 1;
+        bool reprice = false, accepted = false;
+        (void)client.generate_packed(18, 2, packed_ids, [&](auto const&, uint64_t) { accepted = true; },
+            deadline(), {}, {}, &departed, &reprice);
+        require(reprice && !accepted && !client.stats().completed_generation,
+            "a packed quote whose worker disappeared before broker selection did not return the unstarted members");
         pool::Task blocker; blocker.compatibility = worker_compatibility(); blocker.k = 18; blocker.strength = 2;
         blocker.kind = pool::Kind::GenerateCpu; blocker.resources.host_bytes = 1;
         auto reserve = [&]
@@ -1572,13 +1784,19 @@ void temporary_worker_refusal()
     for (bool local : {false, true})
     {
         bool refuse = false, delayed_pause = false;
+        WorkerGenerationWindow work;
+        auto receipt = std::make_shared<WorkerGenerationProgress>(2);
+        receipt->admit(1, 1); work.receipt = {receipt, 1};
         WorkerClientConfig config; config.broker = offer.broker; config.tls = tls; config.task_timeout_ms = 3000;
         config.owner_id = local ? "local-refusal-owner" : "remote-refusal-owner";
         config.local_service = local ? &service : nullptr;
         // Pause after the broker grants the lease, before the worker accepts
         // it. This deterministically exercises a temporary admission refusal.
-        config.selected = [&](auto const&)
+        config.selected = [&](auto const& task)
         {
+            if (task.kind != pool::Kind::Pack && task.generation_output == pool::GenerationOutput::Packed)
+                require(!receipt->remaining(1, 1).ready && receipt->remaining(0, 1).ready == 1,
+                    "the member was still counted as ready after selection and before the data connection");
             if (std::exchange(refuse, false)) service.control(WorkerControl::Pause);
             // Deliver the old paused snapshot after resume and after the
             // broker grants the retry. The local worker is already accepting.
@@ -1597,7 +1815,7 @@ void temporary_worker_refusal()
                     {
                         if (!receiver) receiver = std::make_unique<CompactMemberReceiver>(18, size_t(count));
                         receiver->append(tile);
-                    }, {}, task);
+                    }, {}, task, work);
                     require(receiver && receiver->finish().size(), "retried generation produced no member");
                 }
                 else if (kind == 1)
@@ -1615,11 +1833,13 @@ void temporary_worker_refusal()
             try { request(); } catch (pool::TransientTransport const&) { rejected = true; }
             require(rejected && !output && !service.status().accepted_tasks,
                 "paused worker did not refuse the granted task before execution");
+            if (!kind) require(receipt->remaining(1, 1).ready == 1, "refusal retained the member's unstarted assignment");
             service.control(WorkerControl::Resume); ++task.attempt; delayed_pause = true;
             try { request(); }
             catch (std::exception const& error)
             { throw std::runtime_error("retry after temporary worker refusal failed: " + std::string(error.what())); }
             require(output, "temporary refusal excluded the only worker from the task's retry");
+            if (!kind) require(!receipt->remaining(1, 1).ready, "the successful retry released usable output back to the ready queue");
         }
         require(client.stats().failed_tasks == 3, "temporary refusals lost their failure accounting");
     }

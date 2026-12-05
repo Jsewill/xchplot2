@@ -276,9 +276,11 @@ void concurrent_writer_publication(grow_controller_test::Arguments args, fs::pat
     auto const report = profile_detail::JsonReader(metrics).read();
     auto integer = [&](char const* name)
     { auto const* field = profile_detail::field(report, name); require(field, "missing four-writer fill metric"); return profile_detail::integer(*field); };
-    require(early_whole && integer("pool_fresh_groups"), "one-pass fill did not use an early whole group");
+    require(early_whole, "one-pass fill did not attempt an early whole group");
     if (measured) require(integer("pool_fresh_groups") >= 2, "concurrent confirmed routes did not publish their whole groups");
-    else require(integer("pool_packed_members"), "other writers made no Packed progress during a cold probe");
+    else require(integer("pool_packed_members") && integer("pool_packed_members") +
+        integer("pool_fresh_groups") * args.group_members == drives.size() * args.group_members,
+        "a cold whole-group trial held up ordinary writers or lost an assigned member");
     require(integer("generated_members") == drives.size() * args.group_members &&
         integer("peak_modeled_bytes") <= args.max_ram, "one-pass fill missed members or exceeded its host budget");
     auto const state = load_farming_state(farming_metadata_path(args.target, "grow-farm.plan", false), args.max_ram);
@@ -493,6 +495,15 @@ void repartition_and_global_admission()
     { Engine engine(reference.string(), cfg, false, initial); engine.confirm_identity();
       require(engine.append(Members(raw)).accepted, "owner canonical reference did not fit"); }
     uint16_t const batch = uint16_t(raw.size());
+    {
+        Producer producer{requested, nullptr, backend, args, args.max_ram, uint64_t(64) << 20, 0};
+        auto const encoded = producer.contribution_bytes(cfg, batch), packed = producer.packed_input_bytes(cfg, batch);
+        require(producer.pool_receive_reservation(0, batch, &cfg, false, UINT64_MAX) == encoded &&
+            producer.pool_receive_reservation(0, batch, &cfg, true, packed) == packed &&
+            producer.pool_receive_reservation(0, batch, &cfg, true, packed - 1) == encoded &&
+            producer.pool_receive_reservation(0, batch, nullptr, true, UINT64_MAX) == producer.pool_receive_bytes(0, batch),
+            "independent work was priced with a different RAM reservation than its receive format");
+    }
     std::array<std::unique_ptr<Construction>, 2> engines;
     std::array<std::unique_ptr<ExternalEngine::ContributionInput>, 2> inputs;
     std::array<fs::path, 2> paths;
@@ -566,6 +577,26 @@ void repartition_and_global_admission()
         }
         else engine.finish();
         require(contents(paths[destination]) == contents(reference), "owner scratch repartition changed canonical publication");
+    }
+    // The newcomer can leave after a spare HDD is granted. The same receiver
+    // must finish the single trial on an available worker, then append the
+    // ordinary remainder with the original member indices.
+    {
+        auto const scratch = directory.path / "trial-scratch"; fs::create_directory(scratch);
+        auto const path = directory.path / "trial.gplot";
+        ExternalConfig external{{{scratch.string(), uint64_t(256) << 20}}, 65536, 2};
+        ExternalEngine engine(path.string(), cfg, external, false, initial); engine.confirm_identity();
+        Producer producer{requested, nullptr, backend, args, args.max_ram, uint64_t(64) << 20};
+        for (uint16_t first : {0, 1})
+        {
+            uint16_t const count = first ? batch - first : 1;
+            auto input = prepare_pool_contributions(engine, requested, count, cfg.capacity_bytes);
+            require(input && producer.fill_contributions(*input, first, 0, producer.contribution_bytes(cfg, count),
+                "scratch trial member ", nullptr, {}, 2, std::chrono::steady_clock::now(), first == 0) == count &&
+                engine.append(*input, count).accepted, "spare scratch trial lost a member on the remaining worker");
+        }
+        engine.finish();
+        require(contents(path) == contents(reference), "single-member trial and ordinary remainder changed the group");
     }
     // Feed the next external group through the same asynchronous contribution
     // receiver as fill. Its full output writer stays fenced until the predecessor releases it.
@@ -1091,7 +1122,8 @@ void late_packed_capacity()
         std::optional<pool::Lease> held;
         std::promise<void> prefix, suffix, resume;
         auto prefix_at = prefix.get_future().share(), suffix_at = suffix.get_future().share(), release = resume.get_future().share();
-        std::atomic<unsigned> visits{0}; std::atomic<bool> stop{false};
+        std::atomic<unsigned> visits{0}; std::atomic<bool> stop{false}, lost_triple{false};
+        std::thread::id producer_thread;
         trial.owner_id = "tail-reshape-" + std::to_string(mode);
         trial.generation_path = [&](auto const& route,auto const&,uint32_t)
         {
@@ -1105,9 +1137,9 @@ void late_packed_capacity()
                     require(held && held->worker_identity == fast, "competing owner did not acquire the priced worker");
                     admission(other, WorkerControl::Resume);
                 }
-                // Make the release observable to the concurrently priced
-                // suffix, without letting the prefix start data transfer.
-                if (check == 3 && receivers == 2)
+                // The async prefix also checks its path. It must reach its
+                // signed grant before the producer prices the suffix.
+                if (receivers == 2 && lost_triple && std::this_thread::get_id() == producer_thread)
                     require(prefix_at.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
                         "missing prefix grant during independent suffix pricing");
             }
@@ -1118,6 +1150,7 @@ void late_packed_capacity()
         trial.selected = [&](auto const& value)
         {
             { std::lock_guard lock(mutex); grants.push_back(value); }
+            if (value.work_units == 3 && value.worker_identity != fast) lost_triple = true;
             if (value.work_units == 3 && stop_on_decline) { stop = true; return; }
             if (value.work_units == 3 && expire_on_decline)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1100));
@@ -1143,6 +1176,7 @@ void late_packed_capacity()
         require(cli->generation_capacity(18,2).slots == 2, "missing eligible workers before pricing the suffix");
         std::vector<Member> output; MemberBatchHash digest(3);
         auto future = std::async(std::launch::async,[&] {
+            producer_thread = std::this_thread::get_id();
             return tail.fill_pool(output,0,3,0,"",{},&stop,&digest,3,
                 std::chrono::steady_clock::now()+std::chrono::seconds(10),receivers);
         });
@@ -1162,8 +1196,10 @@ void late_packed_capacity()
             std::chrono::milliseconds(0)) == std::future_status::ready;
         auto const live = control.status({});
         resume.set_value();
-        require(future.get() == 3 && started && grants.front().work_units == 3 && grants.front().worker_identity != fast,
-            "the ordinary producer did not lose and reshape the signed triple");
+        require(future.get() == 3, "the ordinary producer did not complete the three repriced members");
+        require(started, "the repriced prefix did not reach its signed grant");
+        require(!grants.empty() && grants.front().work_units == 3 && grants.front().worker_identity != fast,
+            "the first signed triple did not lose its priced worker");
         require(overlap == (receivers == 2) && live.granted == receivers && !live.running &&
             cli->stats().peak_active_generation == receivers, "the packed suffix exceeded or failed to use the funded receivers");
         require(digest.digest_for(Members(output)) == canonical_packed && !successes.empty(),
@@ -1659,7 +1695,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     {
         uint64_t elapsed = 0;
         return mixed.stream_fresh_group(engine, requested, uint16_t(ids.size()), args, Backend::fresh_receive_bytes(args), elapsed,
-            nullptr, {}, true);
+            nullptr, {}, {.immediate = true});
     };
     std::future<std::optional<AppendResult>> fresh;
     {
@@ -1702,7 +1738,29 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
         "a single free grant was confused with spare capacity for a cold probe");
     advertised.availability.admission->other_owner_tasks = 1;
     require(!Backend::available_fresh_worker(advertised, ids.size()), "an output decision took another owner's capacity");
-    alternate_service.stop();
+    alternate_service.stop(); wait_slots(2);
+    // Occupy the remote worker after it has taken the lease. The optional
+    // stream must release the destination for an ordinary member publication.
+    {
+        Engine timed((output / "timeout.gplot").string(), cfg, false, initial_identity(requested));
+        timed.confirm_identity();
+        auto limited = args;
+        limited.pool_output = "auto"; limited.pool_timeout_ms = 500;
+        uint64_t elapsed = 0;
+        auto const retries = mixed.pool_retries.load();
+        {
+            CodecScheduler::Lease occupied(offered.cpu_scheduler.get());
+            auto result = std::async(std::launch::async, [&]
+            { return mixed.stream_fresh_group(timed, requested, uint16_t(ids.size()), limited, Backend::fresh_receive_bytes(limited), elapsed); });
+            require(!result.get() && !timed.identity().pending && !timed.identity().target_members &&
+                mixed.pool_retries.load() == retries + 1, "an expired automatic whole-group stream prevented ordinary member recovery");
+        }
+        std::vector<Member> members;
+        Producer producer{requested, nullptr, mixed, args, args.max_ram, 0, 0};
+        require(producer.fill_pool(members, 0, ids.size(), 0, "", {}, nullptr, nullptr, 1, {}, 1) == ids.size() &&
+            timed.append(Members(members)).accepted && contents(output / "timeout.gplot") == contents(cpu),
+            "ordinary members after a whole-group timeout changed the finished plot");
+    }
     auto const local_before_loss = mixed_client->stats().local_tasks;
     remote.stop(); wait_slots(1);
     // An earlier worker could have funded a wider batch. Release the

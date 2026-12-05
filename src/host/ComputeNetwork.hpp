@@ -155,7 +155,10 @@ public:
     Frame receive();
     // Run the callback before the first socket wait or before returning a
     // ready frame. The final membership check follows local delivery.
-    void receive(Frame& frame, std::function<void()> const& before_wait = {});
+    // When requested, time the payload after its header arrives. This excludes
+    // the worker's time to produce the frame and time spent in the callback.
+    void receive(Frame& frame, std::function<void()> const& before_wait = {},
+                 std::chrono::steady_clock::duration* payload_time = nullptr);
     // Shorten future operations on an exclusively owned channel; never extend
     // a deadline already imposed by its creator or an earlier task boundary.
     void set_deadline(std::chrono::steady_clock::time_point);

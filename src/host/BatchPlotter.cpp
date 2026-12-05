@@ -549,6 +549,7 @@ struct LiveWorker {
     std::atomic<bool> available{true};
     std::atomic<std::size_t> written{0};
     std::atomic<std::size_t> in_flight{0};  // pulled off the queue, not retired
+    std::atomic<double>      busy_since{0.0};
     std::atomic<double>      work_start{0.0};
     std::atomic<double>      first_done{0.0};
     std::atomic<double>      last_done{0.0};
@@ -751,7 +752,7 @@ struct BatchProgress {
 // When the estimate depends on unmeasured peers, a positive probe_seconds
 // lets the caller wait for completions before making the decision.
 bool tail_guard_estimate(BatchProgress const& live, int worker_id, std::size_t remaining,
-                         double& probe_seconds, std::string* why)
+                         double now, double& probe_seconds, std::string* why)
 {
     if (remaining == 0) return false;  // queue already dry — the pull loop breaks
     if (worker_id < 0 ||
@@ -759,35 +760,41 @@ bool tail_guard_estimate(BatchProgress const& live, int worker_id, std::size_t r
     if (live.worker_prior_s.size() != live.workers.size()) return false;
     std::size_t const self = static_cast<std::size_t>(worker_id);
 
-    auto s_per_plot = [&](std::size_t i) -> double {
-        double const m = worker_measured_s_per_plot(live.workers[i]);
-        return m > 0.0 ? m : live.worker_prior_s[i];  // measured, else seeded prior
+    auto model = [&](std::size_t i, double measured) {
+        auto const& w = live.workers[i];
+        return pos2gpu::WorkerLive{measured > 0.0 ? measured : live.worker_prior_s[i],
+            w.last_done.load(std::memory_order_relaxed), w.in_flight.load(std::memory_order_acquire),
+            w.busy_since.load(std::memory_order_relaxed)};
     };
-    double const t_self = s_per_plot(self);
+    auto const current = model(self, worker_measured_s_per_plot(live.workers[self]));
+    double const t_self = current.s_per_plot;
     if (t_self <= 0.0) return false;  // no estimate for this worker — do not guard
+    double const deadline = current.available_at(now) + t_self;
 
-    double measured_rate = 0.0;
+    std::size_t covered = 0, measured_covered = 0;
     bool awaiting_admission = false;
     double rate_faster = 0.0;  // plots/sec of workers meaningfully faster than self
     int    n_faster    = 0;
     std::string faster_label;  // the sole faster worker's label, when there is one
     for (std::size_t i = 0; i < live.workers.size(); ++i) {
         if (i == self || !live.workers[i].available.load(std::memory_order_relaxed)) continue;
-        double const t_i = s_per_plot(i);
-        if (t_i > 0.0 && t_i < 0.9 * t_self) {
-            rate_faster += 1.0 / t_i;
+        double const measured = worker_measured_s_per_plot(live.workers[i]);
+        auto const peer = model(i, measured);
+        if (peer.s_per_plot > 0.0 && peer.s_per_plot < 0.9 * t_self) {
+            auto const plots = peer.queued_by(now, deadline, remaining);
+            if (!plots) continue;
+            covered += std::min(plots, remaining - covered);
+            if (measured > 0.0) measured_covered += std::min(plots, remaining - measured_covered);
+            rate_faster += 1.0 / peer.s_per_plot;
             if (!live.workers[i].work_start.load(std::memory_order_relaxed)) awaiting_admission = true;
-            if (worker_measured_s_per_plot(live.workers[i]) > 0.0) measured_rate += 1.0 / t_i;
             if (++n_faster == 1) faster_label = live.workers[i].label;
         }
     }
-    if (rate_faster <= 0.0) return false;  // nobody faster can cover the tail
-
-    if (static_cast<double>(remaining) > t_self * rate_faster) return false;
+    if (covered < remaining) return false;
 
     // An optimistic peer estimate may park a worker before either has run.
     // Give peers time to establish a rate while the queue can still feed both.
-    if (awaiting_admission || (remaining > size_t(n_faster) && remaining > t_self * measured_rate))
+    if (measured_covered < remaining && (awaiting_admission || remaining > size_t(n_faster)))
         probe_seconds = 2.0 * n_faster / rate_faster;
 
     if (why) {
@@ -805,21 +812,22 @@ bool tail_guard_estimate(BatchProgress const& live, int worker_id, std::size_t r
         std::snprintf(buf, sizeof(buf),
             "standing down — %s %s the remaining %zu plot%s faster than one more "
             "would here (~%.2f s)",
-            who.c_str(), verb, remaining, remaining == 1 ? "" : "s", t_self);
+            who.c_str(), verb, remaining, remaining == 1 ? "" : "s", deadline - now);
         *why = buf;
     }
     return true;
 }
 
 bool tail_guard_should_retire(BatchProgress& live, int worker_id, std::atomic<std::size_t> const& next,
-                              std::size_t total, std::string* why)
+                              std::size_t total, std::chrono::steady_clock::time_point epoch, std::string* why)
 {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     for (;;) {
         const auto claimed = std::min(total, next.load(std::memory_order_relaxed));
         double probe = 0;
-        if (!tail_guard_estimate(live, worker_id, total - claimed, probe, why)) return false;
+        double const now = std::chrono::duration<double>(Clock::now() - epoch).count();
+        if (!tail_guard_estimate(live, worker_id, total - claimed, now, probe, why)) return false;
         if (!probe || cancel_requested()) return true;
         // Wake for completions, and periodically for cancellation or a skipped
         // entry. If peers miss the predicted probe time, allow this worker to run.
@@ -888,11 +896,12 @@ void emit_progress_line(std::string const& log_prefix,
     std::size_t in_flight_total = 0;
     for (auto const& w : live.workers) {
         std::size_t const n  = w.written.load(std::memory_order_relaxed);
-        std::size_t const nf = w.in_flight.load(std::memory_order_relaxed);
+        std::size_t const nf = w.in_flight.load(std::memory_order_acquire);
         in_flight_total += nf;
 
         pos2gpu::WorkerLive m;
         m.in_flight = nf;
+        m.busy_since = w.busy_since.load(std::memory_order_relaxed);
         m.last_done = w.last_done.load(std::memory_order_relaxed);
         if (n >= 2) {
             double const first = w.first_done.load(std::memory_order_relaxed);
@@ -1130,10 +1139,17 @@ void live_work_start(BatchProgress& live, int slot, double at_s)
 // skip — and the ETA prices it as work in flight until then. Getting this wrong
 // in either direction is what makes a drain ETA lie, so it is paired strictly
 // with live_skip / record_plot_completion below.
-void live_claim(BatchProgress& live, int slot)
+void live_claim(BatchProgress& live, int slot, std::chrono::steady_clock::time_point epoch)
 {
-    live.workers[static_cast<std::size_t>(slot)].in_flight.fetch_add(
-        1, std::memory_order_relaxed);
+    auto& worker = live.workers[static_cast<std::size_t>(slot)];
+    auto claimed = worker.in_flight.load(std::memory_order_relaxed);
+    do {
+        // Publish the new start with its first claim, even when the writer
+        // retires the previous plot while this producer takes the next one.
+        if (!claimed) worker.busy_since.store(std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - epoch).count(), std::memory_order_relaxed);
+    } while (!worker.in_flight.compare_exchange_weak(claimed, claimed + 1,
+        std::memory_order_release, std::memory_order_relaxed));
 }
 
 // Take one plot out of flight, SATURATING AT ZERO.
@@ -1687,7 +1703,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             // Decide whether to take another member before reserving its RAM.
             if (shared_idx) {
                 std::string why;
-                if (tail_guard_should_retire(live, worker_id, *shared_idx, entries.size(), &why)) {
+                if (tail_guard_should_retire(live, worker_id, *shared_idx, entries.size(), t_start, &why)) {
                     if (opts.verbose)
                         std::fprintf(stderr, "%s %s\n",
                                      log_prefix.c_str(), why.c_str());
@@ -1735,7 +1751,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                 : local_idx++;
             if (i >= entries.size()) break;
             auto const index = entries.indices[i];
-            live_claim(live, worker_id);
+            live_claim(live, worker_id, t_start);
             try {
                 if (skip_existing(i, res, t_start)) continue;
                 std::uint64_t const plot_bytes =
@@ -2488,7 +2504,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             // runs (no shared queue). See tail_guard_should_retire.
             if (shared_idx) {
                 std::string why;
-                if (tail_guard_should_retire(live, worker_id, *shared_idx, entries.size(), &why)) {
+                if (tail_guard_should_retire(live, worker_id, *shared_idx, entries.size(), t_start, &why)) {
                     if (opts.verbose)
                         std::fprintf(stderr, "%s %s\n",
                                      log_prefix.c_str(), why.c_str());
@@ -2512,7 +2528,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             // Claim after the cancel check: an entry we bail out before touching
             // was never in flight, and leaving a phantom there would have the ETA
             // wait on a plot nobody is making.
-            live_claim(live, worker_id);
+            live_claim(live, worker_id, t_start);
 
             WorkItem item;
             auto t_plot = std::chrono::steady_clock::now();

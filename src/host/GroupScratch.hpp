@@ -258,7 +258,7 @@ public:
                                         unsigned packing_inputs = 0, uint64_t read_buffer_bytes = 0,
                                         size_t parallel_roots = 1, size_t open_slots = SIZE_MAX,
                                         std::function<uint64_t(ExternalConfig&)> const& configure_stripes = {},
-                                        bool preview = false, bool spare_spindle = false, long double successor_rate = 0)
+                                        bool preview = false, size_t probe_slots = 0, long double successor_rate = 0)
     {
         std::lock_guard lock(mutex_);
         require(sealed_ && minimum && desired >= minimum && segment_bytes > 64 &&
@@ -314,7 +314,19 @@ public:
             std::stable_sort(rotating.begin(), rotating.end(), [&](size_t a, size_t b) { return costs[a] < costs[b]; });
             for (size_t i = 0; i < positions.size(); ++i) order[positions[i]] = rotating[i];
         }
-        if (spare_spindle)
+        uint64_t const extent = std::min(segment_bytes, read_buffer_bytes ? std::max(uint64_t(1), read_buffer_bytes / 8) : segment_bytes);
+        size_t const width = std::min<uint64_t>(parallel_roots, std::max<uint64_t>(1, desired / extent));
+        std::vector<std::pair<size_t, uint64_t>> shares;
+        if (probe_slots > 1 && width > 1)
+        {
+            // Before any worker is measured, even the fastest one needs a
+            // trial. Give it a second HDD only from its share after reserving
+            // destinations for the other receivers and their output writers.
+            auto const slots = std::max(open_slots, probe_slots);
+            shares = rotating_shares(owner, destination, order, desired, segment_bytes, automatic, 2, slots, successor_rate);
+            if (shares.size() != 2 || shares.front().second + shares.back().second < minimum) shares.clear();
+        }
+        if (probe_slots && shares.empty())
         {
             // An optional receiver can wait a long time for its first byte.
             // Keep queued rotational writers available even on an unstriped grant.
@@ -330,9 +342,9 @@ public:
         }
         if (parallel_roots > 1)
         {
-            uint64_t const extent = std::min(segment_bytes, read_buffer_bytes ? std::max(uint64_t(1), read_buffer_bytes / 8) : segment_bytes);
-            size_t const width = spare_spindle ? 1 : std::min<uint64_t>(parallel_roots, std::max<uint64_t>(1, desired / extent));
-            for (auto [i, quota] : rotating_shares(owner, destination, order, desired, segment_bytes, automatic, width, open_slots, successor_rate))
+            if (shares.empty()) shares = rotating_shares(owner, destination, order, desired, segment_bytes,
+                automatic, probe_slots ? 1 : width, open_slots, successor_rate);
+            for (auto [i, quota] : shares)
             {
                 auto const& root = roots_[i]; root.value.check();
                 selected.push_back(i); seen.push_back(root.filesystem);
@@ -346,7 +358,7 @@ public:
         {
             if (!remaining) break;
             auto const& root = roots_[i];
-            if (spare_spindle && !root.value.device.nonrotating && !selected.empty()) continue;
+            if (probe_slots && !root.value.device.nonrotating && !selected.empty()) continue;
             if (!root.grantable || std::find(seen.begin(), seen.end(), root.filesystem) != seen.end()) continue;
             if (automatic ? unsigned(!root.value.device.nonrotating) != speed : speed != 0) continue;
             if (automatic && destination.nonrotating && !root.value.device.drives.empty() &&
@@ -424,9 +436,35 @@ public:
     {
         std::lock_guard lock(mutex_);
         auto const* entry = find(owner);
-        if (!sealed_ || !entry || !entry->output || overlap(target, roots_[entry->output->root].value.device)) return false;
-        return std::none_of(entry->roots.begin(), entry->roots.end(), [&](size_t root)
-        { return overlap(target, roots_[root].value.device); });
+        return sealed_ && entry && entry->output && independent_device(target, *entry);
+    }
+    // A receiver can use separate scratch during network waits even when
+    // its eventual target is lending a spindle to the other stream. All
+    // metadata, receive windows and final writes still acquire full I/O leases.
+    bool separate_receive_scratch(uint64_t receiver, uint64_t other) const
+    {
+        std::lock_guard lock(mutex_);
+        auto const* a = find(receiver); auto const* b = find(other);
+        if (!sealed_ || receiver == other || !a || !b || !a->output || !b->output ||
+            !stage_independent(*a) || b->roots.empty()) return false;
+        auto const& target = roots_[a->output->root].value.device;
+        auto const& peer = roots_[b->output->root].value.device;
+        return !overlap(target, peer) &&
+            std::all_of(a->roots.begin(), a->roots.end(), [&](size_t root)
+            { return independent_device(roots_[root].value.device, *b); });
+    }
+
+    // A fresh destination may lend its space until admission. Price only
+    // room available now on an independent spindle, without claiming it.
+    uint64_t deferred_output_room(uint64_t owner) const
+    {
+        std::lock_guard lock(mutex_);
+        auto const* entry = find(owner);
+        if (!sealed_ || !entry || !entry->output || entry->output->peak || entry->io || !entry->roots.empty()) return 0;
+        for (auto const& other : owners_)
+            if (other.id != owner && other.output && (other.io || !other.roots.empty()) && conflicts(*entry, other, false, false))
+                return 0;
+        return free_bytes(filesystems_[roots_[entry->output->root].filesystem]);
     }
 
     // Call only after the engine has durably removed all owned scratch files.
@@ -581,7 +619,7 @@ private:
     std::vector<std::pair<size_t, uint64_t>> rotating_shares(uint64_t owner, StorageDevice const& destination,
         std::span<size_t const> order, uint64_t desired, uint64_t segment_bytes, bool automatic, size_t width, size_t open_slots, long double successor_rate) const
     {
-        struct Candidate { size_t root; uint64_t room; long double rate; bool lookup_pressure; };
+        struct Candidate { size_t root; uint64_t room; long double rate; bool lookup_pressure, spare; };
         std::vector<Candidate> disks;
         size_t waiting = 1;
         std::vector<size_t> outputs;
@@ -601,7 +639,8 @@ private:
         for (size_t i : order)
         {
             auto const& root = roots_[i];
-            if (!root.grantable || segment_bytes > root.value.file_limit || !grant_room(i)) continue;
+            auto const room = grant_room(i);
+            if (!root.grantable || segment_bytes > root.value.file_limit || !room) continue;
             if (!root.value.device.rotating || root.value.device.drives.empty())
             {
                 if (root.value.device.nonrotating && (disks.empty() || automatic)) return {};
@@ -612,8 +651,10 @@ private:
                 { return overlap(root.value.device, roots_[output].value.device); }) ||
                 std::any_of(disks.begin(), disks.end(), [&](Candidate const& other)
                 { return roots_[other.root].filesystem == root.filesystem || overlap(roots_[other.root].value.device, root.value.device); })) continue;
-            disks.push_back({i, grant_room(i), bandwidth_ ? bandwidth_->bandwidth(root.value.device) : 0,
-                io_governor_ && io_governor_->scoped() && io_governor_->pressured(&root.value.device)});
+            bool const spare = room >= desired && std::none_of(owners_.begin(), owners_.end(), [&](Owner const& other)
+            { return other.output && overlap(root.value.device, roots_[other.output->root].value.device); });
+            disks.push_back({i, room, bandwidth_ ? bandwidth_->bandwidth(root.value.device) : 0,
+                io_governor_ && io_governor_->scoped() && io_governor_->pressured(&root.value.device), spare});
         }
         // The output already has sequential writes of its own. Use it for
         // scratch only when the dedicated disks cannot supply the grant.
@@ -631,7 +672,11 @@ private:
         for (auto const& disk : disks) if (disk.rate > 0) { total_rate += disk.rate; ++measured; }
         long double const typical = measured ? total_rate / measured : 1;
         for (auto& disk : disks) if (!disk.rate) disk.rate = typical;
-        std::stable_sort(disks.begin(), disks.end(), [](auto const& a, auto const& b) { return a.rate > b.rate; });
+        // A receiver can hold its stripe for the entire network delivery.
+        // At equal bandwidth, use a free spindle with room for the grant
+        // before borrowing one that has a queued final output.
+        std::stable_sort(disks.begin(), disks.end(), [](auto const& a, auto const& b)
+        { return std::pair(a.rate, a.spare) > std::pair(b.rate, b.spare); });
         // A successor can open while an older, narrow stripe is finishing.
         // Include occupied spindles when pricing its sustainable share. Taking
         // every free spindle here would leave the following writer just the
@@ -776,6 +821,12 @@ private:
             if (overlap(left, right) && (left.drives.empty() || right.drives.empty() || !left.nonrotating || !right.nonrotating)) return true;
         }
         return false;
+    }
+    bool independent_device(StorageDevice const& device, Owner const& entry) const
+    {
+        return !overlap(device, roots_[entry.output->root].value.device) &&
+            std::none_of(entry.roots.begin(), entry.roots.end(), [&](size_t root)
+            { return overlap(device, roots_[root].value.device); });
     }
     bool stage_independent(Owner const& entry) const
     {

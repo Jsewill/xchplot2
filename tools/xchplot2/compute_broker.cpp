@@ -3,6 +3,7 @@
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "compute_output.hpp"
+#include "runtime_options.hpp"
 #include <charconv>
 #include <csignal>
 #include <iostream>
@@ -59,6 +60,7 @@ void help(bool all)
         "  --max-workers N      registered workers, default 128\n"
         "  --max-owners N       plotting job owners, default 128\n"
         "  --max-tasks N        queued, active, and recent task records, default 4096\n"
+        "  --phase-timing on|off  trace packed generation grants and worker releases\n"
         "Work and pool control require a trusted client certificate. Restarting invalidates existing task assignments.\n";
     else std::cout << "Use --help-all for TLS, scheduling and connection limits.\n";
     std::cout << pos2gpu::compute_output_help;
@@ -122,6 +124,7 @@ int run_broker(int argc, char** argv, std::optional<group_grow::pool::ServiceSta
         else if (key == "--max-workers") options.max_workers = number(value, key);
         else if (key == "--max-owners") options.max_owners = number(value, key);
         else if (key == "--max-tasks") options.max_tasks = number(value, key);
+        else if (key == "--phase-timing") pos2gpu::set_plot_runtime_option(key, value);
         else throw std::runtime_error("unknown option: " + key);
     }
     output.validate();

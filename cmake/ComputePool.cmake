@@ -72,6 +72,7 @@ function(pos2_pool_targets upstream_dir grow_include)
         target_compile_definitions(pos2_pr118_grow_worker_test PRIVATE GROW_GPU_BACKEND=1)
     endif()
     add_executable(pos2_pr118_grow_worker_client_test "${repo_dir}/tools/parity/compute_worker_client_test.cpp"
+        "${repo_dir}/tools/xchplot2/group_options.cpp"
         "${repo_dir}/src/host/ComputeSession.cpp"
         "${upstream_dir}/src/pos/sha/sha256.c")
     # Keep the independent parity reference on the original upstream headers.

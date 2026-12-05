@@ -935,18 +935,20 @@ Frame Channel::receive()
 {
     Frame frame; receive(frame); return frame;
 }
-void Channel::receive(Frame& frame, std::function<void()> const& before_wait)
+void Channel::receive(Frame& frame, std::function<void()> const& before_wait, Clock::duration* payload_time)
 {
     require(bool(impl_), "network channel is closed");
     auto until = operation_deadline(impl_->options);
     bool published = false;
+    Clock::duration callback_time{};
     std::function<void()> publish;
     if (before_wait) publish = [&]
     {
         if (published) return;
         auto const start = Clock::now(); before_wait(); published = true;
         // Local delivery consumes no socket budget. The task deadline still applies.
-        until += std::min(Clock::now() - start, impl_->options.deadline - until);
+        callback_time = Clock::now() - start;
+        until += std::min(callback_time, impl_->options.deadline - until);
     };
     unsigned updates = 0;
     for (;;)
@@ -964,7 +966,10 @@ void Channel::receive(Frame& frame, std::function<void()> const& before_wait)
         frame.type = Message(type);
         if (bytes > frame.payload.capacity()) std::vector<uint8_t>().swap(frame.payload);
         frame.payload.resize(bytes);
+        auto const start = payload_time ? Clock::now() : Clock::time_point{};
+        auto const paused = callback_time;
         impl_->transfer(frame.payload, false, until, publish); check_deadline(until);
+        if (payload_time) *payload_time = Clock::now() - start - (callback_time - paused);
         if (policy) { accept_pool_policy(impl_->options.membership_directory, frame.payload); impl_->membership->check(); continue; }
         if (publish) { publish(); check_deadline(until); }
         if (impl_->membership) impl_->membership->check();

@@ -1323,7 +1323,13 @@ The farm plan assigns final output to each destination. During `fill`, a
 queued output on its own HDD filesystem can lend its available space to
 active groups under the temporary-space policy. External construction
 stripes runs across eligible scratch HDDs using the available
-bandwidth. When writers are running together, it keeps a queued destination
+bandwidth. Among equally fast disks it prefers a free HDD with room for the
+grant, so a queued destination can start writing sooner.
+If a slow pool transfer is holding a destination as scratch and an idle GPU
+has no independent destination ready, it can start the next group on other
+scratch disks. The owner reserves space for both groups and serializes writes
+to the shared spindle.
+When writers are running together, it keeps a queued destination
 free if the remaining scratch drives have enough space for the grant and
 bandwidth to feed the writer. If the only next destination would become
 part of the scratch stripe, the planner can substitute an unreserved HDD
@@ -2696,137 +2702,55 @@ request starts, the owner returns to the ordinary choice. An explicit
 `--phase-timing on`, `terminal_publication` shows the ordinary
 choice, the measured ranges and the selected format.
 
-For independent GPU contributions, the owner sizes the next request using
-the available workers' measured time to generate and deliver a member and
-the work ready across destinations. It tracks pipelined and jointly encoded
-batches separately. Single-member contribution timings can help establish
-an independent pipeline's initial rate. For scratch construction, the
-owner can pipeline the members ready for one destination even when a joint
-batch fits. A cold pool opens enough scratch receivers to sample the
-offered worker slots. When several destinations are ready, one can submit
-an independent batch to a capable GPU while another supplies ordinary
-members to a worker with a narrower output mode. Further destinations keep
-their batches intact until the first delivery. After measuring the pipeline,
-the owner usually tries joint encoding with two members. When several
-destinations can each supply a full pipeline, the owner starts joint
-trials on intact batches up to the offered width.
-Destinations share the trial.
-Before sending plot IDs, the owner checks the worker the broker assigned.
-If a calibration request queues while a measured independent pipeline is
-idle, the owner can withdraw the trial before it occupies either GPU.
-If another measured pipeline can deliver the whole batch sooner, the owner
-can request independent encoding. If a worker's first measured delivery
-was an independent batch, the owner can use its per-member time to price
-the first joint trial. For an independent batch on a slower GPU, the
-owner can submit a prefix and the remaining members separately when the
-two GPUs are predicted to finish earlier together. This comparison includes
-the expected time until the other GPU is free. Each new request keeps the
-original deadline. A worker whose current lease has outlasted its measured
-duration needs a new observation before the owner can predict its return.
-If worker capacity falls while a joint scratch batch is queued, the owner
-can split it as soon as the broker reports that a smaller batch fits.
-Workers still collecting timings remain eligible while the owner forecasts
-service from measured workers.
-When multiple destinations and independent GPU slots are ready but delivery
-speed is unknown, each destination starts with one member. The first
-completed contribution lets the owner start filling longer pipelines.
-For CPU and GPU generation, the broker measures service from worker selection
-through delivery, including connection setup. It keeps separate timings for
-packed members, encoded contributions and complete fresh groups, and uses
-the requested batch size when available. Changing a worker's data endpoint
-starts a new timing history for that route. A worker can finish sending
-before the owner reports its first delivery. During that interval the
-broker can use the time already spent on that route for the same owner,
-workload and batch size. The broker can wait when busy workers
-together can finish the owner's ready queue before an idle worker would
-deliver the waiting job. A running lease from another owner can contribute to
-this estimate. The broker uses that owner's delivery history to predict the
-release and the waiting owner's route history to estimate the next delivery.
-If a wide batch should wait, the broker checks whether the
-idle worker can help by taking a later, shorter job. The wide batch keeps
-its queue position. Each job must still start within its admission deadline.
-During a multi-destination scratch fill the owner can also forecast generation
-for fresh groups with enough planned output space. A compatible idle GPU can
-take a whole independent batch if its measured delivery fits inside that
-interval. The forecast expires as time passes.
-If a pipeline runs past its average, the broker can wait up to the longest
-delivery it observed at that width. For a late single contribution or an
-independent batch, the next larger independent batch measured on the same
-GPU can also bound the wait.
-With at least three deliveries at the exact width, it can wait one observed
-range of variation beyond the longest sample if the busy worker can still
-finish the ready queue sooner. An overdue GPU batch can have up to one
-measured singleton delivery beyond its expected finish. For independently
-streamed members, the broker uses that allowance when the waiting job
-would commit another whole batch to the slower worker.
-A larger backlog, another queued owner, or a job running past its observed
-range lets an idle compatible worker take work. When one destination has
-the remaining work, the broker can keep an indivisible encoded group on
-a worker that recently delivered that exact batch. For packed members it
-also checks whether smaller measured requests can finish sooner using the
-worker's free slots and available CPU, RAM and GPU capacity. Independent
-destinations give new workers opportunities to establish their rates.
+#### How a fill uses additional GPUs
 
-A running broker can reuse a receipt across jobs from the same authenticated
-plotting host when the worker instance, data endpoint, receiving interface,
-host settings and exact resource request match. A receipt can guide a wait
-for the longer of the lease and worker registration timeouts, two minutes
-by default. The broker keeps the last eight deliveries at each batch size
-so it can still price the final single member after a run of larger batches.
-For a finite job, two or more matching deliveries from the past
-24 hours can guide the choice between immediately available workers. When
-their measured time ranges overlap, the usual scheduling order applies.
-The same comparison can keep a finite packed group on a worker that
-has repeatedly delivered that whole group size. The broker also checks
-whether smaller batches can finish sooner within the available grants.
-A newly started broker has an empty delivery history. The first assignment
-on an unmeasured route has no observed completion time. When the connection
-moves to another broker endpoint, the client checks its support for detailed
-worker availability and for reporting how much work remains in the job.
+In `fill --tui`, **Operations** shows seconds per new member published to
+disk. **Workers** shows which pools delivered members and how long delivery
+took. A GPU can finish computing a member quickly and still take a long
+time to send it. The scheduler can leave that GPU idle when waiting for a
+busy worker would put the last file on disk sooner.
 
-The scheduler prioritizes the next batch that can start an idle output drive.
-Compatible worker slots and measured transfer rates limit concurrent receivers.
-When enough destinations are ready to keep the pool occupied, a compact
-in-memory receiver can request several packed members from a fast worker.
-The owner sizes these requests from measured packed deliveries. While workers
-are unmeasured, ready destinations share the available probe slots. A newly
-joined worker can take waiting work. When a grant or delivery changes the
-estimate, the owner can batch the remaining unsent members of a group. A
-failed transfer releases unfinished work for retry. Successful receipts
-keep their position in the group.
+**When a worker joins.** With several GPUs and destinations ready, a new
+pool can start with individual members to measure its workers. A GPU that
+joins during a fill can take one member while established workers keep their batches.
+HDD scratch can use two disks for an initial transfer when there is spare
+bandwidth, or one spare disk to try a new arrival. The rest of that group
+can go to another worker. A short job can finish on a known fast worker
+before there is a useful opportunity to try the newcomer.
 
-If the broker grants a measured packed batch to a different worker, the
-owner can decline before sending the member IDs. It submits the first
-member and checks the price of the remaining batch at its exact size.
-With two funded receivers, a worker can deliver the first member while
-the faster worker delivers the rest. With one receiver, the first delivery
-finishes before the remaining batch starts. Both paths preserve member
-order and the original deadline. With `--phase-timing on`, the
-`packed_route_decline` and `packed_route_reprice` events identify the
-group, first member and batch width.
+**While plotting.** The plotting host measures generation and transfer for
+each worker, batch size and output format. It checks which CPU or GPU can
+accept the batch with its current RAM. It can divide a group among workers
+when their combined deliveries will finish sooner. It counts members still
+waiting for a worker separately from those already assigned or received.
+Other destinations can cover a slow transfer only if they have the RAM,
+scratch space and disk bandwidth to keep working. Simultaneous transfers
+over separate interfaces also need space to receive each one.
 
-A fresh HDD destination can queue another packed batch within the memory and inflight
-limits. With one GPU slot, automatic admission uses deliveries at the same
-batch size to check that the remaining wait and the next delivery fit the
-task deadline. After a complete packed batch arrives, its writer can finish
-hashing while an independent destination starts the next transfer. The
-owner checks both writers, CPU availability and the memory needed by both
-destinations. If a busy worker
-can deliver before an idle worker and another destination can feed the idle
-one, the owner sizes the batch for the earlier delivery. If the other
-workers would each take longer to deliver one member, the owner checks
-that the grant matches the worker and backend it used to size that batch.
-A first trial at a new batch size can still split into smaller requests.
-An idle worker can take a member when that shortens the fast worker’s
-batch and the worker can deliver during work left on other outputs. The
-estimate includes shared network bandwidth, receive memory, output space
-and any scratch disks those outputs need. An unfinished group contributes
-only its next admissible batch. At the end of a job, a fast worker can keep
-an entire group if its batch should arrive before the worker’s first member.
-When all slots are busy, the owner can size queued work for the next known
-delivery. A new worker’s first transfer can proceed while measured workers
-continue using larger batches.
-Observed member sizes help it serve destinations with room before probing
+**If conditions change.** A worker can pause, disconnect or offer less RAM.
+The host can split or reassign unfinished work under its original deadline.
+Validated members keep their positions in the group. If the first
+part of a new transfer shows that an established worker can finish sooner,
+the host can move that member. The broker remembers this estimate briefly
+for the same route. Only validated deliveries count as delivered.
+A waiting batch keeps its place while an idle worker handles another job
+it can finish sooner.
+
+**What the broker remembers.** A running broker keeps the last eight
+deliveries at each batch size. To predict when a busy worker will be
+free, it uses receipts younger than the longer of the lease and worker
+registration timeouts (two minutes by default). A larger batch measured
+on the same route can also bound the time for a smaller request. For a finite job, two matching
+deliveries in the past 24 hours can guide the choice between available
+workers. Reuse requires the same plotting host, worker instance, data path
+and resource grant. A broker restart clears its delivery history.
+
+For a specific scheduling decision, use `--phase-timing on` on the
+plotting host. The `packed_route_decline` and `packed_route_reprice`
+events identify the group, first member and batch width. On the broker,
+`compute broker --phase-timing on` reports the worker it selected and why.
+
+Observed member sizes help the plotting host serve destinations with room before probing
 nearly full ones. A repeatedly deferred destination still gets a turn.
 When one measured producer has final packed batches ready for independent
 output disks, the controller compares dispatch orders using the predicted
@@ -3388,6 +3312,10 @@ for both broker options and keep the worker listener and advertisement on
 the dedicated link. The plotting host must be able to reach the advertised
 worker port.
 
+For a detailed record of how the broker assigns packed members, start
+`compute broker` with `--phase-timing on`. Its log includes the selected
+worker, the estimated delivery time and the reason for the assignment.
+
 A worker using explicit `--ca`, `--cert` and `--key` files runs in the
 foreground. Enroll the machine with `compute join` to use `--background`.
 With explicit TLS credentials, a broker or worker accepts connections on its
@@ -3567,8 +3495,15 @@ workers take to deliver packed members and complete encoded groups. It can
 also use timings from comparable completed fills. When the timings favor
 complete groups, independent writers can receive them concurrently. Without
 those timings, it can try one encoded group while a second worker and writer
-handle packed members. If a worker cannot take the whole group immediately,
-the writer can receive packed members without waiting for that worker.
+handle packed members. If several workers are available, a new worker
+first delivers a member so the owner can estimate whether a whole group
+will arrive within the task timeout. Comparable fills can establish a
+preference for whole groups when the worker instances and endpoints still
+match. Current delivery times take precedence, especially a measured
+delivery of the same group size. If the selected worker cannot start the
+trial immediately or its whole-group stream times out, the owner can finish
+that destination from individual members. Published groups stay available
+for farming.
 When disk I/O is slowing farming, the planner limits new pooled work on
 the affected HDDs and suspends writer trials there.
 `--compute-writers N` requests up to N active pooled HDD destinations for
@@ -3861,10 +3796,10 @@ Use
 ### Batch completion and worker rates
 
 With `-v`, multi-worker jobs report each worker's rate and suggested batch
-sizes that reduce idle time at the end. A tail guard stops a slower worker from starting
-a plot when faster workers are expected to finish the remaining queue sooner.
-It applies to CPUs and GPUs.
-Rate estimates and already-running plots can still leave a tail.
+sizes that reduce idle time at the end. A slower CPU or GPU takes another
+plot when it can help finish the job. It stands down when faster workers can
+finish all the queued plots sooner. This estimate accounts for whole plots
+and work each device already has in flight.
 
 Shared stderr lines may interleave between workers. The stdout paths identify
 successfully completed outputs; see [plotting and recovery](#plotting-and-recovery).
