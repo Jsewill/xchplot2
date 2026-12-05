@@ -765,6 +765,64 @@ void planning_feedback()
     }
 
     {
+        using namespace std::chrono_literals;
+        auto& trial = new_planner();
+        auto quick = fast_packed, steady = slow_packed, arriving = slow_packed;
+        quick.execution_ns = 600; quick.transfer_ns = 400; quick.generation = {600, 400, 400, 0};
+        quick.generation_resources = {2, 1, 1024, 4096};
+        auto pair = quick; pair.work_units = 2; pair.execution_ns = 1000; pair.transfer_ns = 500;
+        pair.generation = {1000, 500, 500, 0}; pair.generation_resources.host_bytes = 1536;
+        steady.execution_ns = steady.transfer_ns = 8000; steady.generation = {8000, 8000, 8000, 0};
+        arriving.worker_identity = "withdrawn-packed-worker"; arriving.ingress_interface = 11;
+        auto mixed = std::make_shared<pool::GenerationRoster>(*roster);
+        mixed->routes.front().gpu_packed_batch = 3;
+        mixed->routes.push_back({arriving.worker_identity, arriving.worker_instance, route, {}, {}, 0, 1});
+        trial.capacity(18, 2, mixed, 0, now);
+        observe(trial, quick, route); observe(trial, pair, route); observe(trial, steady, route);
+        WorkerPackedRoute target, concurrent;
+        auto size = [&](WorkerPackedRoute& batch, Clock::time_point at, Clock::duration horizon)
+        { return trial.try_packed_width(18, 2, quick.kind, 3, batch, at, at + horizon); };
+        require(!size(target, now, 2800ns), "an unmeasured newcomer lost its singleton probe");
+
+        auto const selection = trial.selected(arriving, route, now);
+        auto decline = [&](std::string_view path)
+        {
+            return bool(trial.reoffer_transfer(arriving, 50'000.L, now, now, 1ms, now + 1ms,
+                Planning::TransferPhase::InProgress, selection, true, {60'000, 500}, path));
+        };
+        require(decline({}) && !size(target, now, 2800ns), "unbound slow feedback changed packed sizing");
+        require(decline(std::string(64, 'a')), "the withdrawn singleton did not record its measured path");
+        trial.released(arriving.worker_identity, selection);
+        require(!size(target, now, 2500ns) && size(target, now, 2800ns) && target.trial &&
+            target.route.identity == quick.worker_identity && !target.paid_width,
+            "a funded slow route did not allow one unpriced trial using the measured serial sum");
+        require(!size(concurrent, now, 2800ns) && trial.packed_trial_current(*target.trial, 18, 2, now) &&
+            !trial.packed_trial_current(*target.trial, 18, 2, target.trial->start_by),
+            "the packed trial lost its reservation or outlived its fitting receive window");
+        pool::Lease grant; grant.worker_identity = quick.worker_identity; grant.worker_instance = quick.worker_instance;
+        grant.endpoint = route; grant.task.kind = quick.kind; grant.task.work_units = 3; grant.task.resources = quick.generation_resources;
+        grant.task.resources.host_bytes = 2048;
+        require(target.matches(grant), "the trial lost its expected three-member resource grant");
+        ++grant.task.resources.gpu_bytes;
+        require(!target.matches(grant), "a revised GPU grant inherited the trial's dispatch timing");
+        target.trial.reset();
+
+        auto changed_pair = pair; ++changed_pair.generation_resources.cpu_threads; observe(trial, changed_pair, route);
+        require(!size(target, now, 2800ns), "a superseded CPU grant priced the trial's smaller deliveries");
+        observe(trial, pair, route);
+        auto smaller = std::make_shared<pool::GenerationRoster>(*mixed); smaller->routes.front().gpu_packed_batch = 2;
+        trial.capacity(18, 2, smaller, trial.selections(), now);
+        require(!size(target, now, 2800ns), "one withdrawn slot authorized a batch wider than the current offer");
+        trial.capacity(18, 2, mixed, trial.selections(), now);
+        require(!size(target, now + 1ms, 2800ns) && size(target, now, 2800ns), "expired slow feedback continued to skew width sizing");
+        arriving.execution_ns = 300; arriving.transfer_ns = 200; arriving.generation = {300, 200, 200, 0};
+        observe(trial, arriving, route);
+        require(!trial.packed_trial_current(*target.trial, 18, 2, now), "a faster receipt did not clear the old slow-route evidence");
+        target.trial.reset();
+        require(!size(target, now, 2800ns), "an eligible fast arrival was denied ordinary singleton work");
+    }
+
+    {
         auto& costs = new_planner();
         auto routes = std::make_shared<pool::GenerationRoster>(*roster);
         auto third = slow_packed; third.worker_identity = "wireless";
