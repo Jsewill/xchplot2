@@ -2719,8 +2719,12 @@ before there is a useful opportunity to try the newcomer.
 **While plotting.** The plotting host measures generation and transfer for
 each worker, batch size and output format. It checks which CPU or GPU can
 accept the batch with its current RAM. It can divide a group among workers
-when their combined deliveries will finish sooner. It counts members still
-waiting for a worker separately from those already assigned or received.
+when their combined deliveries will finish sooner. A busy GPU can also keep
+a batch together if its measured completion time, including work ahead of
+it, beats sending individual members to other workers. The broker checks
+the current offers again when it grants the work. The plotting host counts
+members still waiting for a worker separately from those already assigned
+or received.
 Other destinations can cover a slow transfer only if they have the RAM,
 scratch space and disk bandwidth to keep working. Simultaneous transfers
 over separate interfaces also need space to receive each one.
