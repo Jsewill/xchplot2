@@ -288,9 +288,10 @@ struct WorkerProgress
 {
     uint64_t accepted_members = 0, accepted_chunks = 0, sent_cpu_members = 0, sent_gpu_members = 0;
     uint64_t sent_chunks = 0, sent_bytes = 0, failed_tasks = 0;
-    uint64_t failed_members = 0, failed_chunks = 0;
-    uint64_t active_members() const { return accepted_members - sent_cpu_members - sent_gpu_members - failed_members; }
-    uint64_t active_chunks() const { return accepted_chunks - sent_chunks - failed_chunks; }
+    // Accepted units that ended without a full send, including owner withdrawals.
+    uint64_t incomplete_members = 0, incomplete_chunks = 0;
+    uint64_t active_members() const { return accepted_members - sent_cpu_members - sent_gpu_members - incomplete_members; }
+    uint64_t active_chunks() const { return accepted_chunks - sent_chunks - incomplete_chunks; }
     bool operator==(WorkerProgress const&) const = default;
 };
 struct WorkerStatus

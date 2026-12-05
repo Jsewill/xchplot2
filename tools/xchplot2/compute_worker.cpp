@@ -281,6 +281,8 @@ void show_worker_progress(group_grow::WorkerProgress& previous, group_grow::Work
     auto const failed = current.failed_tasks - previous.failed_tasks;
     if (failed) std::cout << failed << (failed == 1 ? " accepted task ended" : " accepted tasks ended")
         << " before the full result was sent.\n";
+    else work("Plotting host withdrew ", current.incomplete_members - previous.incomplete_members,
+              current.incomplete_chunks - previous.incomplete_chunks);
     previous = current;
     std::cout << std::flush;
 }

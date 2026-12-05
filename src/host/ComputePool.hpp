@@ -70,6 +70,11 @@ class StaleLease : public std::runtime_error
 public:
     using std::runtime_error::runtime_error;
 };
+class LeaseWithdrawn : public StaleLease
+{
+public:
+    using StaleLease::StaleLease;
+};
 enum class Kind : uint8_t { GenerateCpu = 1, GenerateGpu = 2, Pack = 3, GenerateAny = 4 };
 inline constexpr uint32_t capability(Kind kind) { return 1u << uint8_t(kind); }
 enum class GenerationOutput : uint8_t { Packed, Contributions, Fresh };

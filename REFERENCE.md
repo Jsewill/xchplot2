@@ -3449,6 +3449,10 @@ If the connection breaks during execution, the owner can retry on another
 eligible worker as soon as it reports the lost transfer. The broker keeps
 the original worker's resources reserved until it finishes or its lease
 expires. Only the current attempt can deliver the result.
+When the plotting host moves a task, a worker that confirms the withdrawal
+with its broker clears the task from its active count. With
+`--phase-timing on`, its log shows `pool-task-withdrawal`. Older workers
+may report a closed connection for the same handoff.
 If a worker reports zero T1 matches before sending any plot data, the owner
 can retry the same member or batch once on another available executor. If
 that retry has no available executor, the error names the failing worker
