@@ -563,7 +563,26 @@ std::string node_identity(X509* certificate)
     }
     throw std::runtime_error("authenticated network TLS connection failed");
 }
-void ssl_wait(SSL* ssl, int result, Deadline const& until, std::function<void()> const& before_wait = {})
+struct ReadProgress
+{
+    std::function<void(size_t)> const& notify;
+    Deadline& until;
+    Deadline const limit;
+    Clock::duration& callback_time;
+    Deadline next = Clock::now() + receive_progress_interval;
+    void observe(size_t bytes)
+    {
+        auto const now = Clock::now();
+        if (now < next) return;
+        notify(bytes);
+        auto const done = Clock::now();
+        callback_time += done - now;
+        until += std::min(done - now, limit - until);
+        next = done + receive_progress_interval;
+    }
+};
+void ssl_wait(SSL* ssl, int result, Deadline const& until, std::function<void()> const& before_wait = {},
+    ReadProgress* progress = nullptr, size_t bytes = 0)
 {
     int const error_number = socket_error();
     int const error = SSL_get_error(ssl, result);
@@ -571,7 +590,14 @@ void ssl_wait(SSL* ssl, int result, Deadline const& until, std::function<void()>
     if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE)
     {
         if (before_wait) before_wait();
-        wait_fd(socket, error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, until); return;
+        auto const events = error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT;
+        if (!progress) { wait_fd(socket, events, until); return; }
+        for (;;)
+        {
+            check_deadline(until);
+            progress->observe(bytes);
+            if (wait_fd(socket, events, std::min(progress->next, until), true)) return;
+        }
     }
     ssl_failure(ssl, result, error, error_number);
 }
@@ -716,7 +742,8 @@ struct Channel::Impl
     std::vector<uint8_t> sent_policy;
     bool policy_exchange = false;
     ~Impl() { if (ssl) SSL_free(ssl); if (fd != invalid_socket) close_socket(fd); }
-    void transfer(std::span<uint8_t> bytes, bool write, Deadline const& until, std::function<void()> const& before_wait = {})
+    void transfer(std::span<uint8_t> bytes, bool write, Deadline const& until, std::function<void()> const& before_wait = {},
+        ReadProgress* progress = nullptr, bool data = false)
     {
         size_t position = 0;
         while (position < bytes.size())
@@ -727,8 +754,9 @@ struct Channel::Impl
             int const result = write ? SSL_write_ex(ssl, bytes.data() + position, bytes.size() - position, &moved) :
                 SSL_read_ex(ssl, bytes.data() + position, bytes.size() - position, &moved);
             if (result == 1) { transport_require(moved, "network transfer made no progress"); position += moved; }
-            else ssl_wait(ssl, result, until, before_wait);
+            else ssl_wait(ssl, result, until, before_wait, progress, data ? position : 0);
             transport_require(Clock::now() <= until, "network operation timed out");
+            if (progress) progress->observe(data ? position : 0);
         }
     }
     void policy_blob(bool write, Deadline until)
@@ -935,7 +963,8 @@ Frame Channel::receive()
 {
     Frame frame; receive(frame); return frame;
 }
-void Channel::receive(Frame& frame, std::function<void()> const& before_wait, Clock::duration* payload_time)
+void Channel::receive(Frame& frame, std::function<void()> const& before_wait, Clock::duration* payload_time,
+    std::function<void(size_t)> const& on_progress)
 {
     require(bool(impl_), "network channel is closed");
     auto until = operation_deadline(impl_->options);
@@ -947,15 +976,18 @@ void Channel::receive(Frame& frame, std::function<void()> const& before_wait, Cl
         if (published) return;
         auto const start = Clock::now(); before_wait(); published = true;
         // Local delivery consumes no socket budget. The task deadline still applies.
-        callback_time = Clock::now() - start;
-        until += std::min(callback_time, impl_->options.deadline - until);
+        auto const elapsed = Clock::now() - start;
+        callback_time += elapsed;
+        until += std::min(elapsed, impl_->options.deadline - until);
     };
     unsigned updates = 0;
+    std::optional<ReadProgress> progress;
+    if (on_progress) progress.emplace(ReadProgress{on_progress, until, impl_->options.deadline, callback_time});
     for (;;)
     {
         if (impl_->membership) impl_->membership->check();
         std::array<uint8_t, 12> header{};
-        impl_->transfer(header, false, until, publish);
+        impl_->transfer(header, false, until, publish, progress ? &*progress : nullptr);
         Reader reader(header);
         require(reader.u32() == 0x47504331 && reader.u16() == 1, "incompatible network frame protocol");
         auto const type = reader.u16(); auto const bytes = reader.u32(); reader.finish();
@@ -968,7 +1000,8 @@ void Channel::receive(Frame& frame, std::function<void()> const& before_wait, Cl
         frame.payload.resize(bytes);
         auto const start = payload_time ? Clock::now() : Clock::time_point{};
         auto const paused = callback_time;
-        impl_->transfer(frame.payload, false, until, publish); check_deadline(until);
+        impl_->transfer(frame.payload, false, until, publish, progress ? &*progress : nullptr, frame.type == Message::Data);
+        check_deadline(until);
         if (payload_time) *payload_time = Clock::now() - start - (callback_time - paused);
         if (policy) { accept_pool_policy(impl_->options.membership_directory, frame.payload); impl_->membership->check(); continue; }
         if (publish) { publish(); check_deadline(until); }

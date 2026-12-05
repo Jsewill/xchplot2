@@ -2016,7 +2016,7 @@ struct Backend
         uint64_t const bound = fragment_bound(identity.params) / sizeof(uint64_t);
         std::optional<group_grow::CompactMemberReceiver> receiver;
         uint64_t received_count = 0;
-        bool deltas_checked = false;
+        bool receiving = false, deltas_checked = false;
         auto const plot_id = identity.params.get_plot_params_for_index(index).get_plot_id().data();
         group_grow::WorkerCancellation cancel;
         cancel.stop = stop;
@@ -2025,12 +2025,19 @@ struct Backend
             {
                 check_cancel(args);
                 group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), 1, [cancel] { cancel.check(); });
-                require(count && count <= bound && (!receiver || count == received_count),
+                require(count && count <= bound && (!receiving || count == received_count),
                     "remote member count exceeds admitted bound or changed during transfer");
-                if (!receiver) { receiver.emplace(k, size_t(count), false); received_count = count; }
+                if (!receiver || count != received_count)
+                { receiver.emplace(k, size_t(count), false); received_count = count; }
                 receiver->append(tile);
+                receiving = true;
                 progress_received(progress, sum(tile.boundaries.size_bytes(), tile.words.size_bytes()));
             };
+        auto restart_receive = [&]
+        {
+            if (receiver) receiver->restart();
+            receiving = false;
+        };
         std::string const task_id = group_grow::pool::random_token();
         group_grow::WorkerTaskIdentity task(task_id);
         uint64_t attempt = 0;
@@ -2038,7 +2045,7 @@ struct Backend
         auto delay = std::chrono::milliseconds(50);
         auto retry = [&]
         {
-            receiver.reset(); received_count = 0; pool_retries.fetch_add(1);
+            restart_receive(); pool_retries.fetch_add(1);
             if (acquire_pool_client()->local_available(k, strength))
             {
                 cancel.check();
@@ -2058,7 +2065,7 @@ struct Backend
             try
             {
                 deltas_checked = acquire_pool_client()->generate(k, strength, plot_id,
-                    receive, cancel, task, other_work);
+                    receive, cancel, task, other_work, restart_receive);
                 break;
             }
             catch (Interrupted const&) { throw; }
@@ -2071,7 +2078,7 @@ struct Backend
             { if (!retry()) break; }
             catch (std::exception const&)
             {
-                receiver.reset(); received_count = 0;
+                restart_receive();
                 if (++permanent_failures < 2) { pool_retries.fetch_add(1); continue; }
                 if (!acquire_pool_client()->local_available(k, strength)) throw;
                 cancel.check();
@@ -2084,7 +2091,7 @@ struct Backend
         }
         cancel.check();
         check_cancel(args);
-        require(receiver.has_value(), "remote producer did not deliver a member");
+        require(receiving, "remote producer did not deliver a member");
         group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), 1, [cancel] { cancel.check(); });
         auto result = receiver->finish(deltas_checked);
         pool_members.fetch_add(1);

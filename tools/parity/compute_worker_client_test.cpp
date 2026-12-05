@@ -1132,6 +1132,84 @@ void live_generation_routes()
     require(measured() == 1, "an old route's late receipt reactivated its cost");
 }
 
+void reconsider_packed_transfer()
+{
+    using Planning = worker_detail::GenerationPlanning;
+    using Phase = Planning::TransferPhase;
+    using namespace std::chrono_literals;
+    auto const now = Clock::now(), deadline = now + 240s;
+    constexpr uint64_t second = 1000000000;
+    Planning planning(240000);
+    WorkerTaskObservation fast;
+    fast.worker_identity = "fast"; fast.worker_instance = "first";
+    fast.kind = pool::Kind::GenerateGpu; fast.k = 18; fast.strength = 2;
+    fast.work_units = fast.worker_slots = 1; fast.ingress_interface = 7;
+    fast.execution_ns = fast.transfer_ns = 2 * second;
+    fast.generation = {2 * second, 2 * second, 2 * second, 2 * second};
+    auto slow = fast; slow.worker_identity = "slow"; slow.worker_instance = "second"; slow.ingress_interface = 11;
+    pool::GenerationRoute fast_route{fast.worker_identity, fast.worker_instance, {"127.0.0.1", 49113}, {}, {}, 0, 1};
+    pool::GenerationRoute slow_route{slow.worker_identity, slow.worker_instance, {"127.0.0.1", 49114}, {}, {}, 0, 1};
+    fast_route.gpu_packed_batch = 3;
+    auto offer = [&](Clock::time_point at)
+    {
+        auto roster = std::make_shared<pool::GenerationRoster>(); roster->routes = {fast_route, slow_route};
+        planning.capacity(18, 2, roster, planning.selections(), at);
+    };
+    auto observe = [&](WorkerTaskObservation const& value, pool::GenerationRoute const& route, Clock::time_point at)
+    {
+        auto const selection = planning.selected(value, route.endpoint, at);
+        planning.observed(value, route.endpoint, selection, at); planning.released(route.identity, selection);
+    };
+    offer(now); observe(fast, fast_route, now);
+    auto batch = fast; batch.work_units = 3;
+    batch.execution_ns = batch.transfer_ns = 6 * second;
+    batch.generation = {6 * second, 6 * second, 6 * second, 6 * second};
+    observe(batch, fast_route, now);
+    auto selection = planning.selected(slow, slow_route.endpoint, now);
+    auto other = std::make_shared<WorkerGenerationProgress>(39); other->admit(0, 39);
+    WorkerGenerationWindow window{now, 39, 1};
+    window.covered = std::make_shared<std::vector<WorkerGenerationWindow::Covered>>(
+        std::initializer_list<WorkerGenerationWindow::Covered>{{other, 0, 39}});
+    auto reconsider = [&](long double remaining, Clock::time_point at, Clock::time_point latest,
+                          Phase phase = Phase::InProgress, bool remember = true)
+    { return planning.reoffer_transfer(slow, remaining, window, at, 120s, latest, phase, selection, remember); };
+    require(!reconsider(124899000000.L, now, deadline, Phase::Initial),
+        "the first packed transfer displaced the measured GPU's original queue");
+
+    auto const active = planning.selected(batch, fast_route.endpoint, now + 44s);
+    auto const draining = now + 46s;
+    offer(draining); other->received(0, 36);
+    require(!reconsider(25 * second, draining, deadline), "the busy GPU could not replace the packed member earlier");
+    require(!reconsider(80 * second, draining, draining + 26s), "the replacement could not beat the original task deadline");
+    auto retry = reconsider(80 * second, draining, draining + 27s, Phase::InProgress, false);
+    require(retry && retry->identity == fast_route.identity && retry->until == draining + 11s,
+        "the busy replacement did not reserve service time for the draining queue and its singleton");
+    require(!planning.reoffer_transfer(slow, {}, window, draining), "a preliminary check recorded slow-transfer feedback");
+    require(reconsider(80 * second, draining, draining + 27s) && planning.reoffer_transfer(slow, {}, window, draining),
+        "a confirmed reoffer lost its slow-transfer feedback");
+    planning.released(fast_route.identity, active);
+    retry = reconsider(80 * second, draining, draining + 17s);
+    require(retry && retry->until == draining + 1s, "the released GPU's replacement retained the old active wait");
+
+    ++fast_route.endpoint.port; offer(draining);
+    require(!reconsider(80 * second, draining, deadline), "a changed endpoint inherited the former packed timing");
+    observe(batch, fast_route, draining);
+    other->received(36, 3);
+    require(bool(reconsider(80 * second, draining, deadline)), "a supported measured batch failed to price a replacement singleton");
+    fast_route.gpu_packed_batch = 1; offer(draining);
+    require(!reconsider(80 * second, draining, deadline), "an ineligible packed batch priced the replacement singleton");
+    fast_route.gpu_packed_batch = 3; offer(draining);
+    planning.released(slow_route.identity, selection);
+    observe(slow, slow_route, draining);
+    selection = planning.selected(slow, slow_route.endpoint, draining);
+    require(!reconsider(80 * second, draining, deadline, Phase::Initial) && reconsider(80 * second, draining, deadline),
+        "a measured route could not reconsider a current slowdown after starting its transfer");
+    ++slow_route.endpoint.port; offer(draining);
+    auto const moved = planning.selected(slow, slow_route.endpoint, draining);
+    require(!reconsider(80 * second, draining, deadline), "a stale transfer reused the source's replacement endpoint");
+    planning.released(slow_route.identity, moved);
+}
+
 void network_deadlines()
 {
     pool_test::Directory directory;
@@ -2978,7 +3056,7 @@ int main() try
 {
     direct_fill_broker();
     automatic_pool_growth(true);
-    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); authenticated_cpu_capacity(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
+    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); reconsider_packed_transfer(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); authenticated_cpu_capacity(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
     std::cout << "client retry ownership, bounded cache and absolute task deadlines passed\n";
     return 0;
 }

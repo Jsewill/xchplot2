@@ -47,6 +47,8 @@ struct WorkerChunkInput
     std::span<std::span<uint64_t const> const> new_members;
 };
 using WorkerPackedSink = std::function<void(PackedFragmentTile const&, uint64_t total_count)>;
+// A private singleton receiver can discard every tile of its current attempt.
+using WorkerPackedReset = std::function<void()>;
 using WorkerFreshManifest = std::function<void(uint64_t payload_bound, uint64_t largest_chunk,
     std::array<uint8_t, 32> const& members_digest)>;
 struct FreshAdmission
@@ -479,7 +481,7 @@ public:
     // True only if this client checked all packed fields and their narrow deltas on receipt.
     bool generate(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& plot_id,
                   WorkerPackedSink const&, WorkerCancellation = {}, WorkerTaskIdentity = {},
-                  WorkerGenerationWindow other_work = {});
+                  WorkerGenerationWindow other_work = {}, WorkerPackedReset const& reset = {});
     // A funded multi-receiver owner can reclaim the untouched range when a
     // paid route changes before Work. Otherwise this sink stays ordered.
     bool generate_packed(uint8_t k, uint8_t strength, std::span<std::array<uint8_t, 32> const> plot_ids,

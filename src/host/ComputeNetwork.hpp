@@ -132,6 +132,7 @@ enum class Message : uint16_t
     Work = 16, Result = 17, Data = 18, End = 19, Cancel = 20
 };
 struct Frame { Message type; std::vector<uint8_t> payload; };
+inline constexpr auto receive_progress_interval = std::chrono::milliseconds(250);
 // One owner thread per channel; move it to transfer ownership.
 class Channel
 {
@@ -157,8 +158,11 @@ public:
     // ready frame. The final membership check follows local delivery.
     // When requested, time the payload after its header arrives. This excludes
     // the worker's time to produce the frame and time spent in the callback.
+    // During a long read, report how many payload bytes of the current Data
+    // frame have arrived. A stalled socket reports progress under the same deadline.
     void receive(Frame& frame, std::function<void()> const& before_wait = {},
-                 std::chrono::steady_clock::duration* payload_time = nullptr);
+                 std::chrono::steady_clock::duration* payload_time = nullptr,
+                 std::function<void(size_t)> const& on_progress = {});
     // Shorten future operations on an exclusively owned channel; never extend
     // a deadline already imposed by its creator or an earlier task boundary.
     void set_deadline(std::chrono::steady_clock::time_point);
