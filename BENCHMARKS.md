@@ -102,8 +102,8 @@ Unlisted configurations were not benchmarked. Native CUDA has no Pinned tier.
 
 ## Hardware and builds
 
-All builds use Release optimizations and pos2-chip `b0da7aa`.
-SYCL builds use AdaptiveCpp 25.10.0; native CUDA uses nvcc.
+The September single-GPU runs used Release builds with pos2-chip `b0da7aa`.
+The SYCL builds used AdaptiveCpp 25.10.0. The native CUDA build used nvcc.
 
 | Configuration | NVIDIA | AMD | Intel |
 |---|---|---|---|
@@ -286,6 +286,39 @@ from the right-hand table. The shared CPU generator also serves grouped plots
 and compute workers. These timings include compression and publication of
 ordinary plot files. A `fill` job also has to assemble and publish its groups.
 
+Four Linux systems ran the same k28, strength-2 workload with
+`--devices cpu --cpu-workers 1`. Each published one warmup and ten measured
+plots. The CPU worker used all logical CPUs available to the process.
+The Ryzen 7 5800X was also running the farm.
+
+| CPU | Logical CPUs | Output filesystem | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | Local disk | 7.97 | 7.88–8.11 s | 7.70 GiB |
+| Ryzen 5 7500X3D | 12 | Local disk | 16.40 | 16.35–16.48 s | 7.65 GiB |
+| Ryzen 7 5800X | 16 | tmpfs | 17.69 | 17.51–17.88 s | 7.67 GiB |
+| Ryzen 9 5950X | 32 | tmpfs | 22.42 | 22.32–22.61 s | 8.85 GiB |
+
+The Ryzen 9 5950X has 16 physical cores. With the same binary and RAM
+destination, allowing one thread on each physical core brought the ten-plot
+average down to **15.58 s/plot** (15.48–15.72 s). This Linux host had
+transparent huge pages set to `always`. Disabling them for the benchmark
+process alone brought the same 16-core run to **14.43 s/plot**
+(14.36–14.53 s). A shorter two-plot check with all 32 threads and small
+pages averaged 16.29 s/plot. The system recorded zero swap I/O during
+these comparisons.
+
+On the Core Ultra workstation, cpos v0.3.0 with `-d cpu -t 24 -g 1`
+averaged 16.94 s/plot (16.19–18.19 s) and reached 7.31 GiB resident.
+Both plotters used local Btrfs and wrote eleven k28, strength-2 files.
+The interval from the first completed file to the eleventh gives ten
+measured plots. xchplot2's 7.97 s/plot was about 2.1 times the throughput.
+
+On the same workstation and Btrfs destination, the RTX 4090 averaged
+2.09 s/plot with xchplot2 (main) and 7.21 s/plot with cpos v0.3.0
+(`-d cuda -g 1`). Each run wrote one warmup and ten measured single-member
+files. The GPU had 16.3 GiB free before the comparison. Full proof checks
+passed on a sample from each run.
+
 ### Batched CPU matching
 
 Both versions plotted the same k=28, strength-2 members on four pinned
@@ -351,6 +384,13 @@ Every job published the same twelve files. With the previous cold-start
 estimate the CPU stood down for all twelve members. On a shared RTX 4090
 workstation, the updated scheduler left a two-member k=24 job to the GPU.
 It finished in 0.63 seconds and both files matched.
+
+On the shared Core Ultra 7 270K Plus workstation, a 24-plot k26,
+strength-2 queue finished in 12.69 and 10.19 seconds with the RTX 4090
+alone. With the CPU also eligible, it finished in 8.85 and 11.00 seconds.
+Each mixed run assigned 23 plots to the GPU and one to the CPU. The runs
+alternated GPU, mixed, mixed, GPU. A sampled file from each run passed full
+proof verification.
 
 ## CPU plotting memory experiment
 
@@ -2159,6 +2199,57 @@ full-proof-verified references and a fresh 16-challenge proof check passed
 on the first group. David's harvester reported 17,886 plots across all
 75 eligible challenge samples during those fills. Its longest recorded
 lookup took 5.63 s.
+
+#### Pooled GPUs with HDD destinations
+
+A farming host with sixteen HDDs published 48 k28, strength-2 members,
+three per group file. It used eight CPU threads to construct the groups.
+The RTX 4090 returned members over 10 GbE, the RX 6700 XT over 1 GbE
+and the Arc B580 over Wi-Fi. All generation ran on the pool workers.
+With a 4 GiB plotting RAM limit the host used HDD scratch. A 32 GiB
+limit let it assemble groups in RAM. Both configurations published to HDD.
+
+Each value is time to the last durable file divided by 48. Lower is faster.
+Each fill began with an empty broker history and a fresh plotting cache.
+All sixteen file hashes matched the reference. Hashing and proof checks
+followed the timing.
+
+| GPUs available | HDD scratch (s/member) | RAM assembly (s/member) |
+|---|---:|---:|
+| RTX 4090 | 4.27 | 3.85 |
+| RTX 4090 + RX 6700 XT | 4.01 | 3.42 |
+| RTX 4090 + RX 6700 XT + Arc B580 | 3.63 | 3.71 |
+
+In the three-GPU HDD-scratch run, the RTX delivered 43 members and the
+Radeon delivered five. The Arc contributed none. With RAM assembly, the
+RTX delivered 41 members, the Radeon six and the Arc one.
+
+The machines also ran other workloads. In the one-, two- and three-GPU
+runs with HDD scratch, the RTX worker offered 4.5, 3.9 and 7.1 GiB of host
+RAM at startup. With RAM assembly it offered 7.1, 6.5 and 6.9 GiB, respectively.
+That headroom limits how many members the worker can hold while sending
+results. Each figure in the table comes from one fill on these shared machines.
+
+The Arc took 13.1 s to generate its first member and 142.9 s to transfer
+it over Wi-Fi. That member was the last one needed by its group. The
+group reached disk about 12 s after the last group supplied by the RTX.
+The wired pair finished this RAM-assembly workload fastest.
+
+Before the broker could estimate a packed batch from smaller deliveries,
+the wired pair took 5.05 s/member with RAM assembly. Near the end of that
+fill, the RTX had already delivered both one- and two-member batches on
+the same route. The broker had no timing for three members at its current
+CPU grant and sent the remaining group to the Radeon. On the rerun, the
+RTX had eight CPU threads and a direct three-member timing. It delivered
+that final group in 10.12 s, compared with 59.39 s on the Radeon in the
+earlier run. The changed resource offers also affect the whole-job comparison.
+The HDD scratch runs used independent or jointly encoded contributions,
+which use separate timings.
+
+During scheduler development, the same three GPUs ran the RAM-assembly
+case with the RTX worker limited to 4.75 GiB of host RAM. With this
+fixed limit, the earlier scheduler took 6.54 s/member. The version that
+accounts for live worker capacity and transfer time took 4.37 s/member.
 
 #### Adding a worker to a running fill
 
