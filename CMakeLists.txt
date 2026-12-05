@@ -547,7 +547,7 @@ if(MSVC)
     target_link_libraries(xchplot2 PRIVATE xchplot2_cli pos2_gpu_host)
 else()
     target_link_libraries(xchplot2 PRIVATE
-        "$<LINK_GROUP:RESCAN,xchplot2_cli,xchplot2_groups,pos2_pr118_grow_worker_host,pos2_pr118_grow_network,pos2_gpu_host>")
+        "$<LINK_GROUP:RESCAN,xchplot2_cli,xchplot2_groups,xchplot2_compute_worker_host,xchplot2_compute_network,pos2_gpu_host>")
 endif()
 # pos2-chip's soft_aesenc / soft_aesdec are defined (not just declared)
 # in headers without `inline`, so any TU that includes the chain — both
@@ -577,8 +577,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     target_include_directories(xchplot2_group_gpu PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_compile_features(xchplot2_group_gpu PRIVATE cxx_std_20)
     target_link_libraries(xchplot2_group_gpu PRIVATE pos2_gpu_host)
-    target_compile_definitions(pos2_pr118_grow_worker_host PRIVATE GROW_GPU_BACKEND=1)
-    target_link_libraries(pos2_pr118_grow_worker_host PRIVATE pos2_gpu_host pos2_keygen)
+    target_compile_definitions(xchplot2_compute_worker_host PRIVATE GROW_GPU_BACKEND=1)
+    target_link_libraries(xchplot2_compute_worker_host PRIVATE pos2_gpu_host pos2_keygen)
 
     add_library(xchplot2_groups STATIC src/host/GroupPlotter.cpp src/host/ComputeSession.cpp
         $<TARGET_OBJECTS:xchplot2_group_gpu>)
@@ -588,7 +588,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     target_include_directories(xchplot2_groups BEFORE PRIVATE
         "${_pos2_grow_include}" "${POS2_CHIP_DIR}/src" "${POS2_CHIP_DIR}/src/plot"
         ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-    target_link_libraries(xchplot2_groups PUBLIC pos2_pr118_grow_worker_host pos2_gpu_host pos2_keygen Threads::Threads)
+    target_link_libraries(xchplot2_groups PUBLIC xchplot2_compute_worker_host pos2_gpu_host pos2_keygen Threads::Threads)
     pos2_grow_identity(xchplot2_groups "${POS2_CHIP_DIR}" GPU NETWORK)
     target_sources(xchplot2_cli PRIVATE tools/xchplot2/group_options.cpp tools/xchplot2/group_commands.cpp
         tools/xchplot2/compute_broker.cpp tools/xchplot2/compute_worker.cpp tools/xchplot2/compute_commands.cpp
@@ -609,13 +609,13 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     include(cmake/GroupTests.cmake)
     pos2_group_tests("${POS2_CHIP_DIR}" "${_pos2_grow_include}")
     foreach(target ${pos2_group_hash_tests}
-                   pos2_pr118_grow_worker_test pos2_pr118_grow_worker_client_test compute_compatibility_test)
+                   xchplot2_compute_worker_test xchplot2_compute_worker_client_test compute_compatibility_test)
         if(TARGET ${target})
             target_link_libraries(${target} PRIVATE pos2_keygen)
         endif()
     endforeach()
-    target_link_libraries(pos2_pr118_grow_pool_owner_test PRIVATE pos2_keygen)
-    foreach(target pos2_pr118_grow_worker pos2_pr118_grow_pool_codec_test pos2_pr118_grow_pool_owner_test
+    target_link_libraries(xchplot2_compute_pool_owner_test PRIVATE pos2_keygen)
+    foreach(target xchplot2_compute_worker xchplot2_compute_pool_codec_test xchplot2_compute_pool_owner_test
                    compute_compatibility_test compute_compatibility_compatible compute_compatibility_generation
                    compute_compatibility_task compute_compatibility_codec compute_compatibility_representation)
         if(NOT TARGET ${target})

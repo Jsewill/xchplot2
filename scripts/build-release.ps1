@@ -72,7 +72,7 @@ $hostTests = 'bench_stats_test', 'numa_topology_test', 'temp_file_test', 'spill_
     'cli_host_test', 'cuda_device_list_test', 'solver_filter_parity', 'bounded_proof_sampling_test', 'group_dashboard_console_test', `
     'group_file_test', 'group_harvester_profile_test', 'group_calibration_process_test', `
     'group_farm_resources_test', 'group_farm_metadata_test', 'group_compute_resources_test', `
-    'compute_identity_test', 'compute_membership_test', 'compute_discovery_test', 'pos2_pr118_grow_worker_test'
+    'compute_identity_test', 'compute_membership_test', 'compute_discovery_test', 'xchplot2_compute_worker_test'
 $jobs = if ($env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL } else { 2 }
 cmake --build $BuildDir --parallel $jobs --target $hostTests
 ctest --test-dir $BuildDir --output-on-failure --no-tests=error `

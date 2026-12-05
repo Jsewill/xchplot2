@@ -197,11 +197,12 @@ void validate_harvester_options(pos2gpu::GroupOptions const& result)
     require(!result.farming_chain_us || *result.farming_chain_us > 0, "--farming-chain-us-per-member must be greater than zero microseconds");
     require(!result.farming_deadline_ms || *result.farming_deadline_ms > 0, "--farming-deadline-ms must be greater than zero milliseconds");
 }
-void reference_help()
+void reference_help(char const* program)
 {
     std::cout <<
         "Ordinary PoS2 group construction reference runner\n"
-        "Usage: pos2_pr118_grow TARGET [OPTIONS]\n"
+        "Usage: " << group_grow::file_io::path_text(
+            fs::path(reinterpret_cast<char8_t const*>(program)).filename()) << " TARGET [OPTIONS]\n"
         "      --destination FILE|DIR  additional key-derived destination; repeat for more drives\n"
         "  -t, --temp-dir DIR        temporary plotting storage; repeat for more devices\n"
         "  --destination-temp off|on|ssd|hdd  allow temporary files on destinations\n"
@@ -512,7 +513,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         }
         if (key == "--") { literal = true; continue; }
         if (!command.empty() && key.starts_with("--compute-")) key.replace(2, 8, "pool-");
-        if (key == "--help" && command.empty()) { reference_help(); std::exit(0); }
+        if (key == "--help" && command.empty()) { reference_help(argv[0]); std::exit(0); }
         if (key == "--resume" || key == "-r") { result.resume = result.resume_set = true; continue; }
         if (key == "--plan-only") { result.plan_only = true; continue; }
         if (key == "--directory-only" || key == "--no-directory-only")

@@ -44,7 +44,7 @@ void help(bool all)
         "  --pairing on|off     accept enrollment requests, defaults to LAN advertising setting\n"
         "  --broker-policy MODE set saved minimum: open (default), approve, code or invite\n"
 #else
-        "Usage: pos2_pr118_pool --listen HOST:PORT --tls-ca FILE --tls-cert FILE --tls-key FILE [OPTIONS]\n"
+        "Usage: xchplot2_compute_broker --listen HOST:PORT --tls-ca FILE --tls-cert FILE --tls-key FILE [OPTIONS]\n"
         "  --interface NAME     sharing interface; repeat for more\n"
 #endif
         ;

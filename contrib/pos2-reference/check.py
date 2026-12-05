@@ -12,7 +12,7 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plotter", type=Path, help="existing xchplot2 executable")
-    parser.add_argument("reference", type=Path, help="built pos2_pr118_check executable")
+    parser.add_argument("reference", type=Path, help="built pos2_reference_check executable")
     parser.add_argument("--gpu", action="store_true", help="use gpu0 instead of CPU plotting")
     parser.add_argument("--k", type=int, choices=(18, 22, 28), default=18)
     args = parser.parse_args()
@@ -22,7 +22,7 @@ def main():
 
     group_id = bytes(range(32))
     raw_header = struct.Struct("<4sB32sBBHBB")
-    with tempfile.TemporaryDirectory(prefix="xchplot2-pr118-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="pos2-reference-check-") as temporary:
         root = Path(temporary)
         config = root / "empty.conf"
         config.write_text("")

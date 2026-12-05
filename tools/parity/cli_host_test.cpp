@@ -625,7 +625,23 @@ int main(int argc, char** argv)
     std::filesystem::permissions(failing, std::filesystem::perms::owner_all);
 #endif
     put(config, "");
-    assert(cli({"parity-check", "--config", config.string(), "--dir", tests.string()}) != 0);
+    auto const parity_check = std::vector<std::string>{"parity-check", "--config", config.string(), "--dir", tests.string()};
+    assert(cli(parity_check) != 0);
+    assert(std::filesystem::exists(marker));
+    std::filesystem::remove(marker);
+    auto const parity_tools = tests / "parity-tools.txt";
+    std::filesystem::create_directory(parity_tools);
+    std::string parity_error;
+    assert(capture(parity_check, &parity_error).first == 2);
+    assert(parity_error.find("cannot read parity manifest") != std::string::npos);
+    assert(parity_error.find("parity-tools.txt") != std::string::npos);
+    assert(!std::filesystem::exists(marker));
+    std::filesystem::remove(parity_tools);
+    put(parity_tools, "missing_test\n");
+    assert(cli(parity_check) == 2);
+    assert(!std::filesystem::exists(marker));
+    put(parity_tools, failing.filename().string() + "\n");
+    assert(cli(parity_check) != 0);
     assert(std::filesystem::exists(marker));
 
     // A saved job round-trips empty memos and quoted paths, is private, and
@@ -1255,7 +1271,7 @@ int main(int argc, char** argv)
     std::filesystem::create_directory(other);
     std::filesystem::create_directory(third);
     {
-        std::vector<std::string> arguments{"pos2_pr118_grow", dir.string(), "--plan-only",
+        std::vector<std::string> arguments{"xchplot2_grow", dir.string(), "--plan-only",
             "--destination", other.string(), "--destination", third.string()};
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());

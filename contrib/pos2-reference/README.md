@@ -5,7 +5,6 @@ Normal builds and this separate reference build pin
 This includes merged plot groups ([#118](https://github.com/Chia-Network/pos2-chip/pull/118)),
 the incompatible Feistel cipher ([#119](https://github.com/Chia-Network/pos2-chip/pull/119)),
 and corrected decompression buffer sizing ([#120](https://github.com/Chia-Network/pos2-chip/pull/120)).
-The directory/tool names retain `pr118` for existing scripts.
 
 Version 1.0.1 keeps the 1.0.0 plot format and adds solver candidate
 headroom, recoverable solver errors and fixed Feistel vectors.
@@ -35,10 +34,10 @@ It fetches the pinned revision into its own build directory and reuses our exist
 solver candidate-buffer patch.
 
 ```sh
-cmake -S contrib/pos2-pr118 -B build-pr118 -DCMAKE_BUILD_TYPE=Release
-cmake --build build-pr118 --parallel 2
-python3 contrib/pos2-pr118/check.py \
-  build/tools/xchplot2/xchplot2 build-pr118/pos2_pr118_check
+cmake -S contrib/pos2-reference -B build-pos2-reference -DCMAKE_BUILD_TYPE=Release
+cmake --build build-pos2-reference --parallel 2
+python3 contrib/pos2-reference/check.py \
+  build/tools/xchplot2/xchplot2 build-pos2-reference/pos2_reference_check
 ```
 
 The default runs the CPU batch path at k=18. Use `--k 22` or `--k 28`
@@ -48,7 +47,7 @@ Plain tier instead; that requires a working GPU and the plotter's normal
 runtime environment. It does not substitute a CPU for a missing GPU.
 
 For an already checked-out upstream revision, configure with
-`-DPOS2_PR118_DIR=/absolute/path/to/pos2-chip`. Use a separate build directory
+`-DPOS2_REFERENCE_DIR=/absolute/path/to/pos2-chip`. Use a separate build directory
 when evaluating a new revision, and record its commit alongside the results.
 
 The test generates four temporary fixtures with plot indices 0, 1,
@@ -71,12 +70,12 @@ farming keys; the Rust shim separately checks key and memo derivation.
 
 ## Experimental grouped jobs
 
-The separate build also produces `pos2_pr118_group` and builds the existing
+The separate build also produces `pos2_reference_group` and builds the existing
 Rust key shim. Use the job runner for a group starting at member index zero:
 
 ```sh
-python3 contrib/pos2-pr118/group.py \
-  build/tools/xchplot2/xchplot2 build-pr118/pos2_pr118_group \
+python3 contrib/pos2-reference/group.py \
+  build/tools/xchplot2/xchplot2 build-pos2-reference/pos2_reference_group \
   --farmer-pk "$FARMER_PK" --pool-ph "$POOL_PH" \
   --group-size 2 --k 28 --devices gpu0 --tier plain \
   --max-host-ram 18G --max-group-ram 512 --out /plots/experimental.gplot
@@ -114,7 +113,7 @@ the memo. Their chunk encoding and local member slots are unchanged. The
 member indices when deriving IDs and returning proofs. It rejects index ranges
 that exceed 65535. Files starting at zero still use upstream version 2.
 
-Only `pos2_pr118_group` uses this patch; `pos2_pr118_check` retains the unmodified
+Only `pos2_reference_group` uses this patch; `pos2_reference_check` retains the unmodified
 upstream reader. Rebuild the grouped-job tool before using `--files` or
 `--plot-index`. **Unmodified upstream readers and farmers cannot read the
 0x82 extension.** Farmer support requires adopting the reader extension; these
@@ -168,11 +167,11 @@ partial resume, corruption, private artifacts, error redaction, and RAM
 rejection):
 
 ```sh
-python3 contrib/pos2-pr118/group-test.py \
-  build/tools/xchplot2/xchplot2 build-pr118/pos2_pr118_group
+python3 contrib/pos2-reference/group-test.py \
+  build/tools/xchplot2/xchplot2 build-pos2-reference/pos2_reference_group
 # GPU coverage of the same jobs:
-python3 contrib/pos2-pr118/group-test.py \
-  build/tools/xchplot2/xchplot2 build-pr118/pos2_pr118_group --devices gpu0
+python3 contrib/pos2-reference/group-test.py \
+  build/tools/xchplot2/xchplot2 build-pos2-reference/pos2_reference_group --devices gpu0
 cargo test --manifest-path keygen-rs/Cargo.toml --locked
 ```
 
@@ -187,13 +186,13 @@ member and does not provide the streaming prototype's checkpoints or reclamation
 ## Group construction reference runner
 
 Ordinary group construction and compute services are part of the installed
-CLI. The standalone `pos2_pr118_grow` runner remains in this reference build
+CLI. The standalone `xchplot2_grow` runner remains in this reference build
 for fixture, byte-parity and failure-injection checks; it uses the production
 engine rather than a second implementation. Its source is
 `src/host/GroupPlotter.cpp`, and its test scripts are under `scripts/test`.
 
-To build the GPU reference runner in the main tree, configure
-`-DXCHPLOT2_BUILD_GROUP_GROW=ON`. Add `-DXCHPLOT2_BUILD_GROUP_POOL=ON` when a
+On main, configure `-DXCHPLOT2_BUILD_GROUP_GROW=ON` to build the
+`xchplot2_grow_gpu` runner. Add `-DXCHPLOT2_BUILD_GROUP_POOL=ON` when a
 fixture needs network compute. These flags are unnecessary for the installed
 `plan`, `plot`, `fill`, `grow`, and `compute` commands. The CPU reference build
 accepts `-DXCHPLOT2_BUILD_GROUP_POOL=ON` for its network tests.
@@ -203,7 +202,7 @@ for normal work, including checkpoint compatibility requirements.
 
 ## Streaming assembly prototype
 
-`pos2_pr118_stream` experiments with assembling large groups using bounded
+`pos2_reference_stream` experiments with assembling large groups using bounded
 batches and external merges. It writes ordinary upstream version 2 groups,
 starting at member index zero, and compiles against the unmodified format
 headers. The existing grouped-job runner remains the reference implementation.
@@ -213,8 +212,8 @@ directory. All raw members must already exist. This is a POSIX-only experiment;
 the work filesystem must support file/directory `fsync` and hard links:
 
 ```sh
-cmake --build build-pr118 --target pos2_pr118_stream --parallel 2
-build-pr118/pos2_pr118_stream \
+cmake --build build-pos2-reference --target pos2_reference_stream --parallel 2
+build-pos2-reference/pos2_reference_stream \
   /plots/example.gplot.raw/group.inputs /scratch/group-experiment \
   64 4 4 1024 64
 xchplot2 verify /scratch/group-experiment/group.gplot --full --trials 100
@@ -291,9 +290,9 @@ resumes an interrupted job, and rejects invalid identities, lengths, budgets and
 occupied destinations:
 
 ```sh
-python3 contrib/pos2-pr118/stream-test.py \
-  build/tools/xchplot2/xchplot2 build-pr118/pos2_pr118_group \
-  build-pr118/pos2_pr118_stream
+python3 contrib/pos2-reference/stream-test.py \
+  build/tools/xchplot2/xchplot2 build-pos2-reference/pos2_reference_group \
+  build-pos2-reference/pos2_reference_stream
 ```
 
 Use `--members 64` for more merge passes, or `--k 22 --members 2` and
@@ -308,8 +307,8 @@ boundaries, resumes after raw reclamation, and checks byte parity, changed input
 truncated files, concurrent access and a failed write. It preserves the originals:
 
 ```sh
-python3 contrib/pos2-pr118/stream-recovery-test.py \
-  build-pr118/pos2_pr118_stream /scratch/fixture/group.inputs \
+python3 contrib/pos2-reference/stream-recovery-test.py \
+  build-pos2-reference/pos2_reference_stream /scratch/fixture/group.inputs \
   /scratch/fixture/reference.gplot --work-dir /scratch/new-recovery-tests
 ```
 
@@ -329,8 +328,8 @@ retained. The new report directory keeps JSON results and logs; each checked
 output is removed before the next method:
 
 ```sh
-python3 contrib/pos2-pr118/group-benchmark.py \
-  build-pr118/pos2_pr118_group build-pr118/pos2_pr118_stream \
+python3 contrib/pos2-reference/group-benchmark.py \
+  build-pos2-reference/pos2_reference_group build-pos2-reference/pos2_reference_stream \
   /scratch/fixture/group.inputs /scratch/new-comparison \
   --ram-mib 512 --batch-members 16 --fan-in 4 --buffer-kib 64 --segment-mib 64
 ```

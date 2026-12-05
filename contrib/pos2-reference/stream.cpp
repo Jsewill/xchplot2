@@ -782,7 +782,7 @@ int main(int argc, char** argv)
 try
 {
     require(argc >= 8,
-        "Usage: pos2_pr118_stream INPUTS WORK_DIR RAM_MIB BATCH_MEMBERS FAN_IN BUFFER_KIB SEGMENT_MIB "
+        "Usage: pos2_reference_stream INPUTS WORK_DIR RAM_MIB BATCH_MEMBERS FAN_IN BUFFER_KIB SEGMENT_MIB "
         "[--resume] [--consume-raw] [--keep-runs]");
     auto const started = std::chrono::steady_clock::now();
     uint64_t const ram = number(argv[3]), batch = number(argv[4]), fan = number(argv[5]);

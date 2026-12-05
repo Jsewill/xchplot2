@@ -242,8 +242,8 @@ void terminal_compatibility(fs::path const& root, fs::path const& producer, std:
 }
 void stream_compatibility(fs::path const& root, fs::path const& producer, std::vector<uint8_t> const& expected)
 {
-    auto const stream_producer = producer.parent_path() / "pos2_pr118_stream_checkpoint_fixture";
-    auto const stream_recovery = producer.parent_path() / "pos2_pr118_stream_checkpoint_recovery";
+    auto const stream_producer = producer.parent_path() / "pos2_reference_stream_checkpoint_fixture";
+    auto const stream_recovery = producer.parent_path() / "pos2_reference_stream_checkpoint_recovery";
     auto input = members(); PlotData data; data.t3_proof_fragments = input.front(); auto const id = identity();
     PlotGroupParams const params(id.header.group_id, 18, 2, 0);
     auto const raw = root / "stream-raw.plot", manifest = root / "stream-inputs";
@@ -482,7 +482,7 @@ try
         complete(argv[2], argv[3], std::string(argv[1]) == "--recover", argc == 5); return 0;
     }
     require(argc == 1, "usage: grow-checkpoint-compatibility-test");
-    auto const producer = fs::absolute(argv[0]).parent_path() / "pos2_pr118_grow_checkpoint_fixture";
+    auto const producer = fs::absolute(argv[0]).parent_path() / "xchplot2_group_checkpoint_fixture";
     require(fs::is_regular_file(producer), "cross-build fixture executable is missing");
     auto name = (producer.parent_path() / "checkpoint-compatibility-XXXXXX").string();
     require(::mkdtemp(name.data()), "cannot create cross-build checkpoint fixture directory");

@@ -1,4 +1,4 @@
-// Experimental PR #118 multi-member writer. The production format stays unchanged.
+// Reference group writer with the experimental nonzero member-index extension.
 #include "host/GroupFormat.hpp"
 #include "pos/ProofValidator.hpp"
 #include "pos2_keygen.h"
@@ -475,7 +475,7 @@ try
     if (mode == "identity")
     {
         require(argc == 2, "identity takes no parameters");
-        std::cout << POS2_PR118_IDENTITY << '\n';
+        std::cout << POS2_REFERENCE_IDENTITY << '\n';
     }
     else if (mode == "prepare")
         prepare(argc, argv);

@@ -81,7 +81,7 @@ void help(std::string_view command, bool all)
         "                          A background join with no saved enrollment defaults to 18445.\n";
 #else
     all = true;
-    std::cout << "Usage: pos2_pr118_grow_worker --broker HOST:PORT --listen HOST:PORT\n"
+    std::cout << "Usage: xchplot2_compute_worker --broker HOST:PORT --listen HOST:PORT\n"
         "  --interface NAME        sharing interface; repeat to select several\n";
 #endif
     std::cout <<

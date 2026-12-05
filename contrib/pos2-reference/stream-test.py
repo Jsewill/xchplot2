@@ -170,8 +170,8 @@ def check(args, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plotter", type=Path)
-    parser.add_argument("reference", type=Path, help="existing pos2_pr118_group")
-    parser.add_argument("stream", type=Path, help="pos2_pr118_stream prototype")
+    parser.add_argument("reference", type=Path, help="existing pos2_reference_group")
+    parser.add_argument("stream", type=Path, help="pos2_reference_stream prototype")
     parser.add_argument("--k", type=int, choices=(18, 22, 28), default=18)
     parser.add_argument("--members", type=int, default=9)
     parser.add_argument("--devices", default="cpu")

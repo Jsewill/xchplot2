@@ -17,7 +17,7 @@ import time
 # Keep filesystem, allocated-space and post-exec RSS measurements consistent
 # with the existing external-assembly benchmark.
 spec = importlib.util.spec_from_file_location("external_group_benchmark",
-    Path(__file__).resolve().parents[2] / "contrib" / "pos2-pr118" / "group-benchmark.py")
+    Path(__file__).resolve().parents[2] / "contrib" / "pos2-reference" / "group-benchmark.py")
 common = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(common)
 
@@ -111,7 +111,7 @@ def measure(command, log_path, work, interval, nvidia):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("grow", type=Path)
-    parser.add_argument("group", type=Path, help="pinned pos2_pr118_group reference assembler")
+    parser.add_argument("group", type=Path, help="pinned pos2_reference_group reference assembler")
     parser.add_argument("plotter", type=Path, help="xchplot2 with full-proof verification")
     parser.add_argument("inputs", type=Path, help="existing index-zero CPU raw-member fixture")
     parser.add_argument("work_dir", type=Path, help="new directory on the storage device under test")
