@@ -468,12 +468,13 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     auto legacy = std::async(std::launch::async, [&]
     {
         auto channel = listener.accept(3000);
-        for (auto operation : {23, 19, 18, 18, 2, 2, 2, 25, 2, 1, 24, 2, 26, 8, 23, 19, 18, 2, 2, 32, 15, 15})
+        for (auto operation : {36, 23, 19, 18, 18, 2, 2, 2, 25, 2, 34, 33, 2, 2, 1, 24, 2, 35, 26, 8, 36, 23, 19, 18, 2, 2, 32, 15, 15})
         {
             auto frame = channel.receive(); Reader input(frame.payload); Writer reply;
             require(frame.type == Message::Control && input.u32() == 8 && input.u8() == operation,
                 "client repeated an unsupported broker operation");
-            if (operation == 23 || operation == 19 || operation == 24 || operation == 25 || operation == 26 || operation == 32)
+            if (operation == 23 || operation == 19 || operation == 24 || operation == 25 || operation == 26 || operation == 32 ||
+                operation == 33 || operation == 34 || operation == 35 || operation == 36)
             { reply.u8(1); reply.string("unknown broker operation"); channel.send(Message::Error, reply.data()); }
             else if (operation == 8)
                 channel.send(Message::Reply, reply.data());
@@ -518,10 +519,17 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     auto packed = request; packed.work_units = 3;
     require(!owner.finite_packed_route(session, packed) && !owner.acquire(session, request, finite),
         "older broker lost ordinary placement after declining finite pricing");
+    auto scratch = request; scratch.generation_output = GenerationOutput::Contributions;
+    scratch.kind = Kind::GenerateGpu;
+    GenerationPreference preferred{"old-worker", "instance", {"127.0.0.1", 45678}, until};
+    require(!owner.acquire(session, scratch, finite, &preferred) && !owner.acquire(session, scratch, finite, &preferred),
+        "older broker lost ordinary scratch placement after declining finite contribution pricing");
     session = owner.open_owner("new-owner");
     require(!owner.acquire(session, request, finite) && !owner.finite_packed_route(session, packed),
         "finite generation did not renegotiate on a new owner session");
     std::string const path(64, 'd');
+    require(!owner.decline_slow_transfer(Lease{}, 1000, 500, path) && !owner.decline_slow_transfer(Lease{}, 1000, 500, path),
+        "an older broker did not fall back from an unsupported slow transfer report");
     require(!owner.generation_paths(session, {{"old-worker", path}}), "an older broker accepted scoped paths");
     owner.delivered(Lease{}, {1, 4, 32}, path);
     require(owner.generation_hint(session, request, &slots, &availability, {}, &roster) == 3 && !roster &&
@@ -538,12 +546,17 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
         auto channel = successor.accept(3000); auto frame = channel.receive(); Reader input(frame.payload); Writer reply;
         require(frame.type == Message::Control && input.u32() == 8 && input.u8() == 25, "new endpoint skipped finite pricing");
         reply.string("known-worker"); reply.u8(uint8_t(Kind::GenerateGpu)); channel.send(Message::Reply, reply.data());
+        frame = channel.receive(); Reader widths(frame.payload);
+        require(widths.u32() == 8 && widths.u8() == 36, "new endpoint skipped packed width admission");
+        reply.clear(); reply.u8(1); reply.string("unknown broker operation"); channel.send(Message::Error, reply.data());
         frame = channel.receive(); Reader hints(frame.payload);
         require(hints.u32() == 8 && hints.u8() == 23, "new endpoint skipped detailed worker admission");
-        reply.clear(); reply.u32(0); reply.u32(0); reply.u32(0); reply.u8(0);
+        reply.clear(); reply.u32(3); reply.u32(1); reply.u32(0); reply.u8(0);
         for (unsigned n = 1; n <= max_generation_batch_members; ++n) reply.u32(0);
-        reply.u8(1); reply.u8(0); // complete roster, no eligible routes
-        reply.u32(0); reply.u32(0); reply.u32(0); reply.u32(0);
+        reply.u8(1); reply.u8(1); // complete roster with one eligible route
+        reply.string("known-worker"); reply.string("instance"); reply.string("127.0.0.1"); reply.u16(47001); reply.string("");
+        reply.string(""); reply.string(""); reply.u32(1); reply.u32(0);
+        reply.u32(1); reply.u32(1); reply.u32(1); reply.u32(0);
         for (auto count : GenerationAdmission{}.waiting) reply.u32(count);
         reply.u8(0); channel.send(Message::Reply, reply.data());
         frame = channel.receive(); Reader acquire(frame.payload), backlog(std::span<uint8_t const>(frame.payload).last(4));
@@ -554,9 +567,10 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     auto choice = owner.finite_packed_route(session, packed);
     require(choice && choice->first == "known-worker", "an old broker disabled its replacement's placement API");
     auto const horizon = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-    require(!owner.generation_hint(session, request, &slots, &availability, {}, &roster) && roster && roster->complete &&
-        availability.admission && !owner.with_deadline(horizon).acquire(session, request, horizon),
-        "a rerouted owner failed to discover its new broker's roster or queue");
+    require(owner.generation_hint(session, request, &slots, &availability, {}, &roster) == 3 && slots == 1 &&
+        roster && roster->complete && roster->routes.size() == 1 && !roster->routes.front().cpu_packed_batch &&
+        !roster->routes.front().gpu_packed_batch && availability.admission && !owner.with_deadline(horizon).acquire(session, request, horizon),
+        "a rerouted owner lost its broker's ordinary roster or interpreted an unknown packed width as a limit");
     upgraded.get();
 }
 
@@ -1106,6 +1120,62 @@ void batched_profiles(BrokerOptions options, TlsOptions const& owner_tls, TlsOpt
     require(!owner.acquire(session, unavailable), "batch exceeded the worker profile maximum");
     owner.cancel(session, unavailable.task_id, unavailable.attempt);
 }
+void packed_route_widths(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& first_tls, TlsOptions const& second_tls)
+{
+    RunningBroker running(options); auto endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), first(endpoint, first_tls), second(endpoint, second_tls);
+    auto const first_id = certificate_identity(first_tls.cert_file), second_id = certificate_identity(second_tls.cert_file);
+    auto first_offer = offer("narrowing-packed", 49503); first_offer.capacity = {2, 1, 3072, 2048};
+    first_offer.capabilities |= capability(Kind::GenerateGpu);
+    auto cpu = profile(Kind::GenerateCpu), gpu = profile(Kind::GenerateGpu);
+    cpu.max_batch_members = gpu.max_batch_members = 4;
+    cpu.member_host_bytes = 512; gpu.member_host_bytes = 1024;
+    first_offer.generation_profiles = {cpu, gpu};
+    first.register_worker(first_offer);
+    auto session = owner.open_owner("packed-route-widths");
+    auto singleton = task("active-singleton"); singleton.kind = Kind::GenerateGpu;
+    auto lease = owner.acquire(session, singleton);
+    require(lease && first.begin(*lease, lease->owner_identity), "packed width fixture did not reserve its first worker");
+    auto second_offer = first_offer; second_offer.instance = "wide-packed"; second_offer.endpoint.port = 49504;
+    second_offer.capacity.host_bytes = 4096; second_offer.capabilities &= ~capability(Kind::GenerateCpu);
+    second_offer.generation_profiles = {gpu}; second.register_worker(second_offer);
+
+    auto request = task("packed-widths", 2); request.kind = Kind::GenerateAny;
+    BrokerClient::GenerationAvailability availability; std::shared_ptr<GenerationRoster const> roster;
+    auto query = [&]
+    {
+        require(owner.generation_hint(session, request, nullptr, &availability, "test-format", &roster) == 4 &&
+            roster && roster->complete && roster->routes.size() == 2 && availability.admission,
+            "packed width observations changed the ordinary aggregate hint");
+    };
+    auto route = [&](std::string const& identity) -> GenerationRoute const&
+    {
+        auto const at = std::find_if(roster->routes.begin(), roster->routes.end(), [&](auto const& candidate)
+            { return candidate.identity == identity; });
+        require(at != roster->routes.end(), "packed width observation lost an eligible route");
+        return *at;
+    };
+    query();
+    require(availability.admission->available_slots == 1 && route(first_id).gpu_packed_batch == 3 &&
+        route(first_id).cpu_packed_batch == 4 && route(second_id).gpu_packed_batch == 4 && route(second_id).cpu_packed_batch == 0,
+        "packed widths confused full offers with reservations or mixed worker backends");
+
+    auto reduced = first_offer.capacity; reduced.host_bytes = 2048;
+    first.finish(*lease, CapacityUpdate{reduced, 2});
+    query();
+    auto const& narrower = route(first_id);
+    require(availability.admission->available_slots == 2 && narrower.instance == first_offer.instance &&
+        narrower.endpoint == first_offer.endpoint && narrower.gpu_packed_batch == 2 && narrower.cpu_packed_batch == 3 &&
+        route(second_id).gpu_packed_batch == 4, "a live capacity revision changed the wrong packed width");
+    request.kind = Kind::GenerateGpu; request.work_units = 3;
+    auto wide = owner.acquire(session, request);
+    require(wide && wide->worker_identity == second_id, "the broker admitted a width beyond its reported route capacity");
+    owner.cancel(session, request.task_id, request.attempt);
+    request.generation_output = GenerationOutput::Contributions;
+    query();
+    require(!route(first_id).cpu_packed_batch && !route(first_id).gpu_packed_batch,
+        "a non-packed query reported packed route widths");
+}
 void independent_members(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls,
                          TlsOptions const& second_tls)
 {
@@ -1523,6 +1593,7 @@ void generation_pending_delivery(BrokerOptions options, TlsOptions const& owner_
         auto advertised = offer(instance, port);
         advertised.capabilities |= capability(Kind::GenerateGpu);
         advertised.generation_profiles = {profile(Kind::GenerateGpu)};
+        advertised.generation_profiles.front().max_batch_members = 2;
         // Leave a spare slot on the cold worker while it delivers its first
         // job. Repeated work on the measured worker must not trigger another
         // blind sample just because the assignment sequence advances.
@@ -1559,11 +1630,15 @@ void generation_pending_delivery(BrokerOptions options, TlsOptions const& owner_
     require(!owner.acquire(session, request), "worker Finish reopened a blind probe before owner delivery");
     spare.worker_admission("pending-spare", WorkerAdmission::Paused);
     require(!owner.acquire(session, request), "finished work was costed as unmeasured while the only faster GPU was busy");
+    auto wide = request; wide.task_id = "queued-packed-pair"; ++wide.sequence; wide.work_units = 2;
+    require(!owner.acquire(session, wide), "a packed pair blindly probed a GPU still delivering its slow singleton");
+    owner.cancel(session, wide.task_id, wide.attempt);
     fast.finish(active);
     auto queued = owner.acquire(session, request);
     require(queued && fast.begin(*queued, queued->owner_identity), "queued work did not take the faster released GPU");
 
     fast.worker_admission("pending-fast", WorkerAdmission::Paused);
+    request.sequence = wide.sequence;
     auto const idle = start(slow, "only-available");
     owner.cancel(session, idle.task.task_id, idle.task.attempt);
     slow.finish(idle);
@@ -1573,6 +1648,102 @@ void generation_pending_delivery(BrokerOptions options, TlsOptions const& owner_
     fast.finish(*queued);
     auto const preferred = start(slow, "authoritative");
     slow.finish(preferred);
+}
+void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls,
+                                  TlsOptions const& second_tls, TlsOptions const& slow_tls)
+{
+    using Clock = std::chrono::steady_clock;
+    options.lease_ms = options.worker_ms = 30000; options.max_tasks = 64;
+    RunningBroker running(options); auto const endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), fast(endpoint, fast_tls), second(endpoint, second_tls), slow(endpoint, slow_tls);
+    auto const session = owner.open_owner("slow-transfer");
+    auto const fast_id = certificate_identity(fast_tls.cert_file), second_id = certificate_identity(second_tls.cert_file),
+        slow_id = certificate_identity(slow_tls.cert_file);
+    std::string const fast_path(64, 'a'), second_path(64, 'b'), slow_path(64, 'c'), new_path(64, 'd');
+    uint64_t sequence = 0;
+    auto next = [&](unsigned width)
+    {
+        ++sequence;
+        auto work = task("slow-transfer-" + std::to_string(sequence), sequence);
+        work.kind = Kind::GenerateGpu; work.generation_output = GenerationOutput::Contributions;
+        work.resources.cpu_threads = 2; work.work_units = width; work.independent_members = width > 1;
+        return work;
+    };
+    auto model = profile(Kind::GenerateGpu); model.cpu_threads = model.resources.cpu_threads = 2; model.max_batch_members = 3;
+    auto make_offer = [&](std::string instance, uint16_t port)
+    {
+        auto advertised = offer(std::move(instance), port); advertised.generation_threads = model.cpu_threads;
+        advertised.capabilities |= capability(model.kind); advertised.generation_profiles = {model};
+        advertised.capacity.gpu_bytes = model.resources.gpu_bytes; advertised.independent_k_mask = 1u << model.k;
+        return advertised;
+    };
+    auto a = make_offer("fast-transfer", 49472), b = make_offer("second-transfer", 49473), c = make_offer("cold-transfer", 49474);
+    auto bind_paths = [&](OwnerSession const& scope, std::string const& path)
+    {
+        BrokerClient::GenerationPaths paths{{fast_id, fast_path}, {second_id, second_path}, {slow_id, path}};
+        std::sort(paths.begin(), paths.end());
+        require(owner.generation_paths(scope, paths), "could not bind the feedback receipt paths");
+    };
+    auto learn = [&](OwnerSession const& scope, BrokerClient& worker, std::string const& path, uint64_t per_member_ns)
+    {
+        for (unsigned width : {1u, 2u})
+        {
+            auto lease = owner.acquire(scope, next(width));
+            require(lease && worker.begin(*lease, lease->owner_identity), "feedback fixture did not start the measured worker");
+            worker.finish(*lease); owner.delivered(*lease, {width * per_member_ns, 32, 1024}, path);
+        }
+    };
+    fast.register_worker(a); learn(session, fast, fast_path, 3000000000ULL);
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    second.register_worker(b); learn(session, second, second_path, 4000000000ULL);
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    slow.register_worker(c); bind_paths(session, slow_path);
+    auto trial = owner.acquire(session, next(1));
+    require(trial && slow.begin(*trial, trial->owner_identity), "feedback fixture did not explore the slow worker");
+    auto performance = [&] { return owner.status({StatusSection::Workers, 0, 1, true}).performance.value(); };
+    auto const delivered = performance();
+    permanent_rejects([&] { (void)fast.decline_slow_transfer(*trial, 90000000000ULL, options.lease_ms, slow_path); });
+    require(owner.decline_slow_transfer(*trial, 90000000000ULL, options.lease_ms, slow_path), "broker did not accept the owner transfer decline");
+    slow.finish(*trial);
+    require(performance().members == delivered.members && performance().output_bytes == delivered.output_bytes,
+        "a partial transfer was recorded as a validated receipt");
+
+    auto pair = owner.acquire(session, next(2));
+    require(pair && fast.begin(*pair, pair->owner_identity), "the slow worker took another ordinary wide grant after its feedback");
+    auto const finite = Clock::now();
+    auto alternate = owner.acquire(session, next(2), finite);
+    require(alternate && second.begin(*alternate, alternate->owner_identity), "the other eligible GPU lost a finite independent batch");
+    auto waiting = next(2), tail = next(2);
+    require(!owner.acquire(session, waiting) && !owner.acquire(session, tail, finite),
+        "the slow worker broke a wide batch that two measured lanes could finish earlier");
+    fast.finish(*pair);
+    pair = owner.acquire(session, waiting);
+    require(pair && fast.begin(*pair, pair->owner_identity), "the ordinary wide grant lost the measured route when it released");
+    second.finish(*alternate);
+    alternate = owner.acquire(session, tail, finite);
+    require(alternate && second.begin(*alternate, alternate->owner_identity), "the finite wide grant lost the other measured route when it released");
+    fast.finish(*pair); second.finish(*alternate);
+
+    auto explore = [&](OwnerSession const& scope)
+    {
+        auto work = next(2); auto grant = owner.acquire(scope, work);
+        require(grant && grant->worker_identity == slow_id, "another path or owner inherited the slow transfer feedback");
+        owner.cancel(scope, work.task_id, work.attempt);
+    };
+    bind_paths(session, new_path); explore(session); bind_paths(session, slow_path);
+    second.worker_admission(b.instance, WorkerAdmission::Paused);
+    slow.worker_admission(c.instance, WorkerAdmission::Paused);
+    auto const other = owner.open_owner("unrelated-transfer"); bind_paths(other, slow_path);
+    learn(other, fast, fast_path, 3000000000ULL);
+    slow.worker_admission(c.instance, WorkerAdmission::Accepting); explore(other); owner.close_owner(other);
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    auto sole = owner.acquire(session, next(2), finite);
+    require(sole && slow.begin(*sole, sole->owner_identity), "the only eligible worker was held by transfer feedback");
+    slow.finish(*sole); owner.delivered(*sole, {2000000000, 32, 1024}, slow_path);
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    sole = owner.acquire(session, next(2));
+    require(sole && slow.begin(*sole, sole->owner_identity), "a validated faster delivery did not retire the transfer hint");
+    slow.finish(*sole);
 }
 void finite_generation(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls, TlsOptions const& entrant_tls)
 {
@@ -1653,14 +1824,68 @@ void finite_generation(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     next(GenerationOutput::Packed, 3);
     require(!owner.finite_packed_route(session, job), "a moved worker inherited its former finite placement");
 }
+void measured_singleton_before_unpriced_batch(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls,
+                                              TlsOptions const& slow_tls, bool finite)
+{
+    options.lease_ms = options.worker_ms = 10000; options.max_tasks = 16;
+    RunningBroker running(options); auto endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), fast(endpoint, fast_tls), slow(endpoint, slow_tls);
+    auto a = offer("measured-singleton", 49458); auto gpu = profile(Kind::GenerateGpu); gpu.max_batch_members = 2;
+    a.capabilities |= capability(gpu.kind); a.capacity.gpu_bytes = gpu.resources.gpu_bytes; a.generation_profiles = {gpu};
+    auto b = a; b.instance = "measured-batch"; ++b.endpoint.port;
+    auto const session = owner.open_owner("finite-singleton-before-batch");
+    auto request = [](char const* name, uint64_t sequence, unsigned members = 1, GenerationOutput output = GenerationOutput::Packed)
+    {
+        auto result = task(name, sequence); result.kind = Kind::GenerateGpu; result.work_units = members;
+        result.generation_output = output; return result;
+    };
+    auto start = [&](BrokerClient& worker, Task const& work)
+    {
+        auto lease = owner.acquire(session, work);
+        require(lease && worker.begin(*lease, lease->owner_identity), "finite queue fixture did not start on the expected worker");
+        return *lease;
+    };
+    auto learn = [&](BrokerClient& worker, Task const& work, uint64_t elapsed)
+    {
+        auto lease = start(worker, work);
+        worker.finish(lease); owner.delivered(lease, {elapsed, 32, 1024});
+    };
+    fast.register_worker(a);
+    learn(fast, request("fast-singleton", 1), 2000000000ULL);
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    slow.register_worker(b);
+    learn(slow, request("slow-singleton", 2), 20000000000ULL);
+    auto const output = finite ? GenerationOutput::Packed : GenerationOutput::Fresh;
+    learn(slow, request("slow-batch", 3, 2, output), 12000000000ULL);
+
+    slow.worker_admission(b.instance, WorkerAdmission::Paused);
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    auto const active = start(fast, request("held", 4));
+    auto const singleton = request("measured-singleton", 5), batch = request("queued-batch", 6, 2, output);
+    auto const now = std::chrono::steady_clock::now();
+    auto const horizon = finite ? now : now + std::chrono::seconds(4);
+    auto control = owner.with_deadline(now + std::chrono::seconds(30));
+    require(!control.acquire(session, singleton, horizon) && !control.acquire(session, batch, horizon),
+        "the queued finite tasks overcommitted the busy worker");
+    slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+    require(!control.acquire(session, singleton, horizon), "an unpriced later shape sent an earlier measured singleton to the slower worker");
+    auto later = control.acquire(session, batch, horizon);
+    require(later && slow.begin(*later, later->owner_identity), "the later packed batch missed its own available route");
+    fast.finish(active);
+    auto sooner = control.acquire(session, singleton, horizon);
+    require(sooner && fast.begin(*sooner, sooner->owner_identity), "the finite singleton missed its earlier measured release");
+    fast.finish(*sooner); slow.finish(*later);
+}
 void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls, TlsOptions const& slow_tls)
 {
     using Clock = std::chrono::steady_clock;
     options.lease_ms = options.worker_ms = 1500; options.max_tasks = 64;
     RunningBroker running(options); auto endpoint = running.server.endpoint();
     BrokerClient owner(endpoint, owner_tls), fast(endpoint, fast_tls), slow(endpoint, slow_tls);
-    auto gpu = profile(Kind::GenerateGpu); gpu.max_batch_members = 3;
+    auto gpu = profile(Kind::GenerateGpu); gpu.max_batch_members = 3; gpu.member_host_bytes = 64;
     auto a = offer("idle-fast", 49462); a.capabilities |= capability(gpu.kind);
+    a.generation_threads = gpu.cpu_threads = gpu.resources.cpu_threads = 2;
+    a.independent_k_mask = 1u << gpu.k;
     a.capacity.gpu_bytes = gpu.resources.gpu_bytes; a.generation_profiles = {gpu};
     auto b = a; b.instance = "idle-slow"; ++b.endpoint.port;
     auto const training = owner.open_owner("training"); uint64_t sequence = 0;
@@ -1669,6 +1894,7 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
     auto request = [&](GenerationOutput output, unsigned members)
     {
         ++sequence; auto t = task("idle-" + std::to_string(sequence), sequence); t.kind = gpu.kind;
+        if (output == GenerationOutput::Contributions) t.resources.cpu_threads = 2;
         t.generation_output = output; t.work_units = members; return t;
     };
     auto learn = [&](BrokerClient& worker, GenerationOutput output, unsigned members, uint64_t elapsed, std::string const& path)
@@ -1677,9 +1903,191 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
         require(lease && worker.begin(*lease, lease->owner_identity), "long-idle generation sample did not begin");
         worker.finish(*lease); owner.delivered(*lease, {elapsed, 32, 4096}, path);
     };
+    // A retry has seen the actual data link. Scope its preference to one member,
+    // one worker incarnation and the time that waiting would still save.
     fast.register_worker(a);
+    slow.register_worker(b);
+    {
+        auto retry = owner.open_owner("first-transfer-retry");
+        auto background = owner.open_owner("overlapping-job");
+        auto const now = Clock::now();
+        GenerationPreference target{fast_id, a.instance, a.endpoint, now + std::chrono::seconds(1)};
+        auto first = request(GenerationOutput::Packed, 1);
+        auto held = owner.acquire(retry, first, now, &target);
+        require(held && held->worker_identity == fast_id && fast.begin(*held, held->owner_identity),
+            "a reoffered packed member lost the available measured GPU");
+        auto next = request(GenerationOutput::Contributions, 1);
+        require(!owner.acquire(retry, next, now, &target), "a reoffered member returned immediately to its slow link");
+        auto independent = owner.acquire(background, request(GenerationOutput::Packed, 1));
+        require(independent && independent->worker_identity == slow_id && slow.begin(*independent, independent->owner_identity),
+            "waiting for the measured GPU blocked unrelated work");
+        slow.finish(*independent); fast.finish(*held);
+        auto lease = owner.acquire(retry, next, now, &target);
+        require(lease && lease->worker_identity == fast_id && fast.begin(*lease, lease->owner_identity),
+            "a reoffered contribution did not follow the released measured GPU");
+        next = request(GenerationOutput::Packed, 1); target.until = Clock::now() + std::chrono::milliseconds(80);
+        require(!owner.acquire(retry, next, now, &target), "a bounded replacement did not wait for a busy GPU");
+        std::this_thread::sleep_until(target.until + std::chrono::milliseconds(5));
+        auto fallback = owner.acquire(retry, next, now, &target);
+        require(fallback && fallback->worker_identity == slow_id && slow.begin(*fallback, fallback->owner_identity),
+            "an expired preference stranded a member");
+        slow.finish(*fallback); fast.finish(*lease);
+        fast.worker_admission(a.instance, WorkerAdmission::Paused);
+        next = request(GenerationOutput::Contributions, 1); target.until = Clock::now() + std::chrono::seconds(1);
+        fallback = owner.acquire(retry, next, now, &target);
+        require(fallback && fallback->worker_identity == slow_id && slow.begin(*fallback, fallback->owner_identity),
+            "a paused measured GPU held a useful member");
+        slow.finish(*fallback); fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+        slow.unregister_worker(b.instance); owner.close_owner(background); owner.close_owner(retry);
+    }
+    {
+        auto train_stream = request(GenerationOutput::Contributions, 3); train_stream.independent_members = true;
+        auto full = owner.acquire(training, train_stream);
+        require(full && fast.begin(*full, full->owner_identity), "the independent reference stream did not start");
+        fast.finish(*full); owner.delivered(*full, {100000000, 32, 12288}, fast_path);
+        fast.worker_admission(a.instance, WorkerAdmission::Paused); slow.register_worker(b);
+        learn(slow, GenerationOutput::Contributions, 1, 800000000, slow_path);
+        fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+        auto tail = owner.open_owner("scratch-tail");
+        BrokerClient::GenerationPaths paths{{fast_id, fast_path}, {slow_id, slow_path}};
+        std::sort(paths.begin(), paths.end()); owner.generation_paths(tail, paths);
+        auto shortest = request(GenerationOutput::Contributions, 1);
+        auto choice = owner.acquire(tail, shortest, Clock::now());
+        require(choice && choice->worker_instance == a.instance && fast.begin(*choice, choice->owner_identity),
+            "a finite singleton ignored the faster GPU's complete independent delivery");
+        fast.finish(*choice); owner.close_owner(tail);
+        slow.worker_admission(b.instance, WorkerAdmission::Paused);
+        auto next_stream = request(GenerationOutput::Contributions, 3); next_stream.independent_members = true;
+        auto occupied = owner.acquire(training, next_stream);
+        require(occupied && fast.begin(*occupied, occupied->owner_identity), "the priced pipeline did not start");
+        slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+        auto queued = owner.open_owner("scratch-tail-waiting"); owner.generation_paths(queued, paths);
+        auto last = request(GenerationOutput::Contributions, 1);
+        require(!owner.acquire(queued, last, Clock::now()),
+            "an idle slow singleton prevented waiting for a faster independent pipeline already running");
+        fast.finish(*occupied); owner.delivered(*occupied, {100000000, 32, 12288}, fast_path);
+        choice = owner.acquire(queued, last, Clock::now());
+        require(choice && choice->worker_instance == a.instance && fast.begin(*choice, choice->owner_identity),
+            "a finite singleton did not start when the priced pipeline became free");
+        fast.finish(*choice); owner.close_owner(queued);
+        slow.worker_admission(b.instance, WorkerAdmission::Paused);
+        learn(fast, GenerationOutput::Contributions, 1, 100000000, fast_path);
+        auto joint = owner.acquire(training, request(GenerationOutput::Contributions, 3));
+        require(joint && joint->task.resources.host_bytes > gpu.resources.host_bytes && fast.begin(*joint, joint->owner_identity),
+            "the first joint batch did not use its wider generation grant");
+        auto const joint_started = Clock::now();
+        slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+        auto unknown = owner.open_owner("first-joint-new-route");
+        owner.generation_paths(unknown, {{fast_id, fast_path}});
+        last = request(GenerationOutput::Contributions, 1);
+        require(!owner.acquire(unknown, last, Clock::now()),
+            "an unmeasured route took the last member while the incumbent was finishing its first joint batch");
+        owner.close_owner(unknown);
+        auto tail_job = owner.open_owner("first-joint-tail"); owner.generation_paths(tail_job, paths);
+        last = request(GenerationOutput::Contributions, 1);
+        require(!owner.acquire(tail_job, last, Clock::now()),
+            "the first joint batch sent a finite singleton to a measured slower GPU");
+        std::this_thread::sleep_until(joint_started + std::chrono::milliseconds(390));
+        choice = owner.acquire(tail_job, last, Clock::now());
+        require(choice && choice->worker_instance == b.instance && slow.begin(*choice, choice->owner_identity),
+            "an unmeasured joint batch held a finite singleton beyond its measured service allowance");
+        slow.finish(*choice); fast.finish(*joint); owner.close_owner(tail_job);
+        slow.worker_admission(b.instance, WorkerAdmission::Paused);
+        learn(fast, GenerationOutput::Contributions, 1, 300000000, fast_path);
+        next_stream = request(GenerationOutput::Contributions, 3); next_stream.independent_members = true;
+        occupied = owner.acquire(training, next_stream);
+        require(occupied && fast.begin(*occupied, occupied->owner_identity), "the final independent stream did not start");
+        auto const began = Clock::now();
+        slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+        auto finish = owner.open_owner("scratch-final-delivery"); owner.generation_paths(finish, paths);
+        last = request(GenerationOutput::Contributions, 1);
+        std::this_thread::sleep_until(began + std::chrono::milliseconds(130));
+        require(!owner.acquire(finish, last, Clock::now()),
+            "a finite member moved to a slower GPU while the faster stream was within its measured last-member time");
+        std::this_thread::sleep_until(began + std::chrono::milliseconds(450));
+        choice = owner.acquire(finish, last, Clock::now());
+        require(choice && choice->worker_instance == b.instance && slow.begin(*choice, choice->owner_identity),
+            "a stalled stream kept a finite member from its available worker after the last-member time expired");
+        slow.finish(*choice); fast.finish(*occupied); owner.close_owner(finish);
+        slow.worker_admission(b.instance, WorkerAdmission::Paused);
+        auto pair = request(GenerationOutput::Contributions, 2); pair.independent_members = true;
+        auto paired = owner.acquire(training, pair);
+        require(paired && fast.begin(*paired, paired->owner_identity), "the longer independent delivery did not start");
+        fast.finish(*paired); owner.delivered(*paired, {700000000, 32, 8192}, fast_path);
+        learn(fast, GenerationOutput::Contributions, 1, 200000000, fast_path);
+        auto single = owner.acquire(training, request(GenerationOutput::Contributions, 1));
+        require(single && fast.begin(*single, single->owner_identity), "the singleton overrun did not start");
+        auto const singleton_started = Clock::now();
+        require(fast.heartbeat(a.instance, a.capacity_revision), "the delivering GPU lost its registration");
+        slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+        auto late = owner.open_owner("singleton-overrun"); owner.generation_paths(late, paths);
+        last = request(GenerationOutput::Contributions, 1);
+        std::this_thread::sleep_until(singleton_started + std::chrono::milliseconds(380));
+        require(!owner.acquire(late, last, Clock::now()),
+            "an overdue singleton ignored a still-current longer independent delivery on the same route");
+        std::this_thread::sleep_until(singleton_started + std::chrono::milliseconds(800));
+        choice = owner.acquire(late, last, Clock::now());
+        require(choice && slow.begin(*choice, choice->owner_identity), "an expired stream estimate held up a free GPU");
+        slow.finish(*choice); fast.finish(*single); owner.close_owner(late);
+        slow.worker_admission(b.instance, WorkerAdmission::Paused);
+        learn(fast, GenerationOutput::Contributions, 1, 300000000, fast_path);
+        auto active = owner.acquire(training, request(GenerationOutput::Contributions, 1));
+        require(active && fast.begin(*active, active->owner_identity), "the measured scratch worker did not start");
+        slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+        auto window = owner.open_owner("first-scratch-window");
+        owner.generation_paths(window, {{fast_id, fast_path}});
+        auto limited = owner.with_deadline(Clock::now() + std::chrono::seconds(3));
+        last = request(GenerationOutput::Contributions, 1);
+        require(!limited.acquire(window, last, Clock::now() + std::chrono::milliseconds(20)),
+            "a short overlap committed a whole first member while a measured GPU could clear the queue");
+        owner.cancel(window, last.task_id, last.attempt);
+        choice = limited.acquire(window, request(GenerationOutput::Contributions, 1), Clock::now() + std::chrono::seconds(1));
+        require(choice && choice->worker_instance == b.instance && slow.begin(*choice, choice->owner_identity),
+            "a longer independent window failed to try a new worker");
+        slow.finish(*choice); fast.finish(*active); owner.close_owner(window);
+        slow.unregister_worker(b.instance);
+    }
+    // A packed batch sends each member independently. Its complete delivery
+    // can bound the time for a shorter packed request on the same route.
+    {
+        auto session = owner.open_owner("packed-prefix");
+        BrokerClient::GenerationPaths paths{{fast_id, fast_path}, {slow_id, slow_path}};
+        std::sort(paths.begin(), paths.end()); owner.generation_paths(session, paths);
+        auto run = [&](BrokerClient& worker, unsigned n, uint64_t ns, std::string const& path)
+        {
+            auto lease = owner.acquire(session, request(GenerationOutput::Packed, n));
+            require(lease && worker.begin(*lease, lease->owner_identity), "packed prefix training used the wrong worker");
+            worker.finish(*lease); owner.delivered(*lease, {ns, 32, 1024 * n}, path);
+        };
+        run(fast, 3, 150000000, fast_path);
+        fast.worker_admission(a.instance, WorkerAdmission::Paused); slow.register_worker(b);
+        run(slow, 1, 1200000000, slow_path);
+        slow.worker_admission(b.instance, WorkerAdmission::Paused); fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+        auto batch = owner.acquire(session, request(GenerationOutput::Packed, 3));
+        require(batch && fast.begin(*batch, batch->owner_identity), "the measured packed batch did not start");
+        slow.worker_admission(b.instance, WorkerAdmission::Accepting);
+        auto last = request(GenerationOutput::Packed, 1);
+        auto const now = Clock::now();
+        auto bounded = owner.with_deadline(now + std::chrono::seconds(1));
+        require(!bounded.acquire(session, last, now + std::chrono::milliseconds(10)),
+            "a short overlap sent a packed member beyond the measured batch completion");
+        require(!owner.acquire(session, last, Clock::now()),
+            "a slow singleton displaced a sooner complete packed delivery and its funded prefix");
+        fast.finish(*batch); owner.delivered(*batch, {150000000, 32, 3072}, fast_path);
+        auto next = owner.acquire(session, last, Clock::now());
+        require(next && fast.begin(*next, next->owner_identity), "the shorter packed member missed its measured route on release");
+        fast.finish(*next);
+        auto changed = a; ++changed.capacity_revision; changed.generation_profiles.front().resources.host_bytes += 64;
+        fast.register_worker(changed);
+        auto incompatible = owner.acquire(session, request(GenerationOutput::Packed, 1), Clock::now());
+        require(incompatible && slow.begin(*incompatible, incompatible->owner_identity),
+            "a wider packed receipt priced a different resource grant");
+        slow.finish(*incompatible); owner.close_owner(session);
+        slow.unregister_worker(b.instance); fast.unregister_worker(a.instance); fast.register_worker(a);
+    }
     for (auto cost : {100000000, 120000000}) learn(fast, GenerationOutput::Fresh, 3, cost, fast_path);
     for (auto cost : {70000000, 90000000}) learn(fast, GenerationOutput::Packed, 2, cost, fast_path);
+    for (auto cost : {70000000, 90000000}) learn(fast, GenerationOutput::Contributions, 1, cost, fast_path);
     for (unsigned i = 0; i < 4; ++i)
         for (auto cost : {100000000, 300000000}) learn(fast, GenerationOutput::Packed, 3, cost, fast_path);
     learn(fast, GenerationOutput::Fresh, 2, 100000000, fast_path);
@@ -1687,6 +2095,7 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
     fast.worker_admission(a.instance, WorkerAdmission::Paused); slow.register_worker(b);
     for (auto cost : {180000000, 230000000}) learn(slow, GenerationOutput::Packed, 3, cost, slow_path);
     for (auto cost : {350000000, 400000000}) learn(slow, GenerationOutput::Packed, 2, cost, slow_path);
+    for (auto cost : {350000000, 400000000}) learn(slow, GenerationOutput::Contributions, 1, cost, slow_path);
     learn(slow, GenerationOutput::Fresh, 1, 800000000, slow_path);
     fast.worker_admission(a.instance, WorkerAdmission::Accepting);
     auto const until = Clock::now() + std::chrono::milliseconds(options.lease_ms + 80);
@@ -1707,14 +2116,15 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
         fast.finish(*lease); owner.delivered(*lease, {1000, 32, 64});
         slow.worker_admission(b.instance, WorkerAdmission::Accepting);
     };
-    auto repeat = [&](GenerationOutput output, unsigned members, bool finite, std::string const& path, BrokerClient* different = nullptr)
+    auto repeat = [&](GenerationOutput output, unsigned members, bool finite, std::string const& path,
+                      BrokerClient* different = nullptr, std::chrono::milliseconds overlap = std::chrono::seconds(4))
     {
         auto& issuer = different ? *different : owner;
         auto repeat_job = issuer.open_owner("repeat-" + std::to_string(sequence));
         BrokerClient::GenerationPaths paths{{fast_id, path}, {slow_id, slow_path}};
         std::sort(paths.begin(), paths.end()); issuer.generation_paths(repeat_job, paths);
         auto control = issuer.with_deadline(Clock::now() + std::chrono::seconds(5));
-        auto lease = control.acquire(repeat_job, request(output, members), finite ? Clock::now() : Clock::now() + std::chrono::seconds(4));
+        auto lease = control.acquire(repeat_job, request(output, members), finite ? Clock::now() : Clock::now() + overlap);
         require(bool(lease), "a dated finite route delayed an immediately available grant");
         auto& worker = lease->worker_instance == a.instance ? fast : slow;
         require(worker.begin(*lease, lease->owner_identity), "repeat-job grant did not begin");
@@ -1738,6 +2148,12 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
         "a finite repeat job lost two matching whole deliveries after the fresh interval");
     rotate(); require(repeat(GenerationOutput::Packed, 2, true, fast_path) == a.instance,
         "separate dated intervals lost the faster available route");
+    rotate(); require(repeat(GenerationOutput::Packed, 2, false, fast_path, nullptr, std::chrono::milliseconds(160)) == a.instance,
+        "a repeat job gave a short overlap window to a worker whose fastest matching delivery exceeded it");
+    rotate(); require(repeat(GenerationOutput::Packed, 2, false, fast_path) == b.instance,
+        "a worker was denied a new trial that fit inside the available overlap");
+    rotate(); require(repeat(GenerationOutput::Contributions, 1, true, fast_path) == a.instance,
+        "a scratch contribution with no independent work lost its measured receiving route");
     rotate(); require(repeat(GenerationOutput::Packed, 3, true, fast_path) == b.instance,
         "overlapping dated intervals overruled ordinary placement");
     rotate(); require(repeat(GenerationOutput::Fresh, 2, true, fast_path) == b.instance,
@@ -1748,7 +2164,7 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
     rotate(); require(repeat(GenerationOutput::Fresh, 3, true, fast_path, &slow) == b.instance, "a different TLS principal reused the dated bound");
     a.generation_profiles.front().member_host_bytes = 128; ++a.capacity_revision; fast.register_worker(a);
     rotate(); require(repeat(GenerationOutput::Fresh, 3, true, fast_path) == b.instance, "changed generation RAM demand reused old elapsed times");
-    a.generation_profiles.front().member_host_bytes = 0; ++a.capacity_revision; fast.register_worker(a);
+    a.generation_profiles.front().member_host_bytes = gpu.member_host_bytes; ++a.capacity_revision; fast.register_worker(a);
     auto occupy = [&](unsigned width)
     {
         slow.worker_admission(b.instance, WorkerAdmission::Paused);
@@ -2581,11 +2997,15 @@ int main() try
     listen_interfaces(options, a_tls);
     mixed_backend_selection(options, a_tls, tls(ca, wa));
     batched_profiles(options, a_tls, tls(ca, wa));
+    packed_route_widths(options, a_tls, tls(ca, wa), tls(ca, wb));
     independent_members(options, a_tls, tls(ca, wa), tls(ca, wb));
     parallel_generation_tail(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
     other_owner_generation_release(options, a_tls, tls(ca, wa), tls(ca, wb));
     generation_pending_delivery(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
+    declined_generation_transfer(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
     finite_generation(options, a_tls, tls(ca, wa), tls(ca, wb));
+    measured_singleton_before_unpriced_batch(options, a_tls, tls(ca, wa), tls(ca, wb), true);
+    measured_singleton_before_unpriced_batch(options, a_tls, tls(ca, wa), tls(ca, wb), false);
     dated_finite_generation(options, a_tls, tls(ca, wa), tls(ca, wb));
     generation_output_selection(options, a_tls, tls(ca, wa), tls(ca, wb));
     weighted_shares(options, a_tls, b_tls, tls(ca, wa));

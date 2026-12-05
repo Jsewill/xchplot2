@@ -504,12 +504,36 @@ void rotating_bandwidth(fs::path const& directory)
     }
     auto first = root(directory / "e", "output-1", {"output-1"});
     auto second = root(directory / "f", "output-2", {"output-2"});
+    {
+        // The first stream borrows the second output's spindle. Its idle
+        // network time can overlap generation onto a different scratch HDD.
+        ScratchPool lent(disks, 0);
+        require(lent.try_reserve_output(0, first, unit) && lent.try_reserve_output(1, disks[0], 0),
+            "lent target reservations failed");
+        std::array<uint64_t, 1> empty{0};
+        lent.restore(0, ExternalConfig{{{disks[0].directory, 20 * unit}}, unit, 2}, empty);
+        lent.seal_recovery();
+        require(!lent.separate_receive_scratch(1, 0) && !lent.try_reserve_output(1, disks[0], 90 * unit) &&
+            lent.try_reserve_output(1, disks[0], 70 * unit), "a receiver counted space already lent to the other stream");
+        auto next = lent.grant(1, 10 * unit, 10 * unit, unit, 2, true, 4, unit, 2, 1);
+        require(next && lent.separate_receive_scratch(1, 0) && !lent.separate_receive_scratch(0, 1) &&
+            !lent.io_compatible(1, 0), "receiving for a lent target requires disjoint scratch and distinct writers");
+        auto writing = lent.try_io(0);
+        require(writing && !lent.try_io(1), "overlapping physical writes escaped the full I/O lease");
+        writing.reset();
+        require(bool(lent.try_io(1)), "the receiver could not write during a network wait");
+    }
     ScratchPool probe(disks, 0);
     require(probe.try_reserve_output(0, first, unit), "probe output reservation failed");
     for (size_t i = 1; i < disks.size(); ++i)
         require(probe.try_reserve_output(i, disks[i - 1], unit), "queued writer reservation failed");
     probe.seal_recovery();
     auto const room = probe.available_for_output(0, first);
+    auto const ordinary = probe.grant(0, 16 * unit, 16 * unit, unit, 2, true, 4, unit, 2, 1, {}, true);
+    require(ordinary && ordinary->scratch.size() == 2 &&
+        std::any_of(ordinary->scratch.begin(), ordinary->scratch.end(), [&](auto const& part)
+        { return part.directory == disks.back().directory; }),
+        "an ordinary stripe delayed two queued writers when an equally fast unreserved HDD had room");
     auto const candidate = probe.grant(0, 16 * unit, 16 * unit, unit, 2, true, 4, unit, 1, 1, {}, true, true);
     require(candidate && candidate->scratch.size() == 1 && candidate->scratch.front().directory == disks.back().directory &&
         probe.scratch_devices(0).empty() && probe.available_for_output(0, first) == room &&
@@ -520,6 +544,50 @@ void rotating_bandwidth(fs::path const& directory)
         probe.try_io(1).has_value(), "the optional receiver stranded a ready writer after its checked grant");
     require(!probe.grant(1, 120 * unit, 120 * unit, unit, 2, true, 4, unit, 4, 1, {}, true, true),
         "a narrow optional grant occupied extra spindles to meet its capacity request");
+    for (size_t count : {4u, 16u})
+    {
+        std::vector<ScratchRoot> roots;
+        for (size_t i = 0; i < count; ++i)
+        {
+            auto const name = "cold-hdd-" + std::to_string(i);
+            fs::create_directory(directory / name);
+            roots.push_back(root(directory / name, name, {name}));
+            roots.back().device.rotating = true;
+        }
+        ScratchPool cold(roots, 0);
+        for (size_t i = 0; i < count; ++i)
+            require(cold.try_reserve_output(i, roots[i], unit), "cold receiver output reservation failed");
+        cold.seal_recovery();
+        require(cold.try_reserve_output(1, roots[1], 0) && cold.deferred_output_room(1) == cold.available_for_output(1, roots[1]) &&
+            !cold.deferred_output_room(0) && !cold.deferred_output_room(count),
+            "deferred output forecast lost available space or counted an unregistered or funded destination");
+        auto const late = cold.grant(0, 16 * unit, 16 * unit, unit, 2, true, 4, unit, count, 2, {}, true, 1);
+        auto const preview = cold.grant(0, 16 * unit, 16 * unit, unit, 2, true, 4, unit, count, 2, {}, true, 6);
+        require(late && late->scratch.size() == 1 && late->scratch.front().directory == roots[0].directory &&
+            preview && preview->scratch.size() == (count == 16 ? 2 : 1) && cold.scratch_devices(0).empty(),
+            "cold probes failed to distinguish spare bandwidth from a live or tightly provisioned receiver");
+        auto const admitted = cold.grant(0, 16 * unit, 16 * unit, unit, 2, true, 4, unit, count, 2, {}, false, 6);
+        auto const same_grant = [](auto const& a, auto const& b)
+        { return a.directory == b.directory && a.capacity_bytes == b.capacity_bytes; };
+        require(admitted && std::equal(admitted->scratch.begin(), admitted->scratch.end(),
+            preview->scratch.begin(), preview->scratch.end(), same_grant) && quota(*admitted) == 16 * unit &&
+            cold.io_compatible(0, 1) && cold.io_compatible(0, 2) && cold.try_io(1),
+            "a cold scratch trial changed after pricing or occupied a peer's writer");
+        for (size_t i = 1; i < count; ++i)
+        {
+            require(cold.try_reserve_output(i, roots[i], 0), "cannot defer an idle output for the forecast");
+            auto const room = cold.available_for_output(i, roots[i]);
+            require(cold.deferred_output_room(i) == (cold.io_compatible(0, i) ? room : 0),
+                "deferred work hid a slow transfer on a spindle still needed by another receiver");
+            require(cold.try_reserve_output(i, roots[i], unit), "forecast claimed the deferred destination");
+        }
+        for (size_t i = 1; i < 3; ++i)
+        {
+            auto const next = cold.grant(i, 16 * unit, 16 * unit, unit, 2, true, 4, unit, count, 1, {}, false, 2 * (3 - i));
+            require(next && next->scratch.size() == (count == 16 ? 2 : 1) && cold.io_compatible(0, i) &&
+                (i == 1 || cold.io_compatible(1, i)), "later cold receivers lost their share of independent HDD bandwidth");
+        }
+    }
     auto observe = std::make_shared<DiskIoGovernor>(DiskIoGovernor::Sampler{});
     ScratchPool pool(disks, 0); pool.set_io_governor(observe);
     for (size_t i = 0; i < disks.size(); ++i) observe->observe_transfer(disks[i].device, (4 - i) * unit, unit);

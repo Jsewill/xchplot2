@@ -1,6 +1,7 @@
 // Persistent compute execution. Plot identities and durable files stay with the owner.
 #pragma once
 #include "host/GroupPacked.hpp"
+#include "host/ComputeGenerationWindow.hpp"
 #include "host/ComputePool.hpp"
 
 #include <atomic>
@@ -48,6 +49,11 @@ struct WorkerChunkInput
 using WorkerPackedSink = std::function<void(PackedFragmentTile const&, uint64_t total_count)>;
 using WorkerFreshManifest = std::function<void(uint64_t payload_bound, uint64_t largest_chunk,
     std::array<uint8_t, 32> const& members_digest)>;
+struct FreshAdmission
+{
+    bool automatic = false, immediate = false;
+    std::shared_ptr<pool::GenerationRoster const> measured_roster;
+};
 using WorkerContributionSink = std::function<void(uint64_t ordinal,
     std::span<uint8_t const> encoded, uint16_t members)>;
 // Borrowed spans remain valid only during the callback. A transport frame is
@@ -97,6 +103,7 @@ struct WorkerPackedRoute
             route.instance == lease.worker_instance && route.endpoint == lease.endpoint;
     }
 };
+enum class ContributionProbe { None, ColdPool, NewWorker };
 struct WorkerGenerationEstimate
 {
     long double member_ns = 0;
@@ -203,11 +210,12 @@ struct WorkerTaskOptions
     // independent width. False withdraws the owner's queued request.
     std::function<bool(unsigned)> queued_generation;
     // Expected completion of other known work on independent destinations.
-    std::chrono::steady_clock::time_point other_work_until{};
+    WorkerGenerationWindow other_work{};
     WorkerPackedRoute const* packed_route = nullptr;
     bool fresh_read_ahead = true;
     bool immediate_fresh = false;
     std::shared_ptr<WorkerPublication> publication;
+    std::optional<pool::GenerationPreference> preferred_generation;
 };
 class WorkerAlreadyRunning : public std::runtime_error
 {
@@ -471,25 +479,25 @@ public:
     // True only if this client checked all packed fields and their narrow deltas on receipt.
     bool generate(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& plot_id,
                   WorkerPackedSink const&, WorkerCancellation = {}, WorkerTaskIdentity = {},
-                  std::chrono::steady_clock::time_point other_work_until = {});
+                  WorkerGenerationWindow other_work = {});
     // A funded multi-receiver owner can reclaim the untouched range when a
     // paid route changes before Work. Otherwise this sink stays ordered.
     bool generate_packed(uint8_t k, uint8_t strength, std::span<std::array<uint8_t, 32> const> plot_ids,
         WorkerPackedSink const&, WorkerCancellation = {}, WorkerTaskIdentity = {},
-        std::chrono::steady_clock::time_point other_work_until = {}, WorkerPackedRoute const* batch_route = nullptr,
+        WorkerGenerationWindow other_work = {}, WorkerPackedRoute const* batch_route = nullptr,
         bool* reprice_unstarted = nullptr);
     void contributions(uint8_t k, uint8_t strength,
         std::span<std::array<uint8_t, 32> const> plot_ids,
         WorkerContributionSink const&, WorkerCancellation = {}, WorkerTaskIdentity = {},
         WorkerContributionWindowSink const& = {}, WorkerFreshManifest const& = {}, bool independent = false,
-        bool coalesce_singletons = true, std::chrono::steady_clock::time_point other_work_until = {},
-        bool fresh_read_ahead = true, bool immediate_fresh = false);
+        bool coalesce_singletons = true, WorkerGenerationWindow other_work = {},
+        bool fresh_read_ahead = true, FreshAdmission fresh = {});
     // Zero means all members were delivered. A positive width releases the
     // unstarted lease for independent delivery of that prefix and its remainder.
     unsigned try_contributions(uint8_t k, uint8_t strength,
         std::span<std::array<uint8_t, 32> const> plot_ids, WorkerContributionSink const&,
         WorkerCancellation, WorkerTaskIdentity, WorkerContributionWindowSink const&, bool independent,
-        std::chrono::steady_clock::time_point other_work_until = {});
+        WorkerGenerationWindow other_work = {});
     // Outage fallback shares the same admission ceiling as broker tasks. The
     // embedding owner records fallback completions separately from pool stats.
     void generate_local(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const&,
@@ -522,8 +530,11 @@ public:
     unsigned independent_contribution_width(uint8_t k, uint8_t strength, unsigned ready_members = 1,
         unsigned destinations = 1, bool dispatch = false) const;
     // A zero joint width selects the independent pipeline for this ready work.
-    unsigned joint_contribution_members(uint8_t k, uint8_t strength, unsigned ready_members, unsigned destination_batch = 0) const;
-    bool probe_contribution_route(uint8_t k, uint8_t strength) const;
+    unsigned joint_contribution_members(uint8_t k, uint8_t strength, unsigned ready_members, unsigned destination_batch = 0,
+        std::chrono::steady_clock::time_point other_work_until = {}) const;
+    // A dedicated scratch receiver records its opportunity after sealing a complete member.
+    ContributionProbe contribution_probe(uint8_t k, uint8_t strength, uint64_t* trial = nullptr) const;
+    void completed_contribution_trial(uint64_t trial);
     bool codec_probe_available(uint8_t k, uint64_t timeout_ns) const;
     unsigned suggested_batch_members(uint8_t k, uint8_t strength, unsigned maximum,
         pool::GenerationOutput output = pool::GenerationOutput::Packed) const;

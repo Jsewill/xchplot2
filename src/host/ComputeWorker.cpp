@@ -25,6 +25,7 @@
 #include "host/GpuPipeline.hpp"
 #endif
 
+#include <bitset>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -217,6 +218,11 @@ struct WorkerServiceStopped : pool::TransientTransport
     WorkerServiceStopped() : pool::TransientTransport("worker service stopped") {}
 };
 struct PackedRouteChanged : WorkerTaskDeclined {};
+struct ReofferMember : WorkerTaskDeclined
+{
+    explicit ReofferMember(pool::GenerationPreference route) : preferred(std::move(route)) {}
+    pool::GenerationPreference preferred;
+};
 struct FailedGpuGeneration : WorkerGenerationFailed
 {
     std::string worker, instance;
@@ -3498,6 +3504,31 @@ void WorkerService::contributions_local(uint8_t k, uint8_t strength, std::span<s
 
 namespace worker_detail
 {
+unsigned packed_members(pool::GenerationRoute const& route, pool::Kind kind, unsigned wanted)
+{
+    auto const& capacity = kind == pool::Kind::GenerateGpu ? route.gpu_packed_batch : route.cpu_packed_batch;
+    return std::min(wanted, capacity.value_or(wanted));
+}
+std::shared_ptr<pool::GenerationRoster const> generation_topology(
+    std::shared_ptr<pool::GenerationRoster const> const& offered, std::shared_ptr<pool::GenerationRoster const> const& previous)
+{
+    if (!offered) return {};
+    auto same_route = [](pool::GenerationRoute const& a, pool::GenerationRoute const& b)
+    {
+        return a.identity == b.identity && a.instance == b.instance && a.endpoint == b.endpoint &&
+            a.host == b.host && a.gpu_identity == b.gpu_identity && a.cpu_slots == b.cpu_slots && a.gpu_slots == b.gpu_slots;
+    };
+    if (previous && previous->complete == offered->complete && previous->recovering_gpus == offered->recovering_gpus &&
+        std::ranges::equal(previous->routes, offered->routes, same_route)) return previous;
+    if (std::ranges::none_of(offered->routes, [](auto const& route) { return route.cpu_packed_batch || route.gpu_packed_batch; }))
+        return offered;
+    // Width can change with host headroom without changing the authenticated
+    // set of routes used by a running publication cohort.
+    auto topology = std::make_shared<pool::GenerationRoster>(*offered);
+    for (auto& route : topology->routes) { route.cpu_packed_batch.reset(); route.gpu_packed_batch.reset(); }
+    return topology;
+}
+
 // Delivery hints are bounded, workload-specific observations of each worker
 // route. They do not replace the broker's resource or per-task admission.
 class GenerationPlanning
@@ -3516,15 +3547,19 @@ public:
             return at != peers_.begin() + peer_count_ && at->in_flight && same_route(at->peer, route);
         });
     }
-    void capacity(uint8_t k, uint8_t strength, std::shared_ptr<pool::GenerationRoster const> routes,
-                  uint64_t before, Clock::time_point now = Clock::now())
+    std::shared_ptr<pool::GenerationRoster const> capacity(uint8_t k, uint8_t strength,
+        std::shared_ptr<pool::GenerationRoster const> packed, uint64_t before, Clock::time_point now = Clock::now())
     {
-        if (calibration_ && (roster_k_ != k || roster_strength_ != strength ||
-            (roster_ != routes && (!roster_ || !routes || *roster_ != *routes))))
-            for (auto& item : std::span(histories_).first(count_))
+        auto routes = generation_topology(packed, roster_);
+        if (roster_k_ != k || roster_strength_ != strength || roster_ != routes)
+        {
+            probe_routes_.reset();
+            if (calibration_) for (auto& item : std::span(histories_).first(count_))
             { item.prior = {}; item.independent_prior = {}; }
+        }
         roster_ = std::move(routes); roster_k_ = k; roster_strength_ = strength;
-        if (!roster_) return;
+        packed_roster_ = std::move(packed);
+        if (!roster_) return {};
         // A changed incarnation or data endpoint fences old observations,
         // even if it replaces exactly as many slots. Leases selected during
         // the network query may already know a newer route.
@@ -3535,6 +3570,7 @@ public:
         });
         peer_count_ = size_t(end - peers_.begin()); retire(now);
         for (auto& item : std::span(histories_).first(count_)) apply_offer(item);
+        return roster_;
     }
     uint64_t selected(WorkerTaskObservation const& value, pool::Endpoint const& route, Clock::time_point now = Clock::now())
     {
@@ -3557,6 +3593,7 @@ public:
         {
             erase([&](History const& item) { return item.peer.worker == peer.worker; });
             at->peer = peer; at->first = selection; at->in_flight = 0; at->packed_singleton.reset();
+            at->transfer_trials = {};
         }
         at->last = selection; at->seen = now; at->sequence = sequence_; ++at->in_flight;
         at->delivery_ns = 0; at->packed_since = {};
@@ -3602,6 +3639,8 @@ public:
         // interface. Start fresh timings on the newly observed data path.
         if (selection < active->ingress_selected && active->ingress != value.ingress_interface) return;
         active->ingress_selected = std::max(selection, active->ingress_selected); active->ingress = value.ingress_interface;
+        if (value.generation_output != GenerationOutput::Fresh)
+            active->transfer_trials[size_t(value.generation_output)] = {};
         erase([&](History const& item) { return item.peer == peer && item.ingress != value.ingress_interface; });
         auto at = find(value, peer);
         if (at == histories_.begin() + count_)
@@ -3623,7 +3662,18 @@ public:
             at->packed_delivery_ns[value.work_units] = static_cast<long double>(value.execution_ns) + value.transfer_ns;
         bool const contributions = value.generation_output == GenerationOutput::Contributions;
         if (bounded && contributions && (value.work_units == 1 || value.independent_members))
+        {
             at->delivered_contribution = true;
+            // Independent members send the same chunks as the singleton.
+            // Exclude time spent generating the first frame and waiting on the sink.
+            auto const wire = std::min(value.generation.send_ns, value.generation.frame_read_ns) / value.work_units;
+            if (wire)
+            {
+                auto& samples = at->member_transfer_ns;
+                if (!samples.front()) samples.fill(wire);
+                else { std::rotate(samples.begin(), samples.begin() + 1, samples.end()); samples.back() = wire; }
+            }
+        }
         if (bounded && value.independent_members)
             at->independent_width = std::max(at->independent_width, unsigned(value.work_units));
         bool const timed = bounded && value.generation.worker_ns && !value.local_direct;
@@ -3694,7 +3744,7 @@ public:
         at->votes = 0; at->direction = 0;
         at->rates = {}; at->elapsed_ns = {}; at->packed_delivery_ns = {}; at->independent = {}; at->prior = {}; at->independent_prior = {};
         at->delivered = at->delivered_contribution = false; at->joint_trial = 0; at->deferred_joint = false;
-        at->independent_width = 0;
+        at->independent_width = 0; at->member_transfer_ns = {};
     }
     WorkerGenerationEstimate estimate(uint8_t k, uint8_t strength, pool::Kind kind, GenerationOutput output,
                           unsigned active, unsigned batch, Clock::time_point now = Clock::now(), uint64_t horizon_members = 0)
@@ -3713,14 +3763,16 @@ public:
         {
             auto const& item = histories_[i];
             if (!item.matches(k, strength, kind, output)) continue;
-            auto rate = item.estimate_rate(batch, samples);
-            if (rate.samples < samples && batch <= pool::max_generation_batch_members)
+            auto const width = output == GenerationOutput::Packed ? packed_members(item, batch) : batch;
+            if (!width) continue;
+            auto rate = item.estimate_rate(width, samples);
+            if (rate.samples < samples && width <= pool::max_generation_batch_members)
             {
                 // Weak calibration accelerates only this exact, freshly
                 // confirmed workload's early forecast. Never seed delivery,
                 // admission, exploration or the live measurement buckets.
                 History::Prior const* selected = nullptr;
-                for (auto prior : {&item.prior[batch], &item.independent_prior[batch]})
+                for (auto prior : {&item.prior[width], &item.independent_prior[width]})
                     if (prior->samples && prior->until > now && (rate.samples < samples || prior->service < rate.service))
                     { rate = *prior; selected = prior; }
                 if (selected)
@@ -3730,7 +3782,7 @@ public:
                 }
             }
             if (rate.samples < samples) continue;
-            if (measured_packed_batch && item.rates[batch].samples < samples) measured_packed_batch = false;
+            if (measured_packed_batch && (width != batch || item.rates[width].samples < samples)) measured_packed_batch = false;
             // GenerateAny can use either measured backend of one worker.
             // Both consume the same advertised slots.
             size_t worker = 0; while (worker < workers && peers[worker]->peer.worker != item.peer.worker) ++worker;
@@ -3786,33 +3838,157 @@ public:
         // such receipt controls the wave even when fleet throughput is high.
         return slowest * (width == members ? 1 : 1 + (members - 1) / receivers);
     }
-    bool probe_contribution_route(uint8_t k, uint8_t strength, Clock::time_point now = Clock::now())
+    ContributionProbe contribution_probe(uint8_t k, uint8_t strength, Clock::time_point now = Clock::now(), uint64_t* trial = nullptr)
     {
+        if (trial) *trial = 0;
         retire(now);
         auto delivered = [&](auto const& item)
         {
             return item.matches(k, strength, pool::Kind::GenerateGpu, GenerationOutput::Contributions) && item.delivered_contribution;
         };
-        if (std::none_of(histories_.begin(), histories_.begin() + count_, delivered)) return true;
-        if (!roster_ || roster_k_ != k || roster_strength_ != strength) return false;
+        if (std::none_of(histories_.begin(), histories_.begin() + count_, delivered)) return ContributionProbe::ColdPool;
+        if (!roster_ || roster_k_ != k || roster_strength_ != strength) return ContributionProbe::None;
         // A late GPU can learn from one useful member while measured GPUs
         // continue with their normal batches. Once a lease is on its way,
         // additional destinations do not need to keep probing that GPU.
-        return std::any_of(roster_->routes.begin(), roster_->routes.end(), [&](auto const& route)
+        std::bitset<pool::max_status_page_size> unmeasured;
+        bool available = false;
+        for (size_t i = 0; i < roster_->routes.size(); ++i)
         {
-            if (!route.gpu_slots) return false;
+            auto const& route = roster_->routes[i];
+            if (!route.gpu_slots) continue;
             auto const worker = text<64>(route.identity);
-            auto active = current(worker);
-            if (active != peers_.begin() + peer_count_ && active->in_flight) return false;
-            return std::none_of(histories_.begin(), histories_.begin() + count_, [&](auto const& item)
-            { return item.peer.worker == worker && delivered(item); });
-        });
+            if (std::any_of(histories_.begin(), histories_.begin() + count_, [&](auto const& item)
+                { return item.peer.worker == worker && delivered(item); })) continue;
+            auto const active = current(worker);
+            if (active != peers_.begin() + peer_count_ && same_route(active->peer, route))
+            {
+                auto const& trial = active->transfer_trials[size_t(GenerationOutput::Contributions)];
+                if (now < trial.until && trial.k == k && trial.strength == strength) continue;
+            }
+            unmeasured.set(i);
+            available |= active == peers_.begin() + peer_count_ || !active->in_flight;
+        }
+        if (unmeasured != probe_routes_)
+        {
+            require(probe_revision_ != UINT64_MAX, "compute contribution trial sequence exhausted");
+            ++probe_revision_; probe_routes_ = unmeasured;
+        }
+        if (!available || (probe_revision_ == completed_probe_ && now - probe_delivered_ < lifetime_))
+            return ContributionProbe::None;
+        if (trial) *trial = probe_revision_;
+        return ContributionProbe::NewWorker;
     }
-    bool needs_first_member(WorkerTaskObservation const& task, Clock::time_point now = Clock::now())
+    void completed_contribution_trial(uint64_t trial, Clock::time_point now = Clock::now())
+    {
+        // The broker can give this singleton to an established GPU. Keep that
+        // result from repeatedly reserving an HDD for the same unmeasured routes.
+        if (trial && trial == probe_revision_) { completed_probe_ = trial; probe_delivered_ = now; }
+    }
+    std::optional<pool::GenerationPreference> reoffer_transfer(WorkerTaskObservation const& task, std::optional<long double> measured_wire_ns,
+                          WorkerGenerationWindow other_work, Clock::time_point now = Clock::now(),
+                          std::chrono::milliseconds lease_lifetime = std::chrono::milliseconds::max())
+    {
+        if (task.kind != pool::Kind::GenerateGpu || task.work_units != 1 || task.local_direct ||
+            task.generation_output >= GenerationOutput::Fresh || other_work.until == Clock::time_point{} ||
+            !roster_ || !roster_->complete || roster_k_ != task.k || roster_strength_ != task.strength) return {};
+        retire(now);
+        auto const worker = text<64>(task.worker_identity);
+        auto const* offered = offered_route(worker);
+        auto const selected = current(worker);
+        if (!offered || offered->instance != task.worker_instance || selected == peers_.begin() + peer_count_ ||
+            !same_route(selected->peer, *offered)) return {};
+        auto& trial = selected->transfer_trials[size_t(task.generation_output)];
+        if (!measured_wire_ns && (trial.until <= now || trial.k != task.k || trial.strength != task.strength ||
+            !task.ingress_interface || trial.ingress != task.ingress_interface)) return {};
+        auto const wire_left_ns = measured_wire_ns.value_or(trial.remaining_ns);
+        if (wire_left_ns <= 0) return {};
+        auto const known = find(task, selected->peer);
+        if (known != histories_.begin() + count_ && known->offered && known->delivered) return {};
+        other_work = other_work.current(now);
+        if (wire_left_ns <= std::chrono::duration<long double, std::nano>(other_work.until - now).count()) return {};
+        struct Alternative
+        {
+            pool::GenerationRoute const* route;
+            long double wait, service;
+            uint32_t ingress;
+            uint64_t capacity;
+        };
+        std::array<Alternative, maximum> alternatives;
+        size_t count = 0;
+        for (auto const& item : std::span(histories_).first(count_))
+        {
+            if (!item.delivered || !item.matches(task.k, task.strength, task.kind, task.generation_output)) continue;
+            if (item.peer.worker == worker) continue;
+            auto const peer = current(item.peer.worker);
+            if (peer == peers_.begin() + peer_count_) continue;
+            bool const busy = peer->in_flight >= item.slots;
+            auto const wait = busy ? peer->remaining_ns(now) : 0;
+            if (busy && !wait) continue;
+            // Allow for the entire measured delivery when only a batch has a
+            // price. A first frame on a new route is never a completed sample.
+            long double service = item.rates[1].service;
+            if (!service && item.output == GenerationOutput::Packed)
+                for (auto duration : item.packed_delivery_ns)
+                    if (duration && (!service || duration < service)) service = duration;
+            if (!service && item.independent.samples) service = item.independent.service * item.independent_width;
+            if (service <= 0 || wait + service >= wire_left_ns) continue;
+            auto const* route = offered_route(item.peer.worker);
+            if (!route || !route->gpu_slots || !same_route(item.peer, *route)) continue;
+            // A member arriving at the original finish time saves no time.
+            auto const capacity = std::ceil((wire_left_ns - wait) / service) - 1;
+            alternatives[count++] = {route, wait, service, item.ingress,
+                uint64_t(std::min<long double>(other_work.unpriced_members, capacity))};
+        }
+        auto routes = std::span(alternatives).first(count);
+        if (other_work.receivers > 1 && other_work.unpriced_members)
+            std::stable_sort(routes.begin(), routes.end(), [](auto const& a, auto const& b) { return a.capacity > b.capacity; });
+        pool::GenerationRoute const* fastest = nullptr;
+        long double alternative = wire_left_ns, wait_budget = 0;
+        for (auto const& next : routes)
+        {
+            auto remaining = other_work.unpriced_members;
+            // Count whole deliveries on distinct measured interfaces up to the
+            // number of funded receivers. Routes on the same link share its budget.
+            std::array<uint32_t, maximum> links{next.ingress};
+            size_t used = 1;
+            for (auto const& peer : routes)
+            {
+                if (!next.ingress || !remaining || used >= other_work.receivers) break;
+                if (!peer.ingress || !peer.capacity || std::find(links.begin(), links.begin() + used, peer.ingress) != links.begin() + used)
+                    continue;
+                links[used++] = peer.ingress;
+                remaining -= std::min(remaining, peer.capacity);
+            }
+            auto const work = (static_cast<long double>(remaining) + 1) * next.service;
+            if (next.wait + work < alternative)
+            {
+                fastest = next.route; alternative = next.wait + work; wait_budget = wire_left_ns - work;
+            }
+        }
+        if (!fastest) return {};
+        // Only an actual payload read can start the expiry. A provisional
+        // estimate never populates a delivery rate or extends itself on reuse.
+        auto const valid = std::min(lifetime_, lease_lifetime);
+        if (measured_wire_ns && task.ingress_interface)
+            trial = {now + valid, wire_left_ns, task.ingress_interface, task.k, task.strength};
+        // Waiting longer than this would erase the advantage of moving the member.
+        auto const remaining_valid = measured_wire_ns ? valid : trial.until - now;
+        auto const budget = std::min(wait_budget, std::chrono::duration<long double, std::nano>(remaining_valid).count());
+        return pool::GenerationPreference{fastest->identity, fastest->instance, fastest->endpoint,
+            now + std::chrono::ceil<Clock::duration>(std::chrono::duration<long double, std::nano>(budget))};
+    }
+    bool needs_first_member(WorkerTaskObservation const& task, Clock::time_point now = Clock::now(),
+                            Clock::time_point fresh_deadline = {}, pool::GenerationRoster const* measured_roster = nullptr)
     {
         if (task.work_units <= 1 || !roster_ || roster_k_ != task.k || roster_strength_ != task.strength) return false;
         retire(now);
         auto const worker = text<64>(task.worker_identity), instance = text<64>(task.worker_instance);
+        bool const compare = fresh_deadline != Clock::time_point{} && task.generation_output == GenerationOutput::Fresh &&
+            (!roster_->complete || std::any_of(roster_->routes.begin(), roster_->routes.end(), [&](auto const& route)
+            { return route.identity != task.worker_identity; }));
+        auto const remaining = std::chrono::duration<long double, std::nano>(fresh_deadline - now).count();
+        long double estimate = std::numeric_limits<long double>::max();
         bool other = false;
         for (auto const& item : std::span(histories_).first(count_))
         {
@@ -3821,13 +3997,37 @@ public:
             // delivered a member lets the owner try its first whole group.
             if (task.generation_output != GenerationOutput::Fresh && (item.output != task.generation_output ||
                 (item.output == GenerationOutput::Contributions && !item.delivered_contribution))) continue;
-            if (item.peer.worker == worker && item.peer.instance == instance && item.kind == task.kind) return false;
+            if (item.peer.worker == worker && item.peer.instance == instance && item.kind == task.kind)
+            {
+                if (!compare) return false;
+                // A whole group cannot move to another worker mid-transfer.
+                // Prefer a measured group of this width. For its first trial,
+                // price the members at this route's observed delivery rate.
+                if (item.output == GenerationOutput::Fresh && task.work_units < item.elapsed_ns.size() && item.elapsed_ns[task.work_units])
+                    return item.elapsed_ns[task.work_units] > remaining;
+                auto const& rate = item.estimate_rate(unsigned(task.work_units), 1);
+                long double const member = rate.service > 0 ? rate.service : item.elapsed_ns[1];
+                if (member > 0) estimate = std::min(estimate, member * task.work_units);
+            }
             if (item.peer.worker != worker) other = true;
         }
-        return other;
+        if (!compare) return other;
+        if (estimate != std::numeric_limits<long double>::max()) return estimate > remaining;
+        // A comparable completed fill priced this whole roster. A new lease
+        // may already point at a different endpoint or worker incarnation.
+        if (measured_roster && measured_roster->complete && (roster_.get() == measured_roster || *roster_ == *measured_roster))
+        {
+            auto const* offered = offered_route(worker);
+            auto const active = current(worker);
+            if (offered && active != peers_.begin() + peer_count_ && active->peer.instance == instance &&
+                same_route(active->peer, *offered) && (task.kind == pool::Kind::GenerateGpu ? offered->gpu_slots : offered->cpu_slots))
+                return false;
+        }
+        return true;
     }
     unsigned joint_contribution_members(uint8_t k, uint8_t strength, unsigned maximum_members,
-                                        Clock::time_point now = Clock::now(), unsigned destination_batch = 0)
+                                        Clock::time_point now = Clock::now(), unsigned destination_batch = 0,
+                                        Clock::time_point other_work_until = {})
     {
         maximum_members = std::min(maximum_members, unsigned(pool::max_generation_batch_members));
         if (maximum_members < 2) return 0;
@@ -3863,7 +4063,15 @@ public:
         // a whole pipeline. Destinations share each outstanding trial.
         if (!trial_pending && (!destination_batch || destination_batch == maximum_members))
         {
-            auto unmeasured = [&](unsigned n) { return !sampled[n] && deferred_single <= pipeline.second * n; };
+            auto const overlap = std::chrono::duration<long double, std::nano>(other_work_until - now).count();
+            auto unmeasured = [&](unsigned n)
+            {
+                // An unpriced joint encoding occupies the selected worker for
+                // the whole batch. Keep a measured pipeline at the end of a fill.
+                auto const independent = pipeline.second * n;
+                return !sampled[n] && deferred_single <= independent &&
+                    (other_work_until == Clock::time_point{} || independent <= overlap);
+            };
             unsigned trial = 0;
             if (!destination_batch && !pipeline.first && unmeasured(2)) trial = 2;
             else if (!pipeline.first && unmeasured(maximum_members)) trial = maximum_members;
@@ -3895,7 +4103,7 @@ public:
         return trial && available;
     }
     unsigned repartition_contributions(WorkerTaskObservation const& task, Clock::time_point now = Clock::now(),
-                                       Clock::time_point other_work_until = {})
+                                       Clock::time_point other_work_until = {}, Clock::time_point deadline = Clock::time_point::max())
     {
         if (task.kind != pool::Kind::GenerateGpu || task.generation_output != GenerationOutput::Contributions || task.work_units < 2 ||
             task.work_units > pool::max_generation_batch_members || !valid(task, {})) return 0;
@@ -3915,8 +4123,28 @@ public:
         // in an independent batch already has a per-member delivery cost.
         long double best = task.independent_members ? pipeline * count : joint.samples ? joint.service * count : single;
         if (!best) return 0;
-        if (task.independent_members && now < other_work_until &&
-            best <= std::chrono::duration<long double, std::nano>(other_work_until - now).count()) return 0;
+        if (task.independent_members && deadline != Clock::time_point::max())
+        {
+            auto const left = std::max(0.L, std::chrono::duration<long double, std::nano>(deadline - now).count());
+            if (best > left) return std::max(1u, unsigned(left / pipeline));
+        }
+        auto const overlap = now < other_work_until ? std::chrono::duration<long double, std::nano>(other_work_until - now).count() : 0.L;
+        if (task.independent_members && best <= overlap) return 0;
+        auto const wire = *std::min_element(selected->member_transfer_ns.begin(), selected->member_transfer_ns.end());
+        if (task.independent_members && wire &&
+            (other_work_until != Clock::time_point{} || selected->independent_width < count))
+        {
+            // A second GPU may finish a member before this link can even
+            // transfer one. Only bundle the members whose transfer fits the
+            // independent work. A singleton can still learn a faster link.
+            if (overlap < static_cast<long double>(wire) * count &&
+                std::any_of(histories_.begin(), histories_.begin() + count_, [&](auto const& other)
+                {
+                    auto const& rate = other.pipeline_rate();
+                    return other.peer.worker != selected->peer.worker && other.matches(task.k, task.strength, task.kind, task.generation_output) &&
+                        rate.samples && rate.service < wire;
+                })) return std::max(1u, unsigned(overlap / wire));
+        }
         unsigned first = 0;
         for (auto const& other : std::span(histories_).first(count_))
         {
@@ -3964,7 +4192,9 @@ public:
         for (auto const& item : std::span(histories_).first(count_))
         {
             if (!item.matches(k, strength, kind, GenerationOutput::Packed)) continue;
-            auto const& rate = item.packed_rate(width, 1);
+            auto const supported = packed_members(item, width);
+            if (!supported) continue;
+            auto const& rate = item.packed_rate(supported, 1);
             if (!rate.samples) continue;
             size_t worker = 0;
             while (worker < count && workers[worker]->peer.worker != item.peer.worker) ++worker;
@@ -3977,7 +4207,7 @@ public:
             bool const idle = peer->in_flight < item.slots;
             // Divert an ID only if the busy route has actually delivered the
             // shorter packed shape sooner. Compare the spare's actual singleton.
-            if (!idle && peer->remaining_ns(now) && full.samples && rest.samples &&
+            if (!idle && supported == width && peer->remaining_ns(now) && full.samples && rest.samples &&
                 (width - 1) * rest.service < width * full.service)
                 earliest = std::min(earliest, peer->remaining_ns(now) + width * full.service);
             if (idle && one.samples && one.service < singleton && peer->packed_singleton.expired())
@@ -4011,7 +4241,8 @@ public:
         { return independent ? item.packed_delivery_ns[n] : n * item.rates[n].service; };
         for (auto const& item : std::span(histories_).first(count_))
         {
-            if (!item.matches(k, strength, kind, GenerationOutput::Packed) || item.slots != 1 || !cost(item, width) ||
+            if (!item.matches(k, strength, kind, GenerationOutput::Packed) || item.slots != 1 ||
+                packed_members(item, width) != width || !cost(item, width) ||
                 (cost(item, 1) && cost(item, width) >= width * cost(item, 1))) continue;
             auto const active = current(item.peer.worker);
             auto const wait = active->remaining_ns(now);
@@ -4041,9 +4272,9 @@ public:
     {
         retire(now);
         bool const packed = output == GenerationOutput::Packed;
-        auto rates = [packed, limit](History const& item) -> History::Rate const&
+        auto rates = [this, packed, limit](History const& item) -> History::Rate const&
         {
-            if (packed) return item.packed_rate(limit, 1);
+            if (packed) return item.packed_rate(packed_members(item, limit), 1);
             return item.pipeline_rate();
         };
         std::array<History const*, maximum> peers{};
@@ -4097,7 +4328,7 @@ public:
         if (packed && batch_route && selected && slots < offered && roster_ && roster_->complete &&
             roster_k_ == k && roster_strength_ == strength)
         {
-            auto const width = std::min(ready, limit);
+            auto const width = packed_members(*selected, std::min(ready, limit));
             auto const finish = rates(*selected).service * width + (queue ? next_finish - next_rate : 0);
             if (roster_->routes.size() == count + (offered - slots))
             {
@@ -4129,7 +4360,8 @@ public:
         // time the fastest route needs for one full lease.
         long double const horizon = std::min(std::min(ready, limit) * fastest,
             static_cast<long double>(ready) * std::max(1u, destinations) / throughput);
-        auto const width = std::clamp(unsigned(std::ceil(horizon / available)), 1u, std::min(ready, limit));
+        auto width = std::clamp(unsigned(std::ceil(horizon / available)), 1u, std::min(ready, limit));
+        if (packed && selected) width = std::max(1u, packed_members(*selected, width));
         if (width > 1 && occupied_first) *batch_route = {*offered_route(selected->peer.worker), selected->kind};
         else if (independent_packed && width > 1 && batch_route && selected && selected->slots == 1 && count > 1 &&
             roster_ && roster_->complete && roster_k_ == k && roster_strength_ == strength)
@@ -4307,6 +4539,7 @@ private:
         Rate independent;
         struct Prior : Rate { Clock::time_point until{}; unsigned dated_samples = 0; uint64_t oldest_utc = 0; };
         std::array<Prior, pool::max_generation_batch_members + 1> prior{}, independent_prior{};
+        std::array<uint64_t, 3> member_transfer_ns{};
         bool matches(uint8_t size, uint8_t compression, pool::Kind requested, GenerationOutput expected) const
         { return offered && k == size && strength == compression && output == expected && (requested == pool::Kind::GenerateAny || kind == requested); }
         Rate const& pipeline_rate() const { return independent.samples ? independent : rates[1]; }
@@ -4369,6 +4602,14 @@ private:
     }
     struct ActivePeer
     {
+        struct TransferTrial
+        {
+            Clock::time_point until{};
+            long double remaining_ns = 0;
+            uint32_t ingress = 0;
+            uint8_t k = 0, strength = 0;
+        };
+        std::array<TransferTrial, 2> transfer_trials{}; // Packed and Contributions.
         std::weak_ptr<void> packed_singleton;
         Peer peer;
         uint64_t first = 0, last = 0, sequence = 0;
@@ -4422,6 +4663,14 @@ private:
         return peer.instance == text<64>(route.instance) && peer.port == route.endpoint.port &&
             peer.host == text<253>(route.endpoint.host) && peer.server_name == text<253>(route.endpoint.server_name);
     }
+    unsigned packed_members(History const& item, unsigned wanted) const
+    {
+        if (!roster_ || item.k != roster_k_ || item.strength != roster_strength_) return wanted;
+        auto const* route = offered_route(item.peer.worker);
+        if (!route || !same_route(item.peer, *route)) return wanted;
+        auto const index = size_t(route - roster_->routes.data());
+        return worker_detail::packed_members(packed_roster_->routes[index], item.kind, wanted);
+    }
     void apply_offer(History& item) const
     {
         if (!roster_ || item.k != roster_k_ || item.strength != roster_strength_) return;
@@ -4469,7 +4718,10 @@ private:
     }
     std::array<History, maximum> histories_{};
     std::array<ActivePeer, maximum> peers_{};
-    std::shared_ptr<pool::GenerationRoster const> roster_;
+    std::bitset<pool::max_status_page_size> probe_routes_;
+    uint64_t probe_revision_ = 0, completed_probe_ = 0;
+    Clock::time_point probe_delivered_{};
+    std::shared_ptr<pool::GenerationRoster const> roster_, packed_roster_;
     uint8_t roster_k_ = 0, roster_strength_ = 0;
     size_t count_ = 0, peer_count_ = 0;
     uint64_t sequence_ = 0, selection_ = 0;
@@ -4579,6 +4831,7 @@ struct WorkerClient::Impl
         std::mutex paths_mutex;
         std::string paths_session;
         pool::BrokerClient::GenerationPaths generation_paths;
+        std::atomic<bool> reported_slow_transfer{false};
         // Scheduling observations below use authorities_mutex. A live lease
         // keeps its original route, TLS identity and session until cleanup.
         WorkerGenerationCapacity capacity;
@@ -4667,8 +4920,33 @@ struct WorkerClient::Impl
         BrokerReservation(Impl& owner, std::shared_ptr<Authority> route) : client(owner), peer(std::move(route)) {}
         ~BrokerReservation() { std::lock_guard lock(client.authorities_mutex); --peer->pending; }
     };
+    // Called under authorities_mutex. Only a broker that advertised this very
+    // route can receive its identity or hold work for it.
+    static bool offers_preferred(Authority const& peer, pool::Task const& task, pool::GenerationPreference const* preferred)
+    {
+        auto const now = Clock::now();
+        auto const& roster = peer.capacity.roster;
+        return preferred && now < preferred->until && peer.k == task.k && peer.strength == task.strength &&
+            now < peer.capacity_until && roster && std::any_of(roster->routes.begin(), roster->routes.end(), [&](auto const& route)
+            { return route.gpu_slots && route.identity == preferred->identity && route.instance == preferred->instance &&
+                route.endpoint == preferred->endpoint; });
+    }
+    static bool offers_packed_members(Authority const& peer, pool::Task const& task, WorkerPackedRoute const& planned)
+    {
+        auto const& roster = peer.capacity.roster;
+        if (peer.k != task.k || peer.strength != task.strength || Clock::now() >= peer.capacity_until || !roster)
+            return true;
+        auto const at = std::find_if(roster->routes.begin(), roster->routes.end(), [&](auto const& route)
+        {
+            return route.identity == planned.route.identity && route.instance == planned.route.instance &&
+                route.endpoint == planned.route.endpoint;
+        });
+        if (at == roster->routes.end()) return !roster->complete;
+        auto const slots = planned.kind == pool::Kind::GenerateGpu ? at->gpu_slots : at->cpu_slots;
+        return slots && worker_detail::packed_members(*at, planned.kind, unsigned(task.work_units)) == task.work_units;
+    }
     std::shared_ptr<BrokerReservation> reserve_broker(pool::Task const& task, std::string const& worker,
-        std::vector<std::shared_ptr<Authority>> const& exclude = {})
+        std::vector<std::shared_ptr<Authority>> const& exclude = {}, pool::GenerationPreference const* preferred = nullptr)
     {
         auto routes = broker_routes();
         std::lock_guard lock(authorities_mutex);
@@ -4687,7 +4965,8 @@ struct WorkerClient::Impl
             unsigned slots = fits ? std::max(1u, c.slots) : 1;
             bool const free = fits && peer->pending < slots &&
                 (task.kind == pool::Kind::Pack || !c.availability.admission || c.availability.admission->available_slots);
-            int const rank = free ? 4 : fits ? 3 : peer->probe_failed ? 0 : known ? 1 : 2;
+            int const rank = fits && offers_preferred(*peer, task, preferred) ? (free ? 6 : 5) :
+                free ? 4 : fits ? 3 : peer->probe_failed ? 0 : known ? 1 : 2;
             bool const measured = task.kind != pool::Kind::Pack && peer->measured_k == task.k &&
                 peer->measured_strength == task.strength && peer->measured_output == task.generation_output;
             long double const service = measured ? peer->member_ns * task.work_units : std::max<long double>(1, c.control_ns);
@@ -4732,7 +5011,7 @@ struct WorkerClient::Impl
         std::array<uint8_t, 32> const& id;
         WorkerContributionWindowSink const& window;
         WorkerCancellation cancel;
-        Clock::time_point other_work_until;
+        WorkerGenerationWindow other_work;
         bool selected = false, done = false, retry_single = false;
         std::exception_ptr failure;
     };
@@ -5011,9 +5290,10 @@ struct WorkerClient::Impl
         WorkerGenerationTiming generation;
         unsigned worker_slots = 0;
         uint32_t ingress = 0;
-        uint64_t connect_ns = 0;
+        uint64_t connect_ns = 0, rejected_wire_ns = 0;
         WorkerTaskOptions options;
         uint64_t planning_selection = 0;
+        std::array<WorkerGenerationAssignment, pool::max_generation_batch_members> assignments;
         WorkerTaskObservation observation() const
         {
             WorkerTaskObservation result; result.worker_identity = lease.worker_identity;
@@ -5032,12 +5312,24 @@ struct WorkerClient::Impl
             result.independent_members = lease.task.independent_members;
             return result;
         }
+        std::string generation_path() const
+        {
+            if (!local_direct && operation != Operation::Encode && impl.config.generation_path && pool::numeric_host(lease.endpoint.host))
+                try
+                {
+                    if (auto local = channel.local_address(); !local.empty())
+                        return impl.config.generation_path({lease.worker_identity, lease.worker_instance, lease.endpoint}, local, ingress);
+                }
+                catch (...) {} // Placement evidence is optional.
+            return {};
+        }
         ~Connection()
         {
             if (planning_selection)
             {
                 std::lock_guard lock(impl.planning_mutex);
                 impl.planning.released(lease.worker_identity, planning_selection);
+                for (auto& assignment : assignments) assignment.release();
                 auto& hint = impl.generation_capacity;
                 auto const& admission = hint.value.availability.admission;
                 // The cached sole slot can still be occupied by this finished
@@ -5056,6 +5348,23 @@ struct WorkerClient::Impl
             }
             else
             {
+                auto& peer = *reservation->peer;
+                bool accepted_decline = false;
+                if (rejected_wire_ns)
+                    try
+                    {
+                        auto cleanup = worker_detail::cleanup_control(peer.broker, peer.route.tls);
+                        auto const valid_ms = std::min(impl.config.task_timeout_ms, lease.ttl_ms);
+                        accepted_decline = cleanup.decline_slow_transfer(lease, rejected_wire_ns, valid_ms, generation_path());
+                        if (accepted_decline)
+                        {
+                            peer.reported_slow_transfer.store(true);
+                            if (phase_timing()) std::fprintf(stderr,
+                                "[grow-pool-task] phase=transfer_decline worker=%s broker_acknowledged=1 valid_ms=%u\n",
+                                lease.worker_identity.c_str(), valid_ms);
+                        }
+                    }
+                    catch (...) {} // Withdraw normally if the broker cannot record the observation.
                 channel.close();
                 if (!declined)
                 {
@@ -5070,9 +5379,11 @@ struct WorkerClient::Impl
                     if (operation != Operation::Encode && impl.config.generation_failed)
                         try { impl.config.generation_failed(value, reason); } catch (...) {}
                 }
-                auto const& peer = *reservation->peer;
                 auto cleanup = worker_detail::cleanup_control(peer.broker, peer.route.tls);
-                if (declined || retry_same_worker) try { cleanup.cancel(session, lease.task.task_id, lease.task.attempt); } catch (...) {}
+                if (declined || retry_same_worker)
+                {
+                    if (!accepted_decline) try { cleanup.cancel(session, lease.task.task_id, lease.task.attempt); } catch (...) {}
+                }
                 else if (!resource_rejected) try { cleanup.abandon(lease); } catch (...) {}
             }
         }
@@ -5098,15 +5409,7 @@ struct WorkerClient::Impl
             auto const end = Clock::now();
             auto const elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count();
             auto const service = std::chrono::duration_cast<std::chrono::nanoseconds>(end - selected_at).count();
-            std::string path;
-            if (!local_direct && impl.config.generation_path && pool::numeric_host(lease.endpoint.host) &&
-                (operation == Operation::Packed || operation == Operation::Fresh))
-                try
-                {
-                    if (auto local = channel.local_address(); !local.empty())
-                        path = impl.config.generation_path({lease.worker_identity, lease.worker_instance, lease.endpoint}, local, ingress);
-                }
-                catch (...) {} // A missing path cannot discard the accepted result.
+            auto const path = generation_path();
             if (service > 0) try { control.delivered(lease, {uint64_t(service),
                 local_direct ? logical_input_bytes : input_bytes, local_direct ? logical_output_bytes : output_bytes}, path); }
             catch (pool::TransientTransport const&)
@@ -5140,6 +5443,7 @@ struct WorkerClient::Impl
                 peer.measured_k = lease.task.k; peer.measured_strength = lease.task.strength; peer.measured_output = lease.task.generation_output;
             }
             if (options.observe) try { options.observe(value); } catch (...) {}
+            for (auto& assignment : assignments) assignment.delivered();
         }
     };
     std::unique_ptr<Connection> connect(pool::Kind kind, uint8_t k, uint8_t strength, uint64_t work_units,
@@ -5147,7 +5451,8 @@ struct WorkerClient::Impl
                                       WorkerCancellation& cancel, WorkerTaskOptions const& options = {},
                                       uint32_t chunk_count = 0, uint64_t max_output_bytes = 0, bool independent = false,
                                       std::unique_ptr<WorkerLocalGrant>* private_grant = nullptr,
-                                      FailedGpuGeneration const* failed_gpu = nullptr)
+                                      FailedGpuGeneration const* failed_gpu = nullptr,
+                                      std::span<WorkerGenerationReceipt const> receipts = {})
     {
         auto const begin = Clock::now();
         pool::Task task; task.task_id = identity.task_id.empty() ? pool::random_token() : identity.task_id;
@@ -5159,9 +5464,11 @@ struct WorkerClient::Impl
         task.compatibility = kind == pool::Kind::Pack ? config.codec_compatibility : config.compatibility;
         task.resources.cpu_threads = kind == pool::Kind::Pack ? 1 : config.generation_threads;
         task.resources.host_bytes = host_bytes; task.resources.slots = 1;
-        if (config.owner_brokers && broker_routes().size() > 1) (void)capacity(k, strength, cancel.deadline);
+        if (options.preferred_generation || options.packed_route || (config.owner_brokers && broker_routes().size() > 1))
+            (void)capacity(k, strength, cancel.deadline);
         auto const preferred = options.publication ? options.publication->route.identity :
             options.packed_route ? options.packed_route->route.identity : std::string{};
+        auto const* measured_route = options.preferred_generation ? &*options.preferred_generation : nullptr;
         std::shared_ptr<BrokerReservation> held;
         auto take_private = [&]
         {
@@ -5188,10 +5495,14 @@ struct WorkerClient::Impl
         };
         auto select_broker = [&]
         {
-            while (!(held = reserve_broker(task, preferred)))
+            while (!(held = reserve_broker(task, preferred, {}, measured_route)))
             {
-                if (!config.owner_brokers || operation == Operation::Encode || operation == Operation::Fresh ||
-                    options.publication || options.packed_route) throw WorkerTaskDeclined();
+                // The quoted worker can leave the roster before its broker is
+                // selected. Reprice it just as we would a changed signed lease.
+                if (options.publication) throw WorkerPublicationChanged();
+                if (options.packed_route) throw PackedRouteChanged();
+                if (!config.owner_brokers || operation == Operation::Encode || operation == Operation::Fresh)
+                    throw WorkerTaskDeclined();
                 if (take_private()) return false;
                 check_private_shape();
                 if (can_retry_unpooled())
@@ -5207,17 +5518,35 @@ struct WorkerClient::Impl
         pool::OwnerSession session;
         std::shared_ptr<worker_detail::TaskState> state;
         bool submitted = false, declined = false, table_full = false;
+        // An aggregate batch hint can still describe a different worker.
+        // Withdraw a packed request when its priced route cannot admit it.
+        auto check_packed_width = [&]
+        {
+            if (!options.packed_route) return;
+            std::lock_guard lock(authorities_mutex);
+            if (offers_packed_members(*held->peer, task, *options.packed_route)) return;
+            declined = true;
+            throw PackedRouteChanged();
+        };
         auto acquire = [&]
         {
-            auto horizon = options.other_work_until;
-            if (horizon != Clock::time_point{} && horizon <= Clock::now() && !bind_generation_paths(*held->peer, control, session, cancel.deadline))
+            auto horizon = options.other_work.priced_until();
+            if ((options.other_work.until != Clock::time_point{} || (operation != Operation::Encode && held->peer->reported_slow_transfer.load())) &&
+                !bind_generation_paths(*held->peer, control, session, cancel.deadline))
                 horizon = {};
-            return control.acquire(session, task, horizon);
+            auto* hint = measured_route;
+            if (hint)
+            {
+                std::lock_guard lock(authorities_mutex);
+                if (!offers_preferred(*held->peer, task, hint)) hint = nullptr;
+            }
+            return control.acquire(session, task, horizon, hint);
         };
         auto submit = [&](bool refresh)
         {
             auto lock = sequence_lock(*held->peer, cancel);
             prepare_session_locked(*held->peer, control, session, refresh);
+            check_packed_width();
             state = task_states.acquire(identity, held->peer->session->retry_id);
             task.sequence = state->sequence; task.attempt = std::max(identity.attempt, state->next_attempt);
             require(task.attempt < UINT64_MAX, "compute task attempt exhausted"); state->next_attempt = task.attempt + 1;
@@ -5239,12 +5568,17 @@ struct WorkerClient::Impl
             auto const routes = broker_routes();
             if (routes.empty() || (routes.size() == 1 && routes.front() == held->peer)) return false;
             (void)capacity(k, strength, cancel.deadline);
+            if (!disconnected && measured_route)
+            {
+                std::lock_guard lock(authorities_mutex);
+                if (offers_preferred(*held->peer, task, measured_route)) return false;
+            }
             std::vector<std::shared_ptr<Authority>> tried;
             std::exception_ptr failure;
             for (;;)
             {
                 tried.push_back(held->peer);
-                auto next = reserve_broker(task, preferred, tried);
+                auto next = reserve_broker(task, preferred, tried, measured_route);
                 if (!next) { if (failure) std::rethrow_exception(failure); return false; }
                 {
                     std::lock_guard lock(authorities_mutex);
@@ -5320,6 +5654,7 @@ struct WorkerClient::Impl
                 if (operation != Operation::Encode && Clock::now() >= next_hint)
                 {
                     auto const current = capacity(k, strength, cancel.deadline);
+                    check_packed_width();
                     if (auto const& admission = current.availability.admission;
                         admission && !admission->eligible && current.control_ns && can_retry_unpooled())
                     {
@@ -5383,6 +5718,13 @@ struct WorkerClient::Impl
         {
             std::lock_guard lock(planning_mutex); connection->selected_at = Clock::now();
             connection->planning_selection = planning.selected(connection->observation(), lease->endpoint, connection->selected_at);
+            if (kind != pool::Kind::Pack)
+            {
+                // Publish receipt ownership with the worker's busy slot,
+                // including the time spent opening its data connection.
+                if (receipts.empty()) connection->assignments.front().start(options.other_work.receipt, unsigned(work_units));
+                else for (size_t i = 0; i < receipts.size(); ++i) connection->assignments[i].start(receipts[i], 1);
+            }
             if (operation == Operation::Packed && unlisted_route(*lease)) generation_capacity.expires = {};
         }
         try
@@ -5451,7 +5793,8 @@ struct WorkerClient::Impl
                   WorkerPackedSink const& packed_sink, WorkerContributionSink const& contribution_sink,
                   WorkerCancellation cancel, WorkerTaskIdentity identity,
                   WorkerContributionWindowSink const& contribution_window, WorkerFreshManifest const& manifest, bool independent,
-                  WorkerTaskOptions const& options, FailedGpuGeneration const* failed_gpu)
+                  WorkerTaskOptions const& options, FailedGpuGeneration const* failed_gpu, bool first_attempt,
+                  std::span<WorkerGenerationReceipt const> receipts)
     try
     {
         cancel = cancellation(cancel); auto const count_bound = fragment_count_bound(k, strength);
@@ -5468,7 +5811,7 @@ struct WorkerClient::Impl
         try
         {
             connection = connect(independent ? pool::Kind::GenerateGpu : config.generation_kind, k, strength, ids.size(), host,
-                operation, identity, cancel, options, 0, 0, independent, may_use_private ? &private_grant : nullptr, failed_gpu);
+                operation, identity, cancel, options, 0, 0, independent, may_use_private ? &private_grant : nullptr, failed_gpu, receipts);
         }
         catch (pool::TransientTransport const&)
         {
@@ -5479,7 +5822,9 @@ struct WorkerClient::Impl
         }
         if (private_grant)
         {
+            WorkerGenerationAssignment assignment; assignment.start(options.other_work.receipt, unsigned(ids.size()));
             generate_private(k, strength, ids, packed_sink, contribution_sink, cancel, std::move(private_grant));
+            assignment.delivered();
             return false;
         }
         uint64_t next_chunk = 0;
@@ -5541,6 +5886,20 @@ struct WorkerClient::Impl
             if (contribution_sink) require(next_chunk == expected_chunks, "compute contributions are truncated");
             cancel.check(); connection->delivered(ids); return false;
         }
+        bool measure_first = first_attempt && !failed_gpu && ids.size() == 1 && !manifest &&
+            !options.publication && !options.packed_route && options.other_work.until != Clock::time_point{} &&
+            connection->lease.task.kind == pool::Kind::GenerateGpu;
+        if (measure_first)
+        {
+            std::lock_guard lock(planning_mutex);
+            if (auto route = planning.reoffer_transfer(connection->observation(), {}, options.other_work))
+            {
+                connection->declined = true;
+                if (phase_timing()) std::fprintf(stderr, "[grow-pool-task] phase=reoffer worker=%s member_id=%s preferred=%s source=previous_transfer\n",
+                    connection->lease.worker_identity.c_str(), group_tools::hex(ids.front()).c_str(), route->identity.c_str());
+                throw ReofferMember(std::move(*route));
+            }
+        }
         auto compute = cpu_lease(cancel);
         auto const frame_bytes = connection->channel.max_frame_bytes();
         pool::Writer request(frame_bytes); pool::write_lease(request, connection->lease);
@@ -5569,6 +5928,32 @@ struct WorkerClient::Impl
         bool const overlap = config.cpu_scheduler && config.cpu_scheduler->can_overlap();
         pool::Frame frame, next_frame;
         Clock::duration read_time{};
+        Clock::duration payload_time{}, boundary_time{};
+        auto reconsider = [&](Clock::duration sample, uint64_t units, long double remaining)
+        {
+            measure_first = false;
+            if (!units || remaining <= 0 || sample <= Clock::duration::zero()) return;
+            auto const wire_left = std::chrono::duration<long double, std::nano>(sample).count() * remaining / units;
+            std::lock_guard lock(planning_mutex);
+            auto const now = Clock::now();
+            bool const trace = phase_timing();
+            auto const live = trace ? options.other_work.current(now) : options.other_work;
+            auto route = planning.reoffer_transfer(connection->observation(), wire_left, live, now,
+                std::chrono::milliseconds(connection->lease.ttl_ms));
+            if (trace) std::fprintf(stderr,
+                "[grow-pool-task] phase=first_transfer worker=%s member_id=%s remaining_wire_seconds=%.3Lf overlap_seconds=%.3f unpriced_members=%llu receivers=%u unpriced_at_submit=%llu decision=%s\n",
+                connection->lease.worker_identity.c_str(), group_tools::hex(ids.front()).c_str(), wire_left / 1e9L,
+                std::max(0., std::chrono::duration<double>(live.until - now).count()),
+                static_cast<unsigned long long>(live.unpriced_members), live.receivers,
+                static_cast<unsigned long long>(options.other_work.unpriced_members), route ? "reoffer" : "keep");
+            if (!route) return;
+            // No sink has seen this member. Release the grant before retrying the same plot ID.
+            connection->declined = true;
+            connection->rejected_wire_ns = uint64_t(std::min(wire_left, static_cast<long double>(INT64_MAX)));
+            if (phase_timing()) std::fprintf(stderr, "[grow-pool-task] phase=reoffer worker=%s member_id=%s preferred=%s remaining_wire_seconds=%.3Lf\n",
+                connection->lease.worker_identity.c_str(), group_tools::hex(ids.front()).c_str(), route->identity.c_str(), wire_left / 1e9L);
+            throw ReofferMember(std::move(*route));
+        };
         std::optional<OrderedWriter> reader;
         std::future<void> reading;
         // Exclude waiting for the current sink from the next socket timeout.
@@ -5600,7 +5985,7 @@ struct WorkerClient::Impl
                 catch (...) { deliver(); throw; }
                 deliver();
             }
-            else { cancel.check(); connection->channel.receive(frame); }
+            else { cancel.check(); connection->channel.receive(frame, {}, measure_first ? &payload_time : nullptr); }
             auto const received = Clock::now();
             connection->generation.receiver_ns += delivery_ns;
             if (connection->first_output != Clock::time_point{})
@@ -5661,10 +6046,13 @@ struct WorkerClient::Impl
                 require(prelude && !delivered_prelude, "unexpected compute boundary window"); auto const count = input.u32();
                 require(count && count <= expected_boundaries - boundaries.size(), "compute boundary window exceeds member");
                 for (uint32_t i = 0; i < count; ++i) boundaries.push_back(input.u32()); input.finish();
+                if (measure_first) boundary_time += payload_time;
                 if (boundaries.size() == expected_boundaries)
                 {
                     require(boundaries.front() == 0 && boundaries.back() == total && std::is_sorted(boundaries.begin(), boundaries.end()),
                         "invalid compute member boundaries");
+                    if (measure_first) reconsider(boundary_time, expected_boundaries * sizeof(uint32_t),
+                        static_cast<long double>(expected_words) * sizeof(uint64_t));
                     compute.reset(); packed_sink({boundaries, {}, validation}, total); delivered_prelude = true;
                 }
             }
@@ -5692,7 +6080,7 @@ struct WorkerClient::Impl
             else if (type == DataKind::Contributions)
             {
                 require(contribution_sink && (!manifest || received_manifest), "unexpected compute contribution stream");
-                if (overlap && config.contribution_read_ahead && contribution_window && (!manifest || options.fresh_read_ahead))
+                if (!measure_first && overlap && config.contribution_read_ahead && contribution_window && (!manifest || options.fresh_read_ahead))
                 {
                     if (!reader) reader.emplace([] {});
                     auto ready = resume_read.emplace().get_future().share();
@@ -5716,6 +6104,20 @@ struct WorkerClient::Impl
                         chunks[count++] = bytes;
                     } while (contribution_window && input.remaining() && count < chunks.size() &&
                         (!independent || next_chunk % chunks_per_group));
+                    if (measure_first)
+                    {
+                        // The first callback may cover only part of a transport frame.
+                        // Count that whole frame before using its payload read time.
+                        auto rest = input; uint64_t frame_chunks = count;
+                        while (rest.remaining())
+                        {
+                            require(rest.u64() == frame_chunks && rest.u16() == members_per_chunk && !rest.bytes(frame_bytes).empty(),
+                                "invalid compute contribution order or membership");
+                            ++frame_chunks;
+                        }
+                        require(frame_chunks <= expected_chunks, "compute contribution frame exceeds its member");
+                        reconsider(payload_time, frame_chunks, expected_chunks - frame_chunks);
+                    }
                     compute.reset();
                     try
                     {
@@ -5736,7 +6138,8 @@ struct WorkerClient::Impl
                   WorkerPackedSink const& packed_sink, WorkerContributionSink const& contribution_sink,
                   WorkerCancellation cancel, WorkerTaskIdentity identity,
                   WorkerContributionWindowSink const& contribution_window = {}, WorkerFreshManifest const& manifest = {},
-                  bool independent = false, bool admitted = false, WorkerTaskOptions const& options = {})
+                  bool independent = false, bool admitted = false, WorkerTaskOptions const& options = {},
+                  std::span<WorkerGenerationReceipt const> receipts = {})
     {
         cancel = cancellation(cancel);
         require(!ids.empty() && ids.size() <= pool::max_generation_batch_members,
@@ -5744,13 +6147,25 @@ struct WorkerClient::Impl
         std::optional<GenerationLease> admission;
         if (!admitted) admission.emplace(*this, ids.size(), cancel);
         if (config.local_only && manifest) throw WorkerTaskDeclined();
-        if (config.local_only) { generate_private(k, strength, ids, packed_sink, contribution_sink, cancel); return false; }
+        if (config.local_only)
+        {
+            WorkerGenerationAssignment assignment; assignment.start(options.other_work.receipt, unsigned(ids.size()));
+            generate_private(k, strength, ids, packed_sink, contribution_sink, cancel);
+            assignment.delivered(); return false;
+        }
         if (identity.task_id.empty()) identity.task_id = pool::random_token();
         std::optional<FailedGpuGeneration> failed_gpu;
+        std::optional<WorkerTaskOptions> reoffered;
         for (unsigned failed = 0;; ++failed)
         {
             try { return generate_once(k, strength, ids, packed_sink, contribution_sink, cancel, identity, contribution_window,
-                manifest, independent, options, failed_gpu ? &*failed_gpu : nullptr); }
+                manifest, independent, reoffered ? *reoffered : options, failed_gpu ? &*failed_gpu : nullptr, !reoffered, receipts); }
+            catch (ReofferMember const& move)
+            {
+                cancel.check(); reoffered = options;
+                reoffered->other_work = Clock::now(); reoffered->other_work.receipt = options.other_work.receipt;
+                reoffered->preferred_generation = move.preferred;
+            }
             catch (FailedGpuGeneration const& error)
             {
                 // Abandon fences this instance for the same job and attempt
@@ -5771,11 +6186,11 @@ struct WorkerClient::Impl
 
     void contribute_member(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& id,
         WorkerContributionSink const& sink, WorkerContributionWindowSink const& window,
-        WorkerCancellation cancel, WorkerTaskIdentity identity, unsigned maximum, Clock::time_point other_work_until)
+        WorkerCancellation cancel, WorkerTaskIdentity identity, unsigned maximum, WorkerGenerationWindow other_work)
     {
         cancel = cancellation(cancel);
         GenerationLease admission(*this, 1, cancel);
-        PendingMember member{k, strength, id, window, cancel, other_work_until};
+        PendingMember member{k, strength, id, window, cancel, other_work};
         std::array<PendingMember*, pool::max_generation_batch_members> selected{};
         std::array<std::array<uint8_t, 32>, pool::max_generation_batch_members> ids;
         size_t count = 0;
@@ -5815,12 +6230,20 @@ struct WorkerClient::Impl
             std::array<std::exception_ptr, pool::max_generation_batch_members> receiver_errors;
             try
             {
-                WorkerTaskOptions options; options.other_work_until = other_work_until;
+                WorkerTaskOptions options; options.other_work = other_work;
                 for (size_t i = 0; i < count; ++i)
                 {
                     cancel.deadline = std::min(cancel.deadline, selected[i]->cancel.deadline);
-                    options.other_work_until = std::min(options.other_work_until, selected[i]->other_work_until);
+                    if (count > 1) options.other_work = std::min(options.other_work.priced_until(), selected[i]->other_work.priced_until());
                 }
+                if (count > 1)
+                    options.selected = [&](WorkerTaskObservation const& assigned)
+                    {
+                        if (capacity(k, strength, cancel.deadline).slots < 2) return true;
+                        std::lock_guard lock(planning_mutex);
+                        retry_single = planning.repartition_contributions(assigned, Clock::now(), options.other_work.priced_until(), cancel.deadline) != 0;
+                        return !retry_single;
+                    };
                 uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
                 auto receive = [&](uint64_t first, std::span<std::span<uint8_t const> const> bytes, uint16_t members)
                 {
@@ -5839,8 +6262,15 @@ struct WorkerClient::Impl
                 };
                 auto one = [&](uint64_t first, std::span<uint8_t const> bytes, uint16_t members)
                 { receive(first, {&bytes, 1}, members); };
+                std::array<WorkerGenerationReceipt, pool::max_generation_batch_members> receipts;
+                if (count > 1) for (size_t i = 0; i < count; ++i) receipts[i] = selected[i]->other_work.receipt;
                 generate(k, strength, std::span(ids).first(count), {}, one, cancel,
-                    count == 1 ? identity : WorkerTaskIdentity{}, receive, {}, count > 1, true, options);
+                    count == 1 ? identity : WorkerTaskIdentity{}, receive, {}, count > 1, true, options,
+                    std::span(receipts).first(count > 1 ? count : 0));
+            }
+            catch (WorkerTaskDeclined const&)
+            {
+                if (!retry_single || emitted) failure = std::current_exception();
             }
             catch (pool::UnsupportedResources const&)
             {
@@ -5857,9 +6287,13 @@ struct WorkerClient::Impl
             sending_members = false;
             pending_changed.notify_all();
         }
-        if (member.failure) std::rethrow_exception(member.failure);
+        if (member.failure)
+        {
+            if (other_work.receipt.progress) other_work.receipt.progress->retry(other_work.receipt.first, 1);
+            std::rethrow_exception(member.failure);
+        }
         if (member.retry_single) generate(k, strength, {&id, 1}, {}, sink, member.cancel, identity, window, {}, false, true,
-            {.other_work_until = other_work_until});
+            {.other_work = other_work});
     }
 };
 
@@ -5878,15 +6312,15 @@ bool WorkerClient::local_available(uint8_t k, uint8_t strength) const
     return local_available();
 }
 bool WorkerClient::generate(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& id,
-    WorkerPackedSink const& sink, WorkerCancellation cancel, WorkerTaskIdentity identity, Clock::time_point other_work_until)
-{ return generate_packed(k, strength, {&id, 1}, sink, cancel, std::move(identity), other_work_until); }
+    WorkerPackedSink const& sink, WorkerCancellation cancel, WorkerTaskIdentity identity, WorkerGenerationWindow other_work)
+{ return generate_packed(k, strength, {&id, 1}, sink, cancel, std::move(identity), other_work); }
 bool WorkerClient::generate_packed(uint8_t k, uint8_t strength, std::span<std::array<uint8_t, 32> const> ids,
-    WorkerPackedSink const& sink, WorkerCancellation cancel, WorkerTaskIdentity identity, Clock::time_point other_work_until,
+    WorkerPackedSink const& sink, WorkerCancellation cancel, WorkerTaskIdentity identity, WorkerGenerationWindow other_work,
     WorkerPackedRoute const* batch_route, bool* reprice_unstarted)
 {
     if (reprice_unstarted) *reprice_unstarted = false;
     cancel = impl_->cancellation(cancel);
-    WorkerTaskOptions options; options.other_work_until = other_work_until;
+    WorkerTaskOptions options; options.other_work = other_work;
     options.publication = impl_->publication_for(ids, false);
     bool split = false;
     if (ids.size() > 1 && !impl_->config.local_only)
@@ -5896,7 +6330,7 @@ bool WorkerClient::generate_packed(uint8_t k, uint8_t strength, std::span<std::a
             options.packed_route = batch_route;
         // The independently funded peers still explore using their own horizon.
         // Only this exact batch takes the broker's paid-route preference.
-        if (paid) options.other_work_until = Clock::now();
+        if (paid) { options.other_work = Clock::now(); options.other_work.receipt = other_work.receipt; }
         else options.selected = [&](auto const& assigned)
         {
             std::lock_guard lock(impl_->planning_mutex); split = impl_->planning.needs_first_member(assigned); return !split;
@@ -5922,53 +6356,59 @@ bool WorkerClient::generate_packed(uint8_t k, uint8_t strength, std::span<std::a
         bool checked = true;
         for (size_t i = 0; i < ids.size(); ++i)
         {
+            auto const suffix = other_work.at(other_work.receipt.first + unsigned(i));
             if (i && ids.size() - i > 1)
                 if (auto route = priced_packed_route(k, strength, unsigned(ids.size() - i), cancel))
-                    return generate_packed(k, strength, ids.subspan(i), sink, cancel, {}, other_work_until, &*route) && checked;
-            checked = generate(k, strength, ids[i], sink, cancel, {}, other_work_until) && checked;
+                    return generate_packed(k, strength, ids.subspan(i), sink, cancel, {}, suffix, &*route) && checked;
+            checked = generate(k, strength, ids[i], sink, cancel, {}, suffix) && checked;
         }
         return checked;
     }
-    auto first = generate(k, strength, ids.front(), sink, cancel, {}, other_work_until);
-    auto rest = generate_packed(k, strength, ids.subspan(1), sink, cancel, {}, other_work_until, batch_route);
+    auto first = generate(k, strength, ids.front(), sink, cancel, {}, other_work);
+    auto rest = generate_packed(k, strength, ids.subspan(1), sink, cancel, {},
+        other_work.at(other_work.receipt.first + 1), batch_route);
     return first && rest;
 }
 void WorkerClient::contributions(uint8_t k, uint8_t strength, std::span<std::array<uint8_t, 32> const> ids,
     WorkerContributionSink const& sink, WorkerCancellation cancel, WorkerTaskIdentity identity,
     WorkerContributionWindowSink const& window, WorkerFreshManifest const& manifest, bool independent, bool coalesce_singletons,
-    Clock::time_point other_work_until, bool fresh_read_ahead, bool immediate_fresh)
+    WorkerGenerationWindow other_work, bool fresh_read_ahead, FreshAdmission fresh)
 {
     if (independent)
     {
         require(!impl_->config.local_only && !manifest && window && impl_->config.generation_kind != pool::Kind::GenerateCpu,
             "independent contributions require a pooled GPU receiver");
-        impl_->generate(k, strength, ids, {}, sink, cancel, std::move(identity), window, {}, true, false, {.other_work_until = other_work_until});
+        impl_->generate(k, strength, ids, {}, sink, cancel, std::move(identity), window, {}, true, false, {.other_work = other_work});
         return;
     }
     if (coalesce_singletons && ids.size() == 1 && window && !manifest)
     {
         if (auto const width = independent_contribution_width(k, strength); width > 1)
         {
-            impl_->contribute_member(k, strength, ids.front(), sink, window, cancel, std::move(identity), width, other_work_until);
+            impl_->contribute_member(k, strength, ids.front(), sink, window, cancel, std::move(identity), width, other_work);
             return;
         }
     }
-    WorkerTaskOptions options; options.other_work_until = other_work_until; options.fresh_read_ahead = fresh_read_ahead;
-    options.immediate_fresh = manifest && immediate_fresh;
+    WorkerTaskOptions options; options.other_work = other_work; options.fresh_read_ahead = fresh_read_ahead;
+    options.immediate_fresh = manifest && fresh.immediate;
     if (manifest) options.publication = impl_->publication_for(ids, true);
     if (manifest && ids.size() > 1)
         options.selected = [&](auto const& assigned)
-        { std::lock_guard lock(impl_->planning_mutex); return !impl_->planning.needs_first_member(assigned); };
+        {
+            std::lock_guard lock(impl_->planning_mutex);
+            auto const deadline = fresh.automatic && !options.publication ? cancel.deadline : Clock::time_point{};
+            return !impl_->planning.needs_first_member(assigned, Clock::now(), deadline, fresh.measured_roster.get());
+        };
     impl_->generate(k, strength, ids, {}, sink, cancel, std::move(identity), window, manifest, false, false, options);
 }
 unsigned WorkerClient::try_contributions(uint8_t k, uint8_t strength, std::span<std::array<uint8_t, 32> const> ids,
     WorkerContributionSink const& sink, WorkerCancellation cancel, WorkerTaskIdentity identity,
-    WorkerContributionWindowSink const& window, bool independent, Clock::time_point other_work_until)
+    WorkerContributionWindowSink const& window, bool independent, WorkerGenerationWindow other_work)
 {
     require(ids.size() > 1 && window, "adaptive encoding requires a multi-member contribution receiver");
     unsigned first = 0;
     WorkerTaskOptions options;
-    options.other_work_until = other_work_until;
+    options.other_work = other_work;
     if (!independent) options.queued_generation = [&](unsigned width)
     {
         if (width < ids.size()) return true;
@@ -5980,7 +6420,7 @@ unsigned WorkerClient::try_contributions(uint8_t k, uint8_t strength, std::span<
     {
         if (generation_capacity(k, strength).slots < 2) return true;
         std::lock_guard lock(impl_->planning_mutex);
-        first = impl_->planning.repartition_contributions(selected, Clock::now(), options.other_work_until);
+        first = impl_->planning.repartition_contributions(selected, Clock::now(), options.other_work.priced_until(), cancel.deadline);
         return !first;
     };
     try { impl_->generate(k, strength, ids, {}, sink, cancel, std::move(identity), window, {}, independent, false, options); }
@@ -6297,11 +6737,10 @@ WorkerGenerationCapacity WorkerClient::Impl::capacity(uint8_t k, uint8_t strengt
     bool changed;
     {
         std::lock_guard lock(planning_mutex);
-        if (result.roster && hint.value.roster && *hint.value.roster == *result.roster) result.roster = hint.value.roster;
+        result.roster = planning.capacity(k, strength, std::move(result.roster), before);
         changed = hint.k != k || hint.strength != strength || hint.value.roster != result.roster ||
             hint.value.slots != result.slots || hint.value.batch != result.batch ||
             hint.value.availability.admission != result.availability.admission || bool(hint.value.control_ns) != bool(result.control_ns);
-        planning.capacity(k, strength, result.roster, before);
         hint = {k, strength, Clock::now() + std::chrono::seconds(1), result};
     }
     refresh.unlock();
@@ -6464,20 +6903,26 @@ unsigned WorkerClient::independent_contribution_width(uint8_t k, uint8_t strengt
     return impl_->planning.dispatch_width(k, strength, pool::Kind::GenerateGpu, GenerationOutput::Contributions, ready_members, destinations, slots, width, fallback,
         Clock::now(), offered < hint.slots ? batch : 0);
 }
-bool WorkerClient::probe_contribution_route(uint8_t k, uint8_t strength) const
+ContributionProbe WorkerClient::contribution_probe(uint8_t k, uint8_t strength, uint64_t* trial) const
 {
     auto const hint = generation_capacity(k, strength);
-    if (hint.slots < 2) return false;
+    if (hint.slots < 2) { if (trial) *trial = 0; return ContributionProbe::None; }
     std::lock_guard lock(impl_->planning_mutex);
-    return impl_->planning.probe_contribution_route(k, strength);
+    return impl_->planning.contribution_probe(k, strength, Clock::now(), trial);
 }
-unsigned WorkerClient::joint_contribution_members(uint8_t k, uint8_t strength, unsigned ready_members, unsigned destination_batch) const
+void WorkerClient::completed_contribution_trial(uint64_t trial)
+{
+    std::lock_guard lock(impl_->planning_mutex);
+    impl_->planning.completed_contribution_trial(trial);
+}
+unsigned WorkerClient::joint_contribution_members(uint8_t k, uint8_t strength, unsigned ready_members, unsigned destination_batch,
+                                                  Clock::time_point other_work_until) const
 {
     auto const hint = generation_capacity(k, strength);
     auto const available = std::min(ready_members, unsigned(hint.batch));
     std::lock_guard lock(impl_->planning_mutex);
     return impl_->planning.joint_contribution_members(k, strength, available, Clock::now(),
-        destination_batch == ready_members ? available : destination_batch);
+        destination_batch == ready_members ? available : destination_batch, hint.slots > 1 ? other_work_until : Clock::time_point{});
 }
 unsigned WorkerClient::suggested_batch_members(uint8_t k, uint8_t strength, unsigned maximum, GenerationOutput output) const
 {
@@ -6514,7 +6959,9 @@ uint64_t WorkerClient::memory_bytes()
     // retry records and allocator overhead. Session TLS is per-call.
     // Bound the retained route strings/rows and their replacement snapshot.
     // Each retry cache key also carries its 64-byte local session and separator.
-    return sizeof(Impl) + 2 * (65536 + pool::max_status_page_size * (sizeof(pool::GenerationRoute) + 256)) +
+    auto const roster = pool::max_status_page_size * (sizeof(pool::GenerationRoute) + 256);
+    // Keep the mutable packed limits separately from the cohort's roster.
+    return sizeof(Impl) + 2 * (65536 + roster) + roster +
         pool::BrokerClient::memory_bytes() + uint64_t(worker_detail::TaskRegistry::maximum) *
         (sizeof(worker_detail::TaskState) + sizeof(worker_detail::RetryHandle) + sizeof(std::shared_ptr<worker_detail::TaskState>) + 1024 + 65);
 }

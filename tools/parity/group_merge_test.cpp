@@ -2915,13 +2915,41 @@ void destination_admission()
         packing(1, 1, budget).active == 2 &&
         packing(2, 0, metadata + 2 * memory(1, 1)).active == 2,
         "packing writers did not share a codec worker within the RAM and receiver limits");
-    require(pooled_scratch_receivers(3, 2, 0, 0) == 2 && pooled_scratch_receivers(3, 2, 1, 1) == 2 &&
+    require(pooled_scratch_receivers(3, 2, 0, 0) == 1 && pooled_scratch_receivers(3, 2, 1, 1) == 1 &&
+        pooled_scratch_receivers(3, 2, 2, 2) == 2 &&
         pooled_scratch_receivers(3, 2, 3, 2) == 2 && pooled_scratch_receivers(3, 2, 3, 3) == 3,
-        "pooled scratch sized a singleton probe like a batch receiver or ignored a useful measured route");
-    require(pooled_scratch_receivers(3, 3, 0, 0) == 3 && pooled_scratch_receivers(3, 3, 3, 2) == 2 &&
-        pooled_scratch_receivers(2, 2, 3, 1) == 2 && pooled_scratch_receivers(3, 0, 1, 1) == 3 &&
-        pooled_scratch_receivers(1, 0, 0, 0) == 1,
-        "pooled scratch discarded homogeneous capacity, used stale fleet timings or changed singleton fallback");
+        "pooled scratch split existing HDD bandwidth for an unmeasured GPU or ignored a useful delivery");
+    require(pooled_scratch_receivers(3, 3, 0, 0) == 1 && pooled_scratch_receivers(3, 3, 3, 2) == 2 &&
+        pooled_scratch_receivers(2, 2, 3, 1) == 1 && pooled_scratch_receivers(3, 0, 1, 1) == 3 &&
+        pooled_scratch_receivers(1, 0, 0, 0) == 1 && pooled_scratch_receivers(0, 0, 0, 0) == 0,
+        "pooled scratch used stale fleet timings or changed the singleton-only fallback");
+    require(pool_scratch_receiver(0, 0, 2, 0, true) == ScratchReceiver::striped &&
+        pool_scratch_receiver(1, 0, 2, 0, true) == ScratchReceiver::spare &&
+        pool_scratch_receiver(1, 1, 2, 0, true) == ScratchReceiver::striped &&
+        pool_scratch_receiver(1, 0, 2, 0, false) == ScratchReceiver::striped &&
+        pool_scratch_receiver(2, 0, 2, 0, true) == ScratchReceiver::spare &&
+        pool_scratch_receiver(2, 1, 2, 0, true) == ScratchReceiver::wait &&
+        pool_scratch_receiver(2, 0, 2, 0, false) == ScratchReceiver::wait &&
+        pool_scratch_receiver(1, 1, 2, 0, false) == ScratchReceiver::striped,
+        "a queued batch took a probe spindle or a newcomer displaced the established receiver");
+    require(pool_scratch_receiver(0, 1, 2, 2, false) == ScratchReceiver::spare &&
+        pool_scratch_receiver(0, 2, 2, 2, false) == ScratchReceiver::wait &&
+        pool_scratch_receiver(0, 2, 2, 0, false) == ScratchReceiver::striped,
+        "a cold pool reserved scratch for probes beyond its worker slots or held back a measured batch");
+    require(independent_pool_room(300, 200, 0) == 100 && independent_pool_room(300, 200, 700) == 800 &&
+        independent_pool_room(100, 300, 250) == 50 && !independent_pool_room(100, 300, 150),
+        "a queued receiver must still fit beside the incoming delivery after an independent writer releases its workspace");
+    ScratchReceiveBudget const previous{450, 850};
+    auto const after_pack = independent_pool_room(550, 200, 100);
+    require(previous.fits(after_pack, 550 + 100 + 200) &&
+        !previous.fits(after_pack - 1, 850) && !previous.fits(after_pack, 849) &&
+        !ScratchReceiveBudget{}.fits(after_pack, 850),
+        "an independent scratch receiver must fund its stream alongside the current input and its fallback after draining");
+    require(independent_pool_window_ns(1'000'000, 4'000'000, 0, 10) == 3'000'000 &&
+        independent_pool_window_ns(1'000'000, 4'000'000, 5'000'000, 10) == 5'000'000 &&
+        independent_pool_window_ns(1'000'000, 4'000'000, 5'000'000, 2) == 2'000'000 &&
+        !independent_pool_window_ns(4'000'000, 1'000'000, 0, 10),
+        "a funded delivery was missed, double-counted or allowed past its deadline");
     auto future_members = [](uint64_t committed, uint16_t batch, bool unopened, uint64_t room)
     { return independent_pool_members(9, committed, batch, unopened, room, [](uint16_t n) { return 100 * uint64_t(n); }); };
     require(future_members(0, 0, true, 100) == 9 && !future_members(0, 0, true, 99) &&
@@ -2929,23 +2957,96 @@ void destination_admission()
         future_members(8, 4, false, 400) == 1 && !future_members(9, 4, false, 400) &&
         !future_members(3, 0, false, 400) && !future_members(3, 0, true, 400) && !future_members(0, 0, false, 400),
         "independent packed work ignored an admitted next batch or counted ordered and unadmitted members");
+    auto const admitted = future_members(0, 4, false, 200);
+    ScheduledGeneration pending;
+    pending.record(admitted, 1'000'000, 0, 10);
+    auto overlap = [&](long double member_ns)
+    {
+        uint64_t members = 0, receipt_due = 0;
+        pending.add_overlap(members, receipt_due);
+        return std::pair{members, independent_pool_window_ns(1'000'000, receipt_due, members * member_ns, 10)};
+    };
+    require(overlap(0) == std::pair<uint64_t, uint64_t>{2, 0},
+        "a cold receipt counted members beyond its admitted receive width");
+    require(overlap(1'000'000) == std::pair<uint64_t, uint64_t>{2, 2'000'000},
+        "a cold receipt lost its admitted members after another delivery supplied a price");
+    pending.record(admitted, 1'000'000, 1'000'000, 10);
+    require(overlap(1'000'000) == std::pair<uint64_t, uint64_t>{0, 2'000'000},
+        "the timed receipt counted its unfunded suffix or charged its members twice");
+    {
+        using Clock = WorkerGenerationWindow::Clock;
+        auto const now = Clock::now();
+        auto group = std::make_shared<WorkerGenerationProgress>(UINT16_MAX, 20);
+        auto unrelated = std::make_shared<WorkerGenerationProgress>(10);
+        WorkerGenerationWindow window{now, 4, 2};
+        window.covered = std::make_shared<std::vector<WorkerGenerationWindow::Covered>>(
+            std::initializer_list<WorkerGenerationWindow::Covered>{{group, 20, 4}});
+        require(!group->storage_bytes() && window.current(now).unpriced_members == 4,
+            "future members allocated receipt storage before their destination was admitted");
+        auto const due = now + std::chrono::milliseconds(2);
+        group->admit(20, 4, due);
+        auto const initial = window.current(now);
+        require(initial.unpriced_members == 4 && initial.receivers == 2 && initial.until == due,
+            "starting a funded receiver lost its still-unassigned members or their deadline");
+        WorkerGenerationReceipt first{group, 20};
+        WorkerGenerationReceipt last{group, 23};
+        group->admit(20, 5, due); // The extra member was never part of this window.
+        unrelated->admit(0, 10); unrelated->received(0, 10);
+        group->received(24, 1);
+        {
+            WorkerGenerationAssignment failed; failed.start(first, 1);
+            require(window.current(now).unpriced_members == 3,
+                "a member assigned to a worker was still offered as unassigned overlap");
+        }
+        require(window.current(now).unpriced_members == 4,
+            "a failed lease permanently removed an independent member or credited an unrelated receipt");
+        {
+            WorkerGenerationAssignment held; held.start(last, 1); held.delivered();
+        }
+        require(window.current(now).unpriced_members == 3,
+            "validated but unsealed work was put back in the ready queue");
+        last.received(1);
+        struct Receipt { unsigned members; };
+        auto const partial = retain_generation(first, 5, [&]
+        { first.received(1); return Receipt{1}; });
+        require(partial.members == 1 && window.current(now).unpriced_members == 3 && window.current(now).until == now,
+            "a partial receive carried its withdrawn deadline or lost the usable prefix");
+        group->commit(21);
+        try
+        {
+            (void)retain_generation(WorkerGenerationReceipt{group, 21}, 3, [&]() -> Receipt
+            { group->admit(21, 3, due); group->received(22, 1); throw std::runtime_error("cancelled receipt fixture"); });
+            require(false, "cancelled receipt returned normally");
+        }
+        catch (std::runtime_error const& error) { require(std::string_view(error.what()) == "cancelled receipt fixture", error.what()); }
+        require(window.current(now).unpriced_members == 3 && window.current(now).receivers == 1,
+            "a cancelled receive retained provisional work or a receiver after releasing its admission");
+        group->close();
+        require(!window.current(now).unpriced_members, "an abandoned destination remained part of the transfer window");
+    }
     require(!packed_queue_fits_deadline(100'000'000, 1'200'000'000, 1e9L, 2000) &&
         packed_queue_fits_deadline(1'100'000'000, 1'200'000'000, 1e9L, 2000) &&
         !packed_queue_fits_deadline(1'200'000'000, 1'200'000'000, 1e9L, 2000) &&
         !packed_queue_fits_deadline(1, 0, 1e9L, 2000) && !packed_queue_fits_deadline(50'000'000, 100'000'000, 1e9L, 1100),
         "single-worker packed prequeue missed its grant poll, elapsed receipt or next batch deadline");
-    auto packed_lanes = [&](size_t unfinished, uint64_t inflight, uint64_t bytes)
+    auto packed_lanes = [&](size_t receivers, size_t writers, size_t unfinished, uint64_t inflight, uint64_t bytes)
     {
-        // One full receiver and one independent busy writer occupy both ordinary lanes.
-        size_t const receiving = 1 + packed_successor_lane(2, 1, 1, unfinished, inflight);
+        // Active receivers and independent busy writers already own the ordinary lanes.
+        size_t const receiving = receivers + packed_successor_lane(receivers + writers, receivers, writers, unfinished, inflight);
         return destination_plan(bytes, metadata, generation, member, unfinished, 8, 3, 3, memory,
-            neutral, receiving, 1);
+            neutral, receiving, writers);
     };
-    require(packed_lanes(4, 2, budget).active == 3 && packed_lanes(4, 2, budget).batch == 3 &&
-        packed_lanes(4, 1, budget).active == 2 && packed_lanes(3, 2, budget).active == 2 &&
-        packed_lanes(4, 2, metadata + generation + 6 * member + 2 * memory(4, 3)).active == 2 &&
+    require(packed_lanes(1, 1, 4, 2, budget).active == 3 && packed_lanes(1, 1, 4, 2, budget).batch == 3 &&
+        packed_lanes(1, 1, 4, 1, budget).active == 2 && packed_lanes(1, 1, 3, 2, budget).active == 2 &&
+        packed_lanes(1, 1, 4, 2, metadata + generation + 6 * member + 2 * memory(4, 3)).active == 2 &&
         !packed_successor_lane(3, 1, 1, 8, 3),
         "a measured packed successor exceeded RAM, the inflight cap or the remaining disjoint work");
+    auto const pair = packed_lanes(2, 2, 8, 3, budget);
+    require(pair.active == 5 && pair.batch == 3 &&
+        packed_lanes(2, 2, 8, 2, budget).active == 4 && packed_lanes(2, 2, 5, 3, budget).active == 4 &&
+        packed_lanes(2, 2, 8, 3, metadata + generation + 11 * member + 4 * memory(2, 3)).active == 4 &&
+        !packed_successor_lane(5, 2, 2, 8, 4),
+        "multiple packed receivers did not fund exactly one full successor alongside their independent writers");
     auto const bounded = destination_plan(budget, metadata, generation, member, independent, 32, 64, 1, memory, neutral);
     require(bounded.active > 1 && bounded.active < devices.size() && bounded.batch && bounded.workers,
         "many destinations did not activate a bounded useful subset");

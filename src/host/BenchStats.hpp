@@ -295,6 +295,23 @@ struct WorkerLive {
     double      s_per_plot = 0.0;  // observed; <= 0 means "no estimate yet"
     double      last_done  = 0.0;  // run-epoch seconds of its latest completion
     std::size_t in_flight  = 0;    // pulled off the queue, not yet retired
+    double      busy_since = 0.0;  // when an idle worker claimed its first outstanding plot
+
+    double available_at(double now) const
+    {
+        if (!in_flight) return now;
+        double const base = std::max({last_done, busy_since, now - s_per_plot});
+        return base + static_cast<double>(in_flight) * s_per_plot;
+    }
+
+    // Only whole, previously unclaimed plots completed by the deadline count.
+    std::size_t queued_by(double now, double deadline, std::size_t limit) const
+    {
+        if (!(s_per_plot > 0.0) || !limit) return 0;
+        double const count = std::floor((deadline - available_at(now)) / s_per_plot);
+        if (count <= 0.0) return 0;
+        return count >= static_cast<double>(limit) ? limit : static_cast<std::size_t>(count);
+    }
 };
 
 struct EtaEstimate {
@@ -316,31 +333,19 @@ inline EtaEstimate estimate_eta_seconds(std::vector<WorkerLive> const& live,
 {
     EtaEstimate out;
 
-    struct Train { double base; double s; std::size_t committed; };
-    std::vector<Train> ws;
-    ws.reserve(live.size());
+    double finish = now;
+    double hi = std::numeric_limits<double>::max();
     for (auto const& l : live) {
         if (!(l.s_per_plot > 0.0)) {
             // Unmodellable. If it is holding work, whatever we return is a floor.
             if (l.in_flight > 0) out.lower_bound = true;
             continue;
         }
-        // Phase of this worker's completion train. A worker that is overdue is
-        // mid-plot, not instantly done, so hold its next completion at `now`
-        // rather than letting a stale last_done predict completions in the past.
-        ws.push_back(Train{std::max(l.last_done, now - l.s_per_plot),
-                           l.s_per_plot, l.in_flight});
+        double const available = l.available_at(now);
+        finish = std::max(finish, available);
+        hi = std::min(hi, available + static_cast<double>(unclaimed) * l.s_per_plot);
     }
-    if (ws.empty()) return out;
-
-    // Committed work: the in-flight plots land s apart and cannot be reassigned.
-    double finish = now;
-    for (auto const& w : ws) {
-        if (w.committed > 0) {
-            finish = std::max(
-                finish, w.base + static_cast<double>(w.committed) * w.s);
-        }
-    }
+    if (hi == std::numeric_limits<double>::max()) return out;
     if (unclaimed == 0) {
         out.seconds = std::max(0.0, finish - now);
         return out;
@@ -354,13 +359,9 @@ inline EtaEstimate estimate_eta_seconds(std::vector<WorkerLive> const& live,
     // per completion, so the simulation would be quadratic in the batch size.
     auto free_slots_by = [&](double t) -> std::size_t {
         std::size_t n = 0;
-        for (auto const& w : ws) {
-            double const issued = std::floor((t - w.base) / w.s);
-            double const avail = issued - static_cast<double>(w.committed);
-            if (avail <= 0.0) continue;
-            if (avail >= static_cast<double>(unclaimed)) return unclaimed;
-            n += static_cast<std::size_t>(avail);
-            if (n >= unclaimed) return unclaimed;
+        for (auto const& w : live) {
+            n += w.queued_by(now, t, unclaimed - n);
+            if (n == unclaimed) break;
         }
         return n;
     };
@@ -368,10 +369,6 @@ inline EtaEstimate estimate_eta_seconds(std::vector<WorkerLive> const& live,
     // Upper bound: whichever single worker could absorb every queued entry
     // soonest on its own necessarily has them all done by then.
     double lo = now;
-    double hi = std::numeric_limits<double>::max();
-    for (auto const& w : ws) {
-        hi = std::min(hi, w.base + static_cast<double>(w.committed + unclaimed) * w.s);
-    }
     for (int it = 0; it < 100 && (hi - lo) > 1e-6; ++it) {
         double const mid = lo + 0.5 * (hi - lo);
         if (free_slots_by(mid) >= unclaimed) hi = mid;

@@ -290,7 +290,18 @@ struct GenerationRoute
     Endpoint endpoint;
     std::string host, gpu_identity;
     uint32_t cpu_slots = 0, gpu_slots = 0;
+    // Offered packed widths include busy slots. Older brokers and queries
+    // for other output types leave them unknown.
+    std::optional<uint32_t> cpu_packed_batch = {}, gpu_packed_batch = {};
     bool operator==(GenerationRoute const&) const = default;
+};
+// A replacement for an unstarted member can wait for this measured route
+// while it remains eligible and would still finish before the original.
+struct GenerationPreference
+{
+    std::string identity, instance;
+    Endpoint endpoint;
+    std::chrono::steady_clock::time_point until;
 };
 struct PublicationRoute
 {
@@ -360,7 +371,7 @@ public:
     void pairing_decision(std::string const& request, std::span<uint8_t const> signed_decision);
     void close_owner(OwnerSession const&);
     std::optional<Lease> acquire(OwnerSession const&, Task const&,
-        std::chrono::steady_clock::time_point other_work_until = {});
+        std::chrono::steady_clock::time_point other_work_until = {}, GenerationPreference const* preferred = nullptr);
     // Largest supported batch against each offer's total dynamic capacity,
     // independent of active leases. Advisory only; acquire still queues fairly.
     using GenerationPaths = std::vector<std::pair<std::string, std::string>>;
@@ -411,6 +422,9 @@ public:
     // Owner reports successful receipt and validation, independently of local
     // durable plot commit. Failure to report must not discard accepted data.
     void delivered(Lease const&, DeliveryObservation const&, std::string const& generation_path = {});
+    // Owner withdraws a singleton before accepting its output. The projected
+    // wire time is scoped to this owner and path, separate from receipts.
+    bool decline_slow_transfer(Lease const&, uint64_t remaining_ns, uint32_t valid_ms, std::string const& generation_path);
     // Worker rejects unsupported admission before starting compute or output.
     // A retry of this logical task skips that concrete worker/backend pair.
     void reject(Lease const&, FailureCode, std::optional<CapacityUpdate> const& update = {});

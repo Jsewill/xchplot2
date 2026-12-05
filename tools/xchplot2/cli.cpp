@@ -3453,7 +3453,7 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch b
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l drain-slots -r -a '0 1 2 3' -d 'Pinned output slot count'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l spill-io-threads -r -d 'Spill I/O threads'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l reserve-ram -r -d 'Host RAM to reserve'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test join' -l phase-timing -r -a 'on off' -d 'Phase timing'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test join broker' -l phase-timing -r -a 'on off' -d 'Phase timing'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test join' -l gpu-trace -r -a 'on off' -d 'Gpu trace'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l check-vram -r -a 'on off' -d 'Check vram'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l adaptive-cpu -r -a 'on off' -d 'Adaptive cpu'

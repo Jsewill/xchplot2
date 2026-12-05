@@ -48,7 +48,8 @@ double greedy_eta(std::vector<pos2gpu::WorkerLive> const& live,
     std::vector<Train> ws;
     for (auto const& l : live) {
         if (!(l.s_per_plot > 0.0)) continue;
-        ws.push_back(Train{std::max(l.last_done, now - l.s_per_plot),
+        double const base = l.in_flight ? std::max({l.busy_since, l.last_done, now - l.s_per_plot}) : now;
+        ws.push_back(Train{base,
                            l.s_per_plot, l.in_flight});
     }
     if (ws.empty()) return 0.0;
@@ -466,6 +467,25 @@ int main()
             all_ok = check(near(estimate_eta_seconds(live, 9, 100.0).seconds, 70.0, 1e-3),
                            "eta: single worker degenerates to remaining * s")
                      && all_ok;
+        }
+
+        // Faster workers can only cover whole queued plots after their own
+        // commitments. A worker that has just returned from idle starts now.
+        {
+            WorkerLive const slower{10.0, 80.0, 0};
+            double const deadline = slower.available_at(100.0) + slower.s_per_plot;
+            WorkerLive const fast{6.0, 100.0, 0}, busy{4.0, 100.0, 2};
+            all_ok = check(2 * fast.queued_by(100.0, deadline, 3) == 2 &&
+                           busy.queued_by(100.0, deadline, 1) == 0 &&
+                           near(estimate_eta_seconds({fast, fast}, 3, 100.0).seconds, 12.0) &&
+                           near(estimate_eta_seconds({fast, fast, slower}, 3, 100.0).seconds, 10.0),
+                           "dispatch: two partial slots or already assigned plots cannot cover the tail") && all_ok;
+            WorkerLive const restarted{4.0, 20.0, 1, 99.0}, idle{4.0, 20.0, 0};
+            all_ok = check(restarted.queued_by(100.0, 106.0, 1) == 0 &&
+                           restarted.queued_by(100.0, 107.0, 1) == 1 &&
+                           !idle.queued_by(100.0, 103.0, 1) && idle.queued_by(100.0, 108.0, 1) == 1 &&
+                           near(estimate_eta_seconds({restarted}, 1, 100.0).seconds, 7.0),
+                           "dispatch and ETA: a new claim earns only time spent working") && all_ok;
         }
 
         // Deep queue: converges on the aggregate rate (the sum of the per-worker
