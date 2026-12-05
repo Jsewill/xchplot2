@@ -6418,7 +6418,11 @@ unsigned WorkerClient::try_contributions(uint8_t k, uint8_t strength, std::span<
     };
     options.selected = [&](WorkerTaskObservation const& selected)
     {
-        if (generation_capacity(k, strength).slots < 2) return true;
+        auto const capacity = independent ? generation_capacity(k, strength) : impl_->capacity(k, strength, cancel.deadline);
+        // A signed joint lease can identify a second route before the
+        // capacity cache includes it. The complete roster still identifies
+        // whether the measured route can receive the split.
+        if (capacity.slots < 2 && (independent || !capacity.roster || !capacity.roster->complete)) return true;
         std::lock_guard lock(impl_->planning_mutex);
         first = impl_->planning.repartition_contributions(selected, Clock::now(), options.other_work.priced_until(), cancel.deadline);
         return !first;
