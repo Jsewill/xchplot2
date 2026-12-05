@@ -3915,7 +3915,7 @@ public:
                           WorkerGenerationWindow other_work, Clock::time_point now = Clock::now(),
                           std::chrono::milliseconds lease_lifetime = std::chrono::milliseconds::max(),
                           Clock::time_point deadline = Clock::time_point::max(), TransferPhase phase = TransferPhase::Initial,
-                          uint64_t selection = 0, bool remember = true)
+                          uint64_t selection = 0, bool remember = true, pool::SlowTransferTiming timing = {})
     {
         bool const receiving = phase == TransferPhase::InProgress;
         if (task.kind != pool::Kind::GenerateGpu || task.work_units != 1 || task.local_direct ||
@@ -3933,8 +3933,10 @@ public:
         auto& trial = selected->transfer_trials[size_t(task.generation_output)];
         if (!measured_wire_ns && (trial.until <= now || trial.k != task.k || trial.strength != task.strength ||
             !task.ingress_interface || trial.ingress != task.ingress_interface)) return {};
-        auto const wire_left_ns = measured_wire_ns.value_or(trial.remaining_ns);
-        if (wire_left_ns <= 0) return {};
+        auto const cached_wire = trial.timing.whole_wire_ns ? static_cast<long double>(trial.timing.whole_wire_ns) : trial.remaining_ns;
+        auto const startup = task.generation_resources == trial.grant ? trial.timing.startup_ns : 0;
+        auto const transfer_ns = measured_wire_ns.value_or(cached_wire + startup);
+        if (transfer_ns <= 0) return {};
         if (!receiving)
         {
             auto const known = find(task, selected->peer);
@@ -3942,9 +3944,9 @@ public:
         }
         other_work = other_work.current(now);
         using Nanoseconds = std::chrono::duration<long double, std::nano>;
-        auto const time_left = deadline == Clock::time_point::max() ? wire_left_ns : Nanoseconds(deadline - now).count();
-        if (wire_left_ns <= time_left && wire_left_ns <= Nanoseconds(other_work.until - now).count()) return {};
-        auto const cutoff = std::min(wire_left_ns, time_left);
+        auto const time_left = deadline == Clock::time_point::max() ? transfer_ns : Nanoseconds(deadline - now).count();
+        if (transfer_ns <= time_left && transfer_ns <= Nanoseconds(other_work.until - now).count()) return {};
+        auto const cutoff = std::min(transfer_ns, time_left);
         struct Alternative
         {
             pool::GenerationRoute const* route;
@@ -4015,7 +4017,7 @@ public:
         // transfer only when committing the decision against current offers.
         auto const valid = std::min(lifetime_, lease_lifetime);
         if (remember && measured_wire_ns && task.ingress_interface)
-            trial = {now + valid, wire_left_ns, task.ingress_interface, task.k, task.strength};
+            trial = {now + valid, transfer_ns, task.ingress_interface, task.k, task.strength, timing, task.generation_resources};
         // Waiting longer than this would erase the advantage of moving the member.
         auto const remaining_valid = measured_wire_ns ? valid : trial.until - now;
         auto const budget = std::min(wait_budget, std::chrono::duration<long double, std::nano>(remaining_valid).count());
@@ -4652,6 +4654,8 @@ private:
             long double remaining_ns = 0;
             uint32_t ingress = 0;
             uint8_t k = 0, strength = 0;
+            pool::SlowTransferTiming timing;
+            pool::Resources grant;
         };
         std::array<TransferTrial, 2> transfer_trials{}; // Packed and Contributions.
         std::weak_ptr<void> packed_singleton;
@@ -5335,6 +5339,7 @@ struct WorkerClient::Impl
         unsigned worker_slots = 0;
         uint32_t ingress = 0;
         uint64_t connect_ns = 0, rejected_wire_ns = 0;
+        pool::SlowTransferTiming rejected_timing;
         WorkerTaskOptions options;
         uint64_t planning_selection = 0;
         std::array<WorkerGenerationAssignment, pool::max_generation_batch_members> assignments;
@@ -5399,13 +5404,14 @@ struct WorkerClient::Impl
                     {
                         auto cleanup = worker_detail::cleanup_control(peer.broker, peer.route.tls);
                         auto const valid_ms = std::min(impl.config.task_timeout_ms, lease.ttl_ms);
-                        accepted_decline = cleanup.decline_slow_transfer(lease, rejected_wire_ns, valid_ms, generation_path());
+                        accepted_decline = cleanup.decline_slow_transfer(lease, rejected_wire_ns, valid_ms, generation_path(), rejected_timing);
                         if (accepted_decline)
                         {
                             peer.reported_slow_transfer.store(true);
                             if (phase_timing()) std::fprintf(stderr,
-                                "[grow-pool-task] phase=transfer_decline worker=%s broker_acknowledged=1 valid_ms=%u\n",
-                                lease.worker_identity.c_str(), valid_ms);
+                                "[grow-pool-task] phase=transfer_decline worker=%s broker_acknowledged=1 valid_ms=%u whole_wire_ns=%llu startup_ns=%llu\n",
+                                lease.worker_identity.c_str(), valid_ms, static_cast<unsigned long long>(rejected_timing.whole_wire_ns),
+                                static_cast<unsigned long long>(rejected_timing.startup_ns));
                         }
                     }
                     catch (...) {} // Withdraw normally if the broker cannot record the observation.
@@ -5952,8 +5958,9 @@ struct WorkerClient::Impl
         request.u8(uint8_t(operation)); request.u8(k); request.u8(strength); request.u16(uint16_t(ids.size()));
         for (auto const& id : ids) request.bytes(id); connection->input_bytes = request.data().size();
         compute.reset(); connection->channel.send(pool::Message::Work, request.data());
+        auto const work_sent = Clock::now();
         auto const packed_sent = packed_sink && ids.size() == 1 && connection->planning_selection ?
-            Clock::now() : Clock::time_point{};
+            work_sent : Clock::time_point{};
         uint64_t total = 0, expected_boundaries = 0, expected_words = 0, received_words = 0;
         std::vector<std::span<uint8_t const>> chunks;
         if (contribution_sink) chunks.resize(contribution_window ?
@@ -5981,13 +5988,22 @@ struct WorkerClient::Impl
             bool const partial = phase == Phase::InProgress;
             if (!partial) measure_first = false;
             if (!units || remaining <= 0 || sample <= Clock::duration::zero()) return;
-            auto const wire_left = std::chrono::duration<long double, std::nano>(sample).count() * remaining / units;
+            auto const rate = std::chrono::duration<long double, std::nano>(sample).count() / units;
+            auto const wire_left = rate * remaining;
+            pool::SlowTransferTiming timing;
+            if (packed_sink && connection->first_output >= work_sent)
+            {
+                // Packed framing gives the whole payload size. Start timing at Work to exclude waiting for a lease.
+                auto const bytes = expected_boundaries * sizeof(uint32_t) + expected_words * sizeof(uint64_t);
+                timing.whole_wire_ns = uint64_t(std::min(rate * bytes, static_cast<long double>(INT64_MAX)));
+                timing.startup_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(connection->first_output - work_sent).count());
+            }
             std::unique_lock lock(planning_mutex);
             auto now = Clock::now();
             bool const trace = phase_timing();
             auto const price = [&](bool remember) { return planning.reoffer_transfer(connection->observation(), wire_left,
                 options.other_work, now, std::chrono::milliseconds(connection->lease.ttl_ms), cancel.deadline, phase,
-                connection->planning_selection, remember); };
+                connection->planning_selection, remember, timing); };
             if (partial && now >= generation_capacity.expires)
             {
                 if (!price(false)) return;
@@ -6009,6 +6025,7 @@ struct WorkerClient::Impl
             if (!route) return;
             connection->declined = true;
             connection->rejected_wire_ns = uint64_t(std::min(wire_left, static_cast<long double>(INT64_MAX)));
+            connection->rejected_timing = timing;
             if (phase_timing()) std::fprintf(stderr, "[grow-pool-task] phase=reoffer worker=%s member_id=%s preferred=%s remaining_wire_seconds=%.3Lf\n",
                 connection->lease.worker_identity.c_str(), group_tools::hex(ids.front()).c_str(), route->identity.c_str(), wire_left / 1e9L);
             throw ReofferMember(std::move(*route), partial);

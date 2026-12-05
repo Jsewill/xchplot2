@@ -1190,6 +1190,14 @@ void reconsider_packed_transfer()
     planning.released(fast_route.identity, active);
     retry = reconsider(80 * second, draining, draining + 17s);
     require(retry && retry->until == draining + 1s, "the released GPU's replacement retained the old active wait");
+    pool::SlowTransferTiming timing{90 * second, 15 * second};
+    WorkerGenerationWindow funded{draining + 95s, 0, 1};
+    require(!planning.reoffer_transfer(slow, 80 * second, funded, draining, 120s, deadline, Phase::InProgress, selection, true, timing),
+        "a partially received member paid for startup and data it had already received");
+    require(planning.reoffer_transfer(slow, 80 * second, window, draining, 120s, deadline, Phase::InProgress, selection, true, timing) &&
+        planning.reoffer_transfer(slow, {}, funded, draining), "a new member reused the remaining wire estimate");
+    auto changed_grant = slow; ++changed_grant.generation_resources.cpu_threads;
+    require(!planning.reoffer_transfer(changed_grant, {}, funded, draining), "a changed grant reused the former startup price");
 
     ++fast_route.endpoint.port; offer(draining);
     require(!reconsider(80 * second, draining, deadline), "a changed endpoint inherited the former packed timing");

@@ -565,6 +565,23 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
         frame = channel.receive(); Reader acquire(frame.payload), backlog(std::span<uint8_t const>(frame.payload).last(4));
         require(acquire.u32() == 8 && acquire.u8() == 2 && backlog.u32() > 0, "new endpoint lost the owner's work horizon");
         reply.clear(); reply.u8(0); channel.send(Message::Reply, reply.data());
+        // This broker understands the old decline but has no full timing operation.
+        for (unsigned operation : {37, 35, 35})
+        {
+            frame = channel.receive(); Reader decline(frame.payload);
+            require(decline.u32() == 8 && decline.u8() == operation, "slow transfer timing did not cache the legacy fallback");
+            (void)read_lease(decline);
+            require(decline.u64() == 1000 && decline.u32() == 500 && decline.string(64) == path,
+                "slow transfer fallback changed its remaining wire observation");
+            reply.clear();
+            if (operation == 37)
+            {
+                require(decline.u64() == 2000 && decline.u64() == 300, "slow transfer timing order changed");
+                reply.u8(1); reply.string("unknown broker operation"); channel.send(Message::Error, reply.data());
+            }
+            else channel.send(Message::Reply, reply.data());
+            decline.finish();
+        }
     });
     owner.reroute(successor.endpoint());
     auto choice = owner.finite_packed_route(session, packed);
@@ -574,6 +591,8 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
         roster && roster->complete && roster->routes.size() == 1 && !roster->routes.front().cpu_packed_batch &&
         !roster->routes.front().gpu_packed_batch && availability.admission && !owner.with_deadline(horizon).acquire(session, request, horizon),
         "a rerouted owner lost its broker's ordinary roster or interpreted an unknown packed width as a limit");
+    require(owner.decline_slow_transfer(Lease{}, 1000, 500, path, {2000, 300}) &&
+        owner.decline_slow_transfer(Lease{}, 1000, 500, path, {2000, 300}), "legacy slow transfer guidance was lost");
     upgraded.get();
 }
 
@@ -1808,6 +1827,70 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
     require(recovered && recovered->worker_identity == slow_id && slow.begin(*recovered, recovered->owner_identity),
         "returning to the original CPU offer revived cleared transfer feedback");
     slow.finish(*recovered); fast.finish(*busy);
+}
+void packed_transfer_prices(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls,
+                            TlsOptions const& spare_tls)
+{
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    options.lease_ms = options.worker_ms = 60000;
+    RunningBroker running(options); auto const endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), fast(endpoint, fast_tls), spare(endpoint, spare_tls);
+    auto a = offer("priced-transfer-fast", 49450);
+    auto gpu = profile(Kind::GenerateGpu);
+    a.capacity.slots = 1; a.capacity.gpu_bytes = gpu.resources.gpu_bytes;
+    a.capabilities |= capability(gpu.kind); a.generation_profiles = {gpu};
+    auto b = a; b.instance = "priced-transfer-spare"; ++b.endpoint.port;
+    auto const fast_id = certificate_identity(fast_tls.cert_file), spare_id = certificate_identity(spare_tls.cert_file);
+    std::string const fast_path(64, 'a'), spare_path(64, 'b');
+    auto const session = owner.open_owner("priced-transfer");
+    BrokerClient::GenerationPaths paths{{fast_id, fast_path}, {spare_id, spare_path}};
+    std::sort(paths.begin(), paths.end());
+    require(owner.generation_paths(session, paths), "could not bind the packed transfer paths");
+    uint64_t sequence = 0;
+    auto next = [&]
+    {
+        ++sequence;
+        auto work = task("priced-transfer-" + std::to_string(sequence), sequence);
+        work.kind = Kind::GenerateGpu; work.resources.cpu_threads = 0;
+        return work;
+    };
+    auto start = [&](BrokerClient& worker)
+    {
+        auto lease = owner.acquire(session, next());
+        require(lease && worker.begin(*lease, lease->owner_identity), "the transfer fixture did not start on its expected worker");
+        return *lease;
+    };
+
+    fast.register_worker(a);
+    auto const measured = start(fast);
+    fast.finish(measured); owner.delivered(measured, {16'000'000'000, 32, 1024}, fast_path);
+    auto const busy = start(fast);
+    spare.register_worker(b);
+    auto const trial = start(spare);
+    require(owner.decline_slow_transfer(trial, 18'000'000'000, options.lease_ms, spare_path, {24'000'000'000, 16'000'000'000}),
+        "the broker rejected a whole transfer estimate");
+    spare.finish(trial);
+
+    auto const now = Clock::now();
+    auto control = owner.with_deadline(now + 1200s);
+    auto const short_window = next();
+    require(!control.acquire(session, short_window, now + 28s), "a new member was priced as only the remaining wire time");
+    owner.cancel(session, short_window.task_id, short_window.attempt);
+    auto const long_window = control.acquire(session, next(), now + 1000s);
+    require(long_window && long_window->worker_identity == spare_id, "a genuinely long window lost the second worker");
+    owner.cancel(session, long_window->task.task_id, long_window->task.attempt);
+
+    b.generation_threads = 2;
+    b.generation_profiles.front().cpu_threads = b.generation_profiles.front().resources.cpu_threads = 2;
+    ++b.capacity_revision; spare.register_worker(b);
+    fast.finish(busy);
+    auto const faster = control.acquire(session, next(), now + 28s);
+    require(faster && fast.begin(*faster, faster->owner_identity), "a revised CPU grant lost the route's wire price");
+    auto const changed = control.acquire(session, next(), now + 28s);
+    require(changed && changed->task.resources.cpu_threads == 2 && spare.begin(*changed, changed->owner_identity),
+        "a revised CPU grant inherited the previous grant's startup time");
+    spare.finish(*changed); fast.finish(*faster);
 }
 void finite_generation(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls, TlsOptions const& entrant_tls)
 {
@@ -3255,6 +3338,7 @@ int main() try
     other_owner_generation_release(options, a_tls, tls(ca, wa), tls(ca, wb));
     generation_pending_delivery(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
     declined_generation_transfer(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
+    packed_transfer_prices(options, a_tls, tls(ca, wa), tls(ca, wb));
     finite_generation(options, a_tls, tls(ca, wa), tls(ca, wb));
     finite_packed_queue_route(options, a_tls, tls(ca, wa), tls(ca, wb));
     finite_packed_service_estimate(options, a_tls, tls(ca, wa), tls(ca, wb));
