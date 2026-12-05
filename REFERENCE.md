@@ -2735,6 +2735,10 @@ delivery on that path clears the estimate. Only validated deliveries count.
 When a faster worker has delivered individual members but has yet to
 deliver a batch of that size, the broker can estimate an independent
 batch from those individual timings.
+A worker can also receive a request to encode several members together.
+Before starting that transfer, the host can split the request and send
+the members separately when another worker can finish them sooner. This
+also works with workers that accept one independent member at a time.
 A waiting batch keeps its place while an idle worker handles another job
 it can finish sooner.
 
@@ -3412,6 +3416,9 @@ waits. The defaults are one hour per task and 30 seconds per socket operation.
 The socket timeout accepts 1 to 3600000 milliseconds on the owner, worker
 (`compute join --tls-timeout-ms`) and broker (`compute broker --timeout-ms`).
 The worker's `--task-timeout-ms` also bounds execution and transfer.
+If a worker task times out and the fill stops, check the workers with
+`xchplot2 compute status`, then rerun the same fill command. It resumes
+the saved job and keeps its published groups.
 If a task expires during admission, a short control deadline lets the worker
 receive the broker's acknowledgement and release the slot. The original
 deadline still bounds execution.

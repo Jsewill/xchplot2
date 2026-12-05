@@ -2468,9 +2468,9 @@ struct Producer
     size_t contribution_range_capacity(uint16_t count) const
     {
         auto const tasks = std::min<uint64_t>(count, args.pool_inflight);
-        // Only concurrent receivers can split. All deferred ranges are
-        // resubmitted before another batch of new plot IDs can start.
-        return tasks < 2 ? 0 : std::min<uint64_t>(count, tasks * group_grow::pool::max_generation_batch_members);
+        // A single receiver can also split a joint lease and retry serially.
+        // Each unfinished member can occupy at most one deferred range.
+        return count < 2 ? 0 : std::min<uint64_t>(count, tasks * group_grow::pool::max_generation_batch_members);
     }
     uint64_t contribution_bytes(group_grow::Config const& config, uint16_t count) const
     {
@@ -2682,11 +2682,16 @@ struct Producer
             {
                 bool const resubmit = !deferred.empty();
                 ContributionRange range;
-                bool separate, adaptive, coalesce_singletons = false;
+                bool separate, coalesce_singletons = false;
                 if (resubmit)
                 {
-                    range = deferred.back(); deferred.pop_back();
-                    separate = adaptive = range.count > 1;
+                    auto& remaining = deferred.back();
+                    auto const supported = remaining.count > width ? std::max(width,
+                        client->independent_contribution_width(k, strength, remaining.count, destinations, true)) : width;
+                    range = {remaining.first, uint16_t(std::min<unsigned>(remaining.count, supported)), remaining.deadline};
+                    if (range.count == remaining.count) deferred.pop_back();
+                    else { remaining.first += range.count; remaining.count -= range.count; }
+                    separate = range.count > 1;
                 }
                 else
                 {
@@ -2707,7 +2712,6 @@ struct Producer
                     range = {scheduled, count, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms)};
                     scheduled = uint16_t(scheduled + count);
                     separate = !joint && count > 1;
-                    adaptive = count > 1 && std::max(width, dispatch) > 1;
                     coalesce_singletons = !new_worker_trial && (probe || joint != 1 || ready == 1);
                 }
                 uint16_t const member = range.first, count = range.count;
@@ -2730,12 +2734,12 @@ struct Producer
                     if (new_worker_trial) out << " new_worker_trial=1";
                     out << '\n';
                 }
-                pending.push_back(std::async(std::launch::async, [&, range, member, count, separate, adaptive, coalesce_singletons, plot_ids = std::move(plot_ids)]() -> ContributionSplit
+                pending.push_back(std::async(std::launch::async, [&, range, member, count, separate, coalesce_singletons, plot_ids = std::move(plot_ids)]() -> ContributionSplit
                 {
                     group_grow::WorkerCancellation cancel;
                     cancel.stop = &cancelled;
                     cancel.deadline = range.deadline;
-                    auto generate = [&](uint16_t slot, std::span<std::array<uint8_t, 32> const> ids, bool individual, bool can_split) -> unsigned
+                    auto generate = [&](uint16_t slot, std::span<std::array<uint8_t, 32> const> ids, bool individual) -> unsigned
                     {
                         uint16_t const members = uint16_t(ids.size());
                         uint16_t const per_chunk = individual ? 1 : members;
@@ -2800,7 +2804,9 @@ struct Producer
                             require(attempt < UINT64_MAX, "pool task attempt exhausted"); task.attempt = ++attempt;
                             try
                             {
-                                if (can_split)
+                                // Even a pool with no wide independent stream can
+                                // replace a slow joint lease with ordinary members.
+                                if (members > 1)
                                 {
                                     if (auto first = client->try_contributions(k, strength, ids, receive, cancel, task, receive_window,
                                             individual, work))
@@ -2842,7 +2848,7 @@ struct Producer
                     };
                     try
                     {
-                        if (auto prefix = generate(member, plot_ids, separate, adaptive))
+                        if (auto prefix = generate(member, plot_ids, separate))
                         {
                             require(prefix <= count && (!separate || prefix < count), "invalid contribution repartition");
                             return {range, uint16_t(prefix)};
@@ -2857,7 +2863,7 @@ struct Producer
                         // singleton tasks, without extending the group deadline.
                         backend.pool_retries.fetch_add(1);
                         for (uint16_t offset = 0; offset < count; ++offset)
-                            generate(uint16_t(member + offset), {&plot_ids[offset], 1}, false, false);
+                            generate(uint16_t(member + offset), {&plot_ids[offset], 1}, false);
                     }
                     return {};
                 }));

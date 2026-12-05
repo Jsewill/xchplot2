@@ -1,6 +1,7 @@
 #include "runtime_options.hpp"
 #include "group_commands.hpp"
 #include "host/Cancel.hpp"
+#include "host/ComputeWorker.hpp"
 #include <filesystem>
 #include <iostream>
 
@@ -430,6 +431,13 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
         else if (code == std::errc::no_space_on_device)
             std::cerr << ". Free space on the named filesystem, preserve any checkpoints and rerun the command";
         std::cerr << '\n';
+        return 2;
+    }
+    catch (group_grow::WorkerTaskTimeout const& error)
+    {
+        std::cerr << '[' << command << "] FAILED: " << error.what() << '\n';
+        if (command == "fill")
+            std::cerr << "Check the workers with 'xchplot2 compute status', then rerun the same fill command to resume.\n";
         return 2;
     }
     catch (std::exception const& error)

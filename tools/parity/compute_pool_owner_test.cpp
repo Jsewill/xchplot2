@@ -525,7 +525,8 @@ void repartition_and_global_admission()
             Producer producer{requested, nullptr, backend, args, args.max_ram, uint64_t(64) << 20, 0};
             producer.defer_pool_history = true;
             auto const admitted = producer.contribution_bytes(cfg, batch);
-            require(admitted - ExternalEngine::contribution_input_memory_bytes(cfg, batch) ==
+            auto const deferred_bytes = producer.contribution_range_capacity(batch) * sizeof(Producer::ContributionRange);
+            require(admitted - ExternalEngine::contribution_input_memory_bytes(cfg, batch) - deferred_bytes ==
                 producer.contribution_bytes(cfg, 1) - ExternalEngine::contribution_input_memory_bytes(cfg, 1),
                 "serial receivers reserved transport buffers for every member");
             return producer.fill_contributions(*inputs[destination], 0, 0, admitted, "owner scratch fixture member ");
@@ -597,6 +598,106 @@ void repartition_and_global_admission()
         }
         engine.finish();
         require(contents(path) == contents(reference), "single-member trial and ordinary remainder changed the group");
+    }
+    // Even a single receiver without independent GPU batches can end up
+    // with a legal joint grant on the path that just declined its trial.
+    {
+        RunningBroker tail_broker(options);
+        auto fast_offer = offered;
+        fast_offer.broker = tail_broker.server.endpoint();
+        auto fast_cert = pool_test::issue(certificates.path, "owner-fast-tail", &ca);
+        fast_offer.tls = pool_test::tls(ca, fast_cert);
+        fast_offer.tls.timeout_ms = tls.timeout_ms; fast_offer.tls.max_frame_bytes = tls.max_frame_bytes;
+        fast_offer.max_batch_members = 1;
+        fast_offer.capacity.slots = 1;
+        fast_offer.available_resources = pool_test::fixed_resources(fast_offer.capacity);
+        WorkerService fast(fast_offer); fast.start();
+        auto tail_args = args;
+        tail_args.pool_timeout_ms = 10000;
+        std::vector<WorkerTaskObservation> delivered;
+        unsigned slow_joints = 0;
+        Backend tail; tail.mode = "pool"; tail.cpu_scheduler = backend.cpu_scheduler;
+        auto& settings = tail.pool_client_config;
+        settings = backend.pool_client_config;
+        settings.broker = fast_offer.broker; settings.owner_id = "owner-joint-tail";
+        settings.generation_kind = pool::Kind::GenerateAny;
+        settings.task_timeout_ms = tail_args.pool_timeout_ms;
+        auto slow_cert = pool_test::issue(certificates.path, "owner-slow-tail", &ca);
+        auto slow_tls = pool_test::tls(ca, slow_cert);
+        slow_tls.timeout_ms = tls.timeout_ms; slow_tls.max_frame_bytes = tls.max_frame_bytes;
+        pool::Listener peer({"127.0.0.1", 0}, slow_tls);
+        pool::BrokerClient slow_control(fast_offer.broker, slow_tls), owner_control(fast_offer.broker, tls);
+        pool::WorkerOffer slow;
+        slow.endpoint = peer.endpoint(); slow.instance = pool::random_token();
+        slow.compatibility = worker_compatibility(); slow.capabilities = pool::capability(pool::Kind::GenerateGpu);
+        slow.capacity = {1, 1, uint64_t(256) << 20, 1024};
+        slow.generation_profiles = {{pool::Kind::GenerateGpu, 18, 2, 1, {1, 1, uint64_t(64) << 20, 1024},
+            uint64_t(64) << 20, 2}};
+        auto const slow_id = pool::certificate_identity(slow_tls.cert_file);
+        auto const fast_id = fast.status().identity;
+        std::string const slow_path(64, 'c'), fast_path(64, 'b');
+        settings.generation_path = [slow_id, slow_path, fast_path](auto const& route, auto const&, uint32_t)
+        { return route.identity == slow_id ? slow_path : fast_path; };
+        settings.generation_capacity_changed = [](auto, auto, auto const&) {};
+        settings.observe = [&delivered](auto const& value) { delivered.push_back(value); };
+        settings.selected = [slow_id, &slow_joints](auto const& value)
+        {
+            if (value.worker_identity == slow_id && value.work_units == 2) ++slow_joints;
+        };
+        auto tail_client = tail.acquire_pool_client();
+        for (unsigned i = 0; i < 3; ++i)
+            tail_client->contributions(18, 2, {&ids.front(), 1}, [](auto, auto, auto) {});
+        slow_control.register_worker(slow);
+        auto trial = std::async(std::launch::async, [&]
+        {
+            auto channel = peer.accept(5000); require(bool(channel), "slow trial did not receive its signed request");
+            auto frame = channel.receive(); pool::Reader reader(frame.payload); auto const lease = pool::read_lease(reader);
+            require(frame.type == pool::Message::Work && lease.task.work_units == 1 &&
+                slow_control.begin(lease, channel.peer_identity()), "slow trial did not start its singleton");
+            pool::OwnerSession scope{lease.owner_id, lease.owner_session, lease.epoch, lease.owner_generation};
+            pool::BrokerClient::GenerationPaths paths{{fast_id, fast_path}, {slow_id, slow_path}};
+            std::sort(paths.begin(), paths.end());
+            require(owner_control.generation_paths(scope, paths) &&
+                owner_control.decline_slow_transfer(lease, 90000000000ULL, options.lease_ms, slow_path),
+                "broker did not record the slow scratch trial");
+            slow_control.finish(lease);
+            channel.close();
+        });
+        bool declined = false;
+        try { tail_client->contributions(18, 2, {&ids.front(), 1}, [](auto, auto, auto) {}); }
+        catch (pool::TransientTransport const&) { declined = true; }
+        trial.get();
+        require(declined && tail_client->independent_contribution_width(18, 2, 2, 1) == 1 &&
+            tail_client->suggested_batch_members(18, 2, 2, pool::GenerationOutput::Contributions) == 2,
+            "scratch fixture did not expose a joint-only pair after the slow trial");
+        delivered.clear();
+        auto const scratch = directory.path / "joint-tail-scratch"; fs::create_directory(scratch);
+        auto const path = directory.path / "joint-tail.gplot";
+        ExternalConfig external{{{scratch.string(), uint64_t(256) << 20}}, 65536, 2};
+        ExternalEngine engine(path.string(), cfg, external, false, initial); engine.confirm_identity();
+        Producer producer{requested, nullptr, tail, tail_args, tail_args.max_ram, uint64_t(64) << 20};
+        auto input = prepare_pool_contributions(engine, requested, 2, cfg.capacity_bytes);
+        require(input && producer.fill_contributions(*input, 0, 0, producer.contribution_bytes(cfg, 2),
+            "joint tail member ", nullptr, {}, 1, std::chrono::steady_clock::now()) == 2 &&
+            input->sealed() && engine.append(*input, 2).accepted, "joint tail did not recover before its deadline");
+        require(producer.contribution_range_capacity(2) == 2 && !producer.contribution_range_capacity(1),
+            "serial joint tail did not fund each possible deferred range");
+        input.reset(); engine.finish();
+        require(slow_joints == 1 && delivered.size() == 2, "joint tail was not withdrawn before sending Work");
+        auto const jobs = owner_control.status({pool::StatusSection::Jobs});
+        require(std::count_if(jobs.job_records.begin(), jobs.job_records.end(), [&](auto const& job)
+        {
+            return job.worker_identity == slow_id && job.worker_instance == slow.instance && job.work_units == 2 &&
+                job.state == pool::JobState::Finished;
+        }) == 1 && !jobs.queued && !jobs.granted && !jobs.running && !jobs.cancelled,
+            "joint withdrawal retained a broker reservation");
+        for (size_t i = 0; i < delivered.size(); ++i)
+            require(delivered[i].worker_identity == fast_id && delivered[i].member_id_count == 1 &&
+                delivered[i].member_ids[0] == ids[i], "joint tail changed or repeated an original plot ID");
+        auto const exact = directory.path / "joint-tail-reference.gplot";
+        { Engine expected(exact.string(), cfg, false, initial); expected.confirm_identity();
+          require(expected.append(Members(raw).subspan(0, 2)).accepted, "joint tail reference did not fit"); }
+        require(contents(path) == contents(exact), "joint tail changed canonical publication");
     }
     // Feed the next external group through the same asynchronous contribution
     // receiver as fill. Its full output writer stays fenced until the predecessor releases it.
