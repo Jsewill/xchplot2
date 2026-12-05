@@ -643,8 +643,8 @@ endif()
 
 # pos2-chip dependency.
 #
-# Default behavior: FetchContent auto-clones Chia-Network/pos2-chip into
-# third_party/pos2-chip at configure time, pinned to a specific commit.
+# FetchContent clones the pinned pos2-chip revision into this build's
+# dependency directory. Each build owns the checkout it can replace.
 # We use FetchContent rather than `git submodule` because pos2-gpu was
 # created with SHA-256 object format and the upstream pos2-chip repo
 # uses SHA-1 — git refuses to mix the two within a submodule.
@@ -669,7 +669,6 @@ if(NOT DEFINED POS2_CHIP_DIR)
         pos2_chip
         GIT_REPOSITORY https://github.com/Chia-Network/pos2-chip
         GIT_TAG        ${POS2_CHIP_GIT_TAG}
-        SOURCE_DIR     "${CMAKE_SOURCE_DIR}/third_party/pos2-chip"
         SOURCE_SUBDIR  ".no-cmakelists-here"   # suppress auto add_subdirectory
     )
     FetchContent_MakeAvailable(pos2_chip)
