@@ -1420,6 +1420,227 @@ void owner_broker_restart()
     require(expired.get() && bounded, "transient owner retry extended its original absolute deadline");
 }
 
+void packed_singleton_reoffer()
+{
+    using namespace grow_controller_test;
+    using Clock = std::chrono::steady_clock;
+    constexpr uint8_t k = 18, strength = 2;
+    pool_test::Directory certificates;
+    auto ca = pool_test::issue(certificates.path, "packed-reoffer-ca");
+    auto owner_cert = pool_test::issue(certificates.path, "packed-reoffer-owner", &ca);
+    auto fast_cert = pool_test::issue(certificates.path, "packed-reoffer-fast", &ca);
+    auto slow_cert = pool_test::issue(certificates.path, "packed-reoffer-slow", &ca);
+    auto tls = pool_test::tls(ca, owner_cert); tls.timeout_ms = 3000;
+    auto worker_tls = [&](pool_test::Identity const& cert)
+    {
+        auto settings = pool_test::tls(ca, cert);
+        settings.timeout_ms = tls.timeout_ms; settings.worker_task_timeout_ms = 10000;
+        return settings;
+    };
+    auto fast_tls = worker_tls(fast_cert), slow_tls = worker_tls(slow_cert);
+    pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = tls;
+    RunningBroker broker(options);
+    auto const endpoint = broker.server.endpoint();
+    pool::Listener fast_peer({"127.0.0.1", 0}, fast_tls), slow_peer({"127.0.0.1", 0}, slow_tls);
+    pool::BrokerClient fast_control(endpoint, fast_tls), slow_control(endpoint, slow_tls);
+    auto offer = [](pool::Endpoint const& address)
+    {
+        pool::WorkerOffer result; result.endpoint = address; result.instance = pool::random_token();
+        result.compatibility = worker_compatibility(); result.capabilities = pool::capability(pool::Kind::GenerateGpu);
+        result.capacity = {1, 1, uint64_t(256) << 20, 1024};
+        result.generation_profiles = {{pool::Kind::GenerateGpu, k, strength, 1, result.capacity, 0, 1}};
+        return result;
+    };
+    auto const fast = offer(fast_peer.endpoint()), slow = offer(slow_peer.endpoint());
+    fast_control.register_worker(fast);
+
+    grow_controller_test::Identity requested{PlotGroupParams(PlotGroupId(std::string(64, '5')), k, strength, 0), {}};
+    auto const plot_id = requested.params.get_plot_params_for_index(0).get_plot_id().data();
+    auto const expected = worker_original_reference(k, strength, plot_id);
+    std::vector<uint32_t> boundaries;
+    std::vector<uint64_t> words;
+    PackedMemberValidation validation;
+    {
+        WorkerConfig settings; settings.capacity = {1, 1, uint64_t(256) << 20, 0};
+        settings.available_resources = pool_test::fixed_resources(settings.capacity);
+        WorkerService reference(settings);
+        reference.generate_local(k, strength, plot_id, [&](PackedFragmentTile const& tile, uint64_t count)
+        {
+            require(count == expected.size(), "packed reoffer reference changed its member size");
+            if (!tile.boundaries.empty()) { boundaries.assign(tile.boundaries.begin(), tile.boundaries.end()); validation = tile.validation; }
+            words.insert(words.end(), tile.words.begin(), tile.words.end());
+        }, {}, pool::Kind::GenerateCpu);
+    }
+    auto begin = [&](pool::Channel& channel, pool::BrokerClient& control)
+    {
+        auto frame = channel.receive(); pool::Reader body(frame.payload); auto const lease = pool::read_lease(body);
+        require(frame.type == pool::Message::Work && lease.task.generation_output == pool::GenerationOutput::Packed &&
+            lease.task.work_units == 1, "packed reoffer fixture did not receive a singleton");
+        auto const timeout = body.u32();
+        require(timeout && body.u8() == 1 && body.u8() == k && body.u8() == strength && body.u16() == 1 &&
+            std::ranges::equal(body.bytes(32), plot_id) && control.begin(lease, channel.peer_identity()),
+            "packed reoffer lost the original plot ID or request shape");
+        body.finish(); return std::pair{lease, timeout};
+    };
+    // These frame kinds match the worker's packed stream.
+    enum class PackedFrame : uint8_t { Prelude = 1, Boundaries, Words };
+    auto send_words = [](pool::Channel& channel, std::span<uint64_t const> payload)
+    {
+        pool::Writer frame(channel.max_frame_bytes());
+        frame.u8(uint8_t(PackedFrame::Words)); frame.u32(uint32_t(payload.size())); frame.words(payload);
+        channel.send(pool::Message::Data, frame.data());
+    };
+    auto send_prelude = [&](pool::Channel& channel)
+    {
+        auto const frame_bytes = channel.max_frame_bytes();
+        pool::Writer frame(frame_bytes); frame.u8(uint8_t(PackedFrame::Prelude)); frame.u64(expected.size());
+        frame.u64(validation.checked_count); frame.u32(validation.flags); frame.u64(boundaries.size());
+        channel.send(pool::Message::Data, frame.data());
+        auto pending = std::span(boundaries);
+        while (!pending.empty())
+        {
+            auto const part = pending.first(std::min<size_t>(pending.size(), (frame_bytes - 16) / sizeof(uint32_t)));
+            pool::Writer window(frame_bytes);
+            window.u8(uint8_t(PackedFrame::Boundaries)); window.u32(uint32_t(part.size()));
+            for (auto const offset : part) window.u32(offset);
+            channel.send(pool::Message::Data, window.data()); pending = pending.subspan(part.size());
+        }
+    };
+    auto complete = [&]
+    {
+        return std::async(std::launch::async, [&]
+        {
+            auto channel = fast_peer.accept(10000); require(bool(channel), "measured worker did not receive its packed request");
+            auto const [lease, timeout] = begin(channel, fast_control); send_prelude(channel);
+            auto pending = std::span(words);
+            while (!pending.empty())
+            {
+                auto const part = pending.first(std::min<size_t>(pending.size(), (channel.max_frame_bytes() - 16) / sizeof(uint64_t)));
+                send_words(channel, part); pending = pending.subspan(part.size());
+            }
+            pool::Writer end(channel.max_frame_bytes());
+            if (channel.generation_timing()) { end.u64(1); end.u64(0); end.u32(1); }
+            fast_control.finish(lease); channel.send(pool::Message::End, end.data());
+            return std::pair{lease, timeout};
+        });
+    };
+    slow_control.register_worker(slow);
+    auto const slow_id = pool::certificate_identity(slow_tls.cert_file);
+    auto const fast_id = pool::certificate_identity(fast_tls.cert_file);
+    for (bool cancelled : {false, true})
+    {
+        slow_control.worker_admission(slow.instance, pool::WorkerAdmission::Paused);
+        std::vector<WorkerTaskObservation> deliveries;
+        auto progress = std::make_shared<ProgressRegistry>();
+        bool testing = false;
+        uint64_t discarded_bytes = 0;
+        unsigned replacement_grants = 0;
+        Backend backend; backend.mode = "pool"; backend.cpu_scheduler = std::make_shared<CodecScheduler>(2); backend.progress = progress;
+        auto& settings = backend.pool_client_config;
+        settings.broker = endpoint; settings.tls = tls; settings.owner_id = cancelled ? "packed-stop" : "packed-move";
+        settings.generation_kind = pool::Kind::GenerateGpu; settings.cpu_scheduler = backend.cpu_scheduler;
+        settings.packed_receive_overlap = true;
+        settings.generation_capacity_changed = [](auto, auto, auto const&) {};
+        settings.generation_path = [slow_id](auto const& route, auto const&, uint32_t)
+        { return std::string(64, route.identity == slow_id ? 'c' : 'b'); };
+        settings.observe = [&](auto const& value) { deliveries.push_back(value); };
+        settings.selected = [&](auto const& value)
+        {
+            if (!testing || value.worker_identity != fast_id) return;
+            discarded_bytes = progress->received_bytes.load(); ++replacement_grants;
+        };
+        Arguments args; args.command = "fill"; args.pool_inflight = 1; args.pool_timeout_ms = 8000;
+        args.max_ram = uint64_t(1) << 30; args.pool_frame_bytes = tls.max_frame_bytes;
+        auto training = complete();
+        (void)backend.generate_pool(requested, 0, args);
+        (void)training.get();
+        auto client = backend.acquire_pool_client();
+        auto const before = client->stats();
+        auto const members = backend.pool_members.load();
+        deliveries.clear(); progress->received_bytes = 0;
+        testing = true;
+        slow_control.worker_admission(slow.instance, pool::WorkerAdmission::Accepting);
+
+        std::atomic<bool> stop{false};
+        auto slow_transfer = std::async(std::launch::async, [&]
+        {
+            auto channel = slow_peer.accept(5000); require(bool(channel), "owner skipped the unmeasured packed route");
+            auto const [lease, timeout] = begin(channel, slow_control); send_prelude(channel);
+            std::array<uint64_t, 512> partial{};
+            auto const prelude_bytes = boundaries.size() * sizeof(uint32_t);
+            auto const until = Clock::now() + std::chrono::seconds(4);
+            bool withdrawn = false, sent = false;
+            while (Clock::now() < until)
+            {
+                if (cancelled && sent && !stop.load())
+                {
+                    while (progress->received_bytes.load() <= prelude_bytes && Clock::now() < until)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    require(progress->received_bytes.load() > prelude_bytes, "cancel fixture did not receive its first word tile");
+                    stop.store(true);
+                }
+                auto const status = slow_control.status({pool::StatusSection::Jobs});
+                if (std::ranges::any_of(status.job_records, [&](auto const& job)
+                    { return job.owner_id == lease.owner_id && job.worker_instance == slow.instance &&
+                        job.state == pool::JobState::Cancelled; }))
+                { withdrawn = true; break; }
+                if (stop.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); continue; }
+                if (sent) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                try { send_words(channel, partial); }
+                catch (pool::TransientTransport const&) {} // The control cancellation can follow the closed data channel.
+                sent = true;
+            }
+            slow_control.finish(lease);
+            require(withdrawn && (!cancelled || progress->received_bytes.load() > prelude_bytes),
+                "the paced packed transfer was not withdrawn after partial payload");
+            return std::pair{lease, timeout};
+        });
+        decltype(complete()) replacement;
+        if (!cancelled) replacement = complete();
+        WorkerGenerationWindow window{Clock::now() + std::chrono::seconds(2), 1};
+        auto receipt = std::make_shared<WorkerGenerationProgress>(1);
+        receipt->admit(0, 1); window.receipt = {receipt, 0};
+        Producer producer{requested, nullptr, backend, args, args.max_ram, uint64_t(64) << 20};
+        std::vector<Member> output;
+        bool interrupted = false;
+        try { (void)producer.fill_pool(output, 0, 1, 0, "", {}, &stop, nullptr, 1, window); }
+        catch (std::exception const&) { if (!cancelled || !stop) throw; interrupted = true; }
+        auto const [original, original_timeout] = slow_transfer.get();
+        auto const after = client->stats();
+        if (cancelled)
+        {
+            require(interrupted && !replacement_grants, "cancelling partial packed output issued a replacement");
+            require(output.empty() && deliveries.empty() && backend.pool_members == members &&
+                after.completed_generation == before.completed_generation && !progress->generated,
+                "cancelling partial packed output exposed a member");
+            require(receipt->remaining(0, 1).ready == 1, "cancelling partial packed output retained its assignment");
+            continue;
+        }
+        auto const [retry, retry_timeout] = replacement.get();
+        require(retry.worker_identity == fast_id && retry.task.task_id == original.task.task_id &&
+            retry.task.sequence == original.task.sequence && retry.task.attempt > original.task.attempt,
+            "packed reoffer did not retry the same logical member on the measured route");
+        require(retry_timeout < original_timeout, "packed reoffer reset the original task deadline");
+        require(replacement_grants == 1 && discarded_bytes > boundaries.size() * sizeof(uint32_t),
+            "the measured worker was selected before the private receiver contained partial words");
+        require(output.size() == 1 && output.front().compact() && deliveries.size() == 1 &&
+            deliveries.front().member_id_count == 1 && deliveries.front().member_ids.front() == plot_id &&
+            backend.pool_members == members + 1 && after.completed_generation == before.completed_generation + 1 &&
+            after.failed_tasks == before.failed_tasks && !backend.pool_retries && progress->generated == 1 &&
+            receipt->remaining(0, 1).ready == 0,
+            "packed reoffer accounted for partial or duplicate output");
+        Directory directory;
+        Config cfg; cfg.capacity_bytes = uint64_t(64) << 20; cfg.memory_limit_bytes = args.max_ram;
+        cfg.window_bytes = cfg.checkpoint_bytes = 65536; cfg.codec_bytes = uint64_t(8) << 20; cfg.workers = 1;
+        auto const actual = directory.path / "packed-reoffer.gplot", canonical = directory.path / "packed-reference.gplot";
+        { Engine engine(actual.string(), cfg, false, initial_identity(requested)); engine.confirm_identity();
+          require(engine.append(output).accepted, "retried packed output could not be published"); }
+        { Engine engine(canonical.string(), cfg, false, initial_identity(requested)); engine.confirm_identity();
+          require(engine.append(Members(&expected, 1)).accepted, "packed reoffer reference could not be published"); }
+        require(contents(actual) == contents(canonical), "packed reoffer changed canonical publication");
+    }
+}
+
 void private_local_delegation(std::optional<fs::path> retained = {}, bool with_workers = false)
 {
     using namespace grow_controller_test;
@@ -2574,6 +2795,7 @@ try
     repartition_and_global_admission();
     late_packed_capacity();
     owner_broker_restart();
+    packed_singleton_reoffer();
     accepted_remote_publication();
     std::cout << "owner scratch recovery, global admission, packed prefetch, broker restart and remote publication passed\n";
 }

@@ -2729,9 +2729,13 @@ over separate interfaces also need space to receive each one.
 
 **If conditions change.** A worker can pause, disconnect or offer less RAM.
 The host can split or reassign unfinished work under its original deadline.
-Validated members keep their positions in the group. If the first
-part of a new transfer shows that an established worker can finish sooner,
-the host can move that member. The broker remembers the slow link briefly,
+Validated members keep their positions in the group. The host can move a
+member when the start of a transfer shows that an established worker can
+finish sooner. When assembling individual members in RAM, it keeps checking
+as data arrives or a link stalls. If another worker can take over, regenerate
+the same member and deliver it sooner after accounting for other queued
+work, the host discards the partial copy and retries under the original
+deadline. The broker remembers the slow link briefly,
 even if the worker changes how many CPU threads it offers. A successful
 delivery on that path clears the estimate. Only validated deliveries count.
 When a faster worker has delivered individual members but has yet to

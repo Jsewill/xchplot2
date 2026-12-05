@@ -758,6 +758,15 @@ public:
     CompactMemberReceiver& operator=(CompactMemberReceiver const&) = delete;
     CompactMemberReceiver(CompactMemberReceiver&&) = delete;
     CompactMemberReceiver& operator=(CompactMemberReceiver&&) = delete;
+    void restart()
+    {
+        group_tools::require(!finished_ && !hash_, "packed retry requires a private, unhashed receiver");
+        // A new prelude and its payload must overwrite the entire member
+        // before it can finish. Keep the allocation for the same fragment count.
+        written_ = 0;
+        member_.validated_deltas_ = false;
+        started_ = failed_ = false;
+    }
     void append(PackedFragmentTile const& tile)
     {
         group_tools::require(!finished_ && !failed_, "packed transfer is already finished or failed");
