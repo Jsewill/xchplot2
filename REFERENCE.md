@@ -2736,9 +2736,9 @@ When a faster worker has delivered individual members but has yet to
 deliver a batch of that size, the broker can estimate an independent
 batch from those individual timings.
 A worker can also receive a request to encode several members together.
-Before starting that transfer, the host can split the request and send
-the members separately when another worker can finish them sooner. This
-also works with workers that accept one independent member at a time.
+If a different worker has a better measured route, the host can split the
+request before sending the plot IDs. Each member keeps its original ID
+and deadline, even when the workers can take only one member at a time.
 A waiting batch keeps its place while an idle worker handles another job
 it can finish sooner.
 
@@ -2746,15 +2746,24 @@ it can finish sooner.
 deliveries at each batch size. To predict when a busy worker will be
 free, it uses receipts younger than the longer of the lease and worker
 registration timeouts (two minutes by default). A larger batch measured
-on the same route can also bound the time for a smaller request. For a finite job, two matching
-deliveries in the past 24 hours can guide the choice between available
-workers. Reuse requires the same plotting host, worker instance, data path
-and resource grant. A broker restart clears its delivery history.
+on the same route can also bound the time for a smaller request. Near
+the end of a job, the broker can estimate a packed batch from smaller
+deliveries on that route. For example, timings for a pair and a single
+member can help it decide whether to wait for a busy GPU to handle three.
+Each timing must match the resources the worker would receive for that size.
+Two matching deliveries in the past 24 hours can also guide the choice
+between available workers on a finite job. Reuse requires the same plotting
+host, worker instance, data path and resource grant. Restarting the broker
+clears its delivery history.
 
 For a specific scheduling decision, use `--phase-timing on` on the
 plotting host. The `packed_route_decline` and `packed_route_reprice`
 events identify the group, first member and batch width. On the broker,
-`compute broker --phase-timing on` reports the worker it selected and why.
+`compute broker --phase-timing on` shows which worker got each request and
+when busy workers are expected to be free. When the plotting host has no
+other work to overlap with a request, the log lists the workers considered.
+It includes their resource offers, any delivery-time estimates, and the
+reason a worker could not take the request.
 
 Observed member sizes help the plotting host serve destinations with room before probing
 nearly full ones. A repeatedly deferred destination still gets a turn.

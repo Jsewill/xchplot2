@@ -1167,11 +1167,20 @@ struct BrokerServer::Impl
     }
     struct Candidate { Kind kind; Resources resources; };
     std::optional<Candidate> eligible(Job const& job, std::string const& identity, Worker const& worker, Resources const& capacity,
-                                      std::optional<Kind> backend = {}, WaitReason* reason = nullptr) const
+                                      std::optional<Kind> backend = {}, WaitReason* reason = nullptr,
+                                      std::optional<Resources>* rejected_resources = nullptr) const
     {
         auto const& task = job.requested;
         auto const& offer = worker.offer;
-        auto reject = [&](WaitReason value) -> std::optional<Candidate> { if (reason) *reason = value; return {}; };
+        auto reject = [&](WaitReason value, Resources const* demand = nullptr) -> std::optional<Candidate>
+        {
+            if (reason)
+            {
+                *reason = value;
+                if (rejected_resources && demand) *rejected_resources = *demand;
+            }
+            return {};
+        };
         if (task.compatibility != (task.kind == Kind::Pack ? offer.codec_compatibility : offer.compatibility))
             return reject(WaitReason::Incompatible);
         if (task.k < offer.min_k || task.k > offer.max_k ||
@@ -1211,12 +1220,12 @@ struct BrokerServer::Impl
                 else if (kind == Kind::GenerateGpu || task.work_units != 1) return reject(WaitReason::UnsupportedParameters);
             }
             if (kind != Kind::GenerateGpu && demand.gpu_bytes) return reject(WaitReason::GpuCapacity);
-            if (demand.cpu_threads > capacity.cpu_threads) return reject(WaitReason::CpuCapacity);
-            if (demand.host_bytes > capacity.host_bytes) return reject(WaitReason::HostCapacity);
-            if (demand.gpu_bytes > capacity.gpu_bytes) return reject(WaitReason::GpuCapacity);
-            if (demand.slots > capacity.slots) return reject(WaitReason::SlotCapacity);
+            if (demand.cpu_threads > capacity.cpu_threads) return reject(WaitReason::CpuCapacity, &demand);
+            if (demand.host_bytes > capacity.host_bytes) return reject(WaitReason::HostCapacity, &demand);
+            if (demand.gpu_bytes > capacity.gpu_bytes) return reject(WaitReason::GpuCapacity, &demand);
+            if (demand.slots > capacity.slots) return reject(WaitReason::SlotCapacity, &demand);
             if (offer.admission != WorkerAdmission::Accepting)
-                return reject(offer.admission == WorkerAdmission::Paused ? WaitReason::WorkerPaused : WaitReason::WorkerDraining);
+                return reject(offer.admission == WorkerAdmission::Paused ? WaitReason::WorkerPaused : WaitReason::WorkerDraining, &demand);
             if (reason) *reason = WaitReason::None;
             return Candidate{kind, demand};
         };
@@ -1297,7 +1306,7 @@ struct BrokerServer::Impl
     };
     long double recent_cost(std::string const& identity, Worker const& worker, Task const& task, Kind kind, std::string const& owner,
                             Resources const& resources, Clock::time_point now, bool lower = false, DatedCost* dated = nullptr,
-                            long double elapsed = 0) const
+                            long double elapsed = 0, bool require_path = false) const
     {
         if (!task.work_units || task.work_units > max_generation_batch_members) return std::numeric_limits<long double>::max();
         auto const since = now - std::chrono::milliseconds(std::max(options.lease_ms, options.worker_ms));
@@ -1306,7 +1315,10 @@ struct BrokerServer::Impl
         auto const path = std::find_if(source.paths.begin(), source.paths.end(), [&](auto const& item)
             { return item.first == identity; });
         auto fresh = [&](History const& history, History::Price const& sample, bool bound)
-        { return sample.at > since && (bound || (history.owner == owner && (sample.origin.empty() || path == source.paths.end()))); };
+        {
+            return sample.at > since && (bound || (!require_path && history.owner == owner &&
+                (sample.origin.empty() || path == source.paths.end())));
+        };
         for (auto const& history : worker.histories)
             if ((path != source.paths.end() || history.owner == owner) && history.matches(task, kind, history.owner, resources.cpu_threads))
                 for (auto const& sample : history.prices[size_t(task.work_units - 1)])
@@ -1375,6 +1387,34 @@ struct BrokerServer::Impl
                 history.matches_output(job.requested, kind, job.owner))
                 return hint->remaining_ns;
         return 0;
+    }
+    long double packed_service_estimate(std::string const& identity, Worker const& worker, Job const& job, Kind kind,
+                                       Resources const& capacity, Clock::time_point now) const
+    {
+        auto const unknown = std::numeric_limits<long double>::max();
+        auto const width = job.requested.work_units;
+        if (kind != Kind::GenerateGpu || job.requested.generation_output != GenerationOutput::Packed ||
+            job.requested.independent_members || width < 2 || width > max_generation_batch_members) return unknown;
+
+        // Packed work delivers each member in order. Price the missing width as
+        // serial measured deliveries, including each smaller lease's setup.
+        // Each component needs a matching receipt for its data path and current resource grant.
+        std::array<long double, max_generation_batch_members + 1> finish;
+        finish.fill(unknown); finish[0] = 0;
+        Job smaller; smaller.requested = job.requested;
+        for (unsigned members = 1; members < width; ++members)
+        {
+            smaller.requested.work_units = members;
+            auto const grant = eligible(smaller, identity, worker, capacity, kind);
+            if (!grant) continue;
+            auto const cost = recent_cost(identity, worker, smaller.requested, kind, job.owner, grant->resources,
+                now, false, nullptr, 0, /*require_path=*/true);
+            if (cost == unknown) continue;
+            for (unsigned covered = members; covered <= width; ++covered)
+                if (finish[covered - members] != unknown)
+                    finish[covered] = std::min(finish[covered], finish[covered - members] + cost);
+        }
+        return finish[width];
     }
     static void clear_slow_transfer(Worker& worker, Lease const& lease, std::string const& owner, std::string const& origin)
     {
@@ -1577,11 +1617,18 @@ struct BrokerServer::Impl
                         << " reason=" << unsigned(reason) << '}';
                     continue;
                 }
-                auto const cost = recent ? forecast(*at->identity, *at->worker, job->requested, next->kind, job->owner, next->resources) :
+                auto cost = recent ? forecast(*at->identity, *at->worker, job->requested, next->kind, job->owner, next->resources) :
                     delivery_cost(*at->worker, job->requested, next->kind, job->owner, next->resources.cpu_threads).ns;
+                bool estimated = false;
+                if (recent && cost == unknown && job->finite && job->requested.generation_output == GenerationOutput::Packed &&
+                    !slow_transfer_cost(*at->identity, *at->worker, *job, next->kind, now))
+                {
+                    cost = packed_service_estimate(*at->identity, *at->worker, *job, next->kind, at->capacity, now);
+                    estimated = cost != unknown;
+                }
                 if (trace) *trace << " queued_route={job=" << job->status_id << " worker=" << *at->identity
                     << " cpus=" << next->resources.cpu_threads << " host_bytes=" << next->resources.host_bytes
-                    << " cost_ns=" << (cost == unknown ? -1 : cost) << '}';
+                    << " cost_ns=" << (cost == unknown ? -1 : cost) << (estimated ? " estimated=1}" : "}");
                 priced |= cost != unknown; unpriced |= cost == unknown;
                 if (!can_start || cost >= finish - at->ready) continue;
                 best = at; finish = at->ready + cost; required = next->resources;
@@ -1669,6 +1716,14 @@ struct BrokerServer::Impl
                     std::optional<std::ostringstream> trace;
                     if (pos2gpu::plot_runtime_options().phase_timing && job->requested.kind != Kind::Pack)
                         trace.emplace() << std::fixed << std::setprecision(0);
+                    bool const trace_candidates = trace && job->finite;
+                    auto const trace_candidate = [&](std::string const& identity, Worker const& worker, Kind kind, Resources const* demand)
+                    {
+                        *trace << " candidate={worker=" << identity << " kind=" << unsigned(kind)
+                            << " capacity_revision=" << worker.offer.capacity_revision;
+                        if (demand) *trace << " cpus=" << demand->cpu_threads << " host_bytes=" << demand->host_bytes
+                            << " gpu_bytes=" << demand->gpu_bytes << " slots=" << demand->slots;
+                    };
                     auto const grant = [&](char const* reason)
                     {
                         if (trace)
@@ -1700,9 +1755,15 @@ struct BrokerServer::Impl
                             target->second.offer.endpoint == preferred.endpoint)
                         {
                             auto const& worker = target->second;
-                            if (auto selected = eligible(*job, target->first, worker, capacity.at(target->first), Kind::GenerateGpu))
+                            auto const& available = capacity.at(target->first);
+                            if (auto selected = eligible(*job, target->first, worker, available, Kind::GenerateGpu))
                             {
                                 chosen = target->first; chosen_kind = selected->kind; chosen_resources = selected->resources;
+                                if (trace_candidates)
+                                {
+                                    trace_candidate(target->first, worker, chosen_kind, &chosen_resources);
+                                    *trace << " pricing=preferred}";
+                                }
                                 return grant("preferred");
                             }
                             // A busy target holds only this member. A paused or
@@ -1718,8 +1779,27 @@ struct BrokerServer::Impl
                         auto& worker = workers.at(identity);
                         for (auto const kind : {Kind::GenerateGpu, Kind::GenerateCpu, Kind::Pack})
                         {
-                            auto selected = eligible(*job, identity, worker, capacity.at(identity), kind);
-                            if (!selected) continue;
+                            auto const& available = capacity.at(identity);
+                            bool const trace_route = trace_candidates && (job->requested.kind == kind || (job->requested.kind == Kind::GenerateAny &&
+                                kind != Kind::Pack && (!job->requested.independent_members || kind == Kind::GenerateGpu) &&
+                                (worker.offer.capabilities & capability(kind))));
+                            WaitReason rejected = WaitReason::None;
+                            std::optional<Resources> rejected_resources;
+                            auto selected = eligible(*job, identity, worker, available, kind,
+                                trace_route ? &rejected : nullptr, trace_route ? &rejected_resources : nullptr);
+                            if (!selected)
+                            {
+                                if (trace_route)
+                                {
+                                    if (rejected_resources && worker.offer.admission == WorkerAdmission::Accepting &&
+                                        fits(*rejected_resources, worker.offer.capacity)) rejected = reserved_reason(rejected);
+                                    trace_candidate(identity, worker, kind, rejected_resources ? &*rejected_resources : nullptr);
+                                    *trace << " reason=" << wait_reason_name(rejected) << " free_cpus=" << available.cpu_threads
+                                        << " free_host_bytes=" << available.host_bytes << " free_gpu_bytes=" << available.gpu_bytes
+                                        << " free_slots=" << available.slots << '}';
+                                }
+                                continue;
+                            }
                             auto const sample = delivery_cost(worker, job->requested, selected->kind, job->owner, selected->resources.cpu_threads);
                             auto const wire = slow_transfer_cost(identity, worker, *job, selected->kind, now);
                             auto cost = sample.ns;
@@ -1729,12 +1809,24 @@ struct BrokerServer::Impl
                                 DatedCost dated;
                                 auto const prior = dispatch_cost(identity, worker, job->requested, selected->kind, job->owner,
                                     selected->resources, now, bounded, pending_delivery.contains(identity) ? nullptr : &dated);
-                                if (job->finite && !wire && prior < std::numeric_limits<long double>::max())
+                                auto const estimate = job->finite && !wire && prior == unknown ?
+                                    packed_service_estimate(identity, worker, *job, selected->kind, available, now) : unknown;
+                                if (trace_route)
                                 {
-                                    if (!incumbent || prior < best_cost)
+                                    trace_candidate(identity, worker, selected->kind, &selected->resources);
+                                    *trace << " recent_ns=" << (prior == unknown ? -1 : prior)
+                                        << " history_ns=" << (sample.ns == unknown ? -1 : sample.ns) << " wire_ns=" << wire;
+                                    if (estimate != unknown) *trace << " estimate_ns=" << estimate;
+                                    if (dated.samples) *trace << " dated_low_ns=" << dated.low
+                                        << " dated_high_ns=" << dated.high << " dated_samples=" << dated.samples;
+                                    *trace << '}';
+                                }
+                                if (auto const service = prior != unknown ? prior : estimate; job->finite && !wire && service != unknown)
+                                {
+                                    if (!incumbent || service < best_cost)
                                     {
                                         incumbent = true; chosen = identity; chosen_kind = selected->kind;
-                                        chosen_resources = selected->resources; best_cost = measured_cost = prior; wire_cost = 0;
+                                        chosen_resources = selected->resources; best_cost = service; measured_cost = prior; wire_cost = 0;
                                         explore = awaiting_first = false;
                                     }
                                     continue;
