@@ -1669,7 +1669,7 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
         work.resources.cpu_threads = 0; work.work_units = width; work.independent_members = width > 1;
         return work;
     };
-    auto model = profile(Kind::GenerateGpu); model.cpu_threads = model.resources.cpu_threads = 2; model.max_batch_members = 3;
+    auto model = profile(Kind::GenerateGpu); model.cpu_threads = model.resources.cpu_threads = 2; model.max_batch_members = 4;
     auto make_offer = [&](std::string instance, uint16_t port)
     {
         auto advertised = offer(std::move(instance), port); advertised.generation_threads = model.cpu_threads;
@@ -1751,6 +1751,27 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
         released->task.independent_members && fast.begin(*released, released->owner_identity),
         "the measured worker did not receive the intact contribution range on release");
     fast.finish(*released); second.finish(*alternate); slow.finish(*spare);
+
+    // Neither worker has delivered a four-member independent stream. A
+    // singleton on the fast route uses the same wire format and grant.
+    second.worker_admission(b.instance, WorkerAdmission::Paused);
+    slow.worker_admission(c.instance, WorkerAdmission::Paused);
+    auto first_wide = owner.acquire(session, next(4));
+    require(first_wide && fast.begin(*first_wide, first_wide->owner_identity), "the first independent batch did not start");
+    slow.worker_admission(c.instance, WorkerAdmission::Accepting);
+    auto next_wide = next(4);
+    require(!owner.acquire(session, next_wide, Clock::now()),
+        "a first independent batch ignored the measured singleton route in favor of a slow transfer");
+    auto joint = next(4); joint.independent_members = false;
+    auto different = owner.acquire(session, joint, Clock::now());
+    require(different && different->worker_identity == slow_id && slow.begin(*different, different->owner_identity),
+        "a joint batch incorrectly used an independent stream's serial estimate");
+    fast.finish(*first_wide);
+    auto intact = owner.acquire(session, next_wide, Clock::now());
+    require(intact && intact->worker_identity == fast_id && intact->task.work_units == 4 &&
+        fast.begin(*intact, intact->owner_identity), "the first independent width lost its measured worker on release");
+    fast.finish(*intact); slow.finish(*different);
+    second.worker_admission(b.instance, WorkerAdmission::Accepting);
 
     auto explore = [&](OwnerSession const& scope)
     {

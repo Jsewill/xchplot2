@@ -1491,6 +1491,19 @@ struct BrokerServer::Impl
         };
         std::vector<Route> routes;
         auto const unknown = std::numeric_limits<long double>::max();
+        auto forecast = [&](std::string const& id, Worker const& worker, Task const& task, Kind kind,
+                            std::string const& owner, Resources const& resources, long double elapsed = 0)
+        {
+            auto const cost = dispatch_cost(id, worker, task, kind, owner, resources, now, false, nullptr, elapsed);
+            if (cost != unknown || !slow_path || kind != Kind::GenerateGpu || task.work_units <= 1 ||
+                !task.independent_members || task.generation_output != GenerationOutput::Contributions) return cost;
+            // Each independent member uses the singleton's resources and wire
+            // format. Price a first batch as serial deliveries on this route
+            // when the alternative already has a measured slow transfer.
+            auto single = task; single.work_units = 1; single.independent_members = false;
+            auto const member = recent_cost(id, worker, single, kind, owner, resources, now);
+            return member == unknown ? unknown : member * task.work_units;
+        };
         if (trace) *trace << " releases=" << (recent ? "recent" : "history");
         for (auto const* running : active)
         {
@@ -1506,8 +1519,8 @@ struct BrokerServer::Impl
             if (recent)
             {
                 auto const elapsed = Nanoseconds(now - running->granted_at).count();
-                auto upper = dispatch_cost(at->first, at->second, lease.task, lease.task.kind, running->owner, held, now,
-                    false, nullptr, lease.task.work_units == 1 ? elapsed : 0);
+                auto upper = forecast(at->first, at->second, lease.task, lease.task.kind, running->owner, held,
+                    lease.task.work_units == 1 ? elapsed : 0);
                 bool const first_joint = upper == unknown && !lease.task.independent_members;
                 bool const packed = lease.task.generation_output == GenerationOutput::Packed;
                 if ((first_joint || upper <= elapsed) && lease.task.kind == Kind::GenerateGpu &&
@@ -1564,7 +1577,7 @@ struct BrokerServer::Impl
                         << " reason=" << unsigned(reason) << '}';
                     continue;
                 }
-                auto const cost = recent ? dispatch_cost(*at->identity, *at->worker, job->requested, next->kind, job->owner, next->resources, now) :
+                auto const cost = recent ? forecast(*at->identity, *at->worker, job->requested, next->kind, job->owner, next->resources) :
                     delivery_cost(*at->worker, job->requested, next->kind, job->owner, next->resources.cpu_threads).ns;
                 if (trace) *trace << " queued_route={job=" << job->status_id << " worker=" << *at->identity
                     << " cpus=" << next->resources.cpu_threads << " host_bytes=" << next->resources.host_bytes
