@@ -1888,6 +1888,112 @@ void finite_generation(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     next(GenerationOutput::Packed, 3);
     require(!owner.finite_packed_route(session, job), "a moved worker inherited its former finite placement");
 }
+void finite_packed_queue_route(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls,
+                               TlsOptions const& spare_tls)
+{
+    using Clock = std::chrono::steady_clock;
+    options.lease_ms = options.worker_ms = 60000;
+    RunningBroker running(options); auto const endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), fast(endpoint, fast_tls), spare(endpoint, spare_tls);
+    auto a = offer("queued-packed-fast", 49452);
+    auto gpu = profile(Kind::GenerateGpu); gpu.max_batch_members = 3; gpu.member_host_bytes = 512;
+    a.capacity.slots = 1; a.capacity.gpu_bytes = gpu.resources.gpu_bytes;
+    a.capabilities |= capability(gpu.kind); a.generation_profiles = {gpu};
+    auto b = a; b.instance = "queued-packed-spare"; ++b.endpoint.port;
+    auto const fast_id = certificate_identity(fast_tls.cert_file), spare_id = certificate_identity(spare_tls.cert_file);
+    std::string const fast_path(64, 'a'), spare_path(64, 'b');
+    auto const session = owner.open_owner("queued-packed-quote");
+    uint64_t sequence = 0;
+    auto next = [&](unsigned members)
+    {
+        ++sequence;
+        auto work = task("queued-packed-" + std::to_string(sequence), sequence);
+        work.kind = Kind::GenerateGpu; work.work_units = members;
+        return work;
+    };
+    auto start = [&](BrokerClient& worker, Task const& work)
+    {
+        auto lease = owner.acquire(session, work, Clock::now());
+        require(lease && worker.begin(*lease, lease->owner_identity), "packed quote fixture did not start on its expected worker");
+        return *lease;
+    };
+    auto learn = [&](BrokerClient& worker, unsigned width, uint64_t duration, std::string const& path)
+    {
+        auto const lease = start(worker, next(width));
+        worker.finish(lease); owner.delivered(lease, {duration, 32 * width, 1024 * width}, path);
+    };
+    auto quote = [&](unsigned width = 3) { return owner.finite_packed_route(session, next(width)); };
+    auto bind = [&](std::string const& path)
+    {
+        BrokerClient::GenerationPaths paths{{fast_id, fast_path}, {spare_id, path}};
+        std::sort(paths.begin(), paths.end());
+        require(owner.generation_paths(session, paths), "could not bind packed quote paths");
+    };
+
+    fast.register_worker(a); bind(spare_path);
+    learn(fast, 1, 12'000'000'000, fast_path);
+    learn(fast, 3, 21'000'000'000, fast_path);
+    auto held = start(fast, next(1));
+    spare.register_worker(b);
+    require(!quote(), "a busy packed quote displaced a genuinely unmeasured entrant");
+    fast.finish(held);
+
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    auto const trial = start(spare, next(1));
+    require(owner.decline_slow_transfer(trial, 38'000'000'000, options.lease_ms, spare_path), "packed quote fixture lost its slow path bound");
+    spare.finish(trial);
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    held = start(fast, next(1));
+    auto const offered = quote();
+    require(offered && offered->first == fast_id && !quote(2),
+        "a short busy release lost its exact packed price or quoted an unmeasured width");
+    bind(std::string(64, 'c'));
+    require(!quote(), "a busy packed quote inherited a different path's transfer bound");
+    bind(spare_path);
+    auto const full = a.capacity.host_bytes;
+    a.capacity.host_bytes = gpu.resources.host_bytes + gpu.member_host_bytes; ++a.capacity_revision;
+    fast.register_worker(a);
+    require(!quote(), "a queued packed width exceeded its worker's revised offer");
+    a.capacity.host_bytes = full; ++a.capacity_revision;
+    fast.register_worker(a);
+
+    auto const ahead = next(1);
+    require(!owner.acquire(session, ahead, Clock::now()), "the predecessor did not queue on its measured incumbent");
+    require(!quote(), "the packed quote ignored a predecessor that makes a split finish earlier");
+    owner.cancel(session, ahead.task_id, ahead.attempt);
+    auto const whole = next(3);
+    require(!owner.acquire(session, whole, Clock::now()), "the intact packed request did not wait for its earlier release");
+    fast.finish(held);
+    auto const received = start(fast, whole);
+    require(received.task.work_units == 3, "the packed quote changed the acquired work width");
+    fast.finish(received);
+
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    auto const brief = start(spare, next(1));
+    unsigned const valid_ms = 50;
+    require(owner.decline_slow_transfer(brief, 38'000'000'000, valid_ms, spare_path), "could not replace the expiring transfer bound");
+    auto const expired = Clock::now() + std::chrono::milliseconds(valid_ms);
+    spare.finish(brief);
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    held = start(fast, next(1));
+    std::this_thread::sleep_until(expired);
+    require(!quote(), "an expired transfer bound continued to suppress exploration");
+    fast.finish(held);
+
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    learn(spare, 1, 24'000'000'000, spare_path);
+    spare.worker_admission(b.instance, WorkerAdmission::Paused);
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    held = start(fast, next(1));
+    spare.worker_admission(b.instance, WorkerAdmission::Accepting);
+    require(!quote(), "a faster idle singleton lost to a queued packed route");
+    fast.worker_admission(a.instance, WorkerAdmission::Paused);
+    auto const occupied = start(spare, next(1));
+    fast.worker_admission(a.instance, WorkerAdmission::Accepting);
+    auto const both_busy = quote();
+    require(both_busy && both_busy->first == fast_id, "the packed quote counted a busy singleton route as idle");
+    spare.finish(occupied); fast.finish(held);
+}
 void finite_packed_service_estimate(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls,
                                     TlsOptions const& slow_tls)
 {
@@ -3150,6 +3256,7 @@ int main() try
     generation_pending_delivery(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
     declined_generation_transfer(options, a_tls, tls(ca, wa), tls(ca, wb), b_tls);
     finite_generation(options, a_tls, tls(ca, wa), tls(ca, wb));
+    finite_packed_queue_route(options, a_tls, tls(ca, wa), tls(ca, wb));
     finite_packed_service_estimate(options, a_tls, tls(ca, wa), tls(ca, wb));
     measured_singleton_before_unpriced_batch(options, a_tls, tls(ca, wa), tls(ca, wb), true);
     measured_singleton_before_unpriced_batch(options, a_tls, tls(ca, wa), tls(ca, wb), false);
