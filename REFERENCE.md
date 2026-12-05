@@ -2729,8 +2729,9 @@ over separate interfaces also need space to receive each one.
 The host can split or reassign unfinished work under its original deadline.
 Validated members keep their positions in the group. If the first
 part of a new transfer shows that an established worker can finish sooner,
-the host can move that member. The broker remembers this estimate briefly
-for the same route. Only validated deliveries count as delivered.
+the host can move that member. The broker remembers the slow link briefly,
+even if the worker changes how many CPU threads it offers. A successful
+delivery on that path clears the estimate. Only validated deliveries count.
 A waiting batch keeps its place while an idle worker handles another job
 it can finish sooner.
 
@@ -3305,9 +3306,10 @@ for both broker options and keep the worker listener and advertisement on
 the dedicated link. The plotting host must be able to reach the advertised
 worker port.
 
-For a detailed record of how the broker assigns packed members, start
-`compute broker` with `--phase-timing on`. Its log includes the selected
-worker, the estimated delivery time and the reason for the assignment.
+To see why a worker received a plotting task, start `compute broker` with
+`--phase-timing on`. The log shows the output format, selected worker,
+estimated delivery time and reason for each generation grant. This covers
+groups assembled in RAM and groups built from HDD scratch.
 
 A worker using explicit `--ca`, `--cert` and `--key` files runs in the
 foreground. Enroll the machine with `compute join` to use `--background`.

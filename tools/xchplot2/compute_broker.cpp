@@ -60,7 +60,7 @@ void help(bool all)
         "  --max-workers N      registered workers, default 128\n"
         "  --max-owners N       plotting job owners, default 128\n"
         "  --max-tasks N        queued, active, and recent task records, default 4096\n"
-        "  --phase-timing on|off  trace packed generation grants and worker releases\n"
+        "  --phase-timing on|off  show generation grants, worker choices and expected release times\n"
         "Work and pool control require a trusted client certificate. Restarting invalidates existing task assignments.\n";
     else std::cout << "Use --help-all for TLS, scheduling and connection limits.\n";
     std::cout << pos2gpu::compute_output_help;

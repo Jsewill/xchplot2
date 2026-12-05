@@ -1666,7 +1666,7 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
         ++sequence;
         auto work = task("slow-transfer-" + std::to_string(sequence), sequence);
         work.kind = Kind::GenerateGpu; work.generation_output = GenerationOutput::Contributions;
-        work.resources.cpu_threads = 2; work.work_units = width; work.independent_members = width > 1;
+        work.resources.cpu_threads = 0; work.work_units = width; work.independent_members = width > 1;
         return work;
     };
     auto model = profile(Kind::GenerateGpu); model.cpu_threads = model.resources.cpu_threads = 2; model.max_batch_members = 3;
@@ -1678,6 +1678,12 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
         return advertised;
     };
     auto a = make_offer("fast-transfer", 49472), b = make_offer("second-transfer", 49473), c = make_offer("cold-transfer", 49474);
+    auto resize_slow = [&](uint32_t threads)
+    {
+        c.capacity.cpu_threads = c.generation_threads = threads;
+        c.generation_profiles.front().cpu_threads = c.generation_profiles.front().resources.cpu_threads = threads;
+        ++c.capacity_revision; slow.register_worker(c);
+    };
     auto bind_paths = [&](OwnerSession const& scope, std::string const& path)
     {
         BrokerClient::GenerationPaths paths{{fast_id, fast_path}, {second_id, second_path}, {slow_id, path}};
@@ -1686,7 +1692,7 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
     };
     auto learn = [&](OwnerSession const& scope, BrokerClient& worker, std::string const& path, uint64_t per_member_ns)
     {
-        for (unsigned width : {1u, 2u})
+        for (unsigned width : {1u, 2u, 3u})
         {
             auto lease = owner.acquire(scope, next(width));
             require(lease && worker.begin(*lease, lease->owner_identity), "feedback fixture did not start the measured worker");
@@ -1708,8 +1714,10 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
     require(performance().members == delivered.members && performance().output_bytes == delivered.output_bytes,
         "a partial transfer was recorded as a validated receipt");
 
+    resize_slow(3);
     auto pair = owner.acquire(session, next(2));
-    require(pair && fast.begin(*pair, pair->owner_identity), "the slow worker took another ordinary wide grant after its feedback");
+    require(pair && pair->worker_identity == fast_id && fast.begin(*pair, pair->owner_identity),
+        "a changed CPU offer lost the slow transfer on the same GPU path");
     auto const finite = Clock::now();
     auto alternate = owner.acquire(session, next(2), finite);
     require(alternate && second.begin(*alternate, alternate->owner_identity), "the other eligible GPU lost a finite independent batch");
@@ -1722,7 +1730,27 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
     second.finish(*alternate);
     alternate = owner.acquire(session, tail, finite);
     require(alternate && second.begin(*alternate, alternate->owner_identity), "the finite wide grant lost the other measured route when it released");
-    fast.finish(*pair); second.finish(*alternate);
+
+    // Queue both requests before reopening the idle lane. The later output
+    // has no delivery history on the two measured contribution routes.
+    slow.worker_admission(c.instance, WorkerAdmission::Paused);
+    auto const range = next(3);
+    auto later = next(1); later.generation_output = GenerationOutput::Fresh;
+    auto const now = Clock::now(), overlap = now + std::chrono::seconds(2);
+    auto bounded = owner.with_deadline(now + std::chrono::seconds(15));
+    require(!bounded.acquire(session, range, overlap) && !bounded.acquire(session, later, overlap),
+        "the blocked contribution range and fresh request did not leave both measured grants busy");
+    slow.worker_admission(c.instance, WorkerAdmission::Accepting);
+    require(!bounded.acquire(session, range, overlap), "a later unpriced output sent a measured contribution range to the slow link");
+    auto spare = bounded.acquire(session, later, overlap);
+    require(spare && spare->worker_identity == slow_id && slow.begin(*spare, spare->owner_identity),
+        "the unpriced fresh request missed the eligible idle worker");
+    fast.finish(*pair);
+    auto released = bounded.acquire(session, range, overlap);
+    require(released && released->worker_identity == fast_id && released->task.work_units == range.work_units &&
+        released->task.independent_members && fast.begin(*released, released->owner_identity),
+        "the measured worker did not receive the intact contribution range on release");
+    fast.finish(*released); second.finish(*alternate); slow.finish(*spare);
 
     auto explore = [&](OwnerSession const& scope)
     {
@@ -1744,6 +1772,15 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
     sole = owner.acquire(session, next(2));
     require(sole && slow.begin(*sole, sole->owner_identity), "a validated faster delivery did not retire the transfer hint");
     slow.finish(*sole);
+
+    slow.worker_admission(c.instance, WorkerAdmission::Paused);
+    auto busy = owner.acquire(session, next(1));
+    require(busy && fast.begin(*busy, busy->owner_identity), "the measured GPU did not start its next singleton");
+    resize_slow(2);
+    auto recovered = owner.acquire(session, next(1));
+    require(recovered && recovered->worker_identity == slow_id && slow.begin(*recovered, recovered->owner_identity),
+        "returning to the original CPU offer revived cleared transfer feedback");
+    slow.finish(*recovered); fast.finish(*busy);
 }
 void finite_generation(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& fast_tls, TlsOptions const& entrant_tls)
 {
