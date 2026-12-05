@@ -946,9 +946,10 @@ struct BrokerServer::Impl
         std::array<std::vector<Price>, max_generation_batch_members> prices;
         struct SlowTransfer { uint64_t remaining_ns, owner_generation; Clock::time_point until; std::string origin; };
         std::optional<SlowTransfer> slow_transfer{};
+        bool matches_output(Task const& task, Kind selected, std::string const& source) const
+        { return owner == source && kind == selected && k == task.k && strength == task.strength && output == task.generation_output; }
         bool matches(Task const& task, Kind selected, std::string const& source, uint32_t threads, bool framing = true) const
-        { return owner == source && kind == selected && k == task.k && strength == task.strength && cpu_threads == threads &&
-            output == task.generation_output && (!framing || independent == task.independent_members); }
+        { return matches_output(task, selected, source) && cpu_threads == threads && (!framing || independent == task.independent_members); }
         long double cost(uint64_t units, bool singletons = false) const
         {
             long double total = 0, same = 0; size_t used = 0, exact = 0;
@@ -1361,19 +1362,28 @@ struct BrokerServer::Impl
         }
         return cost;
     }
-    long double slow_transfer_cost(std::string const& identity, Worker const& worker, Job const& job, Candidate const& selected,
+    long double slow_transfer_cost(std::string const& identity, Worker const& worker, Job const& job, Kind kind,
                                    Clock::time_point now) const
     {
-        if (selected.kind != Kind::GenerateGpu || job.requested.generation_output == GenerationOutput::Fresh) return 0;
+        if (kind != Kind::GenerateGpu || job.requested.generation_output == GenerationOutput::Fresh) return 0;
         auto const& source = owners.at(job.owner);
         auto const path = std::find_if(source.paths.begin(), source.paths.end(), [&](auto const& item) { return item.first == identity; });
         if (path == source.paths.end()) return 0;
         for (auto const& history : worker.histories)
             if (auto const& hint = history.slow_transfer; hint && now < hint->until &&
                 hint->owner_generation == source.session.generation && hint->origin == path->second &&
-                history.matches(job.requested, selected.kind, job.owner, selected.resources.cpu_threads, false))
+                history.matches_output(job.requested, kind, job.owner))
                 return hint->remaining_ns;
         return 0;
+    }
+    static void clear_slow_transfer(Worker& worker, Lease const& lease, std::string const& owner, std::string const& origin)
+    {
+        // A measured payload crosses the same path after a CPU grant changes.
+        // Keep one wire observation for that path across all generation timings.
+        for (auto& history : worker.histories)
+            if (auto const& hint = history.slow_transfer; hint && hint->owner_generation == lease.owner_generation &&
+                hint->origin == origin && history.matches_output(lease.task, lease.task.kind, owner))
+                history.slow_transfer.reset();
     }
     struct DeliveryCost { long double ns = std::numeric_limits<long double>::max(); uint64_t assigned = 0; };
     static DeliveryCost delivery_cost(Worker const& worker, Task const& task, Kind kind, std::string const& owner, uint32_t threads)
@@ -1469,7 +1479,7 @@ struct BrokerServer::Impl
     }
     bool earlier_on_release(std::vector<Job*> const& queue, Job const& waiting, std::vector<Job const*> const& active,
         Availability const& free, std::string const& idle, Kind idle_kind, long double idle_ns, Clock::time_point now,
-        bool recent = false, long double* waiting_service = nullptr, std::ostream* trace = nullptr) const
+        bool slow_path, bool recent, long double* waiting_service, std::ostream* trace) const
     {
         struct Route
         {
@@ -1574,9 +1584,12 @@ struct BrokerServer::Impl
             }
             if (job == &waiting)
             {
+                if (waiting_service) *waiting_service = finish - best->ready;
+                // This request and the work ahead of it fit before the slow
+                // transfer would finish. Later jobs get their own choice of route.
+                if (slow_path) return true;
                 earlier_singleton = idle_ns != unknown && waiting.requested.work_units == 1 &&
                     (waiting.finite || waiting.other_work_until != Clock::time_point{});
-                if (waiting_service) *waiting_service = finish - best->ready;
             }
             best->ready = finish;
             if (!fits(required, best->held))
@@ -1641,15 +1654,16 @@ struct BrokerServer::Impl
                     long double best_cost = unknown, measured_cost = unknown, wire_cost = 0;
                     uint64_t oldest_age = 0;
                     std::optional<std::ostringstream> trace;
-                    if (pos2gpu::plot_runtime_options().phase_timing && job->requested.kind != Kind::Pack &&
-                        job->requested.generation_output == GenerationOutput::Packed)
+                    if (pos2gpu::plot_runtime_options().phase_timing && job->requested.kind != Kind::Pack)
                         trace.emplace() << std::fixed << std::setprecision(0);
                     auto const grant = [&](char const* reason)
                     {
                         if (trace)
                         {
+                            static constexpr std::array outputs{"packed", "contributions", "fresh"};
                             *trace << " at_ns=" << Nanoseconds(now.time_since_epoch()).count() << " job=" << job->status_id
                                 << " worker=" << chosen << " kind=" << unsigned(chosen_kind) << " members=" << job->requested.work_units
+                                << " output=" << outputs.at(size_t(job->requested.generation_output))
                                 << " cpus=" << chosen_resources.cpu_threads << " host_bytes=" << chosen_resources.host_bytes
                                 << " gpu_bytes=" << chosen_resources.gpu_bytes << " other_work_ns=" << (bounded ? other_work : -1)
                                 << " cost_ns=" << (best_cost == unknown ? -1 : best_cost)
@@ -1663,7 +1677,7 @@ struct BrokerServer::Impl
                     auto const earlier = [&](long double cost, bool recent = false, long double* service = nullptr)
                     {
                         return earlier_on_release(queue, *job, active_generation, capacity, chosen, chosen_kind,
-                            cost, now, recent, service, trace ? &*trace : nullptr);
+                            cost, now, wire_cost > 0, recent, service, trace ? &*trace : nullptr);
                     };
                     if (job->preferred && now < job->preferred->until)
                     {
@@ -1684,7 +1698,7 @@ struct BrokerServer::Impl
                         }
                     }
                     bool const gpu = job->requested.kind == Kind::GenerateGpu || job->requested.kind == Kind::GenerateAny;
-                    bool explore = false, awaiting_first = false, incumbent = false, slow_transfer = false;
+                    bool explore = false, awaiting_first = false, incumbent = false;
                     DatedRoutes dated_routes;
                     for (auto const& identity : candidates)
                     {
@@ -1694,7 +1708,7 @@ struct BrokerServer::Impl
                             auto selected = eligible(*job, identity, worker, capacity.at(identity), kind);
                             if (!selected) continue;
                             auto const sample = delivery_cost(worker, job->requested, selected->kind, job->owner, selected->resources.cpu_threads);
-                            auto const wire = slow_transfer_cost(identity, worker, *job, *selected, now);
+                            auto const wire = slow_transfer_cost(identity, worker, *job, selected->kind, now);
                             auto cost = sample.ns;
                             bool exceeds_overlap = false;
                             if (job->finite || bounded)
@@ -1708,7 +1722,7 @@ struct BrokerServer::Impl
                                     {
                                         incumbent = true; chosen = identity; chosen_kind = selected->kind;
                                         chosen_resources = selected->resources; best_cost = measured_cost = prior; wire_cost = 0;
-                                        explore = awaiting_first = slow_transfer = false;
+                                        explore = awaiting_first = false;
                                     }
                                     continue;
                                 }
@@ -1749,7 +1763,7 @@ struct BrokerServer::Impl
                                 (!trial && !explore && std::pair(active_trial, cost) < std::pair(awaiting_first, best_cost)))
                             { chosen = identity; chosen_kind = selected->kind; chosen_resources = selected->resources;
                             best_cost = cost; measured_cost = sample.ns; wire_cost = wire; oldest_age = age;
-                            explore = trial; awaiting_first = active_trial; slow_transfer = wire > 0; }
+                            explore = trial; awaiting_first = active_trial; }
                         }
                     }
                     if (chosen.empty()) return false;
@@ -1757,7 +1771,7 @@ struct BrokerServer::Impl
                     // A recent exact-width route can release in time for every ready request.
                     if (job->finite)
                     {
-                        if (waiting.size() == 1 && earlier(incumbent || slow_transfer ? best_cost : unknown, true)) return false;
+                        if (waiting.size() == 1 && earlier(incumbent || wire_cost > 0 ? best_cost : unknown, true)) return false;
                         // Older receipts only compare immediately available workers.
                         // Overlapping intervals leave the ordinary trial order in place.
                         if (!incumbent && dated_routes.separated())
@@ -2433,10 +2447,12 @@ struct BrokerServer::Impl
             if (worker != workers.end() && worker->second.offer.instance == lease.worker_instance &&
                 worker->second.offer.endpoint == lease.endpoint && job.granted_at >= worker->second.route_since)
             {
+                auto origin = identity + ':' + path;
+                clear_slow_transfer(worker->second, lease, job.owner, origin);
                 auto& hint = history(worker->second, lease.task, lease.task.kind, job.owner, lease.task.resources.cpu_threads).slow_transfer;
                 auto const limit = uint64_t(std::chrono::nanoseconds(std::chrono::hours(1)).count());
                 auto const until = now + std::chrono::milliseconds(std::min(valid_ms, lease.ttl_ms));
-                hint = History::SlowTransfer{std::min(remaining, limit), lease.owner_generation, until, identity + ':' + path};
+                hint = History::SlowTransfer{std::min(remaining, limit), lease.owner_generation, until, std::move(origin)};
             }
             // Apply the hint before freeing capacity or scheduling another job.
             // A running worker still owns its reservation through Finish.
@@ -2470,10 +2486,7 @@ struct BrokerServer::Impl
                 if (job.state == State::Running && !current) throw StaleDelivery("delivery worker registration expired");
                 if (current && worker->second.offer.endpoint == lease.endpoint && job.granted_at >= worker->second.route_since)
                 {
-                    for (auto& sample : worker->second.histories)
-                        if (auto const& hint = sample.slow_transfer; hint && hint->owner_generation == lease.owner_generation &&
-                            hint->origin == origin && sample.matches(lease.task, lease.task.kind, job.owner, lease.task.resources.cpu_threads, false))
-                            sample.slow_transfer.reset();
+                    clear_slow_transfer(worker->second, lease, job.owner, origin);
                     history(worker->second, lease.task, lease.task.kind, job.owner, lease.task.resources.cpu_threads).add({elapsed, input, output}, lease.task.work_units, lease.task.resources, std::move(origin));
                 }
                 auto add = [](uint64_t& count, uint64_t amount) { count += std::min(amount, UINT64_MAX - count); };
