@@ -50,6 +50,7 @@ namespace
 {
 using Clock = std::chrono::steady_clock;
 constexpr char broker_restarted[] = "broker restarted; open a new owner session";
+constexpr char lease_withdrawn[] = "compute lease withdrawn by its owner";
 void require(bool value, char const* message) { if (!value) throw std::runtime_error(message); }
 enum class ErrorCode : uint8_t { Invalid = 1, StaleOwner = 2, StaleDelivery = 3, StaleLease = 4 };
 constexpr char worker_registration_conflict[] = "another worker instance already uses this node certificate";
@@ -347,6 +348,7 @@ std::vector<uint8_t> BrokerClient::call(Writer const& writer, std::string* peer_
         if (code == ErrorCode::StaleOwner && message == broker_restarted) throw BrokerRestarted("compute broker: " + message);
         if (code == ErrorCode::StaleOwner) throw StaleOwnerSession("compute broker: " + message);
         if (code == ErrorCode::StaleDelivery) throw StaleDelivery("compute broker: " + message);
+        if (code == ErrorCode::StaleLease && message == lease_withdrawn) throw LeaseWithdrawn("compute broker: " + message);
         if (code == ErrorCode::StaleLease) throw StaleLease("compute broker: " + message);
         // V8 brokers refuse a full table before creating the row or consuming
         // its sequence. Only that authenticated Acquire response proves it safe to resubmit.
@@ -612,7 +614,17 @@ void BrokerClient::cancel(OwnerSession const& owner, std::string const& task, ui
     auto bytes = call(writer); Reader(bytes).finish();
 }
 void BrokerClient::renew(Lease const& lease)
-{ auto writer = request(Operation::Renew); write_lease(writer, lease); auto bytes = call(writer); Reader(bytes).finish(); }
+{
+    auto writer = request(Operation::Renew); write_lease(writer, lease);
+    std::string identity, node;
+    try { auto bytes = call(writer, &identity, &node); Reader(bytes).finish(); }
+    catch (LeaseWithdrawn const&)
+    {
+        if (identity != lease.broker_identity || (!node.empty() && node != lease.broker_node_id))
+            throw StaleLease("withdrawal reply differs from authenticated lease authority");
+        throw;
+    }
+}
 std::vector<uint8_t> BrokerClient::call_profiles(std::span<GenerationProfile const> profiles,
     std::function<Writer(bool)> const& encode, std::string* peer_identity, std::string* peer_node_id)
 {
@@ -1034,7 +1046,7 @@ struct BrokerServer::Impl
         std::optional<GenerationPreference> preferred;
         Clock::time_point created = Clock::now();
         Clock::time_point unreported_finish{};
-        bool observed = false, finite = false, abandoned = false;
+        bool observed = false, finite = false, abandoned = false, withdrawn = false;
         struct Failure { std::string worker, instance; Kind kind; };
         std::vector<Failure> failures;
     };
@@ -2290,7 +2302,7 @@ struct BrokerServer::Impl
                         job.status_id = ++next_status_id;
                     }
                     job.requested = task; job.lease.reset(); job.state = State::Queued;
-                    job.observed = job.abandoned = false; job.unreported_finish = {};
+                    job.observed = job.abandoned = job.withdrawn = false; job.unreported_finish = {};
                     job.start_by = Clock::time_point::max(); job.preferred.reset();
                 }
                 else require(task == job.requested, "stale or changed task attempt");
@@ -2312,7 +2324,7 @@ struct BrokerServer::Impl
                 require(it->second.requested.attempt == attempt, "stale cancellation attempt");
                 auto& job = it->second;
                 if (job.state == State::Granted) release_unstarted(job);
-                else if (job.state == State::Running) job.state = State::Cancelled;
+                else if (job.state == State::Running) { job.state = State::Cancelled; job.withdrawn = true; }
                 else if (job.state == State::Queued) job.state = State::Finished;
                 job.unreported_finish = {}; job.touched = Clock::now();
             }
@@ -2476,6 +2488,7 @@ struct BrokerServer::Impl
             auto lease = read_lease(reader); reader.finish();
             require(identity == lease.worker_identity, "only worker may renew running work");
             auto& job = lease_job(lease);
+            if (job.withdrawn) throw LeaseWithdrawn(lease_withdrawn);
             if (job.state != State::Running || !active_owner(job)) throw StaleLease("compute lease is not running or its owner was fenced");
             job.expires = Clock::now() + std::chrono::milliseconds(options.lease_ms); break;
         }
@@ -2561,7 +2574,7 @@ struct BrokerServer::Impl
             }
             // Apply the hint before freeing capacity or scheduling another job.
             // A running worker still owns its reservation through Finish.
-            if (job.state == State::Running) job.state = State::Cancelled;
+            if (job.state == State::Running) { job.state = State::Cancelled; job.withdrawn = true; }
             job.unreported_finish = {}; job.touched = now;
             schedule(); break;
         }

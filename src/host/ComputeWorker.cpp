@@ -79,16 +79,16 @@ bool phase_timing()
 {
     return pos2gpu::plot_runtime_options().phase_timing;
 }
-void trace_task_failure(pool::Lease const& lease, char const* side, char const* reason) noexcept
+void trace_incomplete_task(pool::Lease const& lease, char const* side, char const* reason, bool withdrawn = false) noexcept
 {
     if (!phase_timing()) return;
     try
     {
         auto const& task = lease.task;
         auto const message = pool::worker_diagnostic(reason);
-        std::fprintf(stderr, "[pool-task-failure] side=%s worker=%s instance=%s sequence=%" PRIu64 " attempt=%" PRIu64 " "
+        std::fprintf(stderr, "[pool-task-%s] side=%s worker=%s instance=%s sequence=%" PRIu64 " attempt=%" PRIu64 " "
                      "kind=%s k=%u strength=%u work_units=%" PRIu64 " reason=%s\n",
-                     side, lease.worker_identity.c_str(), lease.worker_instance.c_str(),
+                     withdrawn ? "withdrawal" : "failure", side, lease.worker_identity.c_str(), lease.worker_instance.c_str(),
                      task.sequence, task.attempt,
                      task.kind == pool::Kind::GenerateGpu ? "gpu" : task.kind == pool::Kind::GenerateCpu ? "cpu" : "pack",
                      unsigned(task.k), unsigned(task.strength), task.work_units, message.c_str());
@@ -150,10 +150,10 @@ WorkerStatus read_worker_status(pool::Reader& in, uint8_t detail = 0)
         auto& p = value.progress.emplace();
         p.accepted_members = in.u64(); p.accepted_chunks = in.u64();
         p.sent_cpu_members = in.u64(); p.sent_gpu_members = in.u64(); p.sent_chunks = in.u64(); p.sent_bytes = in.u64();
-        p.failed_tasks = in.u64(); p.failed_members = in.u64(); p.failed_chunks = in.u64();
+        p.failed_tasks = in.u64(); p.incomplete_members = in.u64(); p.incomplete_chunks = in.u64();
         require(p.sent_cpu_members <= p.accepted_members && p.sent_gpu_members <= p.accepted_members - p.sent_cpu_members &&
-            p.failed_members <= p.accepted_members - p.sent_cpu_members - p.sent_gpu_members &&
-            p.sent_chunks <= p.accepted_chunks && p.failed_chunks <= p.accepted_chunks - p.sent_chunks,
+            p.incomplete_members <= p.accepted_members - p.sent_cpu_members - p.sent_gpu_members &&
+            p.sent_chunks <= p.accepted_chunks && p.incomplete_chunks <= p.accepted_chunks - p.sent_chunks,
             "invalid worker delivery totals");
     }
     in.finish(); return value;
@@ -217,6 +217,7 @@ struct WorkerServiceStopped : pool::TransientTransport
 {
     WorkerServiceStopped() : pool::TransientTransport("worker service stopped") {}
 };
+struct WorkerDataSendFailed : pool::TransientTransport { using TransientTransport::TransientTransport; };
 struct PackedRouteChanged : WorkerTaskDeclined {};
 struct ReofferMember : WorkerTaskDeclined
 {
@@ -241,6 +242,12 @@ std::exception_ptr task_failure(std::exception_ptr original, std::exception_ptr 
     catch (TaskCancelled const&) { return renewal; }
     catch (WorkerServiceStopped const&) { return renewal; }
     catch (WorkerTaskTimeout const&) { return renewal; }
+    catch (WorkerDataSendFailed const&)
+    {
+        try { std::rethrow_exception(renewal); }
+        catch (pool::LeaseWithdrawn const&) { return renewal; }
+        catch (...) {}
+    }
     catch (...) {}
     return original;
 }
@@ -2825,7 +2832,7 @@ struct WorkerService::Impl
                 auto const& p = *value.progress;
                 out.u64(p.accepted_members); out.u64(p.accepted_chunks);
                 out.u64(p.sent_cpu_members); out.u64(p.sent_gpu_members); out.u64(p.sent_chunks); out.u64(p.sent_bytes);
-                out.u64(p.failed_tasks); out.u64(p.failed_members); out.u64(p.failed_chunks);
+                out.u64(p.failed_tasks); out.u64(p.incomplete_members); out.u64(p.incomplete_chunks);
             }
             channel.send(pool::Message::Reply, out.data());
         }
@@ -2852,10 +2859,15 @@ struct WorkerService::Impl
         auto const frame_bytes = channel.max_frame_bytes();
         bool timed = false;
         Clock::duration sending{}, processing{};
+        auto send_frame = [&](pool::Message type, std::span<uint8_t const> bytes)
+        {
+            try { channel.send(type, bytes); }
+            catch (pool::TransientTransport const& error) { throw WorkerDataSendFailed(error.what()); }
+        };
         auto send = [&](pool::Message type, std::span<uint8_t const> bytes)
         {
             auto const start = timed ? Clock::now() : Clock::time_point{};
-            std::lock_guard lock(output_mutex); channel.send(type, bytes);
+            std::lock_guard lock(output_mutex); send_frame(type, bytes);
             result_bytes += bytes.size();
             if (timed) sending += Clock::now() - start;
             if (type == pool::Message::Data && !std::exchange(generation_failpoint_checked, true))
@@ -2894,7 +2906,7 @@ struct WorkerService::Impl
             Renewal renewal(active, *lease, cancelled, renewal_failure, [&]
             {
                 std::lock_guard lock(output_mutex);
-                if (keepalive_enabled) channel.send(pool::Message::Reply, {});
+                if (keepalive_enabled) send_frame(pool::Message::Reply, {});
             }, config.tls.timeout_ms);
             auto task_slot = budget->acquire(0, true, cancel);
             auto const operation = Operation(in.u8()); uint8_t const k = in.u8(), strength = in.u8();
@@ -3057,7 +3069,7 @@ struct WorkerService::Impl
                 end.u64(std::chrono::duration_cast<std::chrono::nanoseconds>(sending).count());
                 end.u32(generation_slots(lease->task));
             }
-            { std::lock_guard lock(output_mutex); keepalive_enabled = false; channel.send(pool::Message::End, end.data()); }
+            { std::lock_guard lock(output_mutex); keepalive_enabled = false; send_frame(pool::Message::End, end.data()); }
             {
                 std::lock_guard lock(admission_mutex);
                 progress.sent_bytes += result_bytes + end.data().size();
@@ -3068,17 +3080,28 @@ struct WorkerService::Impl
         }
         catch (std::exception const&)
         {
-            WorkerError kind = WorkerError::Permanent; std::string message; bool repriced = false;
+            WorkerError kind = WorkerError::Permanent; std::string message; bool repriced = false, withdrawn = false;
             try { std::rethrow_exception(task_failure(std::current_exception(), renewal_failure)); }
             catch (std::exception const& error)
-            { kind = error_kind(error); message = error.what(); repriced = dynamic_cast<GenerationCapacityChanged const*>(&error); }
+            {
+                kind = error_kind(error); message = error.what(); repriced = dynamic_cast<GenerationCapacityChanged const*>(&error);
+                withdrawn = dynamic_cast<pool::LeaseWithdrawn const*>(&error);
+                // A plotting host can withdraw the lease and close the data
+                // socket before the renewal thread observes the cancellation.
+                if (begun && dynamic_cast<WorkerDataSendFailed const*>(&error))
+                    try { worker_detail::cleanup_control(*broker, config.tls).renew(*lease); }
+                    catch (pool::LeaseWithdrawn const& confirmed)
+                    { kind = WorkerError::Stale; message = confirmed.what(); withdrawn = true; }
+                    catch (...) {} // Keep the original failure without positive confirmation.
+            }
             bool const unsupported = !output_started && kind == WorkerError::Unsupported;
             if (begun)
             {
-                trace_task_failure(*lease, "worker", message.c_str());
-                std::lock_guard lock(admission_mutex); ++progress.failed_tasks;
-                if (lease->task.kind == pool::Kind::Pack) progress.failed_chunks += lease->task.chunk_count;
-                else progress.failed_members += lease->task.work_units;
+                trace_incomplete_task(*lease, "worker", message.c_str(), withdrawn);
+                std::lock_guard lock(admission_mutex);
+                if (!withdrawn) ++progress.failed_tasks;
+                if (lease->task.kind == pool::Kind::Pack) progress.incomplete_chunks += lease->task.chunk_count;
+                else progress.incomplete_members += lease->task.work_units;
             }
             if (kind == WorkerError::Unsupported && !unsupported) kind = WorkerError::Permanent;
             if (unsupported && begun && !repriced) try
@@ -5386,6 +5409,9 @@ struct WorkerClient::Impl
                         }
                     }
                     catch (...) {} // Withdraw normally if the broker cannot record the observation.
+                if (declined && !accepted_decline)
+                    try { worker_detail::cleanup_control(peer.broker, peer.route.tls).cancel(session, lease.task.task_id, lease.task.attempt); }
+                    catch (...) {}
                 channel.close();
                 if (!declined)
                 {
@@ -5394,18 +5420,15 @@ struct WorkerClient::Impl
                         retry_same_worker ? "Worker temporarily refused the assignment" :
                         "Lease ended before a validated result arrived";
                     auto const value = observation();
-                    trace_task_failure(lease, "owner", reason);
+                    trace_incomplete_task(lease, "owner", reason);
                     impl.failures.fetch_add(1);
                     { std::lock_guard lock(impl.planning_mutex); impl.planning.failed(value, lease.endpoint, planning_selection); }
                     if (operation != Operation::Encode && impl.config.generation_failed)
                         try { impl.config.generation_failed(value, reason); } catch (...) {}
+                    auto cleanup = worker_detail::cleanup_control(peer.broker, peer.route.tls);
+                    if (retry_same_worker) try { cleanup.cancel(session, lease.task.task_id, lease.task.attempt); } catch (...) {}
+                    else if (!resource_rejected) try { cleanup.abandon(lease); } catch (...) {}
                 }
-                auto cleanup = worker_detail::cleanup_control(peer.broker, peer.route.tls);
-                if (declined || retry_same_worker)
-                {
-                    if (!accepted_decline) try { cleanup.cancel(session, lease.task.task_id, lease.task.attempt); } catch (...) {}
-                }
-                else if (!resource_rejected) try { cleanup.abandon(lease); } catch (...) {}
             }
         }
         void check_frame(pool::Frame const& frame)

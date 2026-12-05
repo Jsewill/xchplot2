@@ -49,9 +49,14 @@ struct WorkerDashboard
             if (gpu) detail += "   GPU " + count(gpu, "member");
             event("Sent " + work(cpu + gpu, sent_chunks), std::move(detail));
         }
-        if (current.failed_tasks != previous.failed_tasks)
-            event("Incomplete " + work(current.failed_members - previous.failed_members, current.failed_chunks - previous.failed_chunks),
-                "Accepted work ended before the full result was sent");
+        auto const incomplete = current.incomplete_members - previous.incomplete_members;
+        auto const incomplete_chunks = current.incomplete_chunks - previous.incomplete_chunks;
+        if (incomplete || incomplete_chunks)
+        {
+            bool const withdrawn = current.failed_tasks == previous.failed_tasks;
+            event((withdrawn ? "Withdrawn " : "Incomplete ") + work(incomplete, incomplete_chunks),
+                withdrawn ? "The plotting host withdrew this work" : "Accepted work ended before the full result was sent");
+        }
     }
     void unavailable(std::string state, std::string message, std::string detail)
     {

@@ -714,6 +714,12 @@ void many_brokers(pool::TlsOptions tls)
 
 void network(char const* ca, char const* cert, char const* key)
 {
+    auto const device_loss = std::make_exception_ptr(pool::TransientTransport("GPU recovering: device lost"));
+    auto const send_failure = std::make_exception_ptr(WorkerDataSendFailed("closed data socket"));
+    auto const withdrawn = std::make_exception_ptr(pool::LeaseWithdrawn("owner withdrew the lease"));
+    auto const expired = std::make_exception_ptr(pool::StaleLease("lease expired"));
+    require(task_failure(device_loss, withdrawn) == device_loss && task_failure(send_failure, expired) == send_failure &&
+        task_failure(send_failure, withdrawn) == withdrawn, "withdrawal classification lost the cause of an actual failure");
     pool::TlsOptions tls{ca, cert, key, 10000, 65536};
     pool::BrokerOptions broker_options; broker_options.listen = {"127.0.0.1", 0}; broker_options.tls = tls;
     broker_options.lease_ms = 10000; broker_options.worker_ms = 10000;
@@ -976,7 +982,21 @@ void network(char const* ca, char const* cert, char const* key)
     auto progress = std::async(std::launch::async, collect_local);
     require(progress.wait_for(std::chrono::seconds(2)) == std::future_status::ready && progress.get() == expected,
         "blocked worker output retained a CPU permit");
+    auto const before_withdrawal = service.progress();
+    require(before_withdrawal.active_members() == 1, "worker completed the blocked stream before withdrawal");
+    controller.cancel(owner, task.task_id, task.attempt);
     blocked.close();
+    auto const withdrawal_deadline = Clock::now() + std::chrono::seconds(5);
+    while (service.status().accepted_tasks && Clock::now() < withdrawal_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    auto const after_withdrawal = service.progress();
+    require(!service.status().accepted_tasks && !after_withdrawal.active_members() &&
+        after_withdrawal.failed_tasks == before_withdrawal.failed_tasks &&
+        after_withdrawal.incomplete_members == before_withdrawal.incomplete_members + 1 &&
+        after_withdrawal.sent_cpu_members == before_withdrawal.sent_cpu_members,
+        "confirmed withdrawal counted as a worker failure or successful send");
+    auto const observed = WorkerService::remote_status(service.endpoint(), tls, lease->worker_identity, true).progress;
+    require(observed == after_withdrawal, "worker progress observation lost a withdrawn member");
     service.stop();
 
     // A broker has one base RAM price per shape. A tight partition can

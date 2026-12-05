@@ -70,7 +70,9 @@ template <typename F> void transient_rejects(F&& operation)
 }
 template <typename F> void stale_lease_rejects(F&& operation)
 {
-    try { operation(); } catch (StaleLease const&) { return; }
+    try { operation(); }
+    catch (LeaseWithdrawn const&) { throw std::runtime_error("a stale lease was reported as an owner withdrawal"); }
+    catch (StaleLease const&) { return; }
     throw std::runtime_error("fenced compute lease did not have a stale category");
 }
 template <typename F> void permanent_rejects(F&& operation, char const* expected = nullptr)
@@ -455,6 +457,7 @@ void broker(BrokerOptions options, TlsOptions const& a_tls, TlsOptions const& b_
     close_test_socket(idle); b.cancel(owner_b, "b2", 1);
     std::this_thread::sleep_for(std::chrono::milliseconds(options.lease_ms + 30));
     require(!worker(*selected).begin(*selected, selected->owner_identity), "expired lease restarted");
+    stale_lease_rejects([&] { worker(*selected).renew(*selected); });
     auto expired_retry = any; expired_retry.attempt = 2;
     auto new_lease = a.acquire(new_owner, expired_retry); require(bool(new_lease), "expired lease capacity was not recovered");
     rejects([&] { (void)worker(*selected).begin(*selected, selected->owner_identity); });
@@ -1710,6 +1713,9 @@ void declined_generation_transfer(BrokerOptions options, TlsOptions const& owner
     auto const delivered = performance();
     permanent_rejects([&] { (void)fast.decline_slow_transfer(*trial, 90000000000ULL, options.lease_ms, slow_path); });
     require(owner.decline_slow_transfer(*trial, 90000000000ULL, options.lease_ms, slow_path), "broker did not accept the owner transfer decline");
+    bool withdrawn = false;
+    try { slow.renew(*trial); } catch (LeaseWithdrawn const&) { withdrawn = true; }
+    require(withdrawn, "the authenticated worker missed the exact withdrawn lease");
     slow.finish(*trial);
     require(performance().members == delivered.members && performance().output_bytes == delivered.output_bytes,
         "a partial transfer was recorded as a validated receipt");
