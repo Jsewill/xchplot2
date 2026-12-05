@@ -2,7 +2,7 @@
 include_guard(GLOBAL)
 
 function(pos2_pool_targets upstream_dir grow_include)
-    if(TARGET pos2_pr118_grow_network)
+    if(TARGET xchplot2_compute_network)
         return()
     endif()
     if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
@@ -28,56 +28,56 @@ function(pos2_pool_targets upstream_dir grow_include)
     include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ComputeWorker.cmake")
     pos2_worker_prepare("${upstream_dir}" worker_include)
 
-    add_library(pos2_pr118_grow_network STATIC
+    add_library(xchplot2_compute_network STATIC
         "${repo_dir}/src/host/ComputeNetwork.cpp" "${repo_dir}/src/host/ComputePool.cpp"
         "${repo_dir}/src/host/ComputeIdentity.cpp" "${repo_dir}/src/host/ComputeDiscovery.cpp")
-    target_compile_features(pos2_pr118_grow_network PUBLIC cxx_std_20)
-    target_include_directories(pos2_pr118_grow_network PUBLIC "${repo_dir}/src")
-    target_include_directories(pos2_pr118_grow_network SYSTEM PRIVATE "${XCHPLOT2_MDNS_DIR}")
-    target_link_libraries(pos2_pr118_grow_network PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+    target_compile_features(xchplot2_compute_network PUBLIC cxx_std_20)
+    target_include_directories(xchplot2_compute_network PUBLIC "${repo_dir}/src")
+    target_include_directories(xchplot2_compute_network SYSTEM PRIVATE "${XCHPLOT2_MDNS_DIR}")
+    target_link_libraries(xchplot2_compute_network PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
     if(WIN32)
-        target_link_libraries(pos2_pr118_grow_network PUBLIC
+        target_link_libraries(xchplot2_compute_network PUBLIC
             ws2_32 iphlpapi advapi32 crypt32 bcrypt shell32 ole32 uuid gdi32 user32)
     endif()
-    add_executable(pos2_pr118_pool "${repo_dir}/tools/xchplot2/compute_broker.cpp")
-    target_link_libraries(pos2_pr118_pool PRIVATE pos2_pr118_grow_network)
-    add_executable(pos2_pr118_grow_pool_test "${repo_dir}/tools/parity/compute_pool_test.cpp")
-    target_link_libraries(pos2_pr118_grow_pool_test PRIVATE pos2_pr118_grow_network)
+    add_executable(xchplot2_compute_broker "${repo_dir}/tools/xchplot2/compute_broker.cpp")
+    target_link_libraries(xchplot2_compute_broker PRIVATE xchplot2_compute_network)
+    add_executable(xchplot2_compute_pool_test "${repo_dir}/tools/parity/compute_pool_test.cpp")
+    target_link_libraries(xchplot2_compute_pool_test PRIVATE xchplot2_compute_network)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_definitions(pos2_pr118_grow_pool_test PRIVATE GROW_TEST_WRAP_GETADDRINFO=1)
-        target_link_options(pos2_pr118_grow_pool_test PRIVATE "-Wl,--wrap=getaddrinfo")
+        target_compile_definitions(xchplot2_compute_pool_test PRIVATE GROW_TEST_WRAP_GETADDRINFO=1)
+        target_link_options(xchplot2_compute_pool_test PRIVATE "-Wl,--wrap=getaddrinfo")
     endif()
     add_executable(compute_identity_test "${repo_dir}/tools/parity/compute_identity_test.cpp")
-    target_link_libraries(compute_identity_test PRIVATE pos2_pr118_grow_network)
+    target_link_libraries(compute_identity_test PRIVATE xchplot2_compute_network)
     add_executable(compute_membership_test "${repo_dir}/tools/parity/compute_membership_test.cpp")
-    target_link_libraries(compute_membership_test PRIVATE pos2_pr118_grow_network)
+    target_link_libraries(compute_membership_test PRIVATE xchplot2_compute_network)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(compute_membership_test PRIVATE GROW_TEST_WRAP_POOL_EXPORT=1)
         target_link_options(compute_membership_test PRIVATE "-Wl,--wrap=renameat2" "-Wl,--wrap=fsync" "-Wl,--wrap=mkdtemp")
     endif()
     add_executable(compute_discovery_test "${repo_dir}/tools/parity/compute_discovery_test.cpp")
-    target_link_libraries(compute_discovery_test PRIVATE pos2_pr118_grow_network)
+    target_link_libraries(compute_discovery_test PRIVATE xchplot2_compute_network)
 
-    add_library(pos2_pr118_grow_worker_host STATIC "${repo_dir}/src/host/ComputeWorker.cpp"
+    add_library(xchplot2_compute_worker_host STATIC "${repo_dir}/src/host/ComputeWorker.cpp"
         "${repo_dir}/src/host/ComputeCompatibility.cpp"
         "${repo_dir}/src/host/NumaTopology.cpp"
         "${upstream_dir}/src/pos/sha/sha256.c")
-    add_executable(pos2_pr118_grow_worker "${repo_dir}/tools/xchplot2/compute_worker.cpp")
-    target_link_libraries(pos2_pr118_grow_worker PRIVATE pos2_pr118_grow_worker_host)
+    add_executable(xchplot2_compute_worker "${repo_dir}/tools/xchplot2/compute_worker.cpp")
+    target_link_libraries(xchplot2_compute_worker PRIVATE xchplot2_compute_worker_host)
     # This test includes worker.cpp to inspect private admission and execution,
     # following the existing construction tests. Do not link it a second time.
-    add_executable(pos2_pr118_grow_worker_test "${repo_dir}/tools/parity/compute_worker_test.cpp"
+    add_executable(xchplot2_compute_worker_test "${repo_dir}/tools/parity/compute_worker_test.cpp"
         "${upstream_dir}/src/pos/sha/sha256.c")
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_compile_definitions(pos2_pr118_grow_worker_test PRIVATE GROW_GPU_BACKEND=1)
+        target_compile_definitions(xchplot2_compute_worker_test PRIVATE GROW_GPU_BACKEND=1)
     endif()
-    add_executable(pos2_pr118_grow_worker_client_test "${repo_dir}/tools/parity/compute_worker_client_test.cpp"
+    add_executable(xchplot2_compute_worker_client_test "${repo_dir}/tools/parity/compute_worker_client_test.cpp"
         "${repo_dir}/tools/xchplot2/group_options.cpp"
         "${repo_dir}/src/host/ComputeSession.cpp"
         "${upstream_dir}/src/pos/sha/sha256.c")
     # Keep the independent parity reference on the original upstream headers.
-    add_library(pos2_pr118_grow_worker_reference OBJECT "${repo_dir}/tools/parity/compute_worker_reference_test.cpp")
-    target_compile_features(pos2_pr118_grow_worker_reference PRIVATE cxx_std_20)
+    add_library(xchplot2_compute_worker_reference OBJECT "${repo_dir}/tools/parity/compute_worker_reference_test.cpp")
+    target_compile_features(xchplot2_compute_worker_reference PRIVATE cxx_std_20)
     set(reference_include "${upstream_dir}/src")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
         set(reference_include "${CMAKE_CURRENT_BINARY_DIR}/pos2-worker-reference")
@@ -89,27 +89,27 @@ function(pos2_pool_targets upstream_dir grow_include)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
             "${repo_dir}/contrib/pos2-arm-cuda.patch")
     endif()
-    target_include_directories(pos2_pr118_grow_worker_reference PRIVATE
+    target_include_directories(xchplot2_compute_worker_reference PRIVATE
         "${reference_include}" "${reference_include}/plot")
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-        target_compile_options(pos2_pr118_grow_worker_reference PRIVATE -maes -msse4.1 -mssse3 -msse2)
+        target_compile_options(xchplot2_compute_worker_reference PRIVATE -maes -msse4.1 -mssse3 -msse2)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        target_compile_options(pos2_pr118_grow_worker_reference PRIVATE -march=armv8-a+crypto)
+        target_compile_options(xchplot2_compute_worker_reference PRIVATE -march=armv8-a+crypto)
     endif()
-    target_sources(pos2_pr118_grow_worker_test PRIVATE $<TARGET_OBJECTS:pos2_pr118_grow_worker_reference>)
+    target_sources(xchplot2_compute_worker_test PRIVATE $<TARGET_OBJECTS:xchplot2_compute_worker_reference>)
     set(multiple_definitions "LINKER:--allow-multiple-definition")
     if(WIN32 AND NOT MINGW)
         set(multiple_definitions "LINKER:/FORCE:MULTIPLE")
     endif()
-    target_link_options(pos2_pr118_grow_worker_test PRIVATE ${multiple_definitions})
-    foreach(target pos2_pr118_grow_worker_host pos2_pr118_grow_worker_test pos2_pr118_grow_worker_client_test)
-        if(NOT target STREQUAL "pos2_pr118_grow_worker_host")
+    target_link_options(xchplot2_compute_worker_test PRIVATE ${multiple_definitions})
+    foreach(target xchplot2_compute_worker_host xchplot2_compute_worker_test xchplot2_compute_worker_client_test)
+        if(NOT target STREQUAL "xchplot2_compute_worker_host")
             target_sources(${target} PRIVATE "${repo_dir}/src/host/ComputeCompatibility.cpp" "${repo_dir}/src/host/NumaTopology.cpp")
         endif()
         target_compile_features(${target} PRIVATE cxx_std_20)
         target_include_directories(${target} BEFORE PRIVATE "${worker_include}"
             "${upstream_dir}/src" "${upstream_dir}/src/plot" "${repo_dir}/keygen-rs/include")
-        target_link_libraries(${target} PUBLIC pos2_pr118_grow_network fse Threads::Threads)
+        target_link_libraries(${target} PUBLIC xchplot2_compute_network fse Threads::Threads)
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
             target_compile_options(${target} PRIVATE -maes -msse4.1 -mssse3 -msse2)
         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
@@ -117,18 +117,18 @@ function(pos2_pool_targets upstream_dir grow_include)
         endif()
         pos2_worker_identity(${target} "${upstream_dir}")
     endforeach()
-    add_executable(pos2_pr118_grow_pool_codec_test "${repo_dir}/tools/parity/compute_pool_codec_test.cpp")
-    add_executable(pos2_pr118_grow_pool_owner_test "${repo_dir}/tools/parity/compute_pool_owner_test.cpp"
+    add_executable(xchplot2_compute_pool_codec_test "${repo_dir}/tools/parity/compute_pool_codec_test.cpp")
+    add_executable(xchplot2_compute_pool_owner_test "${repo_dir}/tools/parity/compute_pool_owner_test.cpp"
         "${repo_dir}/tools/xchplot2/group_options.cpp"
         "${repo_dir}/src/host/ComputeSession.cpp"
-        $<TARGET_OBJECTS:pos2_pr118_grow_worker_reference>)
-    target_compile_definitions(pos2_pr118_grow_pool_owner_test PRIVATE GROW_TEST_CONSTRUCTION=1 GROW_POOL_NETWORK=1)
-    target_include_directories(pos2_pr118_grow_pool_owner_test PRIVATE "${upstream_dir}/src/plot")
-    foreach(target pos2_pr118_grow_pool_codec_test pos2_pr118_grow_pool_owner_test)
+        $<TARGET_OBJECTS:xchplot2_compute_worker_reference>)
+    target_compile_definitions(xchplot2_compute_pool_owner_test PRIVATE GROW_TEST_CONSTRUCTION=1 GROW_POOL_NETWORK=1)
+    target_include_directories(xchplot2_compute_pool_owner_test PRIVATE "${upstream_dir}/src/plot")
+    foreach(target xchplot2_compute_pool_codec_test xchplot2_compute_pool_owner_test)
         target_compile_features(${target} PRIVATE cxx_std_20)
         target_include_directories(${target} BEFORE PRIVATE "${grow_include}")
         target_include_directories(${target} PRIVATE "${upstream_dir}/src" "${repo_dir}/keygen-rs/include")
-        target_link_libraries(${target} PRIVATE pos2_pr118_grow_worker_host)
+        target_link_libraries(${target} PRIVATE xchplot2_compute_worker_host)
         target_link_options(${target} PRIVATE ${multiple_definitions})
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
             target_compile_options(${target} PRIVATE -maes -msse4.1 -mssse3 -msse2)
@@ -141,11 +141,11 @@ function(pos2_pool_targets upstream_dir grow_include)
     # worker exercise the ordinary broker and bulk data paths.
     if(UNIX)
         add_executable(compute_compatibility_test "${repo_dir}/tools/parity/compute_compatibility_test.cpp"
-            $<TARGET_OBJECTS:pos2_pr118_grow_worker_reference>)
+            $<TARGET_OBJECTS:xchplot2_compute_worker_reference>)
         target_compile_features(compute_compatibility_test PRIVATE cxx_std_20)
         target_include_directories(compute_compatibility_test BEFORE PRIVATE
             "${worker_include}" "${upstream_dir}/src" "${repo_dir}/keygen-rs/include")
-        target_link_libraries(compute_compatibility_test PRIVATE pos2_pr118_grow_worker_host)
+        target_link_libraries(compute_compatibility_test PRIVATE xchplot2_compute_worker_host)
         target_link_options(compute_compatibility_test PRIVATE ${multiple_definitions})
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
             target_compile_options(compute_compatibility_test PRIVATE -maes -msse4.1 -mssse3 -msse2)
@@ -158,7 +158,7 @@ function(pos2_pool_targets upstream_dir grow_include)
                 "${repo_dir}/src/host/ComputeCompatibility.cpp")
             target_compile_features(${target} PRIVATE cxx_std_20)
             target_include_directories(${target} BEFORE PRIVATE "${worker_include}" "${upstream_dir}/src")
-            target_link_libraries(${target} PRIVATE pos2_pr118_grow_worker_host)
+            target_link_libraries(${target} PRIVATE xchplot2_compute_worker_host)
             target_compile_definitions(${target} PRIVATE GROW_COMPUTE_FIXTURE_WORKER=1
                 "GROW_COMPUTE_PRODUCER_BUILD=\"compute-fixture-${variant}\"")
             if(NOT variant STREQUAL "compatible")

@@ -1136,7 +1136,7 @@ if(WIN32)
     target_link_libraries(xchplot2 PRIVATE xchplot2_cli pos2_gpu_host)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(xchplot2 PRIVATE
-        "$<LINK_GROUP:RESCAN,xchplot2_cli,xchplot2_groups,pos2_pr118_grow_worker_host,pos2_pr118_grow_network,pos2_gpu_host,pos2_gpu>")
+        "$<LINK_GROUP:RESCAN,xchplot2_cli,xchplot2_groups,xchplot2_compute_worker_host,xchplot2_compute_network,pos2_gpu_host,pos2_gpu>")
 else()
     target_link_libraries(xchplot2 PRIVATE
         "$<LINK_GROUP:RESCAN,xchplot2_cli,pos2_gpu_host,pos2_gpu>")
@@ -1164,8 +1164,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     x2_add_sycl_to_target(TARGET xchplot2_group_gpu SOURCES src/host/GroupGpu.cpp)
     target_compile_features(xchplot2_group_gpu PRIVATE cxx_std_20)
     target_link_libraries(xchplot2_group_gpu PRIVATE pos2_gpu_host)
-    target_compile_definitions(pos2_pr118_grow_worker_host PRIVATE GROW_GPU_BACKEND=1)
-    target_link_libraries(pos2_pr118_grow_worker_host PRIVATE pos2_gpu_host pos2_keygen)
+    target_compile_definitions(xchplot2_compute_worker_host PRIVATE GROW_GPU_BACKEND=1)
+    target_link_libraries(xchplot2_compute_worker_host PRIVATE pos2_gpu_host pos2_keygen)
 
     add_library(xchplot2_groups STATIC src/host/GroupPlotter.cpp src/host/ComputeSession.cpp
         $<TARGET_OBJECTS:xchplot2_group_gpu>)
@@ -1175,7 +1175,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     target_include_directories(xchplot2_groups BEFORE PRIVATE
         "${_pos2_grow_include}" "${POS2_CHIP_DIR}/src" "${POS2_CHIP_DIR}/src/plot"
         ${_xchplot2_cuda_include})
-    target_link_libraries(xchplot2_groups PUBLIC pos2_pr118_grow_worker_host pos2_gpu_host pos2_keygen Threads::Threads)
+    target_link_libraries(xchplot2_groups PUBLIC xchplot2_compute_worker_host pos2_gpu_host pos2_keygen Threads::Threads)
     pos2_grow_identity(xchplot2_groups "${POS2_CHIP_DIR}" GPU NETWORK)
     target_sources(xchplot2_cli PRIVATE tools/xchplot2/group_options.cpp tools/xchplot2/group_commands.cpp
         tools/xchplot2/compute_broker.cpp tools/xchplot2/compute_worker.cpp tools/xchplot2/compute_commands.cpp
@@ -1196,20 +1196,20 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     include(cmake/GroupTests.cmake)
     pos2_group_tests("${POS2_CHIP_DIR}" "${_pos2_grow_include}")
     foreach(target ${pos2_group_hash_tests}
-                   pos2_pr118_grow_worker_test pos2_pr118_grow_worker_client_test compute_compatibility_test)
+                   xchplot2_compute_worker_test xchplot2_compute_worker_client_test compute_compatibility_test)
         if(TARGET ${target})
             target_link_libraries(${target} PRIVATE pos2_keygen)
         endif()
     endforeach()
-    add_executable(pos2_pr118_grow_gpu_packed_test tools/parity/group_gpu_packed_test.cpp)
-    x2_add_sycl_to_target(TARGET pos2_pr118_grow_gpu_packed_test
+    add_executable(xchplot2_group_gpu_packed_test tools/parity/group_gpu_packed_test.cpp)
+    x2_add_sycl_to_target(TARGET xchplot2_group_gpu_packed_test
         SOURCES tools/parity/group_gpu_packed_test.cpp)
-    target_compile_features(pos2_pr118_grow_gpu_packed_test PRIVATE cxx_std_20)
-    target_include_directories(pos2_pr118_grow_gpu_packed_test PRIVATE src "${POS2_CHIP_DIR}/src")
-    set_target_properties(pos2_pr118_grow_gpu_packed_test PROPERTIES
+    target_compile_features(xchplot2_group_gpu_packed_test PRIVATE cxx_std_20)
+    target_include_directories(xchplot2_group_gpu_packed_test PRIVATE src "${POS2_CHIP_DIR}/src")
+    set_target_properties(xchplot2_group_gpu_packed_test PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-    target_link_libraries(pos2_pr118_grow_pool_owner_test PRIVATE pos2_keygen)
-    foreach(target pos2_pr118_grow_worker pos2_pr118_grow_pool_codec_test pos2_pr118_grow_pool_owner_test
+    target_link_libraries(xchplot2_compute_pool_owner_test PRIVATE pos2_keygen)
+    foreach(target xchplot2_compute_worker xchplot2_compute_pool_codec_test xchplot2_compute_pool_owner_test
                    compute_compatibility_test compute_compatibility_compatible compute_compatibility_generation
                    compute_compatibility_task compute_compatibility_codec compute_compatibility_representation)
         if(NOT TARGET ${target})
@@ -1240,33 +1240,33 @@ if(XCHPLOT2_BUILD_GROUP_GROW)
     pos2_grow_prepare("${POS2_CHIP_DIR}" _pos2_grow_include)
     # Like pos2_gpu_host, the codec/runner uses the native host compiler. Only
     # the adapter needs AdaptiveCpp; its launcher applies to an entire target.
-    add_library(pos2_pr118_grow_host OBJECT src/host/GroupPlotter.cpp
+    add_library(xchplot2_grow_host OBJECT src/host/GroupPlotter.cpp
         tools/xchplot2/group_options.cpp tools/xchplot2/group_reference.cpp)
-    add_executable(pos2_pr118_grow_gpu src/host/GroupGpu.cpp
-        $<TARGET_OBJECTS:pos2_pr118_grow_host>)
+    add_executable(xchplot2_grow_gpu src/host/GroupGpu.cpp
+        $<TARGET_OBJECTS:xchplot2_grow_host>)
     if(XCHPLOT2_BUILD_CUDA)
-        target_sources(pos2_pr118_grow_gpu PRIVATE $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
+        target_sources(xchplot2_grow_gpu PRIVATE $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
     endif()
-    x2_add_sycl_to_target(TARGET pos2_pr118_grow_gpu
+    x2_add_sycl_to_target(TARGET xchplot2_grow_gpu
         SOURCES src/host/GroupGpu.cpp)
-    target_compile_features(pos2_pr118_grow_host PRIVATE cxx_std_20)
-    target_compile_features(pos2_pr118_grow_gpu PRIVATE cxx_std_20)
-    target_compile_definitions(pos2_pr118_grow_host PRIVATE GROW_GPU_BACKEND=1)
+    target_compile_features(xchplot2_grow_host PRIVATE cxx_std_20)
+    target_compile_features(xchplot2_grow_gpu PRIVATE cxx_std_20)
+    target_compile_definitions(xchplot2_grow_host PRIVATE GROW_GPU_BACKEND=1)
     # Ordinary format headers precede the transitive solver overlay. The CPU
     # producer alone uses the build-local final-vector ownership patch.
-    target_include_directories(pos2_pr118_grow_host BEFORE PRIVATE
+    target_include_directories(xchplot2_grow_host BEFORE PRIVATE
         "${_pos2_grow_include}" "${POS2_CHIP_DIR}/src" "${POS2_CHIP_DIR}/src/plot"
         ${_xchplot2_cuda_include})
-    target_link_libraries(pos2_pr118_grow_gpu PRIVATE pos2_gpu_host pos2_keygen Threads::Threads)
-    target_link_libraries(pos2_pr118_grow_host PRIVATE pos2_gpu_host pos2_keygen Threads::Threads)
+    target_link_libraries(xchplot2_grow_gpu PRIVATE pos2_gpu_host pos2_keygen Threads::Threads)
+    target_link_libraries(xchplot2_grow_host PRIVATE pos2_gpu_host pos2_keygen Threads::Threads)
     if(XCHPLOT2_BUILD_GROUP_POOL)
-        target_compile_definitions(pos2_pr118_grow_host PRIVATE GROW_POOL_NETWORK=1)
-        target_link_libraries(pos2_pr118_grow_host PRIVATE pos2_pr118_grow_worker_host)
-        target_link_libraries(pos2_pr118_grow_gpu PRIVATE pos2_pr118_grow_worker_host)
+        target_compile_definitions(xchplot2_grow_host PRIVATE GROW_POOL_NETWORK=1)
+        target_link_libraries(xchplot2_grow_host PRIVATE xchplot2_compute_worker_host)
+        target_link_libraries(xchplot2_grow_gpu PRIVATE xchplot2_compute_worker_host)
     endif()
-    target_link_options(pos2_pr118_grow_gpu PRIVATE ${_xchplot2_multiple_definitions})
-    pos2_grow_identity(pos2_pr118_grow_host "${POS2_CHIP_DIR}" GPU)
-    set_target_properties(pos2_pr118_grow_gpu PROPERTIES
+    target_link_options(xchplot2_grow_gpu PRIVATE ${_xchplot2_multiple_definitions})
+    pos2_grow_identity(xchplot2_grow_host "${POS2_CHIP_DIR}" GPU)
+    set_target_properties(xchplot2_grow_gpu PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/experimental")
 endif()
 

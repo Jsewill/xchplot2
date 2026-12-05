@@ -1796,7 +1796,7 @@ Execution needs a compatible Chia harvester, farmer,
 started PoS2 solver and synced, activated full node. Linux and native Windows use
 native file claims and bounded worker processes. A platform without the required
 telemetry or process controls refuses admission. See the
-[compatibility guide](contrib/pos2-pr118/README.md) for PoS2 reader support.
+[compatibility guide](contrib/pos2-reference/README.md) for PoS2 reader support.
 
 Replacement routes include solo pool contracts, external pooling and OG pool
 public keys. For an external pool, the farmer must report the configured public
@@ -3711,7 +3711,7 @@ The official version 2 format from
 [pos2-chip PR #118](https://github.com/Chia-Network/pos2-chip/pull/118)
 stores a group size and assumes member indices start at zero. Installed
 `plot`, `fill` and `grow` commands write this ordinary format. The separate
-[experimental grouped-job runner](contrib/pos2-pr118/README.md#experimental-grouped-jobs)
+[experimental grouped-job runner](contrib/pos2-reference/README.md#experimental-grouped-jobs)
 retains shared-ID files with nonzero starting indices. Those files require
 the explicitly marked 0x82 reader extension, which unmodified upstream
 readers cannot read.

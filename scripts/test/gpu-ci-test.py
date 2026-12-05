@@ -243,6 +243,43 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
                             capture_output=True, text=True)
     assert result.returncode == 2 and "not allowed with argument" in result.stderr
 
+# A registered compatibility test needs its unregistered sibling in the archive.
+with tempfile.TemporaryDirectory(prefix="xchplot2-qualification-tools-") as directory:
+    root = Path(directory).resolve()
+    build = root / "build"
+    parity = build / "tools/parity"
+    sanity = build / "tools/sanity"
+    parity.mkdir(parents=True)
+    sanity.mkdir(parents=True)
+    test, helper, stale = (ci["executable"](parity / name)
+                           for name in ("compatibility_test", "compatibility_fixture", "stale_test"))
+    for path in (test, helper, stale):
+        path.touch()
+        path.chmod(0o755)
+    for name in ("gpu_ci_info", "hellosycl"):
+        ci["executable"](sanity / name).touch()
+    for name in ("BUILDINFO.txt", "candidate.sha256"):
+        (build / name).touch()
+    (parity / "parity-tools.txt").write_text(f"{test.name}\n{helper.name}\n")
+    (build / "CTestTestfile.cmake").write_text(
+        f'add_test(compatibility_test "{test.as_posix()}")\n'
+        f'set_tests_properties(compatibility_test PROPERTIES TIMEOUT "30" '
+        f'_CMAKE_TEST_BUILD_DEPENDS "{test.as_posix()}" LABELS "portable")\n')
+    script = Path(__file__).resolve().parents[2] / "ci/release/qualification-tools.py"
+    archive = root / "qualification.tar.gz"
+    subprocess.run([sys.executable, script, build, archive], check=True)
+    with tarfile.open(archive) as package:
+        assert {name for name in package.getnames() if name.startswith("tools/parity/")} == {
+            test.relative_to(build).as_posix(), helper.relative_to(build).as_posix(), "tools/parity/parity-tools.txt"}
+        index = package.extractfile("CTestTestfile.cmake").read().decode("utf-8")
+        assert test.name in index and build.as_posix() not in index
+        assert "_CMAKE_TEST_BUILD_DEPENDS" not in index and 'TIMEOUT "30" LABELS "portable"' in index
+    helper.unlink()
+    archive.unlink()
+    result = subprocess.run([sys.executable, script, build, archive], capture_output=True, text=True)
+    assert result.returncode != 0 and f"missing or not runnable: {helper.name}" in result.stderr
+    assert not archive.exists()
+
 # Use a real CTest preset and child process, including paths with spaces and
 # literal CMake preset macros. The second registered test must be filtered.
 with tempfile.TemporaryDirectory(prefix="xchplot2 runtime ") as directory:

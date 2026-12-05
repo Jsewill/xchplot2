@@ -1,15 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
-project(pos2_pr118_compatibility LANGUAGES C CXX)
+project(pos2_reference_compatibility LANGUAGES C CXX)
 
 # Separate interoperability/assembly build, pinned to the production PoS2 version.
-if(NOT DEFINED POS2_PR118_DIR)
+if(NOT DEFINED POS2_REFERENCE_DIR)
     include(FetchContent)
-    FetchContent_Declare(pos2_pr118
+    FetchContent_Declare(pos2_reference
         GIT_REPOSITORY https://github.com/Chia-Network/pos2-chip
         GIT_TAG 077c692b51a32cde748e6a8f1ccefe5354c81fa8
         SOURCE_SUBDIR .no-cmakelists-here)
-    FetchContent_MakeAvailable(pos2_pr118)
-    set(POS2_PR118_DIR "${pos2_pr118_SOURCE_DIR}")
+    FetchContent_MakeAvailable(pos2_reference)
+    set(POS2_REFERENCE_DIR "${pos2_reference_SOURCE_DIR}")
 endif()
 
 get_filename_component(XCHPLOT2_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -19,67 +19,67 @@ find_package(Git REQUIRED)
 find_package(Threads REQUIRED)
 include("${XCHPLOT2_SOURCE_DIR}/cmake/GroupPlotter.cmake")
 option(XCHPLOT2_BUILD_GROUP_POOL "Build shared compute reference services and tests" OFF)
-add_subdirectory("${POS2_PR118_DIR}/lib/fse" fse EXCLUDE_FROM_ALL)
+add_subdirectory("${POS2_REFERENCE_DIR}/lib/fse" fse EXCLUDE_FROM_ALL)
 
 # Exercise the same solver correctness fix as the production build.
-xchplot2_patch_headers("${POS2_PR118_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
+xchplot2_patch_headers("${POS2_REFERENCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
     HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
     PATCHES "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
             "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch")
 
-add_executable(pos2_pr118_check reference.cpp "${POS2_PR118_DIR}/src/pos/sha/sha256.c")
-target_compile_features(pos2_pr118_check PRIVATE cxx_std_20)
-target_include_directories(pos2_pr118_check PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver" "${POS2_PR118_DIR}/src")
-target_link_libraries(pos2_pr118_check PRIVATE fse Threads::Threads)
+add_executable(pos2_reference_check reference.cpp "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
+target_compile_features(pos2_reference_check PRIVATE cxx_std_20)
+target_include_directories(pos2_reference_check PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver" "${POS2_REFERENCE_DIR}/src")
+target_link_libraries(pos2_reference_check PRIVATE fse Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
-    target_compile_options(pos2_pr118_check PRIVATE -maes -msse4.1 -mssse3 -msse2)
+    target_compile_options(pos2_reference_check PRIVATE -maes -msse4.1 -mssse3 -msse2)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    target_compile_options(pos2_pr118_check PRIVATE -march=armv8-a+crypto)
+    target_compile_options(pos2_reference_check PRIVATE -march=armv8-a+crypto)
 endif()
 
 # External-assembly prototype: deliberately use the unmodified upstream reader
 # and format headers, without the experimental member-index extension.
 if(UNIX)
-    add_executable(pos2_pr118_stream stream.cpp "${POS2_PR118_DIR}/src/pos/sha/sha256.c")
-    target_compile_features(pos2_pr118_stream PRIVATE cxx_std_20)
-    target_include_directories(pos2_pr118_stream PRIVATE "${POS2_PR118_DIR}/src")
-    target_link_libraries(pos2_pr118_stream PRIVATE fse Threads::Threads)
+    add_executable(pos2_reference_stream stream.cpp "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
+    target_compile_features(pos2_reference_stream PRIVATE cxx_std_20)
+    target_include_directories(pos2_reference_stream PRIVATE "${POS2_REFERENCE_DIR}/src")
+    target_link_libraries(pos2_reference_stream PRIVATE fse Threads::Threads)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
-        target_compile_options(pos2_pr118_stream PRIVATE -maes -msse4.1 -mssse3 -msse2)
+        target_compile_options(pos2_reference_stream PRIVATE -maes -msse4.1 -mssse3 -msse2)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-        target_compile_options(pos2_pr118_stream PRIVATE -march=armv8-a+crypto)
+        target_compile_options(pos2_reference_stream PRIVATE -march=armv8-a+crypto)
     endif()
 
     # Same-file construction uses the ordinary upstream v2 codec and reader.
-    pos2_grow_prepare("${POS2_PR118_DIR}" grow_include)
-    add_executable(pos2_pr118_grow "${XCHPLOT2_SOURCE_DIR}/src/host/GroupPlotter.cpp"
-        "${XCHPLOT2_SOURCE_DIR}/tools/xchplot2/group_options.cpp" "${XCHPLOT2_SOURCE_DIR}/tools/xchplot2/group_reference.cpp" "${POS2_PR118_DIR}/src/pos/sha/sha256.c")
-    target_compile_features(pos2_pr118_grow PRIVATE cxx_std_20)
-    target_include_directories(pos2_pr118_grow PRIVATE
-        "${grow_include}" "${POS2_PR118_DIR}/src"
-        "${POS2_PR118_DIR}/src/plot")
-    target_link_libraries(pos2_pr118_grow PRIVATE fse Threads::Threads)
+    pos2_grow_prepare("${POS2_REFERENCE_DIR}" grow_include)
+    add_executable(xchplot2_grow "${XCHPLOT2_SOURCE_DIR}/src/host/GroupPlotter.cpp"
+        "${XCHPLOT2_SOURCE_DIR}/tools/xchplot2/group_options.cpp" "${XCHPLOT2_SOURCE_DIR}/tools/xchplot2/group_reference.cpp" "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
+    target_compile_features(xchplot2_grow PRIVATE cxx_std_20)
+    target_include_directories(xchplot2_grow PRIVATE
+        "${grow_include}" "${POS2_REFERENCE_DIR}/src"
+        "${POS2_REFERENCE_DIR}/src/plot")
+    target_link_libraries(xchplot2_grow PRIVATE fse Threads::Threads)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
-        target_compile_options(pos2_pr118_grow PRIVATE -maes -msse4.1 -mssse3 -msse2)
+        target_compile_options(xchplot2_grow PRIVATE -maes -msse4.1 -mssse3 -msse2)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-        target_compile_options(pos2_pr118_grow PRIVATE -march=armv8-a+crypto)
+        target_compile_options(xchplot2_grow PRIVATE -march=armv8-a+crypto)
     endif()
 
     include("${XCHPLOT2_SOURCE_DIR}/cmake/GroupTests.cmake")
-    pos2_group_tests("${POS2_PR118_DIR}" "${grow_include}")
+    pos2_group_tests("${POS2_REFERENCE_DIR}" "${grow_include}")
 endif()
 
 # Network workers are optional; ordinary reference builds need no TLS library.
 if(XCHPLOT2_BUILD_GROUP_POOL)
     include("${XCHPLOT2_SOURCE_DIR}/cmake/ComputePool.cmake")
-    pos2_pool_targets("${POS2_PR118_DIR}" "${grow_include}")
-    target_compile_definitions(pos2_pr118_grow PRIVATE GROW_POOL_NETWORK=1)
-    target_sources(pos2_pr118_grow PRIVATE "${XCHPLOT2_SOURCE_DIR}/src/host/ComputeSession.cpp")
-    target_link_libraries(pos2_pr118_grow PRIVATE pos2_pr118_grow_worker_host)
+    pos2_pool_targets("${POS2_REFERENCE_DIR}" "${grow_include}")
+    target_compile_definitions(xchplot2_grow PRIVATE GROW_POOL_NETWORK=1)
+    target_sources(xchplot2_grow PRIVATE "${XCHPLOT2_SOURCE_DIR}/src/host/ComputeSession.cpp")
+    target_link_libraries(xchplot2_grow PRIVATE xchplot2_compute_worker_host)
     # Unchanged upstream soft_aesenc/soft_aesdec are defined by both reference
     # translation units, as in the production host executable.
-    target_link_options(pos2_pr118_grow PRIVATE "LINKER:--allow-multiple-definition")
+    target_link_options(xchplot2_grow PRIVATE "LINKER:--allow-multiple-definition")
 endif()
 
 # Reuse the production Rust shim; no draft chia-rs dependency is introduced.
@@ -92,38 +92,38 @@ add_custom_command(OUTPUT "${keygen_lib}"
         "${CARGO_EXECUTABLE}" build --release --locked --manifest-path "${keygen_dir}/Cargo.toml"
     DEPENDS "${keygen_dir}/src/lib.rs" "${keygen_dir}/Cargo.toml" "${keygen_dir}/Cargo.lock"
     VERBATIM)
-add_custom_target(pos2_pr118_keygen DEPENDS "${keygen_lib}")
-if(TARGET pos2_pr118_grow)
-    foreach(target pos2_pr118_grow ${pos2_group_hash_tests})
-        add_dependencies(${target} pos2_pr118_keygen)
+add_custom_target(xchplot2_keygen_build DEPENDS "${keygen_lib}")
+if(TARGET xchplot2_grow)
+    foreach(target xchplot2_grow ${pos2_group_hash_tests})
+        add_dependencies(${target} xchplot2_keygen_build)
         target_include_directories(${target} PRIVATE "${keygen_dir}/include")
         target_link_libraries(${target} PRIVATE "${keygen_lib}" ${CMAKE_DL_LIBS} m)
     endforeach()
 endif()
-foreach(target pos2_pr118_grow_worker_host pos2_pr118_grow_pool_owner_test pos2_pr118_grow_worker_test
-               pos2_pr118_grow_worker_client_test compute_compatibility_test)
+foreach(target xchplot2_compute_worker_host xchplot2_compute_pool_owner_test xchplot2_compute_worker_test
+               xchplot2_compute_worker_client_test compute_compatibility_test)
     if(TARGET ${target})
-        add_dependencies(${target} pos2_pr118_keygen)
+        add_dependencies(${target} xchplot2_keygen_build)
         target_link_libraries(${target} PRIVATE "${keygen_lib}" ${CMAKE_DL_LIBS} m)
     endif()
 endforeach()
-add_executable(pos2_pr118_group group.cpp "${POS2_PR118_DIR}/src/pos/sha/sha256.c")
+add_executable(pos2_reference_group group.cpp "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
 # Only the grouped-job tool reads the experimental persisted member-index range.
-# Keep pos2_pr118_check on the unmodified upstream file format and reader.
+# Keep pos2_reference_check on the unmodified upstream file format and reader.
 set(group_patch "${CMAKE_CURRENT_SOURCE_DIR}/plot-index-base.patch")
-xchplot2_patch_headers("${POS2_PR118_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-group"
+xchplot2_patch_headers("${POS2_REFERENCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-group"
     HEADERS plot/PlotFile.hpp plot/ChunkCompression.hpp plot/PlotData.hpp plot/PlotIO.hpp prove/Prover.hpp
     PATCHES "${group_patch}")
 # Record consumed source content as well as HEAD, including local edits and
 # source archives without Git metadata. A resume must use the same reference.
 file(GLOB_RECURSE upstream_identity_sources CONFIGURE_DEPENDS
-    "${POS2_PR118_DIR}/src/*.hpp" "${POS2_PR118_DIR}/src/pos/sha/*.c"
-    "${POS2_PR118_DIR}/src/*.h" "${POS2_PR118_DIR}/lib/fse/*.c"
-    "${POS2_PR118_DIR}/lib/fse/*.h")
+    "${POS2_REFERENCE_DIR}/src/*.hpp" "${POS2_REFERENCE_DIR}/src/pos/sha/*.c"
+    "${POS2_REFERENCE_DIR}/src/*.h" "${POS2_REFERENCE_DIR}/lib/fse/*.c"
+    "${POS2_REFERENCE_DIR}/lib/fse/*.h")
 set(upstream_identity_text "")
 foreach(source IN LISTS upstream_identity_sources)
     file(SHA256 "${source}" source_hash)
-    file(RELATIVE_PATH source_name "${POS2_PR118_DIR}" "${source}")
+    file(RELATIVE_PATH source_name "${POS2_REFERENCE_DIR}" "${source}")
     string(APPEND upstream_identity_text "${source_name}:${source_hash}\n")
 endforeach()
 foreach(solver_patch_name pos2-solver-candidates.patch pos2-solver-thread-limit.patch)
@@ -133,7 +133,7 @@ endforeach()
 file(SHA256 "${group_patch}" group_patch_hash)
 string(APPEND upstream_identity_text "plot-index-base.patch:${group_patch_hash}\n")
 string(SHA256 upstream_content_id "${upstream_identity_text}")
-if(TARGET pos2_pr118_stream)
+if(TARGET pos2_reference_stream)
     set(stream_identity "${upstream_identity_text}")
     foreach(source "${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp"
                    "${XCHPLOT2_SOURCE_DIR}/src/host/GroupCheckpoint.hpp"
@@ -145,15 +145,15 @@ if(TARGET pos2_pr118_stream)
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
     endforeach()
     string(SHA256 stream_identity "${stream_identity}")
-    target_compile_definitions(pos2_pr118_stream PRIVATE "STREAM_IDENTITY=\"${stream_identity}\"")
+    target_compile_definitions(pos2_reference_stream PRIVATE "STREAM_IDENTITY=\"${stream_identity}\"")
 endif()
-if(TARGET pos2_pr118_grow)
-    pos2_grow_identity(pos2_pr118_grow "${POS2_PR118_DIR}")
+if(TARGET xchplot2_grow)
+    pos2_grow_identity(xchplot2_grow "${POS2_REFERENCE_DIR}")
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${upstream_identity_sources})
 set(upstream_git_result 1)
-if(EXISTS "${POS2_PR118_DIR}/.git")
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${POS2_PR118_DIR}" rev-parse HEAD
+if(EXISTS "${POS2_REFERENCE_DIR}/.git")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${POS2_REFERENCE_DIR}" rev-parse HEAD
         RESULT_VARIABLE upstream_git_result OUTPUT_VARIABLE upstream_revision
         OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
 endif()
@@ -161,22 +161,22 @@ set(upstream_identity "source-sha256:${upstream_content_id}")
 if(upstream_git_result EQUAL 0)
     set(upstream_identity "${upstream_revision}+${upstream_identity}")
 endif()
-target_compile_definitions(pos2_pr118_group PRIVATE "POS2_PR118_IDENTITY=\"${upstream_identity}\"")
-add_dependencies(pos2_pr118_group pos2_pr118_keygen)
-target_compile_features(pos2_pr118_group PRIVATE cxx_std_20)
-target_include_directories(pos2_pr118_group PRIVATE
+target_compile_definitions(pos2_reference_group PRIVATE "POS2_REFERENCE_IDENTITY=\"${upstream_identity}\"")
+add_dependencies(pos2_reference_group xchplot2_keygen_build)
+target_compile_features(pos2_reference_group PRIVATE cxx_std_20)
+target_include_directories(pos2_reference_group PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}/pos2-group" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
-    "${POS2_PR118_DIR}/src" "${keygen_dir}/include")
-target_link_libraries(pos2_pr118_group PRIVATE "${keygen_lib}" fse Threads::Threads ${CMAKE_DL_LIBS})
+    "${POS2_REFERENCE_DIR}/src" "${keygen_dir}/include")
+target_link_libraries(pos2_reference_group PRIVATE "${keygen_lib}" fse Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)
-    target_link_libraries(pos2_pr118_group PRIVATE ws2_32 userenv bcrypt ntdll advapi32 dbghelp synchronization)
+    target_link_libraries(pos2_reference_group PRIVATE ws2_32 userenv bcrypt ntdll advapi32 dbghelp synchronization)
 elseif(UNIX)
-    target_link_libraries(pos2_pr118_group PRIVATE m)
+    target_link_libraries(pos2_reference_group PRIVATE m)
 endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
-    target_compile_options(pos2_pr118_group PRIVATE -maes -msse4.1 -mssse3 -msse2)
+    target_compile_options(pos2_reference_group PRIVATE -maes -msse4.1 -mssse3 -msse2)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    target_compile_options(pos2_pr118_group PRIVATE -march=armv8-a+crypto)
+    target_compile_options(pos2_reference_group PRIVATE -march=armv8-a+crypto)
 endif()
 
 include("${XCHPLOT2_SOURCE_DIR}/cmake/RegisterTests.cmake")

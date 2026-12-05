@@ -32,10 +32,10 @@ independent CPU reference build. They need a C++20 compiler, CMake, Git, Cargo,
 and OpenSSL 3 development headers; no GPU toolchain is required:
 
 ```bash
-cmake -S contrib/pos2-pr118 -B build-group-tests -DCMAKE_BUILD_TYPE=Release \
+cmake -S contrib/pos2-reference -B build-reference-tests -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_TESTING=ON -DXCHPLOT2_BUILD_GROUP_POOL=ON
-cmake --build build-group-tests --parallel 2
-ctest --test-dir build-group-tests --output-on-failure --no-tests=error --timeout 900
+cmake --build build-reference-tests --parallel 2
+ctest --test-dir build-reference-tests --output-on-failure --no-tests=error --timeout 900
 ```
 
 This Linux suite covers construction, crash recovery, cross-build checkpoints,

@@ -15,7 +15,7 @@ script = Path(__file__).with_name("group-benchmark.py")
 benchmark = runpy.run_path(str(script))
 common = benchmark["common"]
 measure = benchmark["measure"]
-assert Path(common.__file__).resolve() == script.resolve().parents[2] / "contrib/pos2-pr118/group-benchmark.py"
+assert Path(common.__file__).resolve() == script.resolve().parents[2] / "contrib/pos2-reference/group-benchmark.py"
 subprocess.run([sys.executable, "-B", script, "--help"], stdout=subprocess.DEVNULL, check=True, timeout=10)
 
 with tempfile.TemporaryDirectory(prefix="xchplot2-benchmark-") as directory:

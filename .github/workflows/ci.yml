@@ -89,7 +89,7 @@ jobs:
               - 'scripts/test/vram-tiers.sh'
               - 'scripts/test/{release,vram-tiers}.py'
               - 'scripts/test/{build-selection,gpu-ci,gpu-ci-test,group-benchmark-test,compute-network,compute-network-test}.py'
-              - 'contrib/pos2-pr118/group-benchmark.py'
+              - 'contrib/pos2-reference/group-benchmark.py'
             gpu-harness:
               - '.github/workflows/ci.yml'
               - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
@@ -97,7 +97,7 @@ jobs:
             group:
               - '.github/workflows/ci.yml'
               - 'cmake/{GroupPlotter,GroupTests,ComputePool,ComputeWorker,PatchedHeaders,RegisterTests}.cmake'
-              - 'contrib/pos2-pr118/{CMakeLists.txt,*.cpp,plot-index-base.patch}'
+              - 'contrib/pos2-reference/{CMakeLists.txt,*.cpp,plot-index-base.patch}'
               - 'contrib/pos2-{plotter-output-move,solver-*,worker-thread-limit}.patch'
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
               - 'src/host/{Group*,Compute*,BatchPlotter,BenchStats,CpuPlotMemory,CpuTables,GpuBufferPool,GpuCleanup,GpuPipeline,GpuPlotter,Json,MultiGpuPipelineParallel,NumaTopology,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,Utf8,VramBudget,WindowsFile,WorkerGpuProcess}.hpp'
@@ -228,14 +228,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: Configure CPU reference tests
         run: >-
-          cmake -S contrib/pos2-pr118 -B build-group-tests
+          cmake -S contrib/pos2-reference -B build-reference-tests
           -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
           -DXCHPLOT2_BUILD_GROUP_POOL=ON
       - name: Build CPU reference tests
-        run: cmake --build build-group-tests --parallel 2
+        run: cmake --build build-reference-tests --parallel 2
       - name: Run construction and compute tests
         run: >-
-          ctest --test-dir build-group-tests --output-on-failure
+          ctest --test-dir build-reference-tests --output-on-failure
           --no-tests=error --timeout 900
 
   hadolint:

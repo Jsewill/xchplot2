@@ -161,11 +161,11 @@ $hostTests = 'bench_stats_test', 'numa_topology_test', 'temp_file_test', 'spill_
     'cli_host_test', 'solver_filter_parity', 'pipeline_control_test', 'vram_probe_test', 'group_file_test', `
     'bounded_proof_sampling_test', 'group_dashboard_console_test', 'group_harvester_profile_test', 'group_calibration_process_test', `
     'group_farm_resources_test', 'group_farm_metadata_test', 'group_compute_resources_test', `
-    'compute_identity_test', 'compute_membership_test', 'compute_discovery_test', 'pos2_pr118_grow_pool_test', `
-    'pos2_pr118_grow_scratch_test', 'pos2_pr118_grow_inventory_test', 'pos2_pr118_grow_retirement_test', `
-    'pos2_pr118_grow_replot_resources_test', 'pos2_pr118_grow_farming_test', 'pos2_pr118_grow_gpu_output_test', `
-    'pos2_pr118_grow_worker_test', 'pos2_pr118_grow_worker_client_test', `
-    'pos2_pr118_grow_pool_codec_test', 'pos2_pr118_grow_pool_owner_test'
+    'compute_identity_test', 'compute_membership_test', 'compute_discovery_test', 'xchplot2_compute_pool_test', `
+    'xchplot2_group_scratch_test', 'xchplot2_group_inventory_test', 'xchplot2_group_retirement_test', `
+    'xchplot2_group_replot_resources_test', 'xchplot2_group_farming_test', 'xchplot2_group_gpu_output_test', `
+    'xchplot2_compute_worker_test', 'xchplot2_compute_worker_client_test', `
+    'xchplot2_compute_pool_codec_test', 'xchplot2_compute_pool_owner_test'
 $jobs = if ($env:CMAKE_BUILD_PARALLEL_LEVEL) { $env:CMAKE_BUILD_PARALLEL_LEVEL } else { 2 }
 cmake --build $BuildDir --parallel $jobs --target $hostTests
 $hostSuites = [ordered]@{

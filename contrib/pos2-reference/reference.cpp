@@ -16,7 +16,7 @@
 int main(int argc, char** argv)
 try {
     if (argc != 3 && argc != 4) {
-        std::cerr << "Usage: pos2_pr118_check FIXTURE.raw EXPECTED_PLOT_ID [NATIVE.gplot]\n";
+        std::cerr << "Usage: pos2_reference_check FIXTURE.raw EXPECTED_PLOT_ID [NATIVE.gplot]\n";
         return 1;
     }
     PlotFile raw(argv[1]);

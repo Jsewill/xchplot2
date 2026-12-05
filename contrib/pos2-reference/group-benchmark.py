@@ -181,8 +181,8 @@ def measure(command, log_path, work, interval, output=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("direct", type=Path, help="pos2_pr118_group with assemble-only")
-    parser.add_argument("stream", type=Path, help="pos2_pr118_stream")
+    parser.add_argument("direct", type=Path, help="pos2_reference_group with assemble-only")
+    parser.add_argument("stream", type=Path, help="pos2_reference_stream")
     parser.add_argument("inputs", type=Path, help="existing group.inputs; raw members are retained")
     parser.add_argument("work_dir", type=Path, help="new directory for report and logs")
     parser.add_argument("--baseline", type=Path, help="optional older assembler with assemble-only")

@@ -2405,9 +2405,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::cerr << "Error: -q/--quiet and -v/--verbose are mutually exclusive\n"; return 1;
         }
 
-        // Glob every *_parity AND *_test binary in `dir`. Same code path works
-        // for both branches — main ships sycl_*_parity extras that cuda-only
-        // doesn't, and the wildcard picks up whichever actually exists.
+        // In a CMake build directory, consider only this configuration’s outputs.
+        // An arbitrary directory still uses the established suffix discovery.
         //
         // `_test` is not decoration. The suffix used to be `_parity` alone,
         // which quietly excluded every host test — the whole host-RAM spill
@@ -2420,13 +2419,32 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             size_t const n = std::strlen(suf);
             return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
         };
-        std::vector<std::filesystem::path> tests;
+        auto const manifest_path = std::filesystem::path(dir) / "parity-tools.txt";
         std::error_code ec;
+        auto const manifest_status = std::filesystem::symlink_status(manifest_path, ec);
+        bool const missing_manifest = manifest_status.type() == std::filesystem::file_type::not_found ||
+            ec == std::errc::no_such_file_or_directory;
+        std::vector<std::string> names;
+        if (!missing_manifest) {
+            auto invalid_manifest = [&] {
+                std::cerr << "Error: cannot read parity manifest " << manifest_path
+                          << ". Check that it is a readable regular file.\n";
+                return 2;
+            };
+            if (ec || !std::filesystem::is_regular_file(manifest_path, ec)) return invalid_manifest();
+            std::ifstream manifest(manifest_path);
+            if (!manifest) return invalid_manifest();
+            for (std::string name; std::getline(manifest, name);) names.push_back(std::move(name));
+            if (manifest.bad() || !manifest.eof()) return invalid_manifest();
+            std::sort(names.begin(), names.end());
+        }
+        std::vector<std::filesystem::path> tests;
         if (std::filesystem::is_directory(dir, ec)) {
             for (auto const& entry :
                  std::filesystem::directory_iterator(dir, ec))
             {
                 auto name = entry.path().filename().string();
+                if (!missing_manifest && !std::binary_search(names.begin(), names.end(), name)) continue;
 #ifdef _WIN32
                 if (entry.path().extension() != ".exe") continue;
                 name = entry.path().stem().string();

@@ -6365,7 +6365,7 @@ def check_replot(binary, root, reference=None):
             assert orphan.stat().st_size > 0 and (ordinary_hash is None or produced == ordinary_hash)
             ordinary_hash = produced
             orphan.unlink()
-    rollover_reference = reference.with_name("pos2_pr118_grow") if reference else None
+    rollover_reference = reference.with_name("xchplot2_grow") if reference else None
     if rollover_reference and rollover_reference.is_file():
         rolled = subprocess.run([str(rollover_reference), str(farm), "--resume", "-k", "18", *keys,
                                  "--group-members", "1", "--max-host-ram", str(ram)], capture_output=True,

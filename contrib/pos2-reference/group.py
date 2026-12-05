@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Experimental multi-member, multi-file PR #118 jobs."""
+"""Build and check experimental multi-file PoS2 plot groups."""
 
 import argparse
 import hashlib
@@ -51,7 +51,7 @@ def run(command, **kwargs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plotter", type=Path)
-    parser.add_argument("reference", type=Path, help="built pos2_pr118_group")
+    parser.add_argument("reference", type=Path, help="built pos2_reference_group")
     parser.add_argument("--out", required=True, type=Path, help="first experimental .gplot destination")
     parser.add_argument("--farmer-pk", required=True)
     pool = parser.add_mutually_exclusive_group(required=True)
@@ -69,10 +69,10 @@ def main():
     parser.add_argument("--max-host-ram", default="18G", help="forwarded to plotter")
     parser.add_argument("--max-group-ram", type=int, default=512, metavar="MIB", help="modeled assembly/reader buffer limit")
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--testnet", action="store_true", help="unsupported in PR #118")
+    parser.add_argument("--testnet", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.testnet:
-        parser.error("PR #118 removes testnet mode; it cannot be used for grouped output")
+        parser.error("PoS2 1.0 uses the same plots on all networks. Omit --testnet.")
     if not 18 <= args.k <= 28 or args.k % 2 or not 1 <= args.group_size <= 65535:
         parser.error("even k in 18..28 and group size in 1..65535 required")
     if not 0 <= args.collection <= 255 or not 2 <= args.strength <= args.k - 3:

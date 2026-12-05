@@ -148,12 +148,12 @@ host_tests=(
     compute_identity_test compute_membership_test compute_discovery_test
     compute_membership_network_test compute_worker_network_test compute_worker_gpu_recovery_test compute_worker_gpu_capacity_test
     compute_compatibility_test
-    pos2_pr118_grow_codec_test pos2_pr118_grow_staging_test pos2_pr118_grow_merge_test
-    pos2_pr118_grow_external_test pos2_pr118_grow_checkpoint_compatibility_test
-    pos2_pr118_grow_scratch_test pos2_pr118_grow_inventory_test pos2_pr118_grow_retirement_test
-    pos2_pr118_grow_replot_resources_test pos2_pr118_grow_farming_test pos2_pr118_grow_gpu_output_test
-    pos2_pr118_grow_pool_test pos2_pr118_grow_worker_test pos2_pr118_grow_worker_client_test
-    pos2_pr118_grow_pool_codec_test pos2_pr118_grow_pool_owner_test
+    xchplot2_group_codec_test xchplot2_group_staging_test xchplot2_group_merge_test
+    xchplot2_group_external_test xchplot2_group_checkpoint_compatibility_test
+    xchplot2_group_scratch_test xchplot2_group_inventory_test xchplot2_group_retirement_test
+    xchplot2_group_replot_resources_test xchplot2_group_farming_test xchplot2_group_gpu_output_test
+    xchplot2_compute_pool_test xchplot2_compute_worker_test xchplot2_compute_worker_client_test
+    xchplot2_compute_pool_codec_test xchplot2_compute_pool_owner_test
     plot_file_parity sycl_twophase_budget_test solver_filter_parity
 )
 host_test_pattern=$(IFS='|'; printf '%s' "${host_tests[*]}")

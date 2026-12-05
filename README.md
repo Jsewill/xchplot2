@@ -13,7 +13,7 @@ Plots and job manifests from 1.0.0 remain compatible. Experimental PoS2
 plots made before 1.0 require replotting with a new job manifest.
 Farmer plot-group integration has merged upstream; release and activation
 support must still be confirmed in the
-[compatibility notes](contrib/pos2-pr118/README.md).
+[compatibility notes](contrib/pos2-reference/README.md).
 Only k28 plots are intended for farming; smaller supported sizes are for testing.
 
 Linux and experimental native Windows builds include
@@ -365,7 +365,7 @@ estimates.
 | [Command reference](REFERENCE.md) | All commands, configuration, devices, memory, plotting controls and troubleshooting |
 | [Benchmark results](BENCHMARKS.md) | Dated measurements, methodology, and memory use |
 | [Contributing](CONTRIBUTING.md) | Architecture, local tests, CI, and contribution conventions |
-| [Compatibility and reference tools](contrib/pos2-pr118/README.md) | Upstream compatibility, independent checks, and the experimental reader extension |
+| [Compatibility and reference tools](contrib/pos2-reference/README.md) | Upstream compatibility, independent checks, and the experimental reader extension |
 | [Security](SECURITY.md) | Private key and manifest handling; vulnerability reporting |
 
 ## License

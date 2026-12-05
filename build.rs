@@ -516,8 +516,8 @@ fn main() {
     let group_link = cmake_build.join("group-link.txt");
     if group_link.exists() {
         println!("cargo:rustc-link-lib=static=xchplot2_groups");
-        println!("cargo:rustc-link-lib=static=pos2_pr118_grow_worker_host");
-        println!("cargo:rustc-link-lib=static=pos2_pr118_grow_network");
+        println!("cargo:rustc-link-lib=static=xchplot2_compute_worker_host");
+        println!("cargo:rustc-link-lib=static=xchplot2_compute_network");
     }
     println!("cargo:rustc-link-lib=static=pos2_gpu_host");
     println!("cargo:rustc-link-lib=static=pos2_gpu");
