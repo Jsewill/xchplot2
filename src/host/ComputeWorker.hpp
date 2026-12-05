@@ -99,10 +99,29 @@ struct WorkerPackedRoute
     struct Placement;
     std::shared_ptr<Placement> placement;
     unsigned paid_width = 0;
+    struct Trial
+    {
+        struct SlowRoute { std::string worker, path; std::chrono::steady_clock::time_point expires; };
+        unsigned width;
+        std::chrono::steady_clock::time_point start_by;
+        std::shared_ptr<pool::GenerationRoster const> roster;
+        std::vector<SlowRoute> slow_routes;
+        long double service_ns, slow_wire_ns;
+        pool::Resources singleton_grant;
+        uint64_t host_bytes = 0;
+        bool fits(pool::Resources const& grant) const
+        {
+            return grant.cpu_threads == singleton_grant.cpu_threads && grant.gpu_bytes == singleton_grant.gpu_bytes &&
+                grant.slots == singleton_grant.slots &&
+                (host_bytes ? grant.host_bytes == host_bytes : grant.host_bytes >= singleton_grant.host_bytes);
+        }
+    };
+    std::shared_ptr<Trial const> trial;
     bool matches(pool::Lease const& lease) const
     {
         return kind == lease.task.kind && route.identity == lease.worker_identity &&
-            route.instance == lease.worker_instance && route.endpoint == lease.endpoint;
+            route.instance == lease.worker_instance && route.endpoint == lease.endpoint &&
+            (!trial || (trial->width == lease.task.work_units && trial->fits(lease.task.resources)));
     }
 };
 enum class ContributionProbe { None, ColdPool, NewWorker };

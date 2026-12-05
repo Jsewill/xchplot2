@@ -2717,6 +2717,10 @@ HDD scratch can use two disks for an initial transfer when there is spare
 bandwidth, or one spare disk to try a new arrival. The rest of that group
 can go to another worker. A short job can finish on a known fast worker
 before there is a useful opportunity to try the newcomer.
+If the new worker's transfer is too slow, a measured GPU can try a larger
+batch while other destinations keep plotting. The host checks its current
+offer and uses completed smaller batches to estimate whether the trial
+fits in the available time. A fill can have one such trial in flight.
 
 **While plotting.** The plotting host measures generation and transfer for
 each worker, batch size and output format. It checks which CPU or GPU can
@@ -2770,7 +2774,9 @@ clears its delivery history.
 
 For a specific scheduling decision, use `--phase-timing on` on the
 plotting host. The `packed_route_decline` and `packed_route_reprice`
-events identify the group, first member and batch width. On the broker,
+events identify the group, first member and batch width. A
+`packed_width_trial` event identifies the GPU that received a trial batch
+and the number of members sent. On the broker,
 `compute broker --phase-timing on` shows which worker got each request and
 when busy workers are expected to be free. When the plotting host has no
 other work to overlap with a request, the log lists the workers considered.
