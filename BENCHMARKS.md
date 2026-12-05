@@ -81,6 +81,39 @@ from the right-hand table. The shared CPU generator also serves grouped plots
 and compute workers. These timings include compression and publication of
 ordinary plot files. A `fill` job also has to assemble and publish its groups.
 
+Four Linux systems ran the same k28, strength-2 workload with
+`--devices cpu --cpu-workers 1`. Each published one warmup and ten measured
+plots. The CPU worker used all logical CPUs available to the process.
+The Ryzen 7 5800X was also running the farm.
+
+| CPU | Logical CPUs | Output filesystem | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | Local disk | 7.97 | 7.88–8.11 s | 7.70 GiB |
+| Ryzen 5 7500X3D | 12 | Local disk | 16.40 | 16.35–16.48 s | 7.65 GiB |
+| Ryzen 7 5800X | 16 | tmpfs | 17.69 | 17.51–17.88 s | 7.67 GiB |
+| Ryzen 9 5950X | 32 | tmpfs | 22.42 | 22.32–22.61 s | 8.85 GiB |
+
+The Ryzen 9 5950X has 16 physical cores. With the same binary and RAM
+destination, allowing one thread on each physical core brought the ten-plot
+average down to **15.58 s/plot** (15.48–15.72 s). This Linux host had
+transparent huge pages set to `always`. Disabling them for the benchmark
+process alone brought the same 16-core run to **14.43 s/plot**
+(14.36–14.53 s). A shorter two-plot check with all 32 threads and small
+pages averaged 16.29 s/plot. The system recorded zero swap I/O during
+these comparisons.
+
+On the Core Ultra workstation, cpos v0.3.0 with `-d cpu -t 24 -g 1`
+averaged 16.94 s/plot (16.19–18.19 s) and reached 7.31 GiB resident.
+Both plotters used local Btrfs and wrote eleven k28, strength-2 files.
+The interval from the first completed file to the eleventh gives ten
+measured plots. xchplot2's 7.97 s/plot was about 2.1 times the throughput.
+
+On the same workstation and Btrfs destination, the RTX 4090 averaged
+2.09 s/plot with xchplot2 (main) and 7.21 s/plot with cpos v0.3.0
+(`-d cuda -g 1`). Each run wrote one warmup and ten measured single-member
+files. The GPU had 16.3 GiB free before the comparison. Full proof checks
+passed on a sample from each run.
+
 ### Batched CPU matching
 
 On a shared Core Ultra 7 270K Plus, the CUDA-only CPU batch command
@@ -131,10 +164,13 @@ averaging 0.78 seconds per member across the whole job.
 RTX 4090 / SYCL-CUB Plain varied between runs; both results are shown.
 Unlisted configurations were not benchmarked. Native CUDA has no Pinned tier.
 
+See how one, two and three remote GPUs compared with HDD scratch and with
+RAM assembly. [Time per durable member on HDD destinations](https://github.com/Jsewill/xchplot2/blob/main/BENCHMARKS.md#pooled-gpus-with-hdd-destinations)
+
 ## Hardware and builds
 
-All builds use Release optimizations and pos2-chip `b0da7aa`.
-SYCL builds use AdaptiveCpp 25.10.0; native CUDA uses nvcc.
+The September single-GPU runs used Release builds with pos2-chip `b0da7aa`.
+The SYCL builds used AdaptiveCpp 25.10.0. The native CUDA build used nvcc.
 
 | Configuration | NVIDIA | AMD | Intel |
 |---|---|---|---|
