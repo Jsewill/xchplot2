@@ -210,7 +210,7 @@ void reference_help(char const* program)
         "                            on: any destination; ssd/hdd: only known drives of that type\n"
         "  --temp-capacity-bytes N    aggregate scratch cap per filesystem; default available space\n"
         "  --group-id HEX --memo HEX  identity for a new group (memo may be empty)\n"
-        "  --group-members auto|N    directory farming layout; default auto for directories\n"
+        "  --group-members auto|N    maximum members per file (default auto, based on drive and harvester)\n"
         "  --plan-only               preview directory farming layout without writing files\n"
         "  --farming-reader stateless|cached  final farming reader profile\n"
         "  --farming-objective energy|latency  expected dynamic work or response bound; default energy\n"

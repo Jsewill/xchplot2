@@ -125,12 +125,20 @@ public:
         }
         // Optional preparation uses one idle permit, leaving another for
         // foreground work. A queued codec job or waiter always goes first.
-        Lease(CodecScheduler& owner, std::try_to_lock_t)
+        Lease(CodecScheduler& owner, std::try_to_lock_t, std::function<void()> const& wait_check = {})
             : owner_(nullptr), previous_(current_), permits_(1), previous_permits_(current_permits_)
         {
             if (!owner.can_overlap() || owner.threads_.empty()) return;
-            std::lock_guard lock(owner.mutex_);
-            if (owner.first_waiter_ || owner.queued_ || owner.workers() - owner.active_ < 2) return;
+            std::unique_lock lock(owner.mutex_);
+            auto ready = [&] { return !owner.first_waiter_ && !owner.queued_ && owner.workers() - owner.active_ >= 2; };
+            // A bounded background reader may wait for idle capacity without
+            // taking a place ahead of foreground work in the admission queue.
+            while (!ready())
+            {
+                if (!wait_check) return;
+                wait_check(); owner.compute_.wait_for(lock, std::chrono::milliseconds(25));
+            }
+            if (wait_check) wait_check();
             ++owner.active_; current_ = owner_ = &owner; current_permits_ = 1;
         }
         explicit operator bool() const { return owner_ != nullptr; }
@@ -329,7 +337,7 @@ public:
     // A fresh group can reserve its destination before encoding. Deltas
     // telescope across the member regions, bounding their total unary bits
     // without calculating every quotient. Duplicates only reduce the symbol
-    // count. Include FSE's bound and the largest unsigned length prefix.
+    // count. Bound the fixed FSE stream and its unsigned length prefix.
     static uint64_t fresh_bound(uint8_t k, uint64_t ordinal,
                                MemberRegions members, CodecScheduler* scheduler = nullptr)
     {
@@ -366,15 +374,21 @@ public:
             symbols += fragments.size();
             previous = fragments.back() + uint64_t(member) * range;
         }
-        uint64_t const unary = (uint64_t(members.size()) * range - 1) / threshold;
+        uint64_t const unary = (previous - start) / threshold;
         group_tools::require(symbols <= (UINT64_MAX - unary) / (k - 7), "fresh group bound overflow");
         uint64_t const bits = symbols * (k - 7) + unary;
         group_tools::require(symbols <= SIZE_MAX - (symbols >> 7) - 1024,
                              "fresh group ANS bound overflow");
-        uint64_t const ans = POS2_FSE_compressBound(size_t(symbols));
-        uint64_t const low = bits / 8 + (bits % 8 != 0);
-        group_tools::require(low <= UINT64_MAX - ans - 10, "fresh group bound overflow");
-        return low + ans + 10;
+        uint64_t ans = POS2_FSE_compressBound(size_t(symbols));
+        // The fixed table emits at most 11 bits per symbol after initializing
+        // two symbols in the states, then writes both states and the end bit.
+        auto const emitted = symbols > 2 ? symbols - 2 : 0;
+        if (emitted <= (UINT64_MAX - 23) / 11)
+            ans = std::min(ans, bytes_for_bits(emitted * 11 + 23));
+        auto const low = bytes_for_bits(bits), prefix = leb_bytes(ans);
+        group_tools::require(ans <= UINT64_MAX - prefix && low <= UINT64_MAX - ans - prefix,
+                             "fresh group bound overflow");
+        return low + ans + prefix;
     }
 
     // Conservative admission for one exact old chunk plus incoming fragments.
@@ -464,10 +478,18 @@ public:
                        std::function<void(uint64_t)> const& visit = {})
     {
         CodecScheduler::Lease compute(scheduler_.get());
-        auto const result = decode(ordinal, payload, members, nullptr, nullptr, false, visit ? &visit : nullptr);
-        group_tools::require(result.bytes == payload.size(), "group chunk has trailing data");
-        check_gsz_size(result.bytes, members);
+        auto const result = inspect_encoded(ordinal, payload, members, visit ? &visit : nullptr);
         return {summary(ordinal, members), result.first};
+    }
+
+    // A complete fresh stream needs the validated symbol count without
+    // estimating the size of a later re-encoding.
+    size_t validate(uint64_t ordinal, std::span<uint8_t const> payload, uint16_t members)
+    {
+        CodecScheduler::Lease compute(scheduler_.get());
+        (void)inspect_encoded(ordinal, payload, members);
+        (void)summary_last(ordinal, members);
+        return symbol_count();
     }
 
     // Reuse the same validated decoder for bounded merge inputs. The caller
@@ -502,11 +524,7 @@ public:
     ChunkSummary summary(uint64_t ordinal, uint16_t members) const
     {
         CodecScheduler::Lease compute(scheduler_.get());
-        group_tools::require(members && high_.size > 2, "missing encoded chunk summary");
-        ChunkSummary result{high_.size, summary_bits_, 0, 0,
-            summary_last_ - uint64_t(members - 1) * range_per_chunk()};
-        group_tools::require(result.last >= ordinal * range_per_chunk() &&
-            result.last - ordinal * range_per_chunk() < range_per_chunk(), "invalid encoded summary frontier");
+        ChunkSummary result{high_.size, summary_bits_, 0, 0, summary_last(ordinal, members)};
         for (size_t i = 0; i < high_.size; ++i)
         {
             auto const bounds = symbol_bit_bounds(high_.data[i]);
@@ -549,11 +567,9 @@ public:
         // FSE initializes its final two symbols without emitting their bits,
         // then flushes two 11-bit states and one end bit. Each emitted symbol
         // uses the floor or ceiling of its normalized frequency's bit cost.
-        auto bytes = [](uint64_t bits) { return bits / 8 + (bits % 8 != 0); };
-        auto leb = [](uint64_t n) { uint64_t count = 1; while (n >>= 7) ++count; return count; };
-        uint64_t const least = bytes((value.min_ans_bits > 22 ? value.min_ans_bits - 22 : 0) + 23);
-        uint64_t const most = bytes(value.max_ans_bits + 23), low = bytes(value.low_bits);
-        return {leb(least) + least + low, leb(most) + most + low};
+        uint64_t const least = bytes_for_bits((value.min_ans_bits > 22 ? value.min_ans_bits - 22 : 0) + 23);
+        uint64_t const most = bytes_for_bits(value.max_ans_bits + 23), low = bytes_for_bits(value.low_bits);
+        return {leb_bytes(least) + least + low, leb_bytes(most) + most + low};
     }
 
     // Validate and summarize the fresh delta stream without invoking FSE or
@@ -635,6 +651,24 @@ public:
     { return join_impl(ordinal, contributions, new_members, false); }
 
 private:
+    Scanned inspect_encoded(uint64_t ordinal, std::span<uint8_t const> payload, uint16_t members,
+                            std::function<void(uint64_t)> const* visit = nullptr)
+    {
+        auto const result = decode(ordinal, payload, members, nullptr, nullptr, false, visit);
+        group_tools::require(result.bytes == payload.size(), "group chunk has trailing data");
+        check_gsz_size(result.bytes, members);
+        return result;
+    }
+
+    uint64_t summary_last(uint64_t ordinal, uint16_t members) const
+    {
+        group_tools::require(members && high_.size > 2, "missing encoded chunk summary");
+        auto const last = summary_last_ - uint64_t(members - 1) * range_per_chunk();
+        group_tools::require(last >= ordinal * range_per_chunk() &&
+            last - ordinal * range_per_chunk() < range_per_chunk(), "invalid encoded summary frontier");
+        return last;
+    }
+
     size_t join_impl(uint64_t ordinal, std::span<EncodedChunk const> contributions,
                      MemberRegions new_members, bool size_only)
     {
@@ -828,7 +862,8 @@ private:
         return sizeof(ChunkCodec) + (1 + (1 << 10) + 178 * 2) * sizeof(FSE_CTable)
             + (1 + (1 << 11)) * sizeof(FSE_DTable);
     }
-    static size_t bytes_for_bits(size_t bits) { return bits / 8 + (bits % 8 != 0); }
+    template<class Size> static constexpr Size bytes_for_bits(Size bits) { return bits / 8 + (bits % 8 != 0); }
+    static constexpr uint64_t leb_bytes(uint64_t value) { return (std::bit_width(value | 1) + 6) / 7; }
     static size_t grown_capacity(size_t capacity, size_t required, uint64_t available)
     {
         if (capacity <= SIZE_MAX - capacity / 2)
@@ -1219,7 +1254,14 @@ public:
         (void)run(chunks, {}, false, false, {}, true, inspected);
     }
 
+    void validate(std::span<ChunkInput const> chunks, std::span<uint64_t> symbols)
+    {
+        group_tools::require(symbols.size() == chunks.size(), "codec validation output mismatch");
+        (void)run(chunks, symbols, false, false, {}, true);
+    }
+
 private:
+    // Inspection without a summary can return symbol counts in sizes.
     std::span<EncodedBlock const> run(std::span<ChunkInput const> chunks,
                                     std::span<uint64_t> sizes, bool retain_previous, bool size_only,
                                     std::span<ChunkSummary> summaries = {}, bool summary_only = false,
@@ -1338,12 +1380,17 @@ private:
                         {
                             group_tools::require(chunk.old_members && chunk.new_members.empty() && chunk.contributions.empty(),
                                 "invalid encoded summary input");
+                            if (!sizes.empty())
+                            {
+                                sizes[i] = codec.validate(chunk.ordinal, chunk.old_chunk, chunk.old_members);
+                                continue;
+                            }
                             auto const result = codec.inspect(chunk.ordinal, chunk.old_chunk, chunk.old_members);
                             if (inspected.empty()) summaries[i] = result.summary;
                             else inspected[i] = result;
                             continue;
                         }
-                        group_tools::require(inspected.empty() && !chunk.old_members && chunk.contributions.empty(),
+                        group_tools::require(sizes.empty() && inspected.empty() && !chunk.old_members && chunk.contributions.empty(),
                                              "fresh summary has old group input");
                         summaries[i] = ChunkCodec::fresh_summary(k_, chunk.ordinal, chunk.new_members);
                         continue;

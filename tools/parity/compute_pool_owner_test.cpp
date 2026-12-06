@@ -80,6 +80,35 @@ struct PrefetchEncoder final : RemoteEncoder
     void join() { if (pending.valid()) pending.get(); }
 };
 
+void optional_successor_failures()
+{
+    using grow_controller_test::receive_optional_successor;
+    auto const rejected = [](auto error, std::string_view expected)
+    {
+        std::string_view failure;
+        auto const received = receive_optional_successor([&]() -> size_t { throw error; }, &failure);
+        require(!received && failure == expected, "optional receive lost its failure category or accepted a partial result");
+    };
+    rejected(WorkerTaskTimeout("expired"), "deadline_expired");
+    rejected(WorkerAdmissionRejected("admission"), "admission_rejected");
+    rejected(WorkerTaskDeclined{}, "declined");
+    rejected(WorkerPublicationChanged{}, "publication_changed");
+    rejected(WorkerGenerationFailed("generation"), "generation_failed");
+    rejected(WorkerResourcesUnavailable("no worker"), "resources_unavailable");
+    rejected(pool::UnsupportedResources("resources"), "unsupported_resources");
+    rejected(pool::TransientTransport("link"), "transport");
+    rejected(pool::StaleLease("lease"), "stale_lease");
+    std::string_view failure;
+    require(receive_optional_successor([] { return 3; }, &failure) == 3 && failure.empty(),
+        "optional receive changed a completed result");
+    require(!receive_optional_successor([]() -> size_t { throw WorkerTaskDeclined(); }),
+        "optional receive without diagnostics lost its ordinary fallback");
+    bool interrupted = false;
+    try { receive_optional_successor([]() -> size_t { throw ConstructionInterrupted{}; }, &failure); }
+    catch (ConstructionInterrupted const&) { interrupted = true; }
+    require(interrupted && failure.empty(), "optional receive converted owner interruption into a worker failure");
+}
+
 void failed_successor_publication(grow_controller_test::Arguments args, fs::path const& root,
     WorkerService& original, WorkerConfig replacement)
 {
@@ -146,12 +175,65 @@ void failed_successor_publication(grow_controller_test::Arguments args, fs::path
 
     WorkerCancellation expired; expired.deadline = std::chrono::steady_clock::now();
     require(!receive_optional_successor([&] { expired.check(); return 1; }), "optional receipt retained an expired task");
+    require(!receive_optional_successor([]() -> size_t { throw WorkerGenerationFailed("signed device failure"); }),
+        "an optional signed generation failure stopped ordinary admission");
+    require(!hybrid_successor_members(3, 100, {}) && !hybrid_successor_members(3, 100, 101) &&
+        hybrid_successor_members(3, 100, 100) == 1 && hybrid_successor_members(3, 100, 46) == 2 &&
+        hybrid_successor_members(3, 100, 32) == 3, "hybrid prefetch did not limit its ordered prefix to the complete delivery window");
     bool interrupted = false, invalid = false;
     try { receive_optional_successor([]() -> size_t { throw Interrupted{}; }); }
     catch (Interrupted const&) { interrupted = true; }
     try { receive_optional_successor([]() -> size_t { throw std::logic_error("invalid receipt"); }); }
     catch (std::logic_error const&) { invalid = true; }
     require(interrupted && invalid, "optional receipt suppressed cancellation or a permanent validation failure");
+
+    using File = std::pair<uint64_t, uint64_t>;
+    require(future_input_file(2, 4, 100, 20, 90, 10) == File{2, 100} &&
+        future_input_file(2, 4, 100, 20, 90, 12) == File{3, 120} &&
+        future_input_file(2, 4, 100, 20, 90, {}) == File{4, 140} &&
+        !future_input_file(2, 4, 100, 20, 90, 51) && !future_input_file(2, 4, 100, 20, 90, UINT64_MAX),
+        "future packed selection did not match a complete delivery to the earliest funded writer");
+    require(!future_input_file(2, 2, 100, 20, 100, 1) &&
+        future_input_file(2, 4, 100, 20, 100, 25) == File{4, 140},
+        "a writer with no time left delayed its next file or blocked an independent later delivery");
+    std::array<uint64_t, 2> const two_ready{3, 5};
+    require(future_input_file(2, 8, 100, 20, 90, 55, two_ready) == File{7, 160},
+        "funded ready files delayed the next receive or duplicated an ordinal");
+    std::array<uint64_t, 3> const three_ready{3, 5, 7};
+    require(!future_input_file(2, 7, 100, 20, 90, 55, three_ready) &&
+        future_input_file(2, 8, 100, 20, 90, 55, three_ready) == File{8, 160},
+        "a sealed group lent its ordinary service time to a late receive");
+    std::array<uint64_t, 3> const sealed_suffix{3, 5, 8};
+    std::array<uint64_t, 2> const all_ready{2, 3};
+    require(future_input_file(2, 8, 100, 20, 90, {}, sealed_suffix) == File{7, 160} &&
+        !future_input_file(2, 3, 100, 20, 90, {}, all_ready), "an exploratory receive took an already sealed file");
+    require(future_input_memory_fits(20, 50, 30, 100, 80) && future_input_memory_fits(30, 40, 30, 100, 70) &&
+        !future_input_memory_fits(45, 40, 30, 100, 70) && !future_input_memory_fits(30, 40, 30, 100, 69) &&
+        !future_input_memory_fits(101, 0, 0, 100, {}),
+        "sealed buffer accounting lost the receive release or spent the ordinary fallback");
+    require(staged_fresh_prefix_fits(2, 5, 100, 25) && !staged_fresh_prefix_fits(2, 5, 99, 25) &&
+        !staged_fresh_prefix_fits(2, 1, 100, 25), "ready outputs ignored intervening or retired writer rows");
+    FarmingState state; state.version = 9; state.capacity_fill = true; state.directories.resize(1);
+    auto& cohort = state.directories.front();
+    cohort.extents = {3, 3, 3, 3}; cohort.grant_extents = {3, 3, 3, 3, 3, 3};
+    auto const staged_revision = state.revision;
+    require(staged_fresh_admitted(state, 0, staged_revision, 2, 3) && staged_fresh_admitted(state, 0, staged_revision, 3, 3),
+        "multiple admitted completed inputs lost their farm identity");
+    ++state.revision;
+    require(!staged_fresh_admitted(state, 0, staged_revision, 2, 3), "a farm revision did not withdraw a retained input");
+    --state.revision;
+    require(future_input_extent_count(state, 0, 0, 3, 5) == 3 &&
+        future_input_extent_count(state, 0, 0, 3, 1) == 1,
+        "future selection used an allocation allowance without an admitted extent or exceeded aggregate room");
+    cohort.layout_first = 1;
+    cohort.identity_epoch = 2;
+    require(!future_input_extent_count(state, 0, 0, 3, 5) && future_input_extent_count(state, 0, 1, 3, 5) == 2,
+        "future selection crossed a cohort boundary with equal member counts");
+    cohort.grant_extents.back() = 1;
+    cohort.grant_extents[3] = 2;
+    require(future_input_extent_count(state, 0, 1, 3, 5) == 1, "future selection skipped a narrower persisted grant");
+    require(!staged_fresh_admitted(state, 0, staged_revision, 0, 3) && !staged_fresh_admitted(state, 0, staged_revision, 3, 3),
+        "cohort or quota cancellation kept a staged input available");
 }
 
 void completed_worker_output_forecast()
@@ -216,18 +298,18 @@ void concurrent_writer_publication(grow_controller_test::Arguments args, fs::pat
     args.max_groups = 1; args.max_members = args.batch = args.group_members = args.max_total_members = 3;
     args.capacity = uint64_t(256) << 20; args.json = true; args.quiet = true;
     args.dashboard_job = std::make_shared<DashboardJob>();
-    std::array<std::string, 4> drives{"disk-a", "disk-b", "disk-c", "disk-d"};
+    std::array<FixtureDrive, 4> const drives{{{"disk-a"}, {"disk-b"}, {"disk-c"}, {"disk-d"}}};
     struct Fixture
     {
         std::ostringstream report;
         std::streambuf* previous = std::cout.rdbuf(report.rdbuf());
-        ~Fixture() { fixture_rotating_drives = {}; std::cout.rdbuf(previous); }
+        ~Fixture() { fixture_drives = {}; std::cout.rdbuf(previous); }
     } fixture;
-    fixture_rotating_drives = drives;
+    fixture_drives = drives;
     for (auto const& drive : drives)
     {
-        auto path = root / drive; fs::create_directory(path);
-        if (drive == drives.front()) args.target = path; else args.destinations.push_back(path);
+        auto path = root / drive.id; fs::create_directory(path);
+        if (&drive == drives.data()) args.target = path; else args.destinations.push_back(path);
     }
     std::mutex receipts; std::condition_variable changed;
     bool early_whole = false, waiting = false, overlap = false; unsigned assignments = 0;
@@ -307,6 +389,302 @@ void concurrent_writer_publication(grow_controller_test::Arguments args, fs::pat
         Engine reference(final.string(), cfg, false, initial_identity(requested)); reference.confirm_identity();
         require(reference.append(Members(raw)).accepted && contents(final) == contents(actual->path), "multi-writer fill changed canonical group bytes");
     }
+}
+
+void terminal_private_singleton(grow_controller_test::Arguments args, fs::path const& root)
+{
+    using namespace grow_controller_test;
+    args.construction = "incremental"; args.destination_temp = "off";
+    args.temporary.clear(); args.temporary_capacity = 0;
+    args.workers = args.pool_inflight = 2; args.headroom = args.pool_codec_ram = 0;
+    args.pool_codec_auto = false;
+    args.max_members = args.batch = args.group_members = args.max_groups = args.max_total_members = 1;
+    args.local_compute = true; args.pool_offer_cpus = 1; args.pool_offer_ram = uint64_t(256) << 20;
+    args.local_devices = {{pos2gpu::cpu_device_id(0), "auto", {}}};
+    args.seed_owner = "terminal-private-singleton"; args.json = args.quiet = true;
+
+    struct Guard
+    {
+        std::ostringstream report;
+        std::streambuf* previous = std::cout.rdbuf(report.rdbuf());
+        ~Guard() { fixture_ready_gpu_singleton = nullptr; fixture_drives = {}; std::cout.rdbuf(previous); }
+    };
+    enum class Paid { none, fresh, packed };
+    auto const run = [&](std::string label, bool farm, std::string format, bool ready_gpu, Paid paid = Paid::none, bool prefilled = false)
+    {
+        auto options = args;
+        options.pool_owner = "terminal-" + label; options.pool_output = std::move(format);
+        options.target = root / label;
+        Guard guard;
+        if (ready_gpu)
+        {
+            if (paid == Paid::packed)
+                fixture_ready_gpu_singleton = +[]() -> std::optional<std::chrono::nanoseconds> { return std::chrono::seconds(60); };
+            else
+                fixture_ready_gpu_singleton = +[]() -> std::optional<std::chrono::nanoseconds> { return std::chrono::nanoseconds(0); };
+        }
+        std::array const drives{FixtureDrive{"terminal-ssd", true}};
+        fs::path published;
+        unsigned publications = 0;
+        std::atomic<unsigned> fresh_requests{0};
+        options.compute_admit_task = [&](WorkerTaskAdmission const& work)
+        {
+            if (work.task.generation_output == pool::GenerationOutput::Fresh) ++fresh_requests;
+        };
+        options.on_output = [&](fs::path const& path, uint16_t members, uint64_t, bool existing)
+        {
+            require(!existing && members == 1 && !publication::pending(path), "terminal singleton published incomplete output");
+            published = path; ++publications;
+        };
+        uint64_t local = 0, packed = 0, fresh = 0, packed_tasks = 0, fresh_tasks = 0;
+        if (farm)
+        {
+            fs::create_directory(options.target);
+            options.command = "fill"; options.directory_farm = true;
+            fixture_drives = drives;
+            require(run_farming(options) == 0 && publications == 1, "terminal singleton fill did not publish exactly once");
+            std::istringstream records(guard.report.str()); std::string line;
+            while (std::getline(records, line) && !line.starts_with("{\"mode\":")) {}
+            require(line.starts_with("{\"mode\":"), "terminal singleton fill omitted metrics");
+            auto const metrics = profile_detail::JsonReader(line).read();
+            auto integer = [&](char const* key)
+            {
+                auto const* field = profile_detail::field(metrics, key);
+                require(field, "missing " + std::string(key) + " in " + label + " metrics");
+                return profile_detail::integer(*field);
+            };
+            local = integer("pool_local_direct_tasks");
+            packed = integer("pool_packed_members"); fresh = integer("pool_fresh_groups");
+            packed_tasks = integer("pool_completed_generation_tasks"); fresh_tasks = integer("pool_completed_contribution_tasks");
+            require(integer("generated_members") == 1 && integer("members") == 1,
+                "terminal singleton fill generated or published duplicate members");
+        }
+        else
+        {
+            options.target.replace_extension(".gplot");
+            auto const requested = Keys(options).derive(0);
+            auto backend = std::make_unique<Backend>();
+            backend->test_local_resources = pool_test::fixed_resources({1, 1, options.pool_offer_ram, 0});
+            WorkerStats before;
+            if (paid != Paid::none)
+            {
+                backend->cpu_scheduler = std::make_shared<CodecScheduler>(unsigned(options.workers));
+                backend->initialize(options, requested, 0, false);
+            }
+            if (paid == Paid::packed)
+            {
+                auto const client = backend->acquire_pool_client();
+                auto const id = requested.params.get_plot_params_for_index(1).get_plot_id().data();
+                // Measure a real remote Packed receipt without giving this
+                // calibration request to the eligible private test device.
+                (void)client->generate(18, 2, id, [](auto const&, uint64_t) {}, {}, {}, {}, {},
+                    std::chrono::steady_clock::now() + std::chrono::seconds(5));
+                auto const capacity = client->generation_capacity(18, 2, false);
+                require(client->publication_trial_ns(18, 2, pool::GenerationOutput::Packed, 1, false, capacity).value_or(0) > 0,
+                    "terminal singleton missed its authenticated Packed receipt");
+                before = client->stats();
+                require(before.completed_generation == 1 && !before.local_tasks, "Packed calibration did not use the broker");
+            }
+            if (paid == Paid::fresh)
+            {
+                auto const capacity = backend->acquire_pool_client()->generation_capacity(18, 2);
+                require(capacity.roster && capacity.roster->complete && capacity.slots == 2,
+                    "terminal singleton comparison lacks its live private and broker routes");
+                PoolPublicationHistory::Shape const shape{18, 2, 1, {capacity.slots, capacity.roster}};
+                auto& timed = backend->single_publications;
+                require(timed.begin(shape, {1, false, true}, 1), "could not enroll Packed publication evidence");
+                timed.publish(1, 20'000'001, true);
+                require(timed.begin(shape, {1, true, true}, 20'000'002), "could not enroll Fresh publication evidence");
+                timed.publish(1, 30'000'002, true);
+            }
+            GroupPrefetch inherited;
+            if (prefilled)
+            {
+                auto const plot = requested.params.get_plot_params_for_index(0).get_plot_id().data();
+                inherited.capacity = 1; inherited.identity = requested;
+                inherited.members.emplace_back(worker_original_reference(18, 2, plot));
+            }
+            auto const result = run_group(options, options.target, nullptr, requested, 1, options.capacity, 0, backend,
+                nullptr, {}, {}, prefilled ? &inherited : nullptr);
+            require(result.members == 1 && result.generated_members == unsigned(!prefilled) && !publication::pending(options.target),
+                "ordinary terminal singleton did not generate and seal one member");
+            auto const stats = backend->acquire_pool_client()->stats();
+            local = stats.local_tasks - before.local_tasks; packed = backend->pool_members.load(); fresh = backend->pool_fresh_groups.load();
+            packed_tasks = stats.completed_generation - before.completed_generation;
+            fresh_tasks = stats.completed_contributions - before.completed_contributions;
+            published = options.target;
+        }
+        bool const expect_fresh = options.pool_output == "encoded" || (options.pool_output == "auto" && (!ready_gpu || paid == Paid::fresh));
+        bool const reserved_private = !prefilled && options.pool_output == "auto" && ready_gpu && paid == Paid::none;
+        require(packed == unsigned(!prefilled && !expect_fresh) && packed_tasks == packed && fresh == unsigned(!prefilled && expect_fresh) &&
+            fresh_tasks == fresh && fresh_requests.load() == fresh && local <= packed &&
+            (!reserved_private || local == 1) && (paid != Paid::packed || !local),
+            "terminal singleton output or task count changed for " + label + " (Packed " + std::to_string(packed) +
+            ", Fresh " + std::to_string(fresh) + ", Fresh requests " + std::to_string(fresh_requests.load()) +
+            ", private " + std::to_string(local) + ")");
+        return contents(published);
+    };
+    for (bool farm : {false, true})
+    {
+        std::string const scope = farm ? "farm" : "file";
+        auto const packed = run(scope + "-private-cold", farm, "auto", true);
+        require(packed == run(scope + "-forced-packed", farm, "packed", true) &&
+            packed == run(scope + "-forced-fresh", farm, "encoded", true) &&
+            packed == run(scope + "-private-cpu-only", farm, "auto", false),
+            "terminal singleton format changed the canonical output for " + scope);
+        if (!farm)
+            require(packed == run("file-measured-faster-fresh", false, "auto", true, Paid::fresh) &&
+                packed == run("file-measured-faster-packed", false, "auto", true, Paid::packed) &&
+                packed == run("file-inherited", false, "auto", true, Paid::none, true),
+                "a measured or inherited terminal singleton changed the canonical output");
+    }
+}
+
+void ssd_writer_publication(grow_controller_test::Arguments args, fs::path const& root, WorkerConfig alternate)
+{
+    using namespace grow_controller_test;
+    using Output = pool::GenerationOutput;
+    WorkerService peer(alternate);
+    args.command = "fill"; args.directory_farm = true; args.construction = "incremental";
+    args.temporary.clear(); args.temporary_capacity = 0; args.destination_temp = "off";
+    args.workers = args.pool_inflight = 2; args.headroom = args.pool_codec_ram = 0;
+    args.max_members = args.batch = args.group_members = 2; args.farming_max_eligible_groups = 16;
+    args.seed_owner = "ssd-publication"; args.json = args.quiet = true;
+
+    struct Grant { Output output; uint64_t members; std::string worker; size_t published; };
+    struct Series
+    {
+        std::vector<Grant> grants;
+        std::vector<fs::path> plots;
+        uint64_t packed = 0, packed_tasks = 0, fresh = 0;
+        std::string counts;
+    };
+    auto fill = [&](std::string_view name, std::string_view format, uint64_t groups = 3, bool alias = false,
+                    FixtureDrive drive = {"ssd", true}, bool join_after_first = false)
+    {
+        auto options = args;
+        options.target = root / std::string(name); fs::create_directory(options.target);
+        if (alias)
+        {
+            auto const path = root / "ssd-alias-peer";
+            fs::create_directory(path);
+            options.destinations.push_back(path);
+        }
+        options.pool_owner = std::string(name); options.pool_output = format;
+        options.max_groups = groups;
+        options.max_total_members = options.max_groups * options.group_members;
+
+        std::array<FixtureDrive, 2> const drives{drive, drive};
+        struct Fixture
+        {
+            std::ostringstream report;
+            std::streambuf* previous = std::cout.rdbuf(report.rdbuf());
+            ~Fixture() { fixture_drives = {}; std::cout.rdbuf(previous); }
+        } fixture;
+        fixture_drives = std::span(drives).first(alias ? 2 : 1);
+        Series series;
+        std::mutex grants;
+        std::atomic<size_t> published{0};
+        options.compute_admit_task = [&](WorkerTaskAdmission const& work)
+        {
+            if (work.task.kind == pool::Kind::Pack) return;
+            bool hold = false;
+            {
+                std::lock_guard lock(grants);
+                hold = groups > 1 && !alias && format == "auto" && series.grants.empty() && work.task.generation_output == Output::Packed;
+                series.grants.push_back({work.task.generation_output, work.task.work_units, work.worker.identity, published.load()});
+            }
+            // Keep the first measured publication long enough that two more
+            // groups can justify a whole-group trial within one task deadline.
+            if (hold) std::this_thread::sleep_for(std::chrono::milliseconds(options.pool_timeout_ms / 2 + 1));
+        };
+        options.on_output = [&](fs::path const& path, uint16_t members, uint64_t, bool existing)
+        {
+            require(!existing && members == options.group_members && !publication::pending(path),
+                "SSD fill did not publish a complete group");
+            series.plots.push_back(path);
+            if (++published == 1 && join_after_first)
+            {
+                peer.start();
+                auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                while (!peer.status().healthy_brokers && std::chrono::steady_clock::now() < until)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                require(peer.status().healthy_brokers, "the second worker did not enroll after the first SSD publication");
+                // The next route lookup has to see the new cohort, even on a fast fixture.
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            }
+        };
+        auto const label = std::string(name);
+        require(run_farming(options) == 0, "publication fixture failed for " + label);
+        std::istringstream records(fixture.report.str()); std::string metrics;
+        while (std::getline(records, metrics) && !metrics.starts_with("{\"mode\":")) {}
+        require(metrics.starts_with("{\"mode\":"), "fill did not report completion metrics for " + label);
+        auto const report = profile_detail::JsonReader(metrics).read();
+        auto integer = [&](char const* key)
+        {
+            auto const* field = profile_detail::field(report, key);
+            require(field, "missing " + std::string(key) + " in " + label + " metrics");
+            return profile_detail::integer(*field);
+        };
+        auto const writers = integer("writer_groups"), members = integer("members"), generated = integer("generated_members");
+        auto const contributions = integer("pool_contribution_members");
+        series.packed = integer("pool_packed_members"); series.packed_tasks = integer("pool_completed_generation_tasks");
+        series.fresh = integer("pool_fresh_groups");
+        uint64_t const files = options.max_groups * (alias ? 2 : 1);
+        std::ostringstream counts;
+        counts << label << " writers=" << writers << " files=" << series.plots.size() << " expected_files=" << files
+            << " members=" << members << " generated=" << generated << " packed=" << series.packed
+            << " packed_tasks=" << series.packed_tasks << " contributions=" << contributions << " fresh_groups=" << series.fresh
+            << " failed_tasks=" << integer("pool_failed_tasks") << " grants=";
+        for (auto const& grant : series.grants)
+            counts << ' ' << (grant.output == Output::Packed ? "packed" : grant.output == Output::Fresh ? "fresh" : "contributions")
+                << '/' << grant.members << '@' << grant.worker.substr(0, 8) << " after=" << grant.published;
+        series.counts = counts.str();
+        // Pre-Work admissions can be declined or reoffered. Only validated
+        // delivery and durable publication count toward the member totals.
+        require(writers == 1 && series.plots.size() == files && integer("groups") == files &&
+            members == files * options.group_members && generated == members && series.packed + contributions == members &&
+            contributions == series.fresh * options.group_members, "inconsistent fill totals for " + series.counts);
+        return series;
+    };
+    auto const packed_singletons = [](Series const& series)
+    {
+        return series.packed == 2 && series.packed_tasks == 2 && !series.fresh && std::ranges::all_of(series.grants, [](auto const& grant)
+            { return grant.output == Output::Packed && grant.members == 1; });
+    };
+    auto const joined = fill("ssd-hot-join", "auto", 2, false, {"ssd", true}, true);
+    require(joined.fresh == 2 && !joined.packed && joined.grants.size() == 2 && joined.grants[0].published == 0 &&
+        joined.grants[1].published == 1 && joined.grants[0].worker == joined.grants[1].worker,
+        "a new worker discarded the published Fresh route for " + joined.counts);
+    auto const single = fill("ssd-single", "auto", 1);
+    require(packed_singletons(single), "a cold single SSD group did not deliver two packed singletons for " + single.counts);
+    auto const unknown = fill("unknown-single", "auto", 1, false, {});
+    require(packed_singletons(unknown) && contents(unknown.plots.front()) == contents(single.plots.front()),
+        "unclassified storage changed the initial packed work or canonical publication for " + unknown.counts);
+    auto const automatic = fill("ssd-auto", "auto");
+    require(automatic.grants.size() >= 3 && automatic.fresh &&
+        automatic.grants[0].output == Output::Packed && automatic.grants[0].members == 1 &&
+        automatic.grants[1].output == Output::Packed && automatic.grants[1].members == 1 &&
+        automatic.grants[0].worker != automatic.grants[1].worker &&
+        std::ranges::any_of(automatic.grants, [&](auto const& grant)
+            { return grant.published == 1 && grant.output == Output::Fresh && grant.members == args.group_members; }),
+        "SSD fill missed split packed generation or its next whole-group comparison for " + automatic.counts);
+    require(contents(single.plots.front()) == contents(automatic.plots.front()) &&
+        contents(joined.plots.front()) == contents(single.plots.front()),
+        "a cold single SSD group changed canonical publication");
+    for (bool encoded : {false, true})
+    {
+        auto const fixed = encoded ? fill("ssd-encoded", "encoded") : fill("ssd-packed", "packed");
+        require((encoded ? !fixed.packed : !fixed.fresh) && std::ranges::all_of(fixed.grants, [&](auto const& grant)
+            { return grant.output == (encoded ? Output::Fresh : Output::Packed); }),
+            "SSD fill ignored its fixed output format for " + fixed.counts);
+        for (size_t i = 0; i < fixed.plots.size(); ++i)
+            require(contents(fixed.plots[i]) == contents(automatic.plots[i]), "SSD output selection changed canonical publication");
+    }
+    auto const aliases = fill("ssd-alias", "auto", 2, true);
+    require(!aliases.grants.empty() && aliases.grants.front().output == Output::Fresh &&
+        aliases.grants.front().members == args.group_members,
+        "two directories on the same SSD entered the single-destination format trial for " + aliases.counts);
 }
 
 void accepted_remote_publication(std::optional<fs::path> retained = {})
@@ -402,6 +780,11 @@ void accepted_remote_publication(std::optional<fs::path> retained = {})
     {
         auto replacement = pool_test::issue(certificates.path, "successor-worker", &ca);
         offered.tls = pool_test::tls(ca, replacement); offered.tls.timeout_ms = tls.timeout_ms;
+        auto terminal = args;
+        auto const terminal_tls = pool_test::tls(ca, pool_test::issue(certificates.path, "terminal-private-owner", &ca));
+        terminal.pool_ca = terminal_tls.ca_file; terminal.pool_cert = terminal_tls.cert_file; terminal.pool_key = terminal_tls.key_file;
+        terminal_private_singleton(terminal, directory.path);
+        ssd_writer_publication(args, directory.path, offered);
         concurrent_writer_publication(args, directory.path, offered, false);
         auto const measured = directory.path / "measured"; fs::create_directory(measured);
         concurrent_writer_publication(args, measured, offered, true);
@@ -1460,10 +1843,13 @@ void packed_singleton_reoffer()
     std::vector<uint32_t> boundaries;
     std::vector<uint64_t> words;
     PackedMemberValidation validation;
+    WorkerConfig local_settings; local_settings.capacity = {1, 1, uint64_t(256) << 20, 0};
+    local_settings.available_resources = pool_test::fixed_resources(local_settings.capacity);
+    WorkerService reference(local_settings);
+    auto const local_offer = reference.local_generation_offer(k, strength, 1);
+    auto const local_resources = local_offer.grant(k, strength, 1, local_offer.capacity.host_bytes);
+    require(local_resources.slots, "packed reoffer fixture has no private singleton grant");
     {
-        WorkerConfig settings; settings.capacity = {1, 1, uint64_t(256) << 20, 0};
-        settings.available_resources = pool_test::fixed_resources(settings.capacity);
-        WorkerService reference(settings);
         reference.generate_local(k, strength, plot_id, [&](PackedFragmentTile const& tile, uint64_t count)
         {
             require(count == expected.size(), "packed reoffer reference changed its member size");
@@ -1506,12 +1892,14 @@ void packed_singleton_reoffer()
             channel.send(pool::Message::Data, window.data()); pending = pending.subspan(part.size());
         }
     };
-    auto complete = [&]
+    auto complete = [&](std::promise<void>* started = nullptr)
     {
-        return std::async(std::launch::async, [&]
+        return std::async(std::launch::async, [&, started]
         {
             auto channel = fast_peer.accept(10000); require(bool(channel), "measured worker did not receive its packed request");
-            auto const [lease, timeout] = begin(channel, fast_control); send_prelude(channel);
+            auto const [lease, timeout] = begin(channel, fast_control);
+            if (started) started->set_value();
+            send_prelude(channel);
             auto pending = std::span(words);
             while (!pending.empty())
             {
@@ -1535,14 +1923,24 @@ void packed_singleton_reoffer()
         bool testing = false;
         uint64_t discarded_bytes = 0;
         unsigned replacement_grants = 0;
+        std::atomic<bool> private_ready{false};
+        unsigned private_grants = 0;
         Backend backend; backend.mode = "pool"; backend.cpu_scheduler = std::make_shared<CodecScheduler>(2); backend.progress = progress;
         auto& settings = backend.pool_client_config;
         settings.broker = endpoint; settings.tls = tls; settings.owner_id = cancelled ? "packed-stop" : "packed-move";
-        settings.generation_kind = pool::Kind::GenerateGpu; settings.cpu_scheduler = backend.cpu_scheduler;
+        settings.generation_kind = pool::Kind::GenerateAny; settings.cpu_scheduler = backend.cpu_scheduler;
         settings.packed_receive_overlap = true;
         settings.generation_capacity_changed = [](auto, auto, auto const&) {};
         settings.generation_path = [slow_id](auto const& route, auto const&, uint32_t)
         { return std::string(64, route.identity == slow_id ? 'c' : 'b'); };
+        settings.acquire_private_generation = [&](auto, auto, auto, auto, auto const&, bool,
+                                                   WorkerClientConfig::DeferPrivate const& defer) -> std::unique_ptr<WorkerLocalGrant>
+        {
+            if (!private_ready || (defer && defer(std::chrono::seconds(6)))) return {};
+            ++private_grants;
+            auto grant = std::make_unique<WorkerLocalGrant>();
+            grant->service = &reference; grant->resources = local_resources; return grant;
+        };
         settings.observe = [&](auto const& value) { deliveries.push_back(value); };
         settings.selected = [&](auto const& value)
         {
@@ -1562,10 +1960,14 @@ void packed_singleton_reoffer()
         slow_control.worker_admission(slow.instance, pool::WorkerAdmission::Accepting);
 
         std::atomic<bool> stop{false};
+        std::promise<void> retry_started;
+        auto const retry_begun = retry_started.get_future();
         auto slow_transfer = std::async(std::launch::async, [&]
         {
             auto channel = slow_peer.accept(5000); require(bool(channel), "owner skipped the unmeasured packed route");
-            auto const [lease, timeout] = begin(channel, slow_control); send_prelude(channel);
+            auto const [lease, timeout] = begin(channel, slow_control);
+            private_ready.store(!cancelled);
+            send_prelude(channel);
             std::array<uint64_t, 512> partial{};
             auto const prelude_bytes = boundaries.size() * sizeof(uint32_t);
             auto const until = Clock::now() + std::chrono::seconds(4);
@@ -1590,13 +1992,16 @@ void packed_singleton_reoffer()
                 catch (pool::TransientTransport const&) {} // The control cancellation can follow the closed data channel.
                 sent = true;
             }
+            bool const retried_while_withdrawn = !cancelled && withdrawn &&
+                retry_begun.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
             slow_control.finish(lease);
             require(withdrawn && (!cancelled || progress->received_bytes.load() > prelude_bytes),
                 "the paced packed transfer was not withdrawn after partial payload");
+            require(cancelled || retried_while_withdrawn, "local fallback beat a ready preferred GPU while the old lease was still withdrawing");
             return std::pair{lease, timeout};
         });
         decltype(complete()) replacement;
-        if (!cancelled) replacement = complete();
+        if (!cancelled) replacement = complete(&retry_started);
         WorkerGenerationWindow window{Clock::now() + std::chrono::seconds(2), 1};
         auto receipt = std::make_shared<WorkerGenerationProgress>(1);
         receipt->admit(0, 1); window.receipt = {receipt, 0};
@@ -1621,7 +2026,7 @@ void packed_singleton_reoffer()
             retry.task.sequence == original.task.sequence && retry.task.attempt > original.task.attempt,
             "packed reoffer did not retry the same logical member on the measured route");
         require(retry_timeout < original_timeout, "packed reoffer reset the original task deadline");
-        require(replacement_grants == 1 && discarded_bytes > boundaries.size() * sizeof(uint32_t),
+        require(replacement_grants == 1 && !private_grants && discarded_bytes > boundaries.size() * sizeof(uint32_t),
             "the measured worker was selected before the private receiver contained partial words");
         require(output.size() == 1 && output.front().compact() && deliveries.size() == 1 &&
             deliveries.front().member_id_count == 1 && deliveries.front().member_ids.front() == plot_id &&
@@ -1641,6 +2046,136 @@ void packed_singleton_reoffer()
     }
 }
 
+void private_pool_finish_comparison()
+{
+    using grow_controller_test::PrivateLocalSchedule;
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    pool_test::Directory directory;
+    auto const ca = pool_test::issue(directory.path, "private-finish-ca");
+    auto const owner_tls = pool_test::tls(ca, pool_test::issue(directory.path, "private-finish-owner", &ca));
+    auto const worker_tls = pool_test::tls(ca, pool_test::issue(directory.path, "private-finish-worker", &ca));
+    pool::BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = owner_tls;
+    RunningBroker broker(options);
+    pool::BrokerClient owner(broker.server.endpoint(), owner_tls), worker(broker.server.endpoint(), worker_tls);
+    pool::WorkerOffer offer; offer.instance = "measured-packed-worker"; offer.compatibility = worker_compatibility();
+    offer.endpoint = {"127.0.0.1", 49123}; offer.capacity = {1, 1, 1ull << 20, 0};
+    offer.capabilities = pool::capability(pool::Kind::GenerateCpu);
+    offer.generation_profiles = {{pool::Kind::GenerateCpu, 18, 2, 1, {1, 1, 8192, 0}, 8192, 1}};
+    worker.register_worker(offer);
+    std::string const path(64, 'a');
+    auto calibrate = [&]
+    {
+        auto const session = owner.open_owner("packed-calibration");
+        pool::Task task; task.task_id = "calibration"; task.compatibility = offer.compatibility; task.sequence = task.attempt = 1;
+        task.kind = pool::Kind::GenerateCpu; task.k = 18; task.strength = 2; task.work_units = 1;
+        task.resources = offer.generation_profiles.front().resources;
+        auto const lease = owner.acquire(session, task);
+        require(lease && worker.begin(*lease, lease->owner_identity), "packed comparison calibration did not get a real grant");
+        worker.finish(*lease); owner.delivered(*lease, {5000000000, 32, 8192}, path);
+    };
+
+    WorkerConfig local_config; local_config.capacity = {1, 1, 256ull << 20, 0}; local_config.max_batch_members = 1;
+    local_config.available_resources = pool_test::fixed_resources(local_config.capacity);
+    PrivateLocalSchedule::Shape const shape{18, 2, 1, pool::GenerationOutput::Packed};
+    {
+        PrivateLocalSchedule schedule(1, local_config.capacity.host_bytes);
+        schedule.devices.emplace_back().service = std::make_shared<WorkerService>(local_config);
+        schedule.publish_devices();
+        auto const ready = schedule.ready_gpu_singleton(shape, 0, false);
+        require(ready.has_value(), "terminal private fixture lacks a fitting local grant");
+        auto changed = *ready; ++changed.resources.host_bytes;
+        require(!schedule.acquire(shape, {}, false, {}, &changed), "a changed private grant was reserved");
+        std::array<uint8_t, 32> const id{};
+        WorkerGenerationWindow window;
+        auto grant = schedule.acquire(shape, {}, false, {}, &*ready);
+        require(grant && !schedule.acquire(shape, {}, false, {}, &*ready), "terminal private reservation duplicated a slot");
+        window.private_singleton = std::make_shared<WorkerPrivateSingleton>(18, 2, id, std::move(grant));
+        WorkerClientConfig config; config.broker = broker.server.endpoint(); config.tls = owner_tls; config.owner_id = "expired-terminal-private";
+        WorkerClient client(config);
+        WorkerCancellation expired; expired.deadline = Clock::now();
+        bool rejected = false;
+        try { client.generate(18, 2, id, [](auto const&, uint64_t) {}, expired, {}, window); }
+        catch (WorkerTaskTimeout const&) { rejected = true; }
+        require(rejected && !client.stats().completed_generation && !window.private_singleton->take(18, 2, id) &&
+            schedule.acquire(shape, {}, false, {}, &*ready), "an expired terminal task did not promptly release its private grant");
+    }
+
+    auto check = [&](std::string id, std::chrono::nanoseconds local_service, bool expect_pool, bool withdraw = false)
+    {
+        PrivateLocalSchedule schedule(1, local_config.capacity.host_bytes);
+        auto& lane = schedule.devices.emplace_back();
+        lane.service = std::make_shared<WorkerService>(local_config);
+        auto const local_offer = lane.service->local_generation_offer(18, 2, 1);
+        auto const local_grant = local_offer.grant(18, 2, 1, local_offer.capacity.host_bytes);
+        require(local_grant.slots, "comparison fixture has no private singleton grant for " + id);
+        if (local_service.count()) lane.recent[0] = {shape, local_grant, uint64_t(local_service.count()), Clock::now()};
+        schedule.publish_devices();
+        std::promise<void> occupied, release, compared;
+        auto const released = release.get_future().share();
+        std::atomic<unsigned> comparisons{0}, remote{0}, private_{0};
+        WorkerClientConfig config; config.broker = broker.server.endpoint(); config.owner_id = id; config.tls = owner_tls;
+        config.max_active_generation = 2; config.task_timeout_ms = 45000;
+        config.generation_path = [path](auto const&, auto const&, uint32_t) { return path; };
+        config.acquire_private_generation = [&](uint8_t k, uint8_t strength, unsigned members, pool::GenerationOutput output,
+            WorkerCancellation const& cancel, bool wait, WorkerClientConfig::DeferPrivate const& defer)
+        {
+            if (!defer) return schedule.acquire({k, strength, members, output}, cancel, wait);
+            return schedule.acquire({k, strength, members, output}, cancel, wait, [&](auto service)
+            {
+                auto const delay = defer(service);
+                if (++comparisons == 2) compared.set_value();
+                return delay;
+            });
+        };
+        config.selected = [&](WorkerTaskObservation const& value)
+        {
+            if (value.local_direct) ++private_;
+            else if (++remote == 1) { occupied.set_value(); released.wait(); }
+            throw WorkerAdmissionRejected("fixture observed the selected route");
+        };
+        WorkerClient client(config);
+        require(client.generation_capacity(18, 2, false).slots == 1, "comparison fixture did not discover its pooled worker");
+        auto select = [&](std::string member)
+        {
+            std::array<uint8_t, 32> plot{};
+            try { client.generate(18, 2, plot, [](auto const&, uint64_t) {}, {}, WorkerTaskIdentity(std::move(member))); }
+            catch (WorkerAdmissionRejected const& error)
+            { require(std::string_view(error.what()) == "fixture observed the selected route", error.what()); return; }
+            throw std::runtime_error("placement fixture unexpectedly started member generation");
+        };
+        auto first = std::async(std::launch::async, select, "held");
+        bool const started = occupied.get_future().wait_for(3s) == std::future_status::ready;
+        if (!started) { release.set_value(); first.get(); throw std::runtime_error("pooled predecessor did not hold its grant"); }
+        auto next = std::async(std::launch::async, select, "following");
+        bool deferred = false, private_before_release = false;
+        try
+        {
+            if (expect_pool || withdraw)
+                deferred = compared.get_future().wait_for(3s) == std::future_status::ready &&
+                    next.wait_for(0s) != std::future_status::ready && !private_.load();
+            if (withdraw) worker.unregister_worker(offer.instance);
+            if (!expect_pool) private_before_release = next.wait_for(3s) == std::future_status::ready && private_ == 1;
+        }
+        catch (...) { release.set_value(); throw; }
+        release.set_value(); first.get(); next.get();
+        require(deferred == (expect_pool || withdraw) && private_before_release == !expect_pool &&
+            remote == (expect_pool ? 2u : 1u) && private_ == (expect_pool ? 0u : 1u),
+            "wrong private/pooled placement for " + id);
+        auto const status = owner.status({pool::StatusSection::Jobs});
+        require(std::none_of(status.job_records.begin(), status.job_records.end(), [&](auto const& row)
+        {
+            return row.owner_id == id && row.state != pool::JobState::Finished && row.state != pool::JobState::Expired;
+        }), "the private comparison left a submitted grant behind");
+    };
+    check("no-pooled-receipt", 25s, false);
+    calibrate();
+    check("no-private-receipt", 0ns, false);
+    check("faster-private", 100ms, false);
+    check("faster-pooled", 25s, true);
+    check("withdrawn-pool", 25s, false, true);
+}
+
 void private_local_delegation(std::optional<fs::path> retained = {}, bool with_workers = false)
 {
     using namespace grow_controller_test;
@@ -1657,9 +2192,14 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     auto const now = Clock::now();
     fast.offer = {{3, 1, 90, 1}, {3, 1, 55, 1}, 10};
     slow.offer = {{3, 1, 90, 0}, {3, 1, 20, 0}, 10};
-    fast.recent[0] = {shape, 2, 4};
+    fast.recent[0] = {shape, {2, 1, 55, 1}, 4, now};
+    auto const sampled = fast.recent[0].grant;
+    auto changed = sampled; ++changed.host_bytes;
+    require(fast.exact_service(shape, sampled, now).count() == 4 && !fast.exact_service(shape, changed, now).count() &&
+        !fast.exact_service(shape, sampled, now + std::chrono::hours(1)).count(),
+        "private comparison reused a changed or expired local grant");
     require(model.choose(shape, now, 100).device == 1, "explicit unmeasured local device never received a trial");
-    slow.recent[0] = {shape, 1, 9};
+    slow.recent[0] = {shape, {1}, 9, now};
     auto choice = model.choose(shape, now, 100);
     require(choice.device == 0 && !choice.wait_ns && choice.grant.cpu_threads == 2, "fast local GPU did not leave CPU room for its peer");
     fast.started = now - std::chrono::nanoseconds(2); fast.expected_ns = 4;
@@ -1786,6 +2326,16 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
         "private hints lost a fitting batch, advertised duplicate host capacity or offered a network-only manifest");
     std::array<std::array<uint8_t, 32>, 2> ids;
     for (uint16_t i = 0; i < ids.size(); ++i) ids[i] = requested.params.get_plot_params_for_index(i).get_plot_id().data();
+    bool local_only_declined = false;
+    try
+    {
+        client->generate(18, 2, ids.front(), [](PackedFragmentTile const&, uint64_t)
+        { throw std::runtime_error("optional remote member entered the private receiver"); }, {}, {}, {}, {},
+            std::chrono::steady_clock::now() + std::chrono::seconds(2));
+    }
+    catch (WorkerTaskDeclined const&) { local_only_declined = true; }
+    require(local_only_declined && !client->stats().local_tasks,
+        "a local-only owner started optional remote work");
     std::vector<std::unique_ptr<CompactMemberReceiver>> received;
     client->generate_packed(18, 2, ids, [&](PackedFragmentTile const& tile, uint64_t count)
     {
@@ -1819,6 +2369,23 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     auto const cpu = output / "reference.gplot";
     { Engine engine(cpu.string(), cfg, false, initial_identity(requested)); engine.confirm_identity();
       require(engine.append(Members(reference)).accepted, "reference failed to append private test group"); }
+    if (!retained)
+    {
+        // The owning Packed path can already start with a checked member.
+        // A full singleton needs no new lease, and a wider grant needs only its suffix.
+        std::vector<Member> prefix;
+        prefix.emplace_back(std::vector<uint64_t>(reference.front()));
+        prefix.front().compact(18);
+        Producer producer{requested, nullptr, backend, args, args.max_ram, 0, 0};
+        auto const before = client->stats().local_tasks;
+        require(!producer.fill_pool(prefix, 0, 1, 0, "", {}) && client->stats().local_tasks == before &&
+            producer.fill_pool(prefix, 0, 2, 0, "", {}) == 1 && client->stats().local_tasks == before + 1,
+            "a retained Packed prefix duplicated a singleton or failed to generate its suffix");
+        auto const assembled = output / "prefetched-prefix.gplot";
+        { Engine engine(assembled.string(), cfg, false, initial_identity(requested)); engine.confirm_identity();
+          require(engine.append(Members(prefix)).accepted, "reference prefix did not append"); }
+        require(contents(assembled) == contents(cpu), "a retained member changed the canonical Packed assembly");
+    }
     auto constructing = std::make_unique<Backend>();
     if (!retained) constructing->test_local_resources = local_resources;
     auto result = run_group(args, args.target, nullptr, requested, uint16_t(ids.size()), args.capacity, 0, constructing);
@@ -1914,7 +2481,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     auto address = pool::parse_endpoint(args.pool_broker); address.server_name = owner.server_name;
     pool::BrokerClient broker(address, owner.tls);
     bool verify_private = true;
-    auto generate = [&]
+    auto receive_member = [&](std::chrono::steady_clock::time_point remote_start_by, WorkerCancellation cancel = {})
     {
         std::optional<CompactMemberReceiver> receive;
         mixed_client->generate(18, 2, ids.front(), [&](PackedFragmentTile const& tile, uint64_t count)
@@ -1926,7 +2493,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
                 receive.emplace(18, size_t(count));
             }
             receive->append(tile);
-        });
+        }, cancel, {}, {}, {}, remote_start_by);
         require(bool(receive), "mixed generation produced no member");
         auto member = receive->finish(); auto view = member.view();
         std::vector<uint64_t> raw;
@@ -1934,6 +2501,7 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
             for (auto value : view.region(chunk)) raw.push_back(value);
         require(raw == reference.front(), "mixed generation changed CPU-reference bytes");
     };
+    auto generate = [&] { receive_member({}); };
     require(mixed_client->generation_capacity(18, 2).slots == 1 && !mixed.fresh_group_limit(requested, 1, &args),
         "an empty broker lost private capacity or offered a remote-only stream");
     generate();
@@ -1977,20 +2545,90 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     }
     WorkerService remote(offered); remote.start();
     wait_slots(2);
+    auto const remote_worker = remote.status();
+    auto wait_job = [&](auto const& matches, Clock::time_point until) -> uint64_t
+    {
+        do
+        {
+            auto const jobs = broker.status({pool::StatusSection::Jobs});
+            for (auto const& job : jobs.job_records)
+                if (job.worker_identity == remote_worker.identity && job.worker_instance == remote_worker.instance && matches(job))
+                    return job.id;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        } while (Clock::now() < until);
+        return 0;
+    };
+    auto const running = [](auto const& job) { return job.state == pool::JobState::Running; };
     std::future<void> peer;
     {
         CodecScheduler::Lease occupied(offered.cpu_scheduler.get());
         peer = std::async(std::launch::async, generate);
-        auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!remote.status().accepted_tasks && std::chrono::steady_clock::now() < until)
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        require(remote.status().accepted_tasks == 1, "worker never acquired its generation grant");
+        require(wait_job(running, Clock::now() + std::chrono::seconds(5)) != 0,
+            "worker never began its ordinary generation lease");
+        auto const before = mixed_client->stats();
+        bool busy_declined = false;
+        try { receive_member(std::chrono::steady_clock::now() + std::chrono::seconds(2)); }
+        catch (WorkerTaskDeclined const&) { busy_declined = true; }
+        auto const after = mixed_client->stats();
+        require(busy_declined && after.completed_generation == before.completed_generation && after.local_tasks == before.local_tasks,
+            "optional remote receiver used a private lane while its remote worker was busy");
         std::async(std::launch::async, generate).get();
     }
     peer.get();
     auto const stats = mixed_client->stats();
     require(stats.completed_generation == 4 && stats.local_tasks == 2 && stats.output_bytes && !session->local_worker(),
         "mixed generation failed to use the remote and private grants independently");
+
+    auto const remote_ready = [&]
+    {
+        auto const workers = broker.status({pool::StatusSection::Workers});
+        return std::ranges::any_of(workers.worker_records, [&](auto const& worker)
+        {
+            return worker.identity == remote_worker.identity && worker.instance == remote_worker.instance &&
+                worker.admission == pool::WorkerAdmission::Accepting && worker.capacity.slots && !worker.reserved.slots;
+        }) && !remote.status().accepted_tasks;
+    };
+    auto const wait_remote = [&]
+    {
+        auto const available_by = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!remote_ready() && std::chrono::steady_clock::now() < available_by)
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        require(remote_ready() && mixed_client->local_available(18, 2),
+            "the mixed owner never had both optional remote and private capacity");
+    };
+    wait_remote();
+    uint64_t stopped_job = 0;
+    {
+        CodecScheduler::Lease occupied(offered.cpu_scheduler.get());
+        std::atomic<bool> stop{false};
+        auto stopped = std::async(std::launch::async, [&]
+        {
+            WorkerCancellation cancel; cancel.stop = &stop;
+            try { receive_member(std::chrono::steady_clock::now() + std::chrono::seconds(5), cancel); }
+            catch (WorkerTaskDeclined const&) { return true; }
+            return false;
+        });
+        stopped_job = wait_job(running, Clock::now() + std::chrono::seconds(3));
+        stop.store(true);
+        require(stopped_job && stopped.wait_for(std::chrono::seconds(2)) == std::future_status::ready && stopped.get() &&
+            mixed_client->stats().completed_generation == stats.completed_generation,
+            "optional remote receive did not relinquish Work promptly when overlap ended");
+    }
+    require(wait_job([&](auto const& job) { return job.id == stopped_job && job.state == pool::JobState::Finished; },
+        Clock::now() + std::chrono::seconds(5)) == stopped_job, "broker retained the stopped optional lease");
+    wait_remote();
+    {
+        // The optional placement deadline does not shorten accepted Work.
+        CodecScheduler::Lease occupied(offered.cpu_scheduler.get());
+        auto const start_by = Clock::now() + std::chrono::seconds(2);
+        peer = std::async(std::launch::async, [&, start_by] { receive_member(start_by); });
+        require(wait_job(running, start_by) != 0, "the optional remote worker did not begin Work before the placement deadline");
+        std::this_thread::sleep_until(start_by);
+    }
+    peer.get();
+    auto const optional = mixed_client->stats();
+    require(optional.completed_generation == stats.completed_generation + 1 && optional.local_tasks == stats.local_tasks,
+        "the optional receiver did not deliver exactly once from the remote pool");
 
     // The cold multi-writer decision needs a second physical worker grant.
     // Live matched receipt prices precede a prior durable policy for the farm.
@@ -2020,13 +2658,12 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
             nullptr, {}, {.immediate = true});
     };
     std::future<std::optional<AppendResult>> fresh;
+    wait_remote();
     {
         CodecScheduler::Lease occupied(offered.cpu_scheduler.get());
         fresh = std::async(std::launch::async, [&] { return stream(whole); });
-        auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!remote.status().accepted_tasks && std::chrono::steady_clock::now() < until)
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        require(remote.status().accepted_tasks == 1, "whole-group output did not acquire a worker");
+        require(wait_job(running, Clock::now() + std::chrono::seconds(5)) != 0,
+            "whole-group output did not begin its worker lease");
         // An advertised full-group grant can disappear before the acquire.
         // Decline before a manifest, then use that same destination for Packed.
         auto refused = std::async(std::launch::async, [&] { return stream(packed); });
@@ -2789,7 +3426,9 @@ try
     { private_local_delegation(fs::path(argv[2])); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "--private-local") { private_local_delegation(); owner_dashboard_feed(); return 0; }
     require(argc == 1, "usage: grow_pool_owner_test [--private-local | --private-publication EMPTY_DIRECTORY | --codec-publication EMPTY_DIRECTORY]");
+    optional_successor_failures();
     completed_worker_output_forecast();
+    private_pool_finish_comparison();
     private_local_delegation({}, true);
     owner_dashboard_feed();
     repartition_and_global_admission();

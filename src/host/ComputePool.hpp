@@ -212,6 +212,8 @@ struct DeliveryObservation
 {
     // Owner time from worker selection to validated delivery.
     uint64_t elapsed_ns = 0, input_bytes = 0, output_bytes = 0;
+    // Optimistic wire time for a validated remote packed GPU singleton.
+    uint64_t wire_ns = 0;
 };
 void write_lease(Writer&, Lease const&);
 Lease read_lease(Reader&);
@@ -312,6 +314,8 @@ struct GenerationPreference
     std::string identity, instance;
     Endpoint endpoint;
     std::chrono::steady_clock::time_point until;
+    // A staged fresh input needs this exact worker and a separate timing class.
+    bool staged_fresh = false;
 };
 struct PublicationRoute
 {
@@ -380,13 +384,18 @@ public:
     std::vector<PairingRequest> pairing_requests(std::string const& pool_id);
     void pairing_decision(std::string const& request, std::span<uint8_t const> signed_decision);
     void close_owner(OwnerSession const&);
+    // A shorter reply bound leaves the task's original start deadline intact.
     std::optional<Lease> acquire(OwnerSession const&, Task const&,
-        std::chrono::steady_clock::time_point other_work_until = {}, GenerationPreference const* preferred = nullptr);
+        std::chrono::steady_clock::time_point other_work_until = {}, GenerationPreference const* preferred = nullptr,
+        std::chrono::steady_clock::time_point reply_by = std::chrono::steady_clock::time_point::max());
     // Largest supported batch against each offer's total dynamic capacity,
     // independent of active leases. Advisory only; acquire still queues fairly.
     using GenerationPaths = std::vector<std::pair<std::string, std::string>>;
     bool generation_paths(OwnerSession const&, GenerationPaths const&);
     std::optional<std::pair<std::string, Kind>> finite_packed_route(OwnerSession const&, Task const&);
+    // Whole delivery forecast for this submitted, unstarted packed singleton.
+    // Zero means no fresh forecast or an older broker. It does not reserve a route.
+    uint64_t queued_packed_finish_ns(OwnerSession const&, std::string const& task_id, uint64_t attempt);
     std::optional<PublicationRoute> publication_route(OwnerSession const&, Task const&);
     struct GenerationAvailability
     {
@@ -452,7 +461,7 @@ private:
         std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr);
     enum class Request { Mutation, Observation, Acquisition };
     std::vector<uint8_t> call(Writer const&, std::string* peer_identity = nullptr, std::string* peer_node_id = nullptr,
-        Request = Request::Mutation);
+        Request = Request::Mutation, std::chrono::steady_clock::time_point reply_by = std::chrono::steady_clock::time_point::max());
     std::vector<uint8_t> observe(Writer const& writer, std::string* peer_identity = nullptr)
     { return call(writer, peer_identity, nullptr, Request::Observation); }
     Endpoint endpoint_;

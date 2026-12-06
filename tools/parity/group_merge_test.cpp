@@ -365,8 +365,9 @@ void replot_external_projection(fs::path const& directory, group_grow::Identity 
     auto shared = args; shared.destination_temp = "on";
     require(replot_temporary(shared, destinations) == std::vector<fs::path>{directory, fresh_root},
         "migration scratch omitted a permitted destination other than the active output");
-    shared.destination_temp = "off"; shared.temporary = {fresh_root};
-    require(replot_temporary(shared, destinations) == shared.temporary,
+    shared.destination_temp = "off"; shared.temporary = {fresh_root / "."};
+    auto const explicit_roots = replot_temporary(shared, destinations);
+    require(explicit_roots.size() == 1 && fs::equivalent(explicit_roots.front(), fresh_root),
         "migration scratch ignored explicit roots or enabled unpermitted destinations");
     auto fresh = group_grow::ScratchRoot::inspect(fresh_root); fresh.available_bytes = target.available_bytes;
     auto const stage = migration_stage_path(fresh_root, std::string(64, 'a'), 0, false);
@@ -1872,6 +1873,54 @@ void single_pass(fs::path const& root, Members input, Config cfg)
     {
         interruption(root, compact, cfg, point);
         interruption(root, compact, cfg, point, true);
+    }
+}
+
+void fresh_payload_forecast(fs::path const& root, Config cfg)
+{
+    auto raw = members(1, 32);
+    std::array<Member, 1> input{Member(std::move(raw.front()))};
+    input.front().compact(18);
+    uint64_t const chunks = PlotGroupFile::getChunkCountForK(18);
+    auto const base = ChunkCodec::estimate_base();
+    auto const cost = ChunkCodec::estimate_work(18, 0, input.front().view().region(0).size()) - base;
+    cfg.workers = 1; cfg.io_overlap = true; cfg.automatic_checkpoints = false;
+    std::vector<uint8_t> expected;
+    uint64_t payload_bytes = 0;
+    for (auto [windows, checkpoints] : {std::pair{1u, false}, std::pair{2u, false}, std::pair{8u, false}, std::pair{8u, true}})
+    {
+        cfg.codec_bytes = 2 * (base + cost * (chunks / windows));
+        cfg.checkpoint_bytes = checkpoints ? payload_bytes / 2 : cfg.capacity_bytes;
+        cfg.memory_limit_bytes = Engine::memory_bytes(18, cfg, 1, 0, 1);
+        auto const path = root / ("fresh-payload-" + std::to_string(windows) + (checkpoints ? "-sync" : "") + ".gplot");
+        struct Sample { uint64_t windows, checkpoints, peak; long double remaining; };
+        std::vector<Sample> observed;
+        Engine output(path.string(), cfg, false, identity()); output.confirm_identity();
+        output.fresh_write([&](uint64_t peak, long double remaining)
+        {
+            observed.push_back({output.stats().overlap_windows, output.stats().checkpoints, peak, remaining});
+        });
+        auto const result = output.append(Members(std::span<Member const>(input)));
+        require(result.accepted && result.fresh_single_pass && output.stats().overlap_windows == windows - 1,
+            "fresh payload forecast fixture did not produce its exact codec windows");
+        if (windows == 1) require(observed.empty(), "a terminal window offered a successor");
+        else
+        {
+            require(observed.size() == (checkpoints ? 2 : 1) && observed.front().windows == std::min(windows - 1, 2u) &&
+                std::ranges::all_of(observed, [&](auto const& sample)
+                    { return sample.peak >= result.attempted_peak_bytes && sample.remaining > 0; }),
+                "the fresh writer offered a startup sample or lost its admitted allocation");
+            if (checkpoints) require(observed.back().windows > observed.front().windows &&
+                observed.back().checkpoints > observed.front().checkpoints,
+                "the first completed checkpoint did not refine the steady writer forecast");
+        }
+        auto const actual = contents(path);
+        if (expected.empty())
+        {
+            expected = actual;
+            payload_bytes = output.identity().header.chunk_index_offset - identity().header.chunk_index_offset;
+        }
+        else require(actual == expected, "fresh payload timing changed canonical bytes");
     }
 }
 
@@ -3582,8 +3631,83 @@ void execution_planning()
     mixed[0].parallel_scratch = true;
     mixed[0].scratch.front().transfer_ns = 4000;
     require(stripe(0) == 4002, "a fall in available scratch bandwidth left the execution estimate unchanged");
+    {
+        FreshPublicationTiming timing;
+        FreshPublicationTiming::Shape fresh;
+        fresh.path.fill('a'); fresh.k = 28; fresh.strength = 2; fresh.members = 3;
+        fresh.cpus = fresh.writer_threads = 8; fresh.slots = 1; fresh.host_bytes = fresh.gpu_bytes = 8192;
+        timing.add(fresh, 16, 10);
+        require(timing.bounds(fresh).can_share_link(), "a measured fresh writer lost its shared-link window");
+        timing.add(fresh, 40, 5);
+        for (unsigned i = 0; i < 7; ++i) timing.add(fresh, 17 + i % 2, 8 + i % 2);
+        auto const stalled = timing.bounds(fresh);
+        require(stalled.whole_ns == 17 && !stalled.can_share_link(),
+            "a slow sync lost the independent writer forecast or granted a shared-link trial");
+        timing.add(fresh, 18, 9);
+        auto const recovered = timing.bounds(fresh);
+        require(recovered.can_share_link() && recovered.whole_ns == 17 && recovered.suffix_ns == 9,
+            "an expired SSD stall still disabled the fresh stage");
+        auto changed = fresh; changed.path[0] = 'b';
+        auto resized = fresh; --resized.cpus;
+        auto narrower = fresh; --narrower.members;
+        require(!timing.bounds(changed).whole_ns && !timing.bounds(resized).whole_ns && !timing.bounds(narrower).whole_ns,
+            "a changed route, grant or member count inherited old fresh writer timing");
+        timing.add(changed, 20, 9);
+        require(!timing.bounds(fresh).whole_ns && timing.bounds(changed).suffix_ns == 11,
+            "a new foreground route did not reset the recent fresh window");
+
+        FreshTransferTiming solo; solo.start = 100;
+        for (uint64_t chunk = 1; chunk <= 8; ++chunk) solo.received(100 + 10 * chunk, chunk, 8, 64, 2, 3);
+        timing.add(changed, 100, 10, solo);
+        auto const bounds = timing.bounds(changed, 150);
+        FreshTransferTiming current; current.start = 200;
+        require(!current.healthy(bounds.transfer, 205, 2), "a shared Fresh trial had no live foreground body");
+        current.received(210, 1, 8, 64, 2, 3);
+        require(current.healthy(bounds.transfer, 215, 2) && current.read_ns == 2 && current.sink_ns == 3,
+            "a healthy foreground lost its separate payload and sink observations");
+        require(!current.healthy(bounds.transfer, 223, 2), "a saturated shared path kept its stalled trial");
+        current.received(223, 2, 8, 64, 2, 3);
+        require(!current.healthy(bounds.transfer, 224, 2), "slow partial progress hid a missed foreground milestone");
+        require(!timing.bounds(changed, 180).whole_ns, "expired solo progress still authorized a shared trial");
+
+        SharedFreshEvidence::Routes routes{fresh, changed};
+        SharedFreshEvidence rejected{routes, 100, false};
+        require(!rejected.permits(routes, 80) && !rejected.reuses(routes, 80), "an unproductive exact pair was tried again");
+        SharedFreshEvidence accepted{routes, 100, SharedFreshEvidence::gained(20, 22, 12, 5)};
+        require(accepted.reuses(routes, 80) && !SharedFreshEvidence::gained(20, 28, 12, 5),
+            "a shared stage ignored the cost it displaced on the foreground publication");
+        ++routes.staged.cpus;
+        require(accepted.permits(routes, 80) && !accepted.reuses(routes, 80) && !accepted.reuses(accepted.routes, 100),
+            "a resized route or expired pair inherited a measured shared gain");
+    }
     PoolPublicationHistory publications;
     PoolPublicationHistory::Shape const shape{28, 2, 3};
+    {
+        std::array<PublicationWriterCandidate, 9> const candidates{{
+            {0, 28, 2, 3, true, true, false},
+            {0, 28, 2, 3, true, true, false}, // A second directory on the same HDD.
+            {1, 28, 2, 3, false, true, false}, // An independent SSD.
+            {2, 28, 2, 4, true, true, false},
+            {3, 28, 3, 3, true, true, false},
+            {4, 27, 2, 3, true, true, false},
+            {5, 28, 2, 3, true, true, true}, // A matching publication already enrolled.
+            {5, 28, 2, 3, true, true, false},
+            {5, 28, 2, 3, true, false, true}, // An incompatible active alias blocks this writer.
+        }};
+        auto writers = [&](size_t count)
+        {
+            return rotating_publication_writers(6, 0, shape, std::span(candidates).first(count),
+                [](auto const& candidate) { return std::optional{candidate}; });
+        };
+        auto const mixed_writers = writers(6);
+        auto const cold_choice = publications.select(shape, mixed_writers.comparable, 4, 0, "auto",
+            mixed_writers.comparable == 1);
+        require(mixed_writers.comparable == 1 && mixed_writers.other == 4 && cold_choice.width == 1 && cold_choice.encoded,
+            "rotating publication counted an alias, SSD or different group shape in its comparison");
+        auto const comparable = writers(8), blocked = writers(9);
+        require(comparable.comparable == 2 && comparable.other == 4 && blocked.comparable == 1 && blocked.other == 5,
+            "rotating publication miscounted the matching HDD or its active conflicting alias");
+    }
     auto choose = [&] { return publications.select(shape, 2, 2, 2, "auto"); };
     auto first = choose();
     require(first.encoded && first.trial && publications.begin(shape, first, 10) &&
@@ -3652,6 +3776,23 @@ void execution_planning()
         !cold.final_group_encoded(shape, true, false, 20, 30) &&
         cold.final_group_encoded(shape, false, false, 0, 0),
         "the final group did not preserve a faster fresh stream or the cold startup choice");
+    {
+        PoolPublicationHistory history;
+        PoolPublicationHistory::Shape shape{28, 2, 3, {2, std::make_shared<int>(0)}};
+        auto const packed = history.select(shape, 1, 1, 1, "auto", false);
+        require(!packed.encoded && history.begin(shape, packed, 1), "missing first packed publication");
+        history.publish(3, 19, true);
+        auto budget = history.fresh_trial_budget_ns(shape, 9, 100);
+        require(budget == 18 && !history.finite_output(shape, 9, 100, [&](bool) { return std::optional<long double>{budget}; }) &&
+            !history.fresh_trial_budget_ns(shape, 5, 100) && !history.fresh_trial_budget_ns(shape, 900, 100) &&
+            !history.fresh_trial_budget_ns({28, 2, 3, {2, std::make_shared<int>(0)}}, 9, 100),
+            "short jobs must price a first whole-group trial from the same writer with a later group to benefit");
+        auto const fresh = history.select(shape, 1, 1, 1, "auto", false);
+        require(fresh.encoded && fresh.trial && history.begin(shape, fresh, 20), "missing bounded whole-group trial");
+        history.publish(3, 38, false);
+        require(!history.fresh_trial_budget_ns(shape, 6, 100) && !history.select(shape, 1, 1, 1, "auto", false).encoded,
+            "a declined bounded trial must return subsequent groups to the measured path");
+    }
     {
         std::array<StorageDevice, 2> volumes{{{"fs-a", {"disk-a"}}, {"fs-b", {"disk-a"}}}};
         require(same_publication_drives(volumes), "two volumes on one disk lost their comparable publication history");
@@ -5480,6 +5621,68 @@ void replot_opening_group()
         smaller.destinations.front().file_members(1) == 4 && smaller.destinations.front().file_members(2) == 3,
         "a one-byte canonical deficit failed to shrink the balanced suffix of a migration");
 }
+void replot_mixed_opening_cadence()
+{
+    using namespace grow_controller_test;
+    FarmingConfig config; auto const identity = replot_bound_identity(config);
+    auto const file = [&](uint16_t members) { return canonical_bound(identity, members); };
+    auto const [receipt, staging] = replot_receipt_allowances(4096, true);
+    FarmingConstruction::Lane const publication[] = {{72, receipt, staging, 4}, {73, receipt, staging, 73}};
+    std::vector<FarmingDestination> drives(2);
+    for (size_t lane = 0; lane < drives.size(); ++lane)
+    {
+        auto& drive = drives[lane]; drive.known_device = true; drive.resource = lane;
+        drive.max_groups = 3; drive.max_total_members = 190;
+        drive.capacity_bytes = 2 * file(72) + file(lane ? 46 : 4) + 3 * receipt + staging;
+    }
+    auto state = farming_format_fixture(6); state.capacity_fill = false; state.config = config;
+    state.max_groups = 3; state.max_total_members = 190;
+    state.estimate = farming_plan(config, drives, 64 * mib, {}, {publication, file});
+    auto const& opening = state.estimate.destinations.at(0); auto const& cadence = state.estimate.destinations.at(1);
+    require(state.estimate.feasible && opening.files == 3 && !opening.fixed_members && opening.opening_members == 4 &&
+        opening.file_members(1) == 72 && opening.file_members(2) == 72 && cadence.files == 3 &&
+        cadence.fixed_members && !cadence.opening_members && cadence.file_members(0) == 72 &&
+        cadence.file_members(1) == 72 && cadence.file_members(2) == 46,
+        "k28 migration did not plan a smaller opening beside an ordinary fixed cadence");
+
+    ReplotReview review; review.inventory_json = "{}"; review.resources_json = "{}";
+    review.memory_limit_bytes = 64 * mib; review.verification = ReplotVerification{};
+    review.gplot_publications = review.batch_publications = review.canonical_publications = true;
+    for (size_t lane = 0; lane < drives.size(); ++lane)
+    {
+        auto& directory = state.directories[lane]; directory.filesystem += std::to_string(lane);
+        directory.capacity_bytes = drives[lane].capacity_bytes; directory.storage = drives[lane];
+        directory.layout = state.estimate.destinations[lane]; directory.extents.clear(); directory.sealed_files = 0;
+        ReplotSpace space{drives[lane].capacity_bytes + review.memory_limit_bytes, 0, 0, review.memory_limit_bytes, 0};
+        for (uint64_t ordinal = 0; ordinal < directory.layout.files; ++ordinal)
+        {
+            auto const final_bytes = file(directory.layout.file_members(ordinal));
+            review.batches.push_back({lane, ordinal, review.sources.size(), 1, final_bytes, review.memory_limit_bytes, receipt, staging});
+            review.sources.push_back(review.sources.size()); space.final_bound_bytes += final_bytes;
+        }
+        review.space.push_back(space);
+    }
+    auto const body = farming_state_text(state);
+    require(body.starts_with("ordinary-group-farming-v6-opening\n") && farming_state_text(parse_farming_state(body)) == body,
+        "mixed migration layouts changed their saved ordinary assignments");
+    review.farm = parse_farming_state(farming_state_text(state, true));
+    auto const review_body = replot_review_text(review);
+    require(replot_review_text(parse_replot_review(review_body, 64 * mib)) == review_body, "mixed migration review changed its canonical bytes");
+
+    ReplotJournal journal; journal.review_digest = stream_state::digest(review_body); journal.farm = state;
+    journal.unlink_protocol = ReplotUnlink::last_link;
+    journal.queued_publications = journal.bound_retirements = journal.canonical_publications = true;
+    journal.completed_lanes.resize(drives.size());
+    auto const journal_body = replot_journal_text(journal);
+    require(replot_journal_text(parse_replot_journal(journal_body, 64 * mib)) == journal_body,
+        "mixed migration restart changed its keyed assignments");
+    auto invalid = state; invalid.directories[1].layout.opening_members = 46;
+    group_farm_progress_test::rejects([&] { parse_farming_state(farming_state_text(invalid)); },
+        "a single migration destination combined an opening and a fixed cadence");
+    invalid = state; invalid.directories[1].layout.total_members = 144;
+    group_farm_progress_test::rejects([&] { parse_farming_state(farming_state_text(invalid)); },
+        "a fixed migration cadence accepted an empty terminal group");
+}
 void replot_reader_limited_opening()
 {
     using namespace grow_controller_test;
@@ -5496,7 +5699,8 @@ void replot_reader_limited_opening()
             { return workspace + journal + 64 * mib + file(uint16_t(members)) + receipt + staging <= available; })); };
         auto const first = fits(free + credit.before_ready());
         FarmingConstruction::Lane policy[] = {{std::max(first, fits(free + source - file(first) - receipt)), receipt, staging, first}};
-        auto plan = [&] { return farming_plan(config, {drive}, 64 * mib, {}, {policy, file}); };
+        FarmingMemberRange const sampled{1, UINT16_MAX};
+        auto plan = [&] { return farming_plan(config, {drive}, 64 * mib, {}, {policy, file}, sampled); };
         auto initial = plan(); auto const& narrow = initial.destinations.at(0);
         require(initial.feasible && narrow.files == 256 && narrow.total_members < 32000, "large-farm fixture missed its reader ceiling");
         uint64_t published = 0;
@@ -5530,7 +5734,7 @@ void replot_reader_limited_opening()
 }
 void replot_capacity_prefix()
 {
-    replot_group_space(); replot_opening_group(); replot_reader_limited_opening();
+    replot_group_space(); replot_opening_group(); replot_mixed_opening_cadence(); replot_reader_limited_opening();
     using namespace grow_controller_test;
     require(replot_metadata_remaining(64, 0) == 64 && replot_metadata_remaining(64, 24) == 40 &&
         !replot_metadata_remaining(64, 64) && !replot_metadata_remaining(64, 80),
@@ -6686,6 +6890,13 @@ void farming_reader_scope()
     require(farming_state_profile(parse_farming_state(ranged_text))->reader_calibration == ranged_profile.reader_calibration &&
         farming_state_text(parse_farming_state(ranged_text)) == ranged_text && farming_state_text(restored) == text,
         "versioned calibration scope changed saved membership, old provenance or recovery bytes");
+    auto device_profile = ranged_profile;
+    device_profile.reader_calibration->storage.push_back({std::string(64, 'b'), 180000000, 750000, 2});
+    auto measured = ranged; set_farming_state_profile(measured, device_profile);
+    auto const measured_text = farming_state_text(measured);
+    require(farming_state_profile(parse_farming_state(measured_text))->reader_calibration == device_profile.reader_calibration &&
+        farming_state_text(parse_farming_state(measured_text)) == measured_text,
+        "per-device read measurements changed across private recovery");
     std::ostringstream membership; print_farming_membership(membership, ranged, ranged.directories.front(), true);
     require(membership.str().find("\"reader_calibration_coverage\":\"extrapolated\"") != std::string::npos,
         "planned or admitted membership outside the reader sample range was presented without its extrapolation");
@@ -9501,7 +9712,7 @@ int main(int argc, char** argv) try
     test_construction_history(root, input, identity(), cfg); parity(root, input, cfg);
     retuning(root, input, cfg); worker_grants(root, input, cfg); placement_costs(); placement(root, cfg); packing_windows(root, cfg); packing_reads(root, cfg);
     placement_recovery(root, cfg); placement_bounds(root, cfg); layout(root, input, cfg); checkpoint_geometry(root, input, cfg);
-    single_pass(root, input, cfg);
+    single_pass(root, input, cfg); fresh_payload_forecast(root, cfg);
     contribution_consumption(root, input, cfg);
     contribution_pipeline(root, cfg);
     ordinary_prefix(root, cfg); balanced_traffic(root, cfg);

@@ -7,6 +7,8 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <random>
+#include <thread>
 #ifdef _WIN32
 #include <psapi.h>
 #else
@@ -31,6 +33,97 @@ struct MemoryCap
 };
 inline void check(bool condition, char const* message)
 { if (!condition) throw std::runtime_error(message); }
+// Run only in the capped, timed reader worker, on its pinned input. An
+// unsupported direct-I/O path leaves the ordinary reader samples available.
+inline std::optional<FarmingStorageSample> sample_storage(std::filesystem::path const& path, uint64_t file_bytes,
+    uint64_t requested_samples, Clock::time_point until, std::function<void()> const& check_running)
+{
+#if defined(__linux__) || defined(_WIN32)
+    constexpr size_t alignment = 4096, bulk = 1024 * 1024;
+    auto const count = unsigned(std::min<uint64_t>(requested_samples, 16));
+    if (count < 8 || file_bytes < count * bulk || Clock::now() >= until) return {};
+#ifdef _WIN32
+    HANDLE handle = ::CreateFileW(pos2gpu::private_storage_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return {};
+    int const fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) { ::CloseHandle(handle); return {}; }
+#else
+    int const fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+    if (fd < 0) return {};
+#endif
+    struct Close { int fd; ~Close() { file_io::close_file(fd); } } close{fd};
+    try
+    {
+        std::vector<uint8_t> allocation(4 * bulk + alignment);
+        auto* buffers = allocation.data() + ((alignment - uintptr_t(allocation.data()) % alignment) % alignment);
+        struct Timing { uint64_t elapsed = 0, longest = 0; };
+        auto time_reads = [&](unsigned readers, size_t bytes, unsigned round) -> Timing
+        {
+            check_running();
+            std::mt19937_64 random(1 + round);
+            std::array<uint64_t, 16> offsets{};
+            auto const bin = ((file_bytes - bytes) / alignment + 1) / count;
+            for (unsigned i = 0; i < count; ++i) offsets[i] = (i * bin + random() % bin) * alignment;
+            std::shuffle(offsets.begin(), offsets.begin() + count, random);
+            std::array<uint64_t, 4> longest{};
+            std::atomic<bool> failed{};
+            auto ns = [](Clock::time_point begin)
+            { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count()); };
+            auto read = [&](unsigned slot)
+            {
+                for (unsigned i = slot; i < count && !failed.load(std::memory_order_relaxed); i += readers)
+                {
+                    auto const start = Clock::now();
+                    if (start >= until) { failed.store(true, std::memory_order_relaxed); return; }
+                    file_io::Count got;
+                    do { got = file_io::read_at(fd, buffers + slot * bulk, bytes, file_io::Offset(offsets[i])); }
+                    while (got < 0 && errno == EINTR);
+                    if (got != file_io::Count(bytes)) { failed.store(true, std::memory_order_relaxed); return; }
+                    longest[slot] = std::max(longest[slot], ns(start));
+                }
+            };
+            // Join before any referenced buffer, lambda or flag goes out of
+            // scope, including partial thread creation under a resource cap.
+            std::array<std::jthread, 3> helpers;
+            auto const start = Clock::now();
+            for (unsigned i = 1; i < readers; ++i) helpers[i - 1] = std::jthread(read, i);
+            read(0);
+            for (auto& helper : helpers) if (helper.joinable()) helper.join();
+            if (failed.load()) return {};
+            return {ns(start), *std::max_element(longest.begin(), longest.end())};
+        };
+        struct Batch { Timing small, large; };
+        std::array<std::array<Batch, 3>, 2> timings{};
+        for (unsigned round = 0; round < 2; ++round)
+            for (unsigned order = 0; order < 3; ++order)
+            {
+                auto const depth = round ? 2 - order : order;
+                auto& trial = timings[round][depth];
+                trial.small = time_reads(1u << depth, alignment, round);
+                trial.large = time_reads(1u << depth, bulk, round);
+                if (!trial.small.elapsed || !trial.large.elapsed || !trial.small.longest) return {};
+            }
+        unsigned best = 0;
+        for (unsigned depth = 1; depth < 3; ++depth)
+            if (std::all_of(timings.begin(), timings.end(), [&](auto const& round)
+                { return round[depth].small.elapsed < round[best].small.elapsed && round[depth].large.elapsed < round[best].large.elapsed; }))
+                best = depth;
+        uint64_t latency = 0, transfer = 0;
+        for (auto const& round : timings)
+        {
+            latency = std::max({latency, round[0].small.longest, round[best].small.longest});
+            transfer = std::max({transfer, round[0].large.elapsed, round[best].large.elapsed});
+        }
+        return FarmingStorageSample{{}, uint64_t(count) * bulk * 1000000000 / transfer, latency, 1u << best};
+    }
+    catch (std::bad_alloc const&) { return {}; }
+    catch (std::system_error const&) { return {}; }
+#else
+    (void)path; (void)file_bytes; (void)requested_samples; (void)until; (void)check_running;
+    return {};
+#endif
+}
 struct BackgroundPriority
 {
     // Applied preferences are not CPU or device-service guarantees.
@@ -600,6 +693,7 @@ public:
     { finished_.store(true, std::memory_order_relaxed); changed_.notify_all(); thread_.join(); }
     Deadline(Deadline const&) = delete;
     Deadline& operator=(Deadline const&) = delete;
+    Clock::time_point until() const { return until_; }
 private:
     Clock::time_point until_;
     std::function<bool()> cancelled_;

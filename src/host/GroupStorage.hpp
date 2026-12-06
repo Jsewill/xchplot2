@@ -98,6 +98,7 @@ struct StorageDevice
     // Both remain false for mixed media or an unknown rotation classification.
     bool nonrotating = false, rotating = false;
     bool ram_backed = false;
+    bool nvme = false; // Every resolved leaf uses an NVMe controller.
 };
 inline void add_destination_temporary(std::vector<std::filesystem::path>& roots, std::string_view policy,
     std::filesystem::path const& directory, StorageDevice const& device)
@@ -1268,7 +1269,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
     else roots.push_back(file_io::native_path("/sys/dev/block") /
         (std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev))));
     std::set<std::string> visited, leaves;
-    bool unknown = roots.empty(), nonrotating = true, all_rotating = true;
+    bool unknown = roots.empty(), nonrotating = true, all_rotating = true, all_nvme = true;
     std::function<void(fs::path, unsigned)> walk = [&](fs::path path, unsigned depth)
     {
         std::error_code error; path = fs::canonical(file_io::native_path(path), error);
@@ -1293,6 +1294,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         // All namespaces/paths belonging to one NVMe subsystem share a writer.
         std::ifstream nqn(path.parent_path() / "subsysnqn"); std::string subsystem;
         if (nqn >> subsystem) device = "nvme:" + subsystem;
+        else all_nvme = false;
         leaves.insert(device);
     };
     for (auto const& root : roots) walk(root, 0);
@@ -1301,6 +1303,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         result.drives.assign(leaves.begin(), leaves.end());
         result.nonrotating = nonrotating;
         result.rotating = all_rotating;
+        result.nvme = nonrotating && all_nvme;
     }
 #elif defined(_WIN32)
     std::error_code error; auto path = fs::absolute(directory, error);
@@ -1348,7 +1351,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         break;
     }
     if (disks.empty()) return result;
-    bool nonrotating = true, all_rotating = true;
+    bool nonrotating = true, all_rotating = true, all_nvme = true;
     std::vector<std::string> drives, guids;
     for (auto number : disks)
     {
@@ -1383,6 +1386,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
             if (subsystem.empty()) return result;
             drives.push_back("windows:nvme:" + subsystem);
         }
+        else all_nvme = false;
         query.PropertyId = StorageDeviceSeekPenaltyProperty;
         DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
         if (!::DeviceIoControl(disk.value, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &seek, sizeof(seek), &returned, nullptr) ||
@@ -1393,6 +1397,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         drives.push_back("windows:disk:" + std::to_string(number));
     }
     result.drives = std::move(drives); result.nonrotating = nonrotating; result.rotating = all_rotating;
+    result.nvme = nonrotating && all_nvme;
     if (windows_disk_guids) *windows_disk_guids = std::move(guids);
 #endif
     return result;

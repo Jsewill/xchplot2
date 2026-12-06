@@ -99,6 +99,109 @@ struct GenerationSupply
     { return slots == other.slots && !roster.owner_before(other.roster) && !other.roster.owner_before(roster); }
 };
 
+struct FreshTransferTiming
+{
+    uint64_t start = 0, last = 0, gap = 0, bytes = 0, read_ns = 0, sink_ns = 0;
+    std::array<uint64_t, 8> milestones{};
+    void received(uint64_t now, uint64_t chunks, uint64_t total, uint64_t payload, uint64_t reading, uint64_t consuming)
+    {
+        gap = std::max(gap, now - (last ? last : start)); last = now;
+        bytes += payload; read_ns += reading; sink_ns += consuming;
+        for (auto& mark : std::span(milestones).first(size_t(chunks * milestones.size() / total)))
+            if (!mark) mark = now - start;
+    }
+    bool healthy(FreshTransferTiming const& solo, uint64_t now, uint64_t tolerance) const
+    {
+        if (!last || !bytes || !solo.milestones.back()) return false;
+        now = std::max(now, last);
+        if (!milestones.back() && now - last > solo.gap + tolerance) return false;
+        for (size_t i = 0; i < milestones.size(); ++i)
+            if ((milestones[i] ? milestones[i] : now - start) > solo.milestones[i] + tolerance) return false;
+        return true;
+    }
+};
+
+class FreshTransferProgress
+{
+    std::mutex mutex_;
+    FreshTransferTiming timing_;
+public:
+    void start(uint64_t now)
+    { std::lock_guard lock(mutex_); timing_ = {}; timing_.start = now; }
+    void received(uint64_t now, uint64_t chunks, uint64_t total, uint64_t bytes, uint64_t read, uint64_t sink)
+    { std::lock_guard lock(mutex_); if (timing_.start) timing_.received(now, chunks, total, bytes, read, sink); }
+    FreshTransferTiming snapshot()
+    { std::lock_guard lock(mutex_); return timing_; }
+};
+
+// Keep each complete publication and its post-manifest suffix in the same window.
+class FreshPublicationTiming
+{
+public:
+    struct Shape
+    {
+        std::array<char, 64> path{};
+        uint64_t host_bytes = 0, gpu_bytes = 0;
+        uint32_t cpus = 0, slots = 0, writer_threads = 0;
+        uint16_t members = 0;
+        uint8_t k = 0, strength = 0;
+        bool operator==(Shape const&) const = default;
+    };
+    struct Sample
+    {
+        uint64_t whole_ns = 0, suffix_ns = 0;
+        FreshTransferTiming transfer;
+        bool can_share_link() const { return suffix_ns && suffix_ns < whole_ns; }
+    };
+    void add(Shape const& shape, uint64_t whole_ns, uint64_t manifest_ns, FreshTransferTiming const& transfer = {})
+    {
+        if (!shape.path.front() || !manifest_ns || manifest_ns >= whole_ns) return;
+        if (shape_ != shape) { *this = {}; shape_ = shape; }
+        samples_[next_] = {whole_ns, whole_ns - manifest_ns, transfer};
+        next_ = (next_ + 1) % samples_.size();
+        count_ = std::min(count_ + 1, samples_.size());
+    }
+    Sample bounds(Shape const& shape, std::optional<uint64_t> since = {}) const
+    {
+        if (!count_ || shape_ != shape) return {};
+        Sample result;
+        for (auto const& sample : std::span(samples_).first(count_))
+        {
+            if (since && (sample.transfer.last <= *since || !sample.transfer.milestones.back())) continue;
+            result.whole_ns = result.whole_ns ? std::min(result.whole_ns, sample.whole_ns) : sample.whole_ns;
+            result.suffix_ns = std::max(result.suffix_ns, sample.suffix_ns);
+            result.transfer.gap = std::max(result.transfer.gap, sample.transfer.gap);
+            for (size_t i = 0; i < result.transfer.milestones.size(); ++i)
+                result.transfer.milestones[i] = std::max(result.transfer.milestones[i], sample.transfer.milestones[i]);
+        }
+        return result;
+    }
+private:
+    Shape shape_{};
+    std::array<Sample, 8> samples_{};
+    size_t count_ = 0, next_ = 0;
+};
+
+struct SharedFreshEvidence
+{
+    struct Routes
+    {
+        FreshPublicationTiming::Shape foreground, staged;
+        bool operator==(Routes const&) const = default;
+    } routes;
+    uint64_t observed = 0;
+    bool useful = false;
+    bool permits(Routes const& current, uint64_t since) const
+    { return observed <= since || routes != current || useful; }
+    bool reuses(Routes const& current, uint64_t since) const
+    { return observed > since && routes == current && useful; }
+    static bool gained(uint64_t baseline, uint64_t foreground, uint64_t ordinary, uint64_t staged)
+    {
+        return baseline && foreground && staged && ordinary > staged &&
+            foreground - std::min(foreground, baseline) < ordinary - staged;
+    }
+};
+
 // Current work and future files on one writer, bounded by both hard quotas.
 inline uint64_t remaining_publication_members(uint64_t member_limit, uint64_t completed, uint64_t file_limit,
                                                  uint64_t ordinal, uint64_t file_members)
@@ -107,7 +210,7 @@ inline uint64_t remaining_publication_members(uint64_t member_limit, uint64_t co
     return file_members && files > members / file_members ? members : files * file_members;
 }
 
-// Compare complete waves of like-sized groups on rotating destinations. A wave
+// Compare complete waves of like-sized groups on the same storage. A wave
 // starts before the first generation request and ends after its last publication.
 // This charges transfer, temporary I/O and contention across overlapping writers.
 class PoolPublicationHistory
@@ -204,6 +307,20 @@ public:
                 return Choice{right >= left ? best.width + right / 2 : best.width - left / 2, best.encoded, true};
         }
         return best;
+    }
+    uint64_t fresh_trial_budget_ns(Shape shape, uint64_t remaining_members, uint64_t timeout_ns) const
+    {
+        if (shape != shape_ || !shape.members || remaining_members / shape.members < 2) return 0;
+        for (auto const& result : results_) if (result.width == 1 && !result.tried[true])
+        {
+            auto const packed = result.times[false].member_ns();
+            // A short series can afford one bounded whole-group trial and
+            // still has a later group in which to use the result. Long fills
+            // already admit the normal trial under the configured timeout.
+            if (packed > 0 && packed * remaining_members <= timeout_ns)
+                return uint64_t(std::ceil(packed * shape.members));
+        }
+        return 0;
     }
     template<class TrialCost>
     std::optional<bool> finite_output(Shape shape, uint64_t remaining_members, uint64_t deadline_ns,

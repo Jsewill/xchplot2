@@ -48,6 +48,15 @@ extern char** environ;
 namespace group_grow
 {
 inline constexpr char reader_calibration_method[] = "pos2-group-reference-reader-gsz-1";
+struct FarmingStorageSample
+{
+    std::string device_key;
+    uint64_t read_bytes_per_second = 0, access_ns = 0;
+    unsigned concurrency = 0;
+    bool operator==(FarmingStorageSample const&) const = default;
+    bool valid_rates() const
+    { return read_bytes_per_second && access_ns && (concurrency == 1 || concurrency == 2 || concurrency == 4); }
+};
 struct ReaderCalibrationScope
 {
     uint8_t k = 28, strength = 2;
@@ -56,6 +65,7 @@ struct ReaderCalibrationScope
     long double margin = 2;
     std::string host_name, captured_at;
     uint16_t sampled_min_members = 0, sampled_max_members = 0;
+    std::vector<FarmingStorageSample> storage;
     std::string_view coverage(uint16_t low, uint16_t high) const
     {
         if (!sampled_min_members) return "unknown-sampled-range";
@@ -71,6 +81,17 @@ inline void validate_reader_calibration_scope(ReaderCalibrationScope const& scop
         scope.method != reader_calibration_method || !std::isfinite(scope.margin) || scope.margin < 1 ||
         bool(scope.sampled_min_members) != bool(scope.sampled_max_members) || scope.sampled_min_members > scope.sampled_max_members)
         throw std::runtime_error("unsupported or invalid reader calibration scope");
+    if (scope.storage.size() > 64 || (!scope.storage.empty() && !scope.sampled_min_members))
+        throw std::runtime_error("invalid number of calibrated storage devices");
+    for (size_t i = 0; i < scope.storage.size(); ++i)
+    {
+        auto const& sample = scope.storage[i];
+        if (!sample.valid_rates() || sample.device_key.size() != 64 ||
+            sample.device_key.find_first_not_of("0123456789abcdef") != std::string::npos ||
+            std::any_of(scope.storage.begin(), scope.storage.begin() + i,
+                [&](auto const& other) { return sample.device_key == other.device_key; }))
+            throw std::runtime_error("invalid or duplicate calibrated storage device");
+    }
 }
 struct FarmingProfileMetadata
 {
@@ -119,7 +140,12 @@ inline uint64_t farming_profile_metadata_memory(FarmingProfileMetadata const& pr
     add(profile.assumptions.capacity() * sizeof(std::string));
     for (auto const& assumption : profile.assumptions) string(assumption);
     if (profile.reader_calibration)
-    { string(profile.reader_calibration->method); string(profile.reader_calibration->host_name); string(profile.reader_calibration->captured_at); }
+    {
+        auto const& scope = *profile.reader_calibration;
+        string(scope.method); string(scope.host_name); string(scope.captured_at);
+        add(scope.storage.capacity() * sizeof(FarmingStorageSample));
+        for (auto const& sample : scope.storage) string(sample.device_key);
+    }
     return bytes;
 }
 inline uint64_t farming_profile_memory(FarmingProfile const& profile)
@@ -386,7 +412,7 @@ inline FarmingProfile parse_farming_profile(Json const& document)
     auto const* nested = field(document, "farming_profile"); auto const& object = nested ? *nested : document;
     FarmingProfile result; auto& c = result.config;
     auto const* schema = field(object, "schema_version");
-    profile_require(schema && integer(*schema) >= 1 && integer(*schema) <= 3, "unsupported or missing farming profile schema_version");
+    profile_require(schema && integer(*schema) >= 1 && integer(*schema) <= 4, "unsupported or missing farming profile schema_version");
     auto const* model = field(object, "model");
     profile_require(model && text(*model) == farming_model_identity, "farming profile model differs from this build");
     auto set_integer = [&](char const* name, auto& target)
@@ -447,7 +473,23 @@ inline FarmingProfile parse_farming_profile(Json const& document)
         scope.method = text(*field(*calibration, "method")); scope.margin = real(*field(*calibration, "margin"));
         scope.host_name = text(*field(*calibration, "host_name")); scope.captured_at = text(*field(*calibration, "captured_at"));
         auto const* range = field(*calibration, "sampled_members");
-        profile_require(bool(range) == (integer(*schema) == 3), "sampled membership requires farming profile schema_version 3");
+        profile_require(bool(range) == (integer(*schema) >= 3), "sampled membership requires farming profile schema_version 3 or newer");
+        auto const* devices = field(*calibration, "storage");
+        profile_require(bool(devices) == (integer(*schema) == 4), "scoped storage measurements require farming profile schema_version 4");
+        if (devices)
+        {
+            profile_require(devices->kind == Json::array && !devices->items.empty() && devices->items.size() <= 64,
+                "invalid calibrated storage device list");
+            for (auto const& device : devices->items)
+            {
+                for (auto key : {"device_key", "read_bytes_per_second", "access_ns", "concurrency"})
+                    profile_require(field(device, key), "incomplete calibrated storage device");
+                auto const slots = integer(*field(device, "concurrency"));
+                profile_require(slots <= 4, "invalid calibrated storage concurrency");
+                scope.storage.push_back({text(*field(device, "device_key")), integer(*field(device, "read_bytes_per_second")),
+                    integer(*field(device, "access_ns")), unsigned(slots)});
+            }
+        }
         auto read_range = [&](Json const& object)
         {
             auto const* minimum = field(object, "min"); auto const* maximum = field(object, "max");
@@ -500,7 +542,9 @@ inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& 
     std::ostringstream text; text.imbue(std::locale::classic());
     text << std::setprecision(std::numeric_limits<long double>::max_digits10);
     auto const& c = value.config;
-    text << "{\"schema_version\":" << (value.reader_calibration ? (value.reader_calibration->sampled_min_members ? 3 : 2) : 1)
+    auto const schema = !value.reader_calibration ? 1 : !value.reader_calibration->storage.empty() ? 4 :
+        value.reader_calibration->sampled_min_members ? 3 : 2;
+    text << "{\"schema_version\":" << schema
         << ",\"model\":"; quote(text, farming_model_identity);
     text << ",\"reader\":"; quote(text, c.reader == FarmingReader::cached ? "cached" : "stateless");
     text << ",\"objective\":"; quote(text, c.objective == FarmingObjective::latency ? "latency" : "energy");
@@ -526,6 +570,18 @@ inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& 
         quote(text, scope.host_name); text << ",\"captured_at\":"; quote(text, scope.captured_at);
         if (scope.sampled_min_members) text << ",\"sampled_members\":{\"min\":" << scope.sampled_min_members
             << ",\"max\":" << scope.sampled_max_members << '}';
+        if (!scope.storage.empty())
+        {
+            text << ",\"storage\":[";
+            for (auto const& sample : scope.storage)
+            {
+                if (&sample != &scope.storage.front()) text << ',';
+                text << "{\"device_key\":"; quote(text, sample.device_key);
+                text << ",\"read_bytes_per_second\":" << sample.read_bytes_per_second << ",\"access_ns\":" << sample.access_ns
+                    << ",\"concurrency\":" << sample.concurrency << '}';
+            }
+            text << ']';
+        }
         text << '}';
     }
     text << ",\"detected_logical_cpus\":" << value.detected_logical_cpus

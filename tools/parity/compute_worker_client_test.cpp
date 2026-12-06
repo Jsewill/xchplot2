@@ -1045,10 +1045,18 @@ void live_generation_routes()
     require(!planning.needs_first_member(fresh, now, deadline) &&
         planning.needs_first_member(fresh, now, deadline - std::chrono::nanoseconds(1), &confirmed),
         "the first complete group ignored the selected worker's member delivery time or remaining deadline");
-    fresh.elapsed_ns = 350; observe(fresh, old);
+    fresh.elapsed_ns = 350; fresh.generation_resources = {8, 1, 2048, 1024}; observe(fresh, old);
     require(!planning.needs_first_member(fresh, now, now + std::chrono::nanoseconds(350)) &&
         planning.needs_first_member(fresh, now, now + std::chrono::nanoseconds(349)),
         "a measured complete group lost its exact-width delivery time");
+    fresh.generation_resources.cpu_threads = 5;
+    selection = planning.selected(fresh, old, now);
+    require(!planning.needs_first_member(fresh, now, deadline), "a fitting CPU change hid the previously validated Fresh worker");
+    planning.released(fresh.worker_identity, selection);
+    auto moved_fresh = std::make_unique<Planning>(planning);
+    selection = moved_fresh->selected(fresh, moved, now);
+    require(moved_fresh->needs_first_member(fresh, now, deadline), "the CPU adjustment reused Fresh evidence after a worker route changed");
+    moved_fresh->released(fresh.worker_identity, selection);
     {
         auto newcomer = value; newcomer.worker_identity = second.identity; newcomer.worker_instance = second.instance;
         newcomer.ingress_interface = 7;
@@ -1224,6 +1232,34 @@ void reconsider_packed_transfer()
     batch.generation = {6 * second, 6 * second, 6 * second, 6 * second};
     observe(batch, fast_route, now);
     auto selection = planning.selected(slow, slow_route.endpoint, now);
+    {
+        auto const entries = worker_detail::packed_boundary_entries(4096);
+        auto const boundaries = PlotGroupFile::getChunkCountForK(slow.k) + 1;
+        uint64_t const words = 1u << 17;
+        require(boundaries > 2 * entries, "the boundary fixture needs an unread suffix");
+        auto const remaining = (boundaries - 2 * entries) * sizeof(uint32_t) + words * sizeof(uint64_t);
+        auto reoffer_prefix = [&](std::optional<Clock::duration> const& sample, WorkerGenerationWindow work)
+        {
+            if (!sample) return false;
+            auto const ns = std::chrono::duration<long double, std::nano>(*sample).count() * remaining /
+                (entries * sizeof(uint32_t));
+            return bool(planning.reoffer_transfer(slow, ns, work, now, 120s, deadline, Phase::Initial, selection, false));
+        };
+        worker_detail::PackedBoundaryTiming slow_prefix, fast_prefix, short_prefix;
+        require(!slow_prefix.observe(entries, entries, 150ms), "one boundary frame could trigger a withdrawal");
+        auto const measured = slow_prefix.observe(entries, entries, 100ms);
+        require(reoffer_prefix(measured, now) && !slow_prefix.observe(entries, entries, 200ms),
+            "two authenticated boundary frames did not offer one early retry with outstanding bytes");
+        require(!reoffer_prefix(measured, {now, 39}) && !reoffer_prefix(measured, now + 120s),
+            "an early boundary sample displaced competing or already funded work");
+        require(!fast_prefix.observe(entries, entries, 1ms) &&
+            !reoffer_prefix(fast_prefix.observe(entries, entries, 100ms), now),
+            "the slower of two frames displaced a fast initial transfer");
+        require(!short_prefix.observe(entries / 4, entries, 1s) &&
+            !short_prefix.observe(entries, entries, 100ms) &&
+            reoffer_prefix(short_prefix.observe(entries, entries, 100ms), now),
+            "a short initial frame counted toward the two full boundary observations");
+    }
     auto other = std::make_shared<WorkerGenerationProgress>(39); other->admit(0, 39);
     WorkerGenerationWindow window{now, 39, 1};
     window.covered = std::make_shared<std::vector<WorkerGenerationWindow::Covered>>(
@@ -1274,6 +1310,340 @@ void reconsider_packed_transfer()
     auto const moved = planning.selected(slow, slow_route.endpoint, draining);
     require(!reconsider(80 * second, draining, deadline), "a stale transfer reused the source's replacement endpoint");
     planning.released(slow_route.identity, moved);
+}
+
+void reconsider_overdue_packed_grant()
+{
+    using Planning = worker_detail::GenerationPlanning;
+    using namespace std::chrono_literals;
+    auto const now = Clock::now();
+    constexpr uint64_t second = 1'000'000'000;
+    Planning planning(240000);
+    WorkerTaskObservation fast;
+    fast.worker_identity = "fast"; fast.worker_instance = "first";
+    fast.kind = pool::Kind::GenerateGpu; fast.k = 18; fast.strength = 2;
+    fast.work_units = fast.worker_slots = 1; fast.ingress_interface = 7;
+    fast.generation_resources = {6, 1, 2ull << 30, 16ull << 30};
+    fast.execution_ns = fast.transfer_ns = 2 * second;
+    fast.generation = {2 * second, 2 * second, 2 * second, 2 * second};
+    auto slow = fast; slow.worker_identity = "slow"; slow.worker_instance = "second"; slow.ingress_interface = 11;
+    pool::GenerationRoute fast_route{fast.worker_identity, fast.worker_instance, {"127.0.0.1", 49113}, {}, {}, 0, 1};
+    pool::GenerationRoute const slow_route{slow.worker_identity, slow.worker_instance, {"127.0.0.1", 49114}, {}, {}, 0, 1};
+    fast_route.gpu_packed_batch = 3;
+    auto offer = [&](Clock::time_point at)
+    {
+        auto roster = std::make_shared<pool::GenerationRoster>(); roster->routes = {fast_route, slow_route};
+        planning.capacity(18, 2, roster, planning.selections(), at);
+    };
+    auto observe = [&](WorkerTaskObservation const& value)
+    {
+        auto const selected = planning.selected(value, fast_route.endpoint, now);
+        planning.observed(value, fast_route.endpoint, selected, now); planning.released(fast_route.identity, selected);
+    };
+    offer(now); observe(fast);
+    auto batch = fast; batch.work_units = 3; batch.generation_resources.host_bytes *= 3;
+    batch.execution_ns = 6 * second; batch.transfer_ns = 6 * second + 450'000'000;
+    batch.generation = {6 * second, 6 * second, 6 * second, 6 * second};
+    observe(batch);
+    auto resized = batch; ++resized.generation_resources.cpu_threads; resized.transfer_ns += 2 * second;
+    observe(resized);
+    auto slow_selection = planning.selected(slow, slow_route.endpoint, now);
+    require(bool(planning.reoffer_transfer(slow, 8 * second, now, now, 120s, now + 240s,
+        Planning::TransferPhase::Initial, slow_selection, true, {9 * second, 9 * second})),
+        "could not seed a measured slow path for the next grant");
+    planning.released(slow_route.identity, slow_selection);
+
+    auto const begin = now + 1s, at = begin + 12475ms, bound = begin + 12500ms;
+    auto const held = planning.selected(batch, fast_route.endpoint, begin, 50'000'000);
+    slow_selection = planning.selected(slow, slow_route.endpoint, at);
+    auto quote = [&](Clock::time_point time, WorkerGenerationWindow work, Clock::time_point deadline)
+    { return planning.reoffer_transfer(slow, {}, work, time, 120s, deadline); };
+    auto const preferred = quote(at, at + 1s, now + 240s);
+    require(preferred && preferred->identity == fast_route.identity && preferred->until == bound,
+        "the pre-Work quote discarded a near release of the measured packed batch");
+    require(!quote(at, at + 18s, now + 240s) && !quote(at, {at + 1s, 4}, now + 240s) &&
+        !quote(at, at + 1s, at + 4s),
+        "an overdue release displaced funded slow work or a delivery with no earlier deadline");
+    require(!quote(bound, bound + 1s, now + 240s),
+        "a stalled grant retained an expired release or borrowed the resized grant's longer delivery");
+    planning.released(fast_route.identity, held);
+    require(bool(quote(bound, bound + 1s, now + 240s)), "an actual release failed to price the spare measured lane");
+    ++fast_route.endpoint.port; offer(bound);
+    require(!quote(bound, bound + 1s, now + 240s), "a replacement endpoint inherited the old grant's release");
+    planning.released(slow_route.identity, slow_selection);
+}
+
+void future_packed_routes()
+{
+    using Planning = worker_detail::GenerationPlanning;
+    using namespace std::chrono_literals;
+    auto const now = Clock::now();
+    constexpr uint64_t second = 1'000'000'000, control = 50'000'000;
+    pool::Resources const grant{6, 1, 2ull << 30, 4ull << 30}, free{0, 0, 0, 0};
+    auto roster = std::make_shared<pool::GenerationRoster>();
+    roster->routes = {{"fast", "first", {"10.0.0.1", 49113}, {}, {}, 0, 1},
+        {"spare", "second", {"10.0.0.2", 49114}, {}, {}, 0, 1}};
+    std::array<Planning::FutureOffer, 2> offers{{
+        {&roster->routes[0], grant, free, 7, std::string(64, 'a')},
+        {&roster->routes[1], grant, free, 7, std::string(64, 'b')},
+    }};
+    auto observation = [&](unsigned i, uint64_t service, uint64_t wire)
+    {
+        auto const& route = *offers[i].route;
+        WorkerTaskObservation value;
+        value.worker_identity = route.identity; value.worker_instance = route.instance;
+        value.kind = pool::Kind::GenerateGpu; value.k = 18; value.strength = 2;
+        value.work_units = value.worker_slots = 1; value.ingress_interface = offers[i].ingress;
+        value.generation_resources = grant;
+        value.transfer_ns = std::max<uint64_t>(wire, second); value.execution_ns = service - value.transfer_ns;
+        value.generation.worker_ns = value.execution_ns;
+        value.generation.send_ns = value.generation.frame_read_ns = wire;
+        return value;
+    };
+    auto observe = [&](Planning& planning, unsigned i, uint64_t service, uint64_t wire, Clock::time_point at)
+    {
+        auto value = observation(i, service, wire);
+        auto const& endpoint = offers[i].route->endpoint;
+        auto selected = planning.selected(value, endpoint, at);
+        planning.observed(value, endpoint, selected, at, offers[i].path); planning.released(value.worker_identity, selected);
+    };
+    auto plan = [&](Planning& planning, Clock::time_point at, Clock::time_point until, unsigned active = 0, unsigned receivers = 2)
+    { return planning.future_route(18, 2, offers, 6, control, active, receivers, at, until, at + 1s); };
+    Planning measured(240000);
+    measured.capacity(18, 2, roster, measured.selections(), now);
+    observe(measured, 0, 4 * second, second, now); observe(measured, 1, 10 * second, 2 * second, now);
+    require(!plan(measured, now, now + 14s) && !plan(measured, now, now + 20s, 0, 1),
+        "a future member displaced the foreground deadline or used its only receiver");
+    offers[1].capacity.cpu_threads = 5;
+    require(!plan(measured, now, now + 20s), "a smaller offer inherited the sampled singleton grant");
+    offers[1].capacity = grant;
+    offers[1].path.back() = 'c';
+    require(!plan(measured, now, now + 20s), "a changed path inherited a former route's service");
+    offers[1].path.back() = 'b';
+    offers[1].reserved = grant;
+    require(!plan(measured, now, now + 20s), "an unrelated live reservation was treated as an idle spare lane");
+    offers[1].reserved = free;
+    auto const fast = observation(0, 4 * second, second);
+    auto const selected = measured.selected(fast, offers[0].route->endpoint, now, control);
+    offers[0].reserved = grant;
+    auto overdue_packed = std::make_unique<Planning>(measured);
+    require(!plan(*overdue_packed, now + 6s, now + 26s, 1), "an overdue foreground let a Packed spare compete without a release price");
+    auto route = plan(measured, now + 500ms, now + 20s, 1);
+    require(route && route->route.identity == "spare" && route->resources == grant && route->service_ns == 10 * second + control &&
+        route->ingress_interface == route->foreground_ingress_interface && route->finish_by == now + 15950ms &&
+        route->receive_by() == route->finish_by,
+        "compute-bound routes sharing an ingress could not use modeled spare wire and a second receiver");
+    pool::Lease lease;
+    lease.worker_identity = route->route.identity; lease.worker_instance = route->route.instance; lease.endpoint = route->route.endpoint;
+    lease.task.kind = pool::Kind::GenerateGpu; lease.task.k = 18; lease.task.strength = 2; lease.task.resources = grant;
+    require(route->matches(lease, 18, 2), "an unchanged signed spare grant was rejected");
+    --lease.task.resources.cpu_threads;
+    require(!route->matches(lease, 18, 2), "a resized signed GPU grant could start optional work");
+    lease.task.resources = grant; lease.task.work_units = 2;
+    require(!route->matches(lease, 18, 2), "a different body could start the optional singleton");
+    auto changed = std::make_shared<pool::GenerationRoster>(*roster);
+    ++changed->routes[1].endpoint.port;
+    measured.capacity(18, 2, changed, measured.selections(), now + 600ms);
+    require(!measured.future_current(*route, 18, 2, now + 600ms), "a changed endpoint retained its optional placement");
+    route.reset(); measured.released(fast.worker_identity, selected); offers[0].reserved = free;
+
+    Planning saturated(240000);
+    saturated.capacity(18, 2, roster, saturated.selections(), now);
+    observe(saturated, 0, 4 * second, 3 * second, now); observe(saturated, 1, 10 * second, 8 * second, now);
+    require(!plan(saturated, now, now + 20s), "a busy ingress was lent to optional work that would slow the foreground");
+    observe(saturated, 0, 4 * second, second, now + 241s);
+    require(!plan(saturated, now + 241s, now + 261s), "expired delivery evidence was mistaken for a new worker");
+
+    Planning newcomer(240000);
+    newcomer.capacity(18, 2, roster, newcomer.selections(), now);
+    observe(newcomer, 0, 4 * second, second, now);
+    offers[1].ingress = 0;
+    require(!plan(newcomer, now, now + 30s), "an opaque newcomer was assumed to use independent ingress");
+    offers[1].ingress = 11;
+    require(!plan(newcomer, now, now + 8s), "an unknown completion was tried without a funded replay");
+    route = plan(newcomer, now, now + 20s);
+    require(route && route->route.identity == "spare" && !route->resources && !route->service_ns,
+        "a distinct newcomer could not get one bounded observation");
+    route.reset();
+    require(!plan(newcomer, now + 2s, now + 20s), "the same unmeasured worker received another optional trial");
+
+    // A known foreground is already streaming its ordinary full group. An
+    // independent spare can charge a later file and learn that distinct cost.
+    Planning fresh(240000);
+    auto wide = std::make_shared<pool::GenerationRoster>(*roster);
+    for (unsigned i = 0; i != offers.size(); ++i)
+    {
+        wide->routes[i].gpu_packed_batch = 3;
+        offers[i].route = &wide->routes[i];
+    }
+    fresh.capacity(18, 2, wide, fresh.selections(), now);
+    auto primary = observation(0, 12 * second, 3 * second);
+    primary.generation_output = pool::GenerationOutput::Fresh; primary.work_units = 3;
+    auto chosen = fresh.selected(primary, offers[0].route->endpoint, now);
+    fresh.observed(primary, offers[0].route->endpoint, chosen, now, offers[0].path);
+    fresh.released(primary.worker_identity, chosen);
+    chosen = fresh.selected(primary, offers[0].route->endpoint, now + 1s, control);
+    offers[0].reserved = grant;
+    auto whole = [&](Clock::time_point until)
+    {
+        return fresh.future_route(18, 2, offers, 6, control, 1, 2, now + 2s, until, now + 3s,
+            pool::GenerationOutput::Fresh, 3);
+    };
+    offers[1].ingress = 7;
+    require(!whole(now + 75s), "fresh staging borrowed the foreground ingress");
+    offers[1].ingress = 11;
+    require(!whole(now + 20s), "an unknown fresh stage displaced its funded fallback");
+    offers[1].reserved = grant;
+    require(!whole(now + 75s), "staging admitted a second occupied worker");
+    offers[1].reserved = free;
+    route = whole(now + 75s);
+    require(route && route->route.identity == "spare" && route->width == 3 && !route->service_ns,
+        "an idle independent GPU could not try a funded fresh group");
+    route.reset();
+    require(!whole(now + 75s), "a failed cold staging trial was offered again");
+    auto buffered = observation(1, 18 * second, 6 * second);
+    buffered.generation_output = pool::GenerationOutput::Fresh; buffered.work_units = 3;
+    auto trial = fresh.selected(buffered, offers[1].route->endpoint, now + 1s);
+    fresh.observed(buffered, offers[1].route->endpoint, trial, now + 2s, offers[1].path, true);
+    fresh.released(buffered.worker_identity, trial);
+    require(fresh.estimate(18, 2, pool::Kind::GenerateGpu, pool::GenerationOutput::Fresh, 2, 3, now + 2s, 3).measured_slots == 1,
+        "a RAM receipt was used as a direct Fresh publication measurement");
+    offers[1].path.back() = 'c';
+    require(!whole(now + 75s), "a changed path inherited buffered service");
+    offers[1].path.back() = 'b';
+    auto overdue = std::make_unique<Planning>(fresh);
+    auto const later = now + 20s;
+    auto quote_overdue = [&](Clock::time_point until)
+    { return overdue->future_route(18, 2, offers, 6, control, 1, 2, later, until, later + 1s, pool::GenerationOutput::Fresh, 3); };
+    require(!quote_overdue(later + 25s), "independent Fresh at an overdue writer spent its replay reserve");
+    --offers[0].reserved.cpu_threads;
+    require(!quote_overdue(later + 75s), "independent Fresh reused a resized paid foreground grant");
+    offers[0].reserved = grant;
+    auto independent = quote_overdue(later + 75s);
+    require(independent && independent->route.identity == "spare" && independent->resources == grant &&
+        independent->service_ns == 18 * second + control && independent->finish_by == later + 62950ms &&
+        !independent->shared_ordinary_ns, "an overdue foreground prevented independent Fresh with a complete replay reserve");
+    lease.task.generation_output = pool::GenerationOutput::Fresh; lease.task.work_units = 3; lease.task.resources = grant;
+    require(independent->matches(lease, 18, 2), "an overdue foreground changed the required signed Fresh route");
+    ++lease.task.resources.host_bytes;
+    require(!independent->matches(lease, 18, 2), "an overdue foreground relaxed the spare's signed Fresh resources");
+    route = whole(now + 75s);
+    require(route && route->service_ns == 18 * second + control && route->resources == grant,
+        "a validated staged receipt was lost to a later exact spare request");
+    fresh.released(primary.worker_identity, chosen);
+
+    auto shared_plan = std::make_unique<Planning>(240000);
+    shared_plan->capacity(18, 2, wide, shared_plan->selections(), now);
+    offers[1].ingress = offers[0].ingress;
+    auto train_direct = [&](WorkerTaskObservation const& observed, Planning::FutureOffer const& offer)
+    {
+        auto const ticket = shared_plan->selected(observed, offer.route->endpoint, now);
+        shared_plan->observed(observed, offer.route->endpoint, ticket, now, offer.path);
+        shared_plan->released(observed.worker_identity, ticket);
+    };
+    train_direct(primary, offers[0]);
+    chosen = shared_plan->selected(primary, offers[0].route->endpoint, now + 1s, control);
+    bool healthy = false;
+    WorkerSharedFresh allowed = [&](auto const& foreground, auto const& current, auto const& staged,
+        auto const& paid, uint64_t service)
+    { return healthy && foreground == offers[0].path && staged == offers[1].path && current == grant && paid == grant && service < 20 * second; };
+    auto quote_shared = [&](Clock::time_point until, WorkerSharedFresh const& rule)
+    { return shared_plan->future_route(18, 2, offers, 6, control, 1, 2, now + 2s, until, now + 3s,
+        pool::GenerationOutput::Fresh, 3, rule); };
+    healthy = true;
+    require(!quote_shared(now + 75s, allowed), "an unmeasured shared-link worker received a fresh trial");
+    buffered.ingress_interface = offers[1].ingress;
+    train_direct(buffered, offers[1]);
+    require(!quote_shared(now + 75s, {}), "shared staging bypassed the foreground progress policy");
+    healthy = false;
+    require(!quote_shared(now + 75s, allowed), "staging ignored a stalled foreground receiver");
+    healthy = true;
+    require(!quote_shared(now + 25s, allowed), "shared staging used its own replay reserve");
+    offers[1].path.back() = 'c';
+    require(!quote_shared(now + 75s, allowed), "a different shared path inherited a paid receipt");
+    offers[1].path.back() = 'b';
+    auto overdue_shared = std::make_unique<Planning>(*shared_plan);
+    require(!overdue_shared->future_route(18, 2, offers, 6, control, 1, 2, later, later + 75s, later + 1s,
+        pool::GenerationOutput::Fresh, 3, allowed), "an overdue foreground admitted a shared-link Fresh transfer");
+    route = quote_shared(now + 75s, allowed);
+    require(route && route->resources == grant && route->data_path() == offers[1].path &&
+        route->shared_ordinary_ns == 12 * second && route->service_ns == 18 * second + control,
+        "healthy funded shared staging lost an exact measured worker or its replay price");
+    auto moved = std::make_shared<pool::GenerationRoster>(*wide);
+    ++moved->routes[0].endpoint.port;
+    shared_plan->capacity(18, 2, moved, shared_plan->selections(), now + 2s);
+    require(!shared_plan->future_current(*route, 18, 2, now + 2s), "changed foreground survived shared lease revalidation");
+
+    auto pool_roster = std::make_shared<pool::GenerationRoster>(*wide);
+    pool_roster->routes.push_back({"alternate", "third", {"10.0.0.3", 49115}, {}, {}, 0, 1});
+    pool_roster->routes.back().gpu_packed_batch = 3;
+    pool_roster->routes.push_back({"separate", "fourth", {"10.0.0.4", 49116}, {}, {}, 0, 1});
+    pool_roster->routes.back().gpu_packed_batch = 3;
+    struct SpareTiming { uint32_t ingress; unsigned direct, staged; };
+    auto rank_independent = [&](std::initializer_list<SpareTiming> spares, std::optional<unsigned> expected, char const* failure,
+        bool before_release = false)
+    {
+        auto current_roster = std::make_shared<pool::GenerationRoster>(*pool_roster);
+        current_roster->routes.resize(spares.size() + 1);
+        std::array<Planning::FutureOffer, 4> lanes{};
+        for (size_t i = 0; i != current_roster->routes.size(); ++i)
+            lanes[i] = {&current_roster->routes[i], grant, free, 0, std::string(64, char('a' + i))};
+        lanes.front().reserved = grant; lanes.front().ingress = 7;
+        auto history = std::make_unique<Planning>(240000);
+        history->capacity(18, 2, current_roster, history->selections(), now);
+        auto sample = [&](unsigned i, unsigned duration)
+        {
+            auto value = observation(0, duration * second, second);
+            value.worker_identity = lanes[i].route->identity; value.worker_instance = lanes[i].route->instance;
+            value.generation_output = pool::GenerationOutput::Fresh; value.work_units = 3;
+            value.ingress_interface = lanes[i].ingress;
+            return value;
+        };
+        auto record = [&](unsigned i, unsigned duration, bool in_ram)
+        {
+            auto const value = sample(i, duration);
+            auto const& lane = lanes[i];
+            auto const selection = history->selected(value, lane.route->endpoint, now);
+            history->observed(value, lane.route->endpoint, selection, now, lane.path, in_ram);
+            history->released(value.worker_identity, selection);
+        };
+        record(0, 10, false);
+        unsigned i = 0;
+        for (auto const& spare : spares)
+        {
+            ++i;
+            lanes[i].ingress = spare.ingress;
+            if (spare.direct) record(i, spare.direct, false);
+            if (spare.staged) record(i, spare.staged, true);
+        }
+        history->selected(sample(0, 10), lanes[0].route->endpoint, now + 1s, control);
+        std::array<unsigned, 4> order{0, 1, 2, 3};
+        auto permutation = std::span(order).first(spares.size() + 1);
+        do
+        {
+            auto planning = std::make_unique<Planning>(*history);
+            auto ordered = lanes;
+            for (size_t j = 0; j != permutation.size(); ++j) ordered[j] = lanes[permutation[j]];
+            auto const result = planning->future_route(18, 2, std::span(ordered).first(permutation.size()), 6, control, 1, 2,
+                now + 3s, now + 100s, now + 20s, pool::GenerationOutput::Fresh, 3);
+            if (!expected) { require(!result, failure); continue; }
+            auto const staged = spares.begin()[*expected - 1].staged;
+            auto const service = staged ? std::optional{staged * second + control} : std::nullopt;
+            require(result && result->route.identity == lanes[*expected].route->identity &&
+                result->resources == (staged ? std::optional{grant} : std::nullopt) && result->service_ns == service, failure);
+            if (before_release)
+                require(result->start_by == now + 5950ms && result->receive_by() == now + 11s &&
+                    result->finish_by == now + 89950ms, "an earlier ordinary opportunity changed the replay reserve or let the spare overrun");
+        } while (std::next_permutation(permutation.begin(), permutation.end()));
+    };
+    rank_independent({{11, 32, 12}, {12, 24, 36}}, 1, "independent Fresh did not choose the fastest staged receipt");
+    rank_independent({{11, 8, 12}, {12, 24, 36}}, 2, "staging occupied the uniquely faster direct route past the next ordinary opportunity");
+    rank_independent({{11, 8, 5}, {12, 24, 36}}, 1, "staging failed to use a fast direct route that can return before ordinary work", true);
+    rank_independent({{11, 32, 12}, {12, 0, 0}}, 1, "an independent newcomer displaced a measured Fresh spare");
+    rank_independent({{11, 8, 12}, {11, 24, 9}, {12, 30, 36}}, 3, "staging displaced the next ordinary delivery on its ingress");
+    rank_independent({{11, 8, 12}, {11, 24, 5}}, 2, "a measured spare could not return the reserved ingress before ordinary work", true);
+    rank_independent({{11, 8, 12}, {11, 0, 0}}, {}, "an unmeasured spare borrowed the next ordinary delivery's ingress");
+    rank_independent({{11, 8, 12}, {12, 0, 0}}, 2, "reserving an ingress prevented a bounded trial on a distinct link");
 }
 
 void network_deadlines()
@@ -3122,7 +3492,7 @@ int main() try
 {
     direct_fill_broker();
     automatic_pool_growth(true);
-    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); reconsider_packed_transfer(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); authenticated_cpu_capacity(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
+    retry_pressure(); planning_feedback(); confirmed_generation_prior(); live_generation_routes(); reconsider_packed_transfer(); reconsider_overdue_packed_grant(); future_packed_routes(); network_deadlines(); failed_gpu_generation(); independent_receivers(); assigned_local_and_fencing(); temporary_worker_refusal(); expired_cleanup(); generation_admission(); protected_admission(); adaptive_resources(); authenticated_cpu_capacity(); session_memory_ownership(); automatic_pool_growth(); codec_window_limits(); local_only_parallel(); renewal_fence(); status_inspection();
     std::cout << "client retry ownership, bounded cache and absolute task deadlines passed\n";
     return 0;
 }

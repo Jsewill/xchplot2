@@ -1092,7 +1092,7 @@ public:
         uint64_t standing_at_start = 0, assignments = 0;
         Clock::time_point started{}, failed_until{};
         long double expected_ns = 0;
-        struct Delivery { Shape shape{}; unsigned threads = 0; uint64_t ns = 0; };
+        struct Delivery { Shape shape{}; Resources grant; uint64_t ns = 0; Clock::time_point at{}; };
         std::array<Delivery, 8> recent{};
         size_t next = 0;
 
@@ -1103,9 +1103,19 @@ public:
                 if (sample.ns && sample.shape == shape)
                 {
                     prior.add(1, sample.ns);
-                    if (sample.threads == threads) exact.add(1, sample.ns);
+                    if (sample.grant.cpu_threads == threads) exact.add(1, sample.ns);
                 }
             return exact.count ? exact.member_ns() : prior.member_ns();
+        }
+
+        std::chrono::nanoseconds exact_service(Shape shape, Resources const& grant, Clock::time_point now) const
+        {
+            auto const since = now - std::chrono::milliseconds(group_grow::pool::BrokerOptions{}.lease_ms);
+            uint64_t fastest = 0;
+            for (auto const& sample : recent)
+                if (sample.ns && sample.shape == shape && sample.grant == grant && sample.at > since)
+                    fastest = fastest ? std::min(fastest, sample.ns) : sample.ns;
+            return std::chrono::nanoseconds(fastest);
         }
     };
     std::vector<Device> devices;
@@ -1185,7 +1195,7 @@ public:
         long double wait_ns = 0, service_ns = 0;
         bool possible = false;
     };
-    Choice choose(Shape shape, Clock::time_point now, uint64_t headroom) const
+    Choice choose(Shape shape, Clock::time_point now, uint64_t headroom, bool gpu_only = false) const
     {
         // Each private device has one generation slot. Model releases of the
         // exact CPU and RAM already committed, including retained GPU output.
@@ -1228,6 +1238,7 @@ public:
         for (size_t i = 0; i < devices.size(); ++i)
         {
             auto const& lane = devices[i];
+            if (gpu_only && !lane.offer.demand.gpu_bytes) continue;
             auto const minimum = lane.offer.grant(shape.k, shape.strength, 1, 0);
             if (standing > host_bytes || minimum.host_bytes > host_bytes - standing) continue;
             if (lane.offer.waiting_for_headroom()) best.possible = true;
@@ -1316,7 +1327,36 @@ public:
         hint_ = hint; hint.private_pending |= busy; return hint;
     }
 
-    std::unique_ptr<group_grow::WorkerLocalGrant> acquire(Shape shape, group_grow::WorkerCancellation const& cancel, bool wait)
+    struct ReadySingleton
+    {
+        int device;
+        Resources resources;
+        std::chrono::nanoseconds service;
+        uint64_t receiving;
+    };
+
+    uint64_t generation_headroom(uint64_t receiving) const
+    {
+        auto const available = available_host_bytes();
+        return available ? *available - std::min(*available, receiving) : host_bytes;
+    }
+
+    std::optional<ReadySingleton> ready_gpu_singleton(Shape shape, uint64_t receiving, bool gpu_only = true)
+    {
+        if (!try_start()) return {};
+        std::lock_guard lock(mutex_);
+        if (!published_) return {};
+        for (auto& lane : devices) refresh(lane, shape.k, shape.strength, shape.members);
+        auto const now = Clock::now();
+        auto const choice = choose(shape, now, generation_headroom(receiving), gpu_only);
+        if (choice.device == SIZE_MAX || choice.wait_ns || !choice.grant.slots || !choice.grant.cpu_threads) return {};
+        auto const& lane = devices[choice.device];
+        if (now < lane.failed_until) return {};
+        return ReadySingleton{lane.selector, choice.grant, lane.exact_service(shape, choice.grant, now), receiving};
+    }
+
+    std::unique_ptr<group_grow::WorkerLocalGrant> acquire(Shape shape, group_grow::WorkerCancellation const& cancel, bool wait,
+        group_grow::WorkerClientConfig::DeferPrivate const& defer = {}, ReadySingleton const* expected = nullptr)
     {
         for (;;)
         {
@@ -1334,12 +1374,18 @@ public:
             }
             for (auto& lane : devices) refresh(lane, shape.k, shape.strength, shape.members);
             auto const now = Clock::now();
-            auto const choice = choose(shape, now, available_host_bytes().value_or(host_bytes));
+            auto const choice = choose(shape, now, generation_headroom(expected ? expected->receiving : 0),
+                expected && expected->resources.gpu_bytes);
             if (choice.device != SIZE_MAX && !choice.wait_ns)
             {
                 auto& lane = devices[choice.device];
+                if (expected && (lane.selector != expected->device || choice.grant != expected->resources ||
+                    now < lane.failed_until || lane.exact_service(shape, choice.grant, now) != expected->service)) return {};
+                if (defer)
+                    if (auto const service = lane.exact_service(shape, choice.grant, now); service.count() && defer(service)) return {};
                 auto lease = std::make_unique<Grant>(*this, lane, shape);
                 lease->service = lane.service.get(); lease->resources = choice.grant; lease->local_device = lane.selector;
+                lease->started = !expected;
                 lane.held = choice.grant; lane.standing_at_start = lane.offer.standing_host_bytes;
                 lane.started = now; lane.expected_ns = choice.service_ns; ++lane.assignments;
                 return lease;
@@ -1413,11 +1459,12 @@ private:
                 std::lock_guard lock(owner.mutex_);
                 if (delivered)
                 {
-                    lane.recent[lane.next] = {shape, resources.cpu_threads, group_grow::elapsed_ns(lane.started)};
+                    auto const now = Clock::now();
+                    lane.recent[lane.next] = {shape, resources, group_grow::elapsed_ns(lane.started), now};
                     lane.next = (lane.next + 1) % lane.recent.size();
                     lane.failed_until = {};
                 }
-                else lane.failed_until = Clock::now() + std::chrono::seconds(1);
+                else if (started) lane.failed_until = Clock::now() + std::chrono::seconds(1);
                 lane.held = {0, 0, 0, 0};
             }
             owner.released_.notify_all();
@@ -1432,6 +1479,11 @@ private:
     Clock::time_point hint_until_{};
     group_grow::WorkerGenerationCapacity hint_;
 };
+#endif
+
+#if defined(GROW_TEST_CONSTRUCTION) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+// Owner parity fixtures can supply a ready private GPU without GPU hardware.
+std::optional<std::chrono::nanoseconds> (*fixture_ready_gpu_singleton)() = nullptr;
 #endif
 
 struct Backend
@@ -1646,7 +1698,8 @@ struct Backend
         group_grow::PoolPublicationHistory::Shape shape, Arguments const& args, uint64_t remaining_members)
     {
         using Output = group_grow::pool::GenerationOutput;
-        return history.finite_output(shape, remaining_members, product(args.pool_timeout_ms, 1'000'000),
+        auto const timeout = product(args.pool_timeout_ms, 1'000'000);
+        return history.finite_output(shape, remaining_members, timeout,
             [&](bool encoded) -> std::optional<long double>
             {
                 auto client = acquire_pool_client();
@@ -1657,9 +1710,55 @@ struct Backend
                     !admission || admission->available_slots != capacity.slots) return {};
                 // The measured whole fresh stream must still fit a live offer.
                 if (shape.members > capacity.batch) return encoded ? std::optional<long double>(0) : std::nullopt;
-                return client->publication_trial_ns(shape.k, shape.strength, encoded ? Output::Fresh : Output::Packed,
+                auto const cost = client->publication_trial_ns(shape.k, shape.strength, encoded ? Output::Fresh : Output::Packed,
                     shape.members, args.member_storage == "compact", capacity);
+                if (encoded && cost && !*cost)
+                    if (auto budget = history.fresh_trial_budget_ns(shape, remaining_members, timeout)) return budget;
+                return cost;
             });
+    }
+
+    bool prefer_terminal_packed(Identity const& identity, uint16_t first, group_grow::PoolPublicationHistory const& history,
+        group_grow::PoolPublicationHistory::Shape const& shape, std::optional<bool> measured_prior, uint64_t receiving,
+        std::shared_ptr<group_grow::WorkerPrivateSingleton>& reservation)
+    {
+        // Only a new one-member file can replace a whole Fresh stream.
+        if (!private_schedule || !receiving || first || shape.members != 1) return false;
+        auto const k = uint8_t(identity.params.get_k()), strength = uint8_t(identity.params.get_strength());
+        using group_grow::pool::GenerationOutput;
+        PrivateLocalSchedule::Shape const member{k, strength, 1, GenerationOutput::Packed};
+        std::optional<std::chrono::nanoseconds> fixture_price;
+#ifdef GROW_TEST_CONSTRUCTION
+        if (fixture_ready_gpu_singleton) fixture_price = fixture_ready_gpu_singleton();
+#endif
+        if (!fixture_price && pool_client_config.generation_kind == group_grow::pool::Kind::GenerateCpu) return false;
+        auto const local = private_schedule->ready_gpu_singleton(member, receiving, !fixture_price);
+        if (!local) return false;
+        auto const local_service = fixture_price.value_or(local->service);
+        auto client = acquire_pool_client();
+        auto const current = client->generation_capacity(k, strength, false);
+        long double pooled_ns = 0, fresh_ns = 0;
+        if (available_fresh_worker(current, 1))
+        {
+            pooled_ns = client->publication_trial_ns(k, strength, GenerationOutput::Packed, 1, false, current).value_or(0);
+            fresh_ns = client->publication_trial_ns(k, strength, GenerationOutput::Fresh, 1, false, current).value_or(0);
+            long double const packed_ns = local_service.count() && pooled_ns ? std::min<long double>(local_service.count(), pooled_ns) :
+                std::max<long double>(local_service.count(), pooled_ns);
+            if (shape.supply.roster.lock() == current.roster &&
+                history.final_group_encoded(shape, false, true, packed_ns, fresh_ns, measured_prior)) return false;
+            if (fresh_ns && (!packed_ns || fresh_ns < packed_ns)) return false;
+            // A paid pooled singleton can still win through normal placement.
+            if (pooled_ns && (!local_service.count() || pooled_ns < local_service.count())) return true;
+        }
+        auto grant = private_schedule->acquire(member, {}, false, {}, &*local);
+        if (!grant) return false;
+        auto const plot = identity.params.get_plot_params_for_index(first).get_plot_id().data();
+        if (controller_profile())
+            std::osyncstream(std::cerr) << "[grow-controller-timing] phase=terminal_private_packed k=" << unsigned(k)
+                << " strength=" << unsigned(strength) << " private_ns=" << local_service.count()
+                << " packed_ns=" << uint64_t(pooled_ns) << " fresh_ns=" << uint64_t(fresh_ns) << '\n';
+        reservation = std::make_shared<group_grow::WorkerPrivateSingleton>(k, strength, plot, std::move(grant));
+        return true;
     }
 
     unsigned pool_receivers(Identity const& identity, group_grow::WorkerGenerationEstimate const& measured,
@@ -1686,8 +1785,9 @@ struct Backend
 #endif
         }
         client.acquire_private_generation = [schedule=private_schedule](uint8_t k, uint8_t strength, unsigned members,
-            group_grow::pool::GenerationOutput output, group_grow::WorkerCancellation const& cancel, bool wait)
-        { return schedule->acquire({k, strength, members, output}, cancel, wait); };
+            group_grow::pool::GenerationOutput output, group_grow::WorkerCancellation const& cancel, bool wait,
+            group_grow::WorkerClientConfig::DeferPrivate const& defer)
+        { return schedule->acquire({k, strength, members, output}, cancel, wait, defer); };
         client.private_generation_capacity = [schedule=private_schedule](uint8_t k, uint8_t strength)
         { return schedule->capacity(k, strength); };
     }
@@ -1908,7 +2008,7 @@ struct Backend
     static uint64_t fresh_receive_bytes(Arguments const& args)
     {
         return sum(product(group_grow::pool::Channel::memory_bytes(uint32_t(args.pool_frame_bytes)), 2),
-            group_grow::fresh_group_window_chunks * sizeof(std::span<uint8_t const>) + 4096);
+            group_grow::fresh_group_window_chunks * sizeof(std::span<uint8_t const>) + sizeof(group_grow::FreshTransferProgress) + 4096);
     }
     static uint64_t fresh_receive_grant(Arguments const& args, uint64_t held)
     {
@@ -1952,10 +2052,15 @@ struct Backend
         return !encoded && can_probe ? FreshChoice::probe : FreshChoice::ordinary;
     }
 
+    void accepted_fresh_group(uint16_t count)
+    {
+        pool_contribution_members.fetch_add(count); pool_fresh_groups.fetch_add(1);
+        for (uint16_t i = 0; i < count; ++i) progress_generated(progress);
+    }
     std::optional<group_grow::AppendResult> stream_fresh_group(group_grow::Engine& engine,
         Identity const& identity, uint16_t count, Arguments const& args, uint64_t receive_bytes, uint64_t& generation_elapsed,
         std::atomic<bool> const* stop = nullptr, group_grow::WorkerGenerationWindow other_work = {},
-        group_grow::FreshAdmission admission = {})
+        group_grow::FreshAdmission admission = {}, std::function<void()> const& writing = {})
     {
         auto const started = std::chrono::steady_clock::now();
         auto client = acquire_pool_client();
@@ -1963,7 +2068,12 @@ struct Backend
         std::vector<std::array<uint8_t, 32>> ids;
         for (uint16_t i = 0; i < count; ++i) ids.push_back(identity.params.get_plot_params_for_index(i).get_plot_id().data());
         group_grow::WorkerCancellation cancel;
-        cancel.stop = stop; cancel.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms);
+        cancel.stop = stop; cancel.deadline = started + std::chrono::milliseconds(args.pool_timeout_ms);
+        if (admission.trial_budget_ns)
+        {
+            cancel.deadline = std::min(cancel.deadline, started + std::chrono::nanoseconds(admission.trial_budget_ns));
+            admission.immediate = true;
+        }
         try
         {
             auto result = engine.append_fresh_stream(count, fragment_bound(identity.params) / sizeof(uint64_t),
@@ -1973,6 +2083,7 @@ struct Backend
                     {
                         generation_elapsed = group_grow::elapsed_ns(started);
                         if (!begin(bytes, largest, digest)) throw group_grow::WorkerTaskDeclined();
+                        if (writing) writing();
                     };
                     auto window = [&](uint64_t ordinal, std::span<std::span<uint8_t const> const> chunks, uint16_t n)
                     {
@@ -1987,15 +2098,12 @@ struct Backend
                     client->contributions(k, strength, ids, chunk, cancel, {}, window, manifest, false, true, other_work,
                         receive_bytes > fresh_receive_bytes(args), admission);
                 });
-            if (result)
-            {
-                pool_contribution_members.fetch_add(count); pool_fresh_groups.fetch_add(1);
-                for (uint16_t i = 0; i < count; ++i) progress_generated(progress);
-            }
+            if (result) accepted_fresh_group(count);
             return result;
         }
         catch (group_grow::WorkerPublicationChanged const&) { throw; }
         catch (group_grow::WorkerTaskDeclined const&) {}
+        catch (group_grow::WorkerGenerationFailed const&) { if (!admission.trial_budget_ns) throw; }
         catch (group_grow::WorkerTaskTimeout const&)
         {
             if (args.pool_output != "auto") throw;
@@ -2010,8 +2118,10 @@ struct Backend
     group_grow::Member generate_pool(Identity const& identity, uint16_t index, Arguments const& args,
                                     std::atomic<bool> const* stop = nullptr,
                                     group_grow::WorkerGenerationWindow other_work = {},
-                                    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max())
+                                    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max(),
+                                    bool immediate_remote = false, group_grow::WorkerFutureRoute const* future_route = nullptr)
     {
+        immediate_remote = immediate_remote || future_route;
         auto const k = uint8_t(identity.params.get_k()), strength = uint8_t(identity.params.get_strength());
         uint64_t const bound = fragment_bound(identity.params) / sizeof(uint64_t);
         std::optional<group_grow::CompactMemberReceiver> receiver;
@@ -2021,10 +2131,22 @@ struct Backend
         group_grow::WorkerCancellation cancel;
         cancel.stop = stop;
         cancel.deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms));
+        if (immediate_remote) cancel.deadline = std::min(cancel.deadline, other_work.until);
+        auto receive_cpu = [&](auto& lease)
+        {
+            if (future_route)
+            {
+                lease.emplace(*cpu_scheduler, std::try_to_lock);
+                if (!*lease) throw group_grow::WorkerTaskDeclined();
+                cancel.check();
+            }
+            else lease.emplace(cpu_scheduler.get(), 1, [cancel] { cancel.check(); });
+        };
         auto receive = [&](group_grow::PackedFragmentTile const& tile, uint64_t count)
             {
                 check_cancel(args);
-                group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), 1, [cancel] { cancel.check(); });
+                std::optional<group_grow::CodecScheduler::Lease> compute;
+                receive_cpu(compute);
                 require(count && count <= bound && (!receiving || count == received_count),
                     "remote member count exceeds admitted bound or changed during transfer");
                 if (!receiver || count != received_count)
@@ -2065,7 +2187,8 @@ struct Backend
             try
             {
                 deltas_checked = acquire_pool_client()->generate(k, strength, plot_id,
-                    receive, cancel, task, other_work, restart_receive);
+                    receive, cancel, task, other_work, restart_receive,
+                    immediate_remote ? other_work.until : std::chrono::steady_clock::time_point{}, future_route);
                 break;
             }
             catch (Interrupted const&) { throw; }
@@ -2073,11 +2196,12 @@ struct Backend
             catch (group_grow::WorkerAdmissionRejected const&) { throw; }
             catch (group_grow::WorkerGenerationFailed const&) { throw; }
             catch (group_grow::pool::TransientTransport const&)
-            { if (!retry()) break; }
+            { if (immediate_remote) throw; if (!retry()) break; }
             catch (group_grow::pool::StaleLease const&)
-            { if (!retry()) break; }
+            { if (immediate_remote) throw; if (!retry()) break; }
             catch (std::exception const&)
             {
+                if (immediate_remote) throw;
                 restart_receive();
                 if (++permanent_failures < 2) { pool_retries.fetch_add(1); continue; }
                 if (!acquire_pool_client()->local_available(k, strength)) throw;
@@ -2092,9 +2216,10 @@ struct Backend
         cancel.check();
         check_cancel(args);
         require(receiving, "remote producer did not deliver a member");
-        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), 1, [cancel] { cancel.check(); });
+        std::optional<group_grow::CodecScheduler::Lease> compute;
+        receive_cpu(compute);
         auto result = receiver->finish(deltas_checked);
-        pool_members.fetch_add(1);
+        if (!future_route) pool_members.fetch_add(1);
         if (args.member_storage == "raw")
         {
             // The compact destination and this exact raw allocation were both
@@ -2513,6 +2638,11 @@ struct Producer
     // only after joining, keeping the construction history on its controller.
     bool defer_pool_history = false;
     std::atomic<bool> const* waiting_receiver = nullptr;
+    uint64_t terminal_receive_bytes(uint64_t held) const
+    {
+        auto const bytes = pool_receive_bytes(0, 1);
+        return sum(sum(fixed, held), sum(backend.retained(), bytes)) <= budget ? bytes : 0;
+    }
     // A waiting receiver must fit beside the extant input, including both
     // digest caches, before another destination moves its hash to the writer.
     bool fits_waiting_receiver(uint16_t first, size_t count, uint64_t held) const
@@ -2891,7 +3021,8 @@ struct Producer
                      uint64_t other_retained, std::string const& progress,
                      std::function<bool()> const& stop, std::atomic<bool> const* stopped = nullptr,
                      group_grow::MemberBatchHash* hash = nullptr, unsigned destinations = 1,
-                     group_grow::WorkerGenerationWindow other_work = {}, unsigned receiver_limit = UINT_MAX)
+                     group_grow::WorkerGenerationWindow other_work = {}, unsigned receiver_limit = UINT_MAX,
+                     bool immediate_remote = false)
     {
         auto live = progress_activity(backend.progress, group_grow::ProgressPhase::generate);
         size_t const before = values.size();
@@ -2915,6 +3046,7 @@ struct Producer
         } drain{cancelled, pending};
         auto client = backend.acquire_pool_client();
         auto const k = uint8_t(identity.params.get_k()), strength = uint8_t(identity.params.get_strength());
+        auto const remote_start_by = immediate_remote ? other_work.until : std::chrono::steady_clock::time_point{};
         uint64_t in_flight = product(pending.capacity(), sizeof(Pending));
         constexpr uint64_t completed_metadata = sizeof(std::pair<size_t const, group_grow::Member>) + 4 * sizeof(void*);
         uint64_t completed_bytes = 0;
@@ -2988,14 +3120,17 @@ struct Producer
             backend.pool_members.fetch_add(n);
             return true;
         };
-        bool const pack = args.member_storage == "compact" && args.generation_overlap && !stop;
+        // The hybrid prefetch window is priced from complete singleton
+        // receipts. A different batch shape needs its own delivery evidence.
+        bool const pack = !immediate_remote && args.member_storage == "compact" && args.generation_overlap && !stop;
         size_t singleton_until = scheduled;
         bool accepting = true;
         fill_stop = FillStop::full;
         while (accepting || !pending.empty())
         {
             check_cancel(args);
-            if (stopped && stopped->load()) cancelled.store(true);
+            bool const stopped_now = stopped && stopped->load();
+            if (stopped_now && !immediate_remote) cancelled.store(true);
             require(!cancelled.load(), "pool generation cancelled");
             bool made_progress = false;
             for (size_t slot = 0; slot < pending.size();)
@@ -3023,8 +3158,11 @@ struct Producer
                 group_grow::CodecScheduler::Lease compute(backend.cpu_scheduler.get(), 1, check);
                 append_hash(next_hash, check);
             }
-            if (accepting && stop && stop()) { accepting = false; fill_stop = FillStop::requested; }
-            size_t const concurrency = client->suggested_generation_concurrency(k, strength, slots);
+            if (immediate_remote && stopped_now) { fill_stop = FillStop::requested; break; }
+            if (accepting && ((stop && stop()) || (immediate_remote && std::chrono::steady_clock::now() >= remote_start_by)))
+            { accepting = false; fill_stop = FillStop::requested; }
+            size_t const concurrency = other_work.private_singleton ? 1 : client->suggested_generation_concurrency(k, strength, slots,
+                group_grow::pool::GenerationOutput::Packed, !immediate_remote);
             while (accepting && pending.size() < concurrency && scheduled < wanted)
             {
                 auto const index = uint16_t(first + scheduled);
@@ -3090,7 +3228,7 @@ struct Producer
                 if (args.command.empty() || args.verbose) std::osyncstream(std::cerr) << progress << index << '\n';
                 auto const deadline = scheduled < repriced_until ? repriced.deadline : std::chrono::steady_clock::time_point::max();
                 pending.push_back({scheduled, std::async(std::launch::async, [&, index, deadline, reserved_singleton = std::move(reserved_singleton)]
-                    { return backend.generate_pool(identity, index, args, &cancelled, other_work.at(index), deadline); }), allocation});
+                    { return backend.generate_pool(identity, index, args, &cancelled, other_work.at(index), deadline, immediate_remote); }), allocation});
                 in_flight = sum(in_flight, allocation); ++scheduled; made_progress = true;
             }
             if (scheduled == wanted) accepting = false;
@@ -3100,7 +3238,8 @@ struct Producer
             peak = std::max(peak, actual);
             if (!made_progress && !pending.empty()) pending.front().ready.wait_for(std::chrono::milliseconds(10));
         }
-        require(completed.empty(), "remote generation lost its ordered member prefix");
+        require(completed.empty() || (immediate_remote && fill_stop == FillStop::requested),
+            "remote generation lost its ordered member prefix");
         size_t const added = values.size() - before;
         record_pool_generation(added, begin);
         return added;
@@ -3593,13 +3732,14 @@ struct GroupPrefetch
 {
     size_t owner = 0;
     bool ram_rollover = false;
+    bool used_future_packed = false;
     std::optional<Identity> identity;
     uint16_t capacity = 0;
     uint16_t first = 0;
     uint16_t hash_first = 0;
     std::vector<group_grow::Member> members;
     std::unique_ptr<group_grow::MemberBatchHash> hash;
-    uint64_t metadata_bytes = 0;
+    uint64_t metadata_bytes = 0, rollover_output_bytes = 0;
     group_grow::WorkerGenerationReceipt generation_receipt;
 
     uint64_t resident_bytes() const { return resident(members); }
@@ -4319,6 +4459,35 @@ CachedPublication comparable_publications(Backend& backend, Arguments const& arg
     }
     catch (...) { return {}; }
 }
+struct PublicationWriterCandidate
+{
+    size_t writer;
+    unsigned k, strength, members;
+    bool rotating, enrollable, occupied;
+};
+struct PublicationWriters { size_t comparable = 1, other = 0; };
+
+template<class Destinations, class Describe>
+PublicationWriters rotating_publication_writers(size_t writers, size_t current,
+    group_grow::PoolPublicationHistory::Shape const& shape, Destinations const& destinations, Describe describe)
+{
+    enum class State : uint8_t { absent, other, comparable, occupied };
+    std::vector<State> states(writers);
+    for (auto const& item : destinations)
+    {
+        auto const peer = describe(item);
+        if (!peer || peer->writer == current) continue;
+        bool const matches = peer->rotating && peer->enrollable && peer->members == shape.members &&
+            peer->k == shape.k && peer->strength == shape.strength;
+        // An incompatible active engine prevents a second path from joining
+        // on this physical writer. Otherwise one matching path is sufficient.
+        auto& state = states[peer->writer];
+        state = std::max(state, matches ? State::comparable : peer->occupied ? State::occupied : State::other);
+    }
+    return {1 + size_t(std::count(states.begin(), states.end(), State::comparable)),
+        size_t(std::count(states.begin(), states.end(), State::other) + std::count(states.begin(), states.end(), State::occupied))};
+}
+
 bool same_publication_drives(std::span<group_grow::StorageDevice const> devices)
 {
     return devices.size() == 1 || (!devices.empty() && !devices.front().drives.empty() &&
@@ -4612,10 +4781,13 @@ struct Construction
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     std::optional<group_grow::AppendResult> stream_fresh(Backend& backend, Identity const& requested,
         uint16_t count, Arguments const& args, uint64_t receive_bytes, uint64_t& elapsed, std::atomic<bool> const* stop = nullptr,
-        group_grow::WorkerGenerationWindow other_work = {}, group_grow::FreshAdmission admission = {})
+        group_grow::WorkerGenerationWindow other_work = {}, group_grow::FreshAdmission admission = {},
+        group_grow::BufferedFreshInput const* buffered = nullptr, std::function<void()> const& writing = {})
     {
         seed_checkpoint(true);
-        auto result = backend.stream_fresh_group(*incremental, requested, count, args, receive_bytes, elapsed, stop, other_work, std::move(admission));
+        auto result = buffered ? incremental->append_buffered_fresh(*buffered) :
+            backend.stream_fresh_group(*incremental, requested, count, args, receive_bytes, elapsed, stop, other_work, std::move(admission), writing);
+        if (buffered && result) backend.accepted_fresh_group(count);
         if (result) { remember_checkpoint(true); observe_shape(result->result); }
         return result;
     }
@@ -6124,20 +6296,112 @@ bool prepare_successor(GroupSuccessor& next, Arguments const& args, Backend& bac
 }
 
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-// A failed optional receipt owns no accepted members. Ordinary admission
-// can retry the same IDs after the preceding file is durable.
+// A failed optional receipt owns no accepted output. Ordinary admission
+// can retry its missing members after the preceding file is durable.
 template<typename Receive>
-size_t receive_optional_successor(Receive&& receive)
+size_t receive_optional_successor(Receive&& receive, std::string_view* failure = nullptr)
 {
+    auto fallback = [&](std::string_view reason)
+    {
+        if (failure) *failure = reason;
+        return size_t(0);
+    };
     try { return receive(); }
-    catch (group_grow::WorkerAdmissionRejected const&) {}
-    catch (group_grow::WorkerTaskDeclined const&) {}
-    catch (group_grow::WorkerResourcesUnavailable const&) {}
-    catch (group_grow::WorkerTaskTimeout const&) {}
-    catch (group_grow::pool::UnsupportedResources const&) {}
-    catch (group_grow::pool::TransientTransport const&) {}
-    catch (group_grow::pool::StaleLease const&) {}
-    return 0;
+    catch (group_grow::WorkerAdmissionRejected const&) { return fallback("admission_rejected"); }
+    catch (group_grow::WorkerPublicationChanged const&) { return fallback("publication_changed"); }
+    catch (group_grow::WorkerTaskDeclined const&) { return fallback("declined"); }
+    catch (group_grow::WorkerGenerationFailed const&) { return fallback("generation_failed"); }
+    catch (group_grow::WorkerResourcesUnavailable const&) { return fallback("resources_unavailable"); }
+    catch (group_grow::WorkerTaskTimeout const&) { return fallback("deadline_expired"); }
+    catch (group_grow::pool::UnsupportedResources const&) { return fallback("unsupported_resources"); }
+    catch (group_grow::pool::TransientTransport const&) { return fallback("transport"); }
+    catch (group_grow::pool::StaleLease const&) { return fallback("stale_lease"); }
+}
+
+uint16_t hybrid_successor_members(uint16_t wanted, uint64_t window_ns, std::optional<long double> member_ns)
+{
+    if (!member_ns || *member_ns <= 0 || !std::isfinite(*member_ns)) return 0;
+    return uint16_t(std::min<long double>(wanted, window_ns / *member_ns));
+}
+
+std::optional<std::pair<uint64_t, uint64_t>> future_input_file(uint64_t first, uint64_t last, uint64_t first_due,
+    uint64_t writer_ns, uint64_t now, std::optional<uint64_t> delivery_ns, std::span<uint64_t const> sealed = {})
+{
+    if (last < first || !writer_ns) return {};
+    // A sealed file can finish as soon as its predecessor publishes. Give it
+    // no time in the forecast and never submit its ordinal a second time.
+    auto const begin = std::lower_bound(sealed.begin(), sealed.end(), first);
+    auto ordinal = last;
+    uint64_t ordinary;
+    if (delivery_ns)
+    {
+        if (!*delivery_ns || *delivery_ns > UINT64_MAX - now) return {};
+        auto const needed = now + *delivery_ns;
+        auto const extra = needed - std::min(needed, first_due);
+        ordinary = extra / writer_ns + bool(extra % writer_ns);
+        if (ordinary > last - first) return {};
+        ordinal = first + ordinary;
+        for (auto it = begin; it != sealed.end() && *it <= ordinal; ++it)
+        {
+            if (ordinal == last) return {};
+            ++ordinal;
+        }
+    }
+    else
+    {
+        // An exploratory route gets the longest remaining window.
+        auto end = std::upper_bound(begin, sealed.end(), last);
+        while (end != begin && *std::prev(end) == ordinal)
+        {
+            if (ordinal == first) return {};
+            --ordinal; --end;
+        }
+        ordinary = ordinal - first - uint64_t(end - begin);
+    }
+    if (ordinary > (UINT64_MAX - first_due) / writer_ns) return {};
+    auto const due = first_due + ordinary * writer_ns;
+    if (now >= due) return {};
+    return std::pair{ordinal, due};
+}
+
+bool future_input_memory_fits(uint64_t occupied, uint64_t incoming, uint64_t fallback, uint64_t maximum,
+    std::optional<uint64_t> live)
+{
+    if (occupied > maximum) return false;
+    auto const room = maximum - occupied;
+    return incoming <= room && fallback <= room - incoming && (!live ||
+        (incoming <= *live && fallback <= *live - incoming));
+}
+
+bool staged_fresh_prefix_fits(uint64_t current, uint64_t ordinal, uint64_t room, uint64_t output)
+{
+    return output && ordinal >= current && ordinal - current < room / output;
+}
+
+bool staged_fresh_admitted(group_grow::FarmingState const& state, size_t owner, uint64_t revision,
+    uint64_t ordinal, uint16_t members)
+{
+    auto const& directory = state.directories[owner];
+    return state.capacity_fill && revision == state.revision && ordinal >= directory.layout_first &&
+        ordinal < directory.extents.size() && directory.extents[size_t(ordinal)] == members &&
+        group_grow::farming_grant_covers(state, owner, ordinal, members);
+}
+
+uint64_t future_input_extent_count(group_grow::FarmingState const& state, size_t owner, uint64_t ordinal,
+    uint16_t members, uint64_t affordable)
+{
+    auto const& directory = state.directories[owner];
+    // The latest cohort has no succeeding boundary. Never extrapolate an
+    // older assignment across a new identity epoch or collection schedule.
+    if (ordinal < directory.layout_first || ordinal >= directory.extents.size()) return 0;
+    auto const available = std::min<uint64_t>(affordable, directory.extents.size() - ordinal - 1);
+    uint64_t count = 0;
+    for (; count < available; ++count)
+    {
+        auto const file = ordinal + count + 1;
+        if (directory.extents[size_t(file)] != members || !group_grow::farming_grant_covers(state, owner, file, members)) break;
+    }
+    return count;
 }
 
 // The input stays private to its independently admitted scratch until the
@@ -6768,10 +7032,13 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             !metrics.members && incoming.empty() && wanted == maximum;
         bool const direct = whole_stream && args.pool_output != "packed" && backend->fresh_group_limit(identity, wanted, &args);
         std::optional<bool> incumbent, prior;
-        if (direct && args.pool_output == "auto" && group_grow::storage_device(target.parent_path()).rotating)
+        if (direct && args.pool_output == "auto")
         {
+            auto const device = group_grow::storage_device(target.parent_path());
             auto& history = backend->single_publications;
-            publication_choice = history.select(pool_shape, 1, 1, 1, args.pool_output);
+            bool const initial_encoded = device.rotating || pool_shape.supply.slots <= 1 || maximum == 1;
+            publication_choice = history.select(pool_shape, 1, 1, 1, args.pool_output, initial_encoded,
+                device.rotating || remaining_job_members > maximum || prefetch_next);
             incumbent = backend->finite_publication(history, pool_shape, args, remaining_job_members);
             if (incumbent) publication_choice = group_grow::PoolPublicationHistory::Choice{1, *incumbent, false};
             publication_start = std::chrono::steady_clock::now(); comparable_publication = !publication_choice->encoded;
@@ -6806,11 +7073,26 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             stream = terminal_wave->select(backend->single_publications, pool_shape, ordinary, incumbent, prior);
             if (stream != ordinary) publication_choice.reset(); // The run-local trial enrolled the other form.
         }
+        std::shared_ptr<group_grow::WorkerPrivateSingleton> terminal_private;
+        if (stream && args.pool_output == "auto" && wanted == 1 && !input_required && !engine.external &&
+            (remaining_job_members ? remaining_job_members == 1 : !prefetch_next) &&
+            backend->prefer_terminal_packed(identity, uint16_t(metrics.members), backend->single_publications, pool_shape, prior,
+                producer.terminal_receive_bytes(prefetched.resident_bytes()), terminal_private))
+        {
+            stream = false;
+            terminal_wave.reset();
+            if (publication_choice && publication_choice->encoded) publication_choice.reset();
+        }
         if (stream)
         {
             uint64_t elapsed = 0;
             std::optional<group_grow::AppendResult> streamed;
-            try { streamed = engine.stream_fresh(*backend, identity, uint16_t(wanted), args, fresh_bytes, elapsed, nullptr, work_horizon(0, wanted)); }
+            group_grow::FreshAdmission admission;
+            if (publication_choice && publication_choice->trial && args.pool_output == "auto")
+                admission.trial_budget_ns = backend->single_publications.fresh_trial_budget_ns(pool_shape,
+                    remaining_job_members, product(args.pool_timeout_ms, 1'000'000));
+            try { streamed = engine.stream_fresh(*backend, identity, uint16_t(wanted), args, fresh_bytes, elapsed,
+                nullptr, work_horizon(0, wanted), admission); }
             catch (group_grow::WorkerPublicationChanged const&)
             { if (!terminal_wave) throw; terminal_wave.reset(); continue; }
             if (streamed)
@@ -6913,9 +7195,13 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             try
             {
 #endif
+                group_grow::WorkerGenerationWindow generation = work_horizon(metrics.members, wanted);
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+                generation.private_singleton = std::move(terminal_private);
+#endif
                 metrics.generated_members += producer.fill(incoming, uint16_t(metrics.members), size_t(wanted), prefetched.resident_bytes(),
                     hash.get(), &borrowed, fixture ? "loading fixture member " : "generating " + backend->mode + " member ",
-                    {}, !engine.external, work_horizon(metrics.members, wanted));
+                    {}, !engine.external, std::move(generation));
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
             }
             catch (group_grow::WorkerPublicationChanged const&)
@@ -8315,15 +8601,18 @@ Identity farming_identity(Keys const& keys, group_grow::FarmingDirectory const& 
     value.params = PlotGroupParams(value.params.get_plot_group_id(), keys.k, keys.strength, layout.collection(ordinal));
     return value;
 }
-Identity farming_identity(Keys const& keys, group_grow::FarmingState const& state,
-    group_grow::FarmingDirectory const& directory, uint64_t ordinal)
+Identity farming_identity(Keys const& keys, group_grow::FarmingCohort const& cohort, uint64_t ordinal)
 {
-    auto const cohort = group_grow::farming_cohort(state, directory, ordinal);
     auto scoped = keys; scoped.k = cohort.config.k; scoped.strength = cohort.config.strength;
     group_grow::FarmingDirectory assignment;
     assignment.layout = cohort.layout; assignment.identity_resources = cohort.identity_resources;
     assignment.identity_resource = cohort.identity_resource; assignment.identity_epoch = cohort.identity_epoch;
     return farming_identity(scoped, assignment, ordinal - cohort.first_file);
+}
+Identity farming_identity(Keys const& keys, group_grow::FarmingState const& state,
+    group_grow::FarmingDirectory const& directory, uint64_t ordinal)
+{
+    return farming_identity(keys, group_grow::farming_cohort(state, directory, ordinal), ordinal);
 }
 RetiredOwner farming_retired_owner(Keys const* keys, group_grow::FarmingState const& state, size_t lane, bool ordinary)
 {
@@ -8727,6 +9016,7 @@ struct FarmingRun
     std::vector<std::pair<fs::path, stream_state::Stamp>> manifests;
     std::vector<uint8_t> available;
     size_t previous_destinations = 0;
+    bool planned_group_sizes = false;
     group_grow::Stats audited;
     uint64_t metadata = 0, memory_limit = 0, manifest_charge = 0, planning_peak = 0, replacement_peak_bytes = 0;
     std::optional<group_grow::FarmingAssessment> admission;
@@ -9964,12 +10254,77 @@ std::optional<group_grow::ExternalEngine::PublishedTarget> retired_farming_publi
     return {};
 }
 
+std::string farming_storage_sample_key(fs::path const& directory, group_grow::StorageDevice const& device)
+{
+    if (device.drives.empty() || device.drives.size() > 32) return {};
+    std::ostringstream scope;
+    auto const host = group_grow::profile_detail::host_name();
+    if (host.empty()) return {};
+    scope << std::quoted(host);
+#ifdef __linux__
+    // A native filesystem UUID and the same persistent backing disks survive
+    // reboot and device renumbering. Never reuse an unqualified major:minor.
+    std::string filesystem;
+    if (device.filesystem.starts_with("btrfs:")) filesystem = device.filesystem;
+    else
+    {
+        int const fd = file_io::open_file(directory.c_str(), file_io::read_only | file_io::directory | file_io::close_on_exec);
+        if (fd >= 0)
+        {
+            file_io::DurableIdentity identity;
+            if (!file_io::capture_durable_identity(fd, &identity)) filesystem = std::move(identity.filesystem);
+            file_io::close_file(fd);
+        }
+    }
+    if (!filesystem.empty())
+    {
+        std::set<std::string> persistent;
+        for (auto const& drive : device.drives)
+        {
+            if (drive.starts_with("nvme:")) persistent.insert(drive);
+            else
+            {
+                std::string id;
+                std::ifstream wwid(fs::path("/sys/dev/block") / drive / "device/wwid");
+                if (std::getline(wwid, id) && id.size() <= 256 && (id.starts_with("naa.") || id.starts_with("eui.")))
+                    persistent.insert(id);
+            }
+        }
+        if (persistent.size() == device.drives.size())
+        {
+            scope << " persistent " << std::quoted(filesystem);
+            for (auto const& id : persistent) scope << ' ' << std::quoted(id);
+            return stream_state::digest(scope.str());
+        }
+    }
+    // Kernel device numbers and disk sequence numbers can repeat after boot.
+    auto const boot = group_grow::farming_owner_detail::kernel_identity();
+    if (boot.empty()) return {};
+    scope << ' ' << std::quoted(boot);
+#endif
+    try { if (!publication_device(scope, directory)) return {}; }
+    catch (std::runtime_error const&) { return {}; }
+    return stream_state::digest(scope.str());
+}
 group_grow::FarmingDestination farming_destination_profile(group_grow::StorageDevice const& device,
-    group_grow::FarmingDestination destination = {})
+    group_grow::FarmingDestination destination = {}, fs::path const& path = {},
+    std::optional<group_grow::FarmingProfileMetadata> const& profile = {})
 {
     destination.known_device = !device.drives.empty() && (device.rotating || device.nonrotating);
     destination.nonrotating = destination.known_device && device.nonrotating;
-    return group_grow::farming_storage_profile(destination);
+    if (destination.known_device && profile && profile->reader_calibration && !profile->reader_calibration->storage.empty())
+    {
+        auto const key = farming_storage_sample_key(path, device);
+        for (auto const& sample : profile->reader_calibration->storage)
+            if (sample.device_key == key)
+            {
+                destination.read_bytes_per_second = sample.read_bytes_per_second;
+                destination.read_latency_seconds = static_cast<long double>(sample.access_ns) / 1000000000;
+                destination.read_concurrency = sample.concurrency;
+                break;
+            }
+    }
+    return group_grow::farming_storage_profile(destination, device.nvme);
 }
 group_grow::FarmingConfig farming_configuration(Arguments const& args)
 {
@@ -10062,6 +10417,22 @@ group_grow::FarmingProfile farming_profile(Arguments const& args, group_grow::Fa
         args.farming_cpu_work_weight || args.farming_io_work_weight || args.farming_max_eligible_groups))
         profile.source = "explicit inputs with model assumptions";
     return profile;
+}
+std::optional<group_grow::FarmingMemberRange> sampled_farming_member_range(group_grow::FarmingState const& state)
+{
+    auto const& config = state.config;
+    if (config.k != 28 || config.group_members_override || !state.profile_metadata ||
+        !state.profile_metadata->reader_calibration) return {};
+    auto const& scope = *state.profile_metadata->reader_calibration;
+    if (scope.k != config.k || scope.strength != config.strength || scope.reader != config.reader ||
+        !scope.sampled_min_members || scope.sampled_max_members < scope.sampled_min_members) return {};
+    return group_grow::FarmingMemberRange{scope.sampled_min_members, scope.sampled_max_members};
+}
+std::optional<group_grow::FarmingMemberRange> farming_member_range(group_grow::FarmingState const& state)
+{
+    auto const sampled = sampled_farming_member_range(state);
+    // One measured width informs service costs but cannot compare layouts.
+    return sampled && sampled->minimum < sampled->maximum ? sampled : std::nullopt;
 }
 std::string farming_fingerprint(Keys const& keys)
 {
@@ -10830,7 +11201,9 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
             job.pending = job.pending || (!detached && (copy.pending || copy.digest != job.digest));
             job.published = job.published || (!copy.pending && copy.digest == job.digest);
         }
-        require(args.resume || args.plan_only || automatic, "farming job exists; use fill DIR to continue it, or --resume for the saved policy");
+        require(args.resume || args.plan_only || automatic,
+            "farming job exists. Use fill DIR to continue it, plan DIR with new settings to preview a revision, "
+            "or choose a new empty directory for an independent job");
         if (automatic) args.resume = true;
         bool const revisable = saved.capacity_fill && (args.update || args.extend || args.plan_only || automatic || !args.farm_action.empty());
         if (!revisable)
@@ -11200,6 +11573,9 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
     size_t const count = job.directories.size(), previous = before.directories.size();
     std::vector<uint64_t> owned(count), promised(count), first(count);
     std::vector<uint8_t> fresh(count);
+    auto const sampled = farming_member_range(state);
+    bool const larger_quota = (args.extend && !job.preview) || (before.capacity && (!state.capacity || state.capacity > before.capacity)) ||
+        state.headroom < before.headroom || state.max_groups > before.max_groups || state.max_total_members > before.max_total_members;
     state.directories.resize(count);
     for (size_t i = 0; i < count; ++i)
     {
@@ -11223,7 +11599,8 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         d.policy_files = first[i]; d.extents.resize(size_t(first[i])); d.fill_stop.clear();
         d.directory = file_io::path_text(job.directories[i]); d.directory_identity = identities[i];
         d.filesystem = devices[i].filesystem; d.resource = resources[i];
-        d.storage.resource = d.resource; d.storage = farming_destination_profile(devices[i], d.storage);
+        d.storage.resource = d.resource;
+        d.storage = farming_destination_profile(devices[i], d.storage, job.directories[i], state.profile_metadata);
         d.storage.max_file_bytes = maximum_file_bytes(d.directory);
         d.storage.max_groups = std::max(args.max_groups, first[i]);
         d.storage.max_total_members = std::max(args.max_total_members, promised[i]);
@@ -11276,7 +11653,8 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         FarmingPlan planned;
         if (!new_destinations.empty())
         {
-            planned = farming_plan(state.config, new_destinations, args.max_ram - run.metadata);
+            run.planned_group_sizes = true;
+            planned = farming_plan(state.config, new_destinations, args.max_ram - run.metadata, {}, {}, sampled);
             run.planning_peak = std::max(run.planning_peak, sum(run.metadata, planned.planning_memory_bytes));
             for (size_t row = 0; row < new_lanes.size(); ++row)
             {
@@ -11292,27 +11670,69 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
             FarmingDrivePlan addition = d.layout;
             if (!fresh[i])
             {
-                // Capacity-only revisions retain the identity interleave and
-                // selected file size. Only the unstarted suffix is replaced.
+                // Keep the identity interleave and any established nominal
+                // width. A saved smaller tail has no such width to retain
+                // when an explicit extension makes more room for its suffix.
+                auto const& previous_lane = before.directories[i];
+                auto const limit = previous_lane.grant_config ? previous_lane.grant_config->group_members_override : 0;
+                auto const band = farming_auto_member_range(d.storage, sampled);
+                bool const solid_state_model = !farming_hdd_sizing(d.storage);
+                // Successor previews set --extend internally even for a
+                // profile-only review. Rebase a new width only if it was reviewed.
+                bool const reviewed_growth = job.preview && job.preview->preview.state.directories[i].layout.group_members > d.layout.group_members;
+                bool const tail = (larger_quota || reviewed_growth) && state.config.k == 28 && !state.config.group_members_override &&
+                    limit && d.layout.files == 1 && (solid_state_model || d.layout.group_members < std::min<unsigned>(band.minimum, limit)) &&
+                    (d.capacity_bytes > previous_lane.capacity_bytes ||
+                        state.max_groups > before.max_groups || state.max_total_members > before.max_total_members);
                 auto config = state.config;
-                config.group_members_override = d.layout.group_members ? d.layout.group_members : state.config.group_members_override;
-                if (!config.group_members_override)
+                if (config.k == 28 && (tail || (!d.layout.group_members && !config.group_members_override)))
                 {
-                    auto selected = farming_plan(config, {future[i]}, args.max_ram - run.metadata);
-                    config.group_members_override = selected.destinations.front().group_members;
+                    auto range = sampled;
+                    FarmingConstruction::Lane grant;
+                    if (limit && !(tail && solid_state_model))
+                    {
+                        auto const upper = uint16_t(std::min<unsigned>(limit, band.maximum));
+                        if (solid_state_model) grant.max_members = upper;
+                        else if (upper <= band.minimum)
+                        {
+                            config.group_members_override = upper;
+                            range.reset();
+                        }
+                        else if (range || upper < band.maximum)
+                            range = FarmingMemberRange{band.minimum, upper};
+                    }
+                    auto selected = farming_plan(config, {future[i]}, args.max_ram - run.metadata, {}, {std::span(&grant, 1)}, range);
+                    run.planned_group_sizes = true;
+                    planned.group_count_limited |= selected.group_count_limited;
+                    addition = selected.destinations.front();
+                    if (addition.group_members > d.layout.group_members)
+                    {
+                        d.layout.group_members = addition.group_members; d.layout.group_bytes = addition.group_bytes;
+                        d.layout.fixed_members = addition.fixed_members;
+                    }
                 }
-                auto const group = config.group_members_override;
-                uint64_t files = 0;
-                if (group)
+                else
                 {
-                    auto const member_bytes = farming_detail::member_bytes(config);
-                    auto const overhead = std::ldexp(2.0L, config.k - 6) + 256;
-                    auto const members = std::min(future[i].max_total_members,
-                        uint64_t(std::floor(future[i].capacity_bytes / (member_bytes + overhead / group))));
-                    files = std::min(future[i].max_groups, farming_detail::ceiling(members, group));
+                    config.group_members_override = d.layout.group_members ? d.layout.group_members : config.group_members_override;
+                    if (!config.group_members_override)
+                    {
+                        run.planned_group_sizes = true;
+                        auto selected = farming_plan(config, {future[i]}, args.max_ram - run.metadata);
+                        config.group_members_override = selected.destinations.front().group_members;
+                    }
+                    auto const group = config.group_members_override;
+                    uint64_t files = 0;
+                    if (group)
+                    {
+                        auto const member_bytes = farming_detail::member_bytes(config);
+                        auto const overhead = std::ldexp(2.0L, config.k - 6) + 256;
+                        auto const members = std::min(future[i].max_total_members,
+                            uint64_t(std::floor(future[i].capacity_bytes / (member_bytes + overhead / group))));
+                        files = std::min(future[i].max_groups, farming_detail::ceiling(members, group));
+                    }
+                    addition = farming_detail::candidate(config, future[i], files, d.layout.collection_slots,
+                        d.layout.resource_rank, d.layout.resource_lanes);
                 }
-                addition = farming_detail::candidate(config, future[i], files, d.layout.collection_slots,
-                    d.layout.resource_rank, d.layout.resource_lanes);
             }
             require(addition.files <= farming_detail::maximum_files - d.extents.size(), "revised farming forecast exceeds its file work bound");
             for (uint64_t file = 0; file < addition.files; ++file) d.extents.push_back(addition.file_members(file));
@@ -11320,8 +11740,6 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
             {
                 if (!d.layout.group_members && addition.files)
                 {
-                    // A parameter revision can begin with no future room.
-                    // Select its file shape when a later resize admits work.
                     d.layout.group_members = addition.group_members; d.layout.group_bytes = addition.group_bytes;
                     d.layout.fixed_members = addition.fixed_members;
                 }
@@ -11338,12 +11756,29 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
             run.lanes[i].no_capacity = false;
         }
         initialize_farming_grants(state);
+        for (size_t i = 0; i < count; ++i)
+        {
+            auto& d = state.directories[i];
+            if (!farming_member(d)) continue;
+            if (fresh[i] || (!before.directories[i].layout.group_members && !before.directories[i].grant_config) ||
+                (!farming_hdd_sizing(d.storage) && d.layout.group_members > before.directories[i].layout.group_members))
+                limit_planned_farming_grant(d, sampled);
+            else if (before.directories[i].grant_config)
+                d.grant_config->group_members_override = before.directories[i].grant_config->group_members_override;
+        }
         auto const current_memory = farming_extent_memory(state);
         run.metadata = sum(run.metadata - retained_memory, current_memory); retained_memory = current_memory;
         require(run.metadata < args.max_ram, "revised farming metadata exceeds --max-host-ram");
         std::vector<std::vector<uint16_t>> members;
         for (auto const& d : state.directories) members.push_back(farming_member(d) ? d.extents : d.grant_extents);
         state.estimate = planned;
+        // An update assessed additions alongside existing obligations after
+        // the sizing search. Its search covered only those additions.
+        if (previous)
+        {
+            state.estimate.all_layout_combinations.reset();
+            state.estimate.additional_members_upper_bound.reset();
+        }
         static_cast<FarmingAssessment&>(state.estimate) = farming_assess_state(state, members, args.max_ram - run.metadata);
         if (state.estimate.feasible)
             static_cast<FarmingAssessment&>(state.estimate) = expand_farming_grants(state, args.max_ram - run.metadata);
@@ -12015,7 +12450,13 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                     directory.storage.capacity_bytes == directory.capacity_bytes - run->state.manifest_reserved_bytes &&
                     directory.storage.max_groups == run->state.max_groups && directory.storage.max_total_members == run->state.max_total_members,
                     "saved farming preview capacity limits do not describe its initial assignment");
-                auto candidate = group_grow::farming_detail::candidate(run->state.config, directory.storage,
+                auto recorded = run->state.config;
+                // A fixed cadence with a partial last file can be selected
+                // automatically. Replay the recorded width without changing
+                // the saved policy or choosing a new layout.
+                if (directory.layout.fixed_members && !recorded.group_members_override)
+                    recorded.group_members_override = directory.layout.group_members;
+                auto candidate = group_grow::farming_detail::candidate(recorded, directory.storage,
                     directory.layout.files, directory.layout.collection_slots, directory.layout.resource_rank, directory.layout.resource_lanes);
                 candidate.schedule = job.policy_changed ? directory.layout.schedule : sum(schedule, resources[i]);
                 require(candidate == directory.layout && directory.identity_resources == resource_count &&
@@ -12102,7 +12543,11 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             auto& d = run->state.directories[i];
             d.directory = file_io::path_text(directories[i]); d.directory_identity = identities[i];
             d.filesystem = devices[i].filesystem; d.resource = resources[i];
-            d.storage.resource = d.resource; d.storage = farming_destination_profile(devices[i], d.storage);
+            d.storage.resource = d.resource;
+            if (i >= previous)
+                d.storage = farming_destination_profile(devices[i], d.storage, directories[i], run->state.profile_metadata);
+            else
+                d.storage = farming_destination_profile(devices[i], d.storage);
         }
         for (;;)
         {
@@ -12131,8 +12576,10 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                 d.storage.capacity_bytes = d.capacity_bytes - run->state.manifest_reserved_bytes;
                 destinations.push_back(d.storage);
             }
+            run->planned_group_sizes = previous < directories.size();
+            auto const sampled = farming_member_range(run->state);
             run->state.estimate = group_grow::farming_plan(run->state.config, destinations,
-                args.max_ram - run->metadata, frozen);
+                args.max_ram - run->metadata, frozen, {}, sampled);
             run->planning_peak = std::max(run->planning_peak, sum(run->metadata, run->state.estimate.planning_memory_bytes));
             require(run->planning_peak <= args.max_ram, "farming planner exceeds --max-host-ram");
             for (size_t i = 0; i < directories.size(); ++i) run->state.directories[i].layout = run->state.estimate.destinations[i];
@@ -12140,6 +12587,8 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             if (run->state.version >= 9)
             {
                 group_grow::initialize_farming_grants(run->state, previous);
+                for (size_t i = previous; i < run->state.directories.size(); ++i)
+                    group_grow::limit_planned_farming_grant(run->state.directories[i], sampled);
                 if (run->state.estimate.feasible)
                     static_cast<group_grow::FarmingAssessment&>(run->state.estimate) =
                         group_grow::expand_farming_grants(run->state, args.max_ram - run->metadata);
@@ -14487,7 +14936,8 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
             uint64_t const quota = (total - reserve) / shares.at(filesystem);
             directory.capacity_bytes = sum(quota, metadata_reserve); directory.resource = physical[lane];
             directory.identity_resources = resources; directory.identity_resource = physical[lane];
-            directory.storage = farming_destination_profile(devices[lane]); directory.storage.resource = physical[lane];
+            directory.storage = farming_destination_profile(devices[lane], {}, directories[lane], state.profile_metadata);
+            directory.storage.resource = physical[lane];
             directory.storage.capacity_bytes = quota; directory.storage.max_file_bytes = group_grow::maximum_file_bytes(directory.directory);
             directory.storage.max_groups = args.max_groups; directory.storage.max_total_members = args.max_total_members;
             destinations.push_back(directory.storage);
@@ -14495,7 +14945,7 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
         }
         state.estimate = farming_plan(state.config, destinations, args.max_ram / 4, {}, {publication,
             [&](uint16_t members) { return canonical_bound(bound_identity, members); },
-            result.resources.native.engine == "staged" || result.resources.native.engine == "merged"});
+            result.resources.native.engine == "staged" || result.resources.native.engine == "merged"}, farming_member_range(state));
         require(state.estimate.feasible, "replacement farming forecast is infeasible: " + state.estimate.reason);
         bool widen = false;
         for (size_t lane = 0; lane < directories.size(); ++lane)
@@ -15435,6 +15885,91 @@ void show_skipped_farming_directories(Arguments const& args, bool dashboard, aut
             reason + ". Use --verbose to list their paths");
 }
 
+struct FarmingGroupSizing
+{
+    static constexpr char const* count_limit_detail =
+        "The --max-groups or --farming-max-eligible-groups limit leaves storage unused at these widths.";
+    std::string_view reason;
+    std::string text;
+    std::optional<group_grow::FarmingMemberRange> preferred, sampled;
+    uint16_t target = 0;
+    bool count_limited = false;
+    std::optional<bool> all_combinations;
+    std::optional<uint64_t> additional_members;
+    std::string search_detail() const
+    {
+        if (additional_members == 0) return "All the modeled members fit. Another layout may be faster to farm.";
+        if (additional_members) return "Another combination of the candidate layouts could fit up to " +
+            std::to_string(*additional_members) + " additional members.";
+        return "The planner checked a bounded set of combinations. A better combination may exist.";
+    }
+    void json(std::ostream& out) const
+    {
+        out << "{\"reason\":" << json_string(reason);
+        if (target) out << ",\"target_members\":" << target;
+        auto range = [&](std::string_view name, auto const& value)
+        {
+            if (value) out << ',' << json_string(name) << ":{\"min\":" << value->minimum << ",\"max\":" << value->maximum << '}';
+        };
+        range("preferred_members", preferred);
+        range("sampled_members", sampled);
+        if (preferred || sampled || count_limited)
+            out << ",\"group_count_limited\":" << (count_limited ? "true" : "false");
+        if (all_combinations) out << ",\"layout_search\":" << json_string(*all_combinations ? "complete" : "bounded");
+        if (additional_members) out << ",\"additional_members_upper_bound\":" << *additional_members;
+        out << '}';
+    }
+    void add_to(group_grow::DashboardFrame& frame) const
+    {
+        frame.add(group_grow::DashboardFrame::overview, "Group sizing", text);
+        if (all_combinations && !*all_combinations)
+            frame.add(group_grow::DashboardFrame::overview, "Layout search", search_detail());
+        if (count_limited)
+            frame.add(group_grow::DashboardFrame::overview, "Group count limits this fill", count_limit_detail);
+    }
+};
+FarmingGroupSizing farming_group_sizing(group_grow::FarmingState const& state, bool planned)
+{
+    using namespace group_grow;
+    if (!planned) return {"saved-layout", "Group widths come from the saved layout."};
+    if (auto const width = state.config.group_members_override)
+        return {"explicit", "Group sizing uses --group-members " + std::to_string(width) + ".", {}, {}, width};
+    auto const coverage = state.estimate.all_layout_combinations;
+    auto const additional = state.estimate.additional_members_upper_bound;
+    if (state.config.k != 28) return {"farming-model", "The farming model selected the automatic group widths.", {}, {}, 0, false, coverage};
+    auto const sampled = sampled_farming_member_range(state);
+    bool const multi_width = sampled && sampled->minimum < sampled->maximum;
+    auto const solid_state = std::count_if(state.directories.begin(), state.directories.end(),
+        [](auto const& d) { return !farming_hdd_sizing(d.storage); });
+    if (solid_state)
+    {
+        bool const mixed = size_t(solid_state) < state.directories.size();
+        std::string text = "Solid-state group sizes use the storage and harvester estimates.";
+        if (mixed) text += multi_width ? " HDDs and unidentified drives use the sampled size range." :
+            " HDDs and unidentified drives target 72 members.";
+        if (sampled) text += " Reader samples cover " + std::to_string(sampled->minimum) + " to " +
+            std::to_string(sampled->maximum) + " members. Other widths are extrapolated.";
+        return {mixed ? "mixed-media" : "solid-state-model", std::move(text), {}, sampled, 0, state.estimate.group_count_limited, coverage, additional};
+    }
+    if (multi_width)
+        return {"reader-calibrated", "Automatic group sizing uses reader samples covering " + std::to_string(sampled->minimum) +
+            " to " + std::to_string(sampled->maximum) + " members.", {}, sampled, 0, state.estimate.group_count_limited, coverage, additional};
+    auto const band = default_k28_member_range;
+    auto text = "Automatic k28 group sizing targets " + std::to_string(default_k28_group_members) +
+        " members per file and prefers " + std::to_string(band.minimum) + " to " + std::to_string(band.maximum) +
+        ". Smaller groups can fit the drive or satisfy a farming limit.";
+    if (sampled) text += " The reader was measured at one group size.";
+    return {sampled ? "k28-default-single-width" : "k28-default", std::move(text), band, sampled,
+        default_k28_group_members, state.estimate.group_count_limited, coverage, additional};
+}
+void print_farming_group_sizing(std::ostream& out, FarmingGroupSizing const& sizing)
+{
+    out << sizing.text << '\n';
+    if (sizing.all_combinations && !*sizing.all_combinations) out << sizing.search_detail() << '\n';
+    if (sizing.count_limited)
+        out << FarmingGroupSizing::count_limit_detail << '\n';
+}
+
 void write_skipped_farming_json(std::ostream& out, Arguments const& args)
 {
     out << '[';
@@ -15498,6 +16033,7 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
         next = farming_next_command(command);
     }
     auto const& review = inputs.review; auto const& state = review.farm;
+    auto const sizing = farming_group_sizing(state, !saved);
     uint64_t selected_bytes = 0, inventory_bytes = 0;
     for (auto index : review.sources)
     { auto const& plot = inputs.inventory.plots.at(size_t(index)); if (!plot.alias_of) selected_bytes = sum(selected_bytes, plot.identity.allocated_bytes); }
@@ -15516,6 +16052,7 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
         frame.add(Frame::overview, metadata ? "Saved metadata" :
             assessment.feasible ? "Feasible under the reviewed farming limits" : "Blocked under the reviewed farming limits");
         if (!next.empty()) frame.add(Frame::overview, "Next command", next);
+        sizing.add_to(frame);
         for (auto const& dir : state.directories)
         {
             frame.add_destination(planned_dashboard_destination(dir, dir.directory, "reviewed"));
@@ -15551,6 +16088,7 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
             << ",\"network\":" << json_string(inputs.inventory.network.network) << ",\"genesis_challenge\":" << json_string(inputs.inventory.network.genesis_challenge)
             << ",\"verification_policy\":";
         write_replot_verification_json(std::cout, inputs);
+        std::cout << ",\"group_sizing\":"; sizing.json(std::cout);
         std::cout << ",\"skipped_destinations\":"; write_skipped_farming_json(std::cout, args);
         std::cout << ",\"sources\":[";
         bool comma = false;
@@ -15612,6 +16150,7 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
             << "Selected old files: " << review.sources.size() << ", " << selected_bytes << " allocated bytes. Protected/unselected inventory: "
             << protected_entries << " entries, " << protected_bytes << " allocated bytes (aliases counted once).\n";
         print_replot_delete_ahead(review.reclaim_before_bytes);
+        print_farming_group_sizing(std::cout, sizing);
         for (auto const& directory : state.directories)
         {
             auto const& layout = directory.layout;
@@ -15704,6 +16243,8 @@ void print_farming_profile(std::ostream& out, group_grow::FarmingProfile const& 
                 << ", reader=" << (scope.reader == group_grow::FarmingReader::cached ? "cached" : "stateless");
             if (!scope.host_name.empty()) out << "; on " << scope.host_name;
             if (!scope.captured_at.empty()) out << "; observed " << scope.captured_at;
+            if (!scope.storage.empty()) out << "\nStorage measurements available for " << scope.storage.size()
+                << (scope.storage.size() == 1 ? " filesystem" : " filesystems") << " on the calibration host";
         }
         out << "\nReader: " << (c.reader == group_grow::FarmingReader::cached ? "cached" : "stateless") << "; "
             << c.lookup_workers << " lookup workers, " << farming_size(c.index_cache_bytes) << " index cache\n";
@@ -17501,9 +18042,17 @@ void forecast_farming_fill(FarmingRun& run, Arguments const& args)
                 auto const inherited = j == current.ordinal ? current.visible_prefix : uint16_t(0);
                 minimum = sum(minimum, owed - std::min(owed, inherited));
             }
-            auto const member_limit = d.layout.fixed_members && d.layout.group_members ? d.layout.group_members : UINT16_MAX;
-            auto const allowed = remaining_publication_members(run.state.max_total_members, current.completed_members,
-                run.state.max_groups, current.ordinal, member_limit);
+            auto const grant_limit = d.grant_config ? d.grant_config->group_members_override : 0;
+            auto const member_limit = grant_limit ? grant_limit :
+                d.layout.fixed_members && d.layout.group_members ? d.layout.group_members : UINT16_MAX;
+            auto const protected_end = std::max(d.policy_files, d.sealed_files);
+            uint64_t protected_members = 0;
+            for (auto file = current.ordinal; file < protected_end; ++file)
+                protected_members = sum(protected_members, d.extents.at(size_t(file)));
+            auto const future = remaining_publication_members(run.state.max_total_members,
+                sum(current.completed_members, protected_members), run.state.max_groups,
+                std::max(current.ordinal, protected_end), member_limit);
+            auto const allowed = sum(protected_members, future);
             maximum = std::max(remaining, allowed - std::min<uint64_t>(allowed, current.visible_prefix));
         }
         target.minimum = sum(target.minimum, minimum);
@@ -17654,6 +18203,7 @@ std::string farming_scratch_notice(Arguments const& args)
 void print_farming_plan(FarmingRun const& run, Arguments const& args)
 {
     auto const& c = run.state.config; auto const& e = run.state.estimate;
+    auto const sizing = farming_group_sizing(run.state, run.planned_group_sizes);
     auto const& assessment = run.admission ? *run.admission : static_cast<group_grow::FarmingAssessment const&>(e);
     auto const requirements = group_grow::farming_requirements(c, assessment);
     auto const feasible = run.feasible() && !run.construction_blocked();
@@ -17730,6 +18280,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         }
         else frame.add(Frame::overview,run.feasible() ? "Feasible under the selected farming profile" : run.infeasibility_reason());
         frame.add(Frame::overview,"Plot layout   k"+std::to_string(c.k)+" strength "+std::to_string(c.strength));
+        sizing.add_to(frame);
         frame.add(Frame::workers,"Worker availability","Assessed during plotting");
         auto const& forecast = run.performance.forecast;
         frame.add(Frame::overview,forecast.description(),forecast.evidence_description());
@@ -17857,6 +18408,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
                     << json_estimate(d.storage.read_latency_seconds) << " s latency, " << d.storage.read_concurrency
                     << " concurrent reads; " << d.sealed_files << " sealed files, " << d.extents.size() << " admitted files\n";
         }
+        print_farming_group_sizing(out, sizing);
         print_farming_profile(out, profile, args.verbose, profile_input);
         if (args.verbose)
             out << "Objective: " << (c.objective == group_grow::FarmingObjective::latency ? "latency" : "energy")
@@ -17971,6 +18523,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     run.performance.forecast.json(std::cout);
     std::cout << ",\"farming_profile\":";
     group_grow::write_farming_profile_json(std::cout, profile);
+    std::cout << ",\"group_sizing\":"; sizing.json(std::cout);
     std::cout << ",\"required_reader_memory_bytes\":" << requirements.memory_bytes
         << ",\"required_max_eligible_groups\":" << requirements.eligible_families_per_resource
         << ",\"required_response_seconds\":" << json_estimate(requirements.response_seconds)
@@ -18050,6 +18603,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             << ",\"count_scope\":" << json_string(run.state.capacity_fill || !run.state.fixed_extent ? "layout-forecast" : "fixed-assignment")
             << ",\"forecast_files\":" << group_grow::farming_layout_files(d) << ",\"forecast_members\":" << group_grow::farming_layout_members(d)
             << ",\"group_members\":" << p.group_members << ",\"collection_slots\":" << p.collection_slots << ",\"families\":" << p.families
+            << ",\"allocation_group_member_limit\":" << (d.grant_config ? d.grant_config->group_members_override : 0)
             << ",\"known_device\":" << (storage.known_device ? "true" : "false")
             << ",\"nonrotating\":" << (storage.nonrotating ? "true" : "false")
             << ",\"read_bytes_per_second\":" << json_estimate(storage.read_bytes_per_second)
@@ -18197,6 +18751,11 @@ int reader_calibration_worker(Arguments const& args)
     auto const result = pos2gpu::calibrate_plot_reader(input.reader_path(), args.calibration_samples, cap.enforced_bytes,
         [&] { check_cancel(args); });
     input.check();
+    // Keep half the remaining worker budget for completing a slow read and
+    // returning the reader observations even if the optional probe is cut short.
+    auto const now = group_grow::calibration_process::Clock::now();
+    auto const storage = group_grow::calibration_process::sample_storage(file_io::native_path(input.reader_path()),
+        input.saved().bytes, args.calibration_samples, now + (deadline.until() - now) / 2, [&] { check_cancel(args); });
     std::ostringstream out;
     out << "{\"reader_calibration_worker\":1,\"method\":" << json_string(group_grow::reader_calibration_method)
         << ",\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
@@ -18218,12 +18777,16 @@ int reader_calibration_worker(Arguments const& args)
             << ",\"p99_ns\":" << sample.p99_ns << ",\"max_ns\":" << sample.max_ns << '}';
     };
     out << "},\"latency\":{\"fresh\":"; latency(result.fresh_latency);
-    out << ",\"retained_distinct\":"; latency(result.distinct_latency); out << "}}\n";
+    out << ",\"retained_distinct\":"; latency(result.distinct_latency); out << "},\"direct_reads\":";
+    if (storage) out << "{\"read_bytes_per_second\":" << storage->read_bytes_per_second
+        << ",\"access_ns\":" << storage->access_ns << ",\"concurrency\":" << storage->concurrency << '}';
+    else out << "null";
+    out << "}\n";
     auto const text = out.str(); require(text.size() <= 65536, "calibration worker report exceeds its output bound");
     input.check(); std::cout << text; return 0;
 }
 pos2gpu::ReaderCalibrationResult read_calibration_observations(std::string const& text, uint64_t parsing_bytes,
-    stream_state::Stamp const& expected, uint64_t samples)
+    stream_state::Stamp const& expected, uint64_t samples, std::optional<group_grow::FarmingStorageSample>& storage)
 {
     using namespace group_grow::profile_detail;
     auto const object = JsonReader(text, parsing_bytes).read();
@@ -18271,6 +18834,15 @@ pos2gpu::ReaderCalibrationResult read_calibration_observations(std::string const
         return value;
     };
     result.fresh_latency = latency("fresh"); result.distinct_latency = latency("retained_distinct");
+    auto const& direct = required(object, "direct_reads");
+    if (direct.kind != group_grow::profile_detail::Json::null)
+    {
+        auto const depth = integer(required(direct, "concurrency"));
+        require(depth <= 4, "invalid direct-read concurrency");
+        storage = group_grow::FarmingStorageSample{{}, integer(required(direct, "read_bytes_per_second")),
+            integer(required(direct, "access_ns")), unsigned(depth)};
+        require(storage->valid_rates(), "invalid direct-read measurement");
+    }
     require(result.distinct_latency.max_ns == result.distinct_lookup.max_wall_ns &&
         result.fresh_latency.max_ns <= sum(result.fresh_open.max_wall_ns, result.first_lookup.max_wall_ns),
         "calibration lookup latency differs from its phases");
@@ -18306,7 +18878,8 @@ int calibrate_harvester_reader(Arguments const& args)
         try { raw = group_grow::calibration_process::run_worker(path, args.calibration_samples, limits); }
         catch (...) { check_cancel(args); throw; }
         require(stream_state::stamp(path) == before, "calibration input changed during the worker run");
-        auto const result = read_calibration_observations(raw, parsing_bytes, before, args.calibration_samples);
+        std::optional<group_grow::FarmingStorageSample> storage;
+        auto const result = read_calibration_observations(raw, parsing_bytes, before, args.calibration_samples, storage);
         smallest = std::min(smallest, result.members); largest = std::max(largest, result.members);
         if (!profile)
         {
@@ -18336,6 +18909,24 @@ int calibrate_harvester_reader(Arguments const& args)
                 (needed - member) / result.chunks);
         }
         auto const device = group_grow::storage_device(path.parent_path());
+        if (storage && (device.rotating || device.nonrotating))
+        {
+            storage->device_key = farming_storage_sample_key(path.parent_path(), device);
+            if (!storage->device_key.empty())
+            {
+                storage->read_bytes_per_second = std::max<uint64_t>(1, uint64_t(storage->read_bytes_per_second / scope.margin));
+                storage->access_ns = group_grow::farming_detail::size(scope.margin * storage->access_ns);
+                auto match = std::find_if(scope.storage.begin(), scope.storage.end(),
+                    [&](auto const& sample) { return sample.device_key == storage->device_key; });
+                if (match == scope.storage.end()) scope.storage.push_back(*storage);
+                else
+                {
+                    match->read_bytes_per_second = std::min(match->read_bytes_per_second, storage->read_bytes_per_second);
+                    match->access_ns = std::max(match->access_ns, storage->access_ns);
+                    match->concurrency = std::min(match->concurrency, storage->concurrency);
+                }
+            }
+        }
         std::ostringstream observation;
         observation << "{\"path\":" << json_string(file_io::path_text(path)) << ",\"filesystem\":" << json_string(device.filesystem)
             << ",\"physical_resource_known\":" << (!device.drives.empty() ? "true" : "false") << ",\"physical_drives\":[";
@@ -18356,7 +18947,7 @@ int calibrate_harvester_reader(Arguments const& args)
     profile->reader_calibration = scope;
     for (auto& assumption : profile->assumptions)
         if (assumption == "Reader CPU costs and storage service costs are assumed envelopes, not calibration measurements.")
-            assumption = "CPU envelopes retain declared inputs and only increase from scoped reference-reader samples; storage service inputs remain assumed.";
+            assumption = "Reader samples can raise CPU cost estimates. Matching direct reads supply storage costs with the calibration margin. Other paths use their storage estimates.";
     group_grow::validate_reader_calibration_scope(*profile, profile->config);
     for (auto const& [path, stamp] : inputs)
         require(stream_state::stamp(path) == stamp, "calibration input changed before report publication");
@@ -18372,7 +18963,7 @@ int calibrate_harvester_reader(Arguments const& args)
         << ",\"latency\":\"per-file nearest-rank wall times for fresh open plus first lookup and for a second deterministic challenge on the retained reader\""
         << ",\"suggestions\":\"existing CPU inputs only increase; scoped margin applies to observed maxima, with a fresh-reader CPU envelope check; editable conditional inputs, not worst-case guarantees\""
         << ",\"logical_bytes\":\"requested header/index/chunk bytes derived from the pinned challenge selector and validated index; repeated ranges retained; not measured physical I/O\""
-        << ",\"storage\":\"separate read-only byte/wall observations; report-only, no inferred bandwidth/seek/concurrency service inputs\""
+        << ",\"storage\":\"buffered chunk timings are observational. Direct 4 KiB and 1 MiB reads test one, two and four readers. A matching device uses the measured access time and bandwidth with the profile margin.\""
         << ",\"cache\":\"OS cache uncontrolled; fresh reader does not mean cold physical storage; no cache eviction performed\""
         << ",\"memory\":\"parent reservations cover retained buffers; child cap kind is platform-specific (address space or committed bytes), not an RSS or filesystem-cache guarantee\""
         << ",\"proofs\":\"quality-chain reader samples; full proofs are not solved by calibration\"},\"files\":[";
@@ -18388,8 +18979,10 @@ int calibrate_harvester_reader(Arguments const& args)
     if (args.json) std::cout << text;
     else if (!args.quiet)
     {
-        std::cout << "Sampled reference reader CPU and read-only storage requests; OS cache was uncontrolled.\n"
-            << "Suggested CPU inputs are conditional on the recorded k, strength and reader; storage inputs remain unchanged.\n";
+        std::cout << "Sampled reader CPU and lookup times for the recorded k, strength and reader.\n";
+        if (scope.storage.empty()) std::cout << "No direct-read measurements could be matched to a filesystem. Planning will use storage estimates.\n";
+        else std::cout << "Measured storage access time, bandwidth and concurrency for " << scope.storage.size()
+            << (scope.storage.size() == 1 ? " filesystem. " : " filesystems. ") << "Other destinations use storage estimates.\n";
         if (!args.save_profile.empty()) std::cout << "Saved reader profile and observations: " << file_io::path_text(args.save_profile) << '\n';
     }
     return 0;
@@ -18424,9 +19017,11 @@ int print_destination_candidates(Arguments const& args)
         {
             if (comma) std::cout << ','; comma = true;
             std::cout << "{\"directory\":" << json_string(file_io::path_text(paths[i])) << ",\"available_bytes\":" << bytes
-                << ",\"media\":" << json_string(media) << ",\"resource\":" << resources[i] << '}';
+                << ",\"media\":" << json_string(media) << ",\"resource\":" << resources[i];
+            if (devices[i].nvme) std::cout << ",\"transport\":\"NVMe\"";
+            std::cout << '}';
         }
-        else std::cout << file_io::path_text(paths[i]) << ": " << bytes << " bytes available; " << media
+        else std::cout << file_io::path_text(paths[i]) << ": " << bytes << " bytes available; " << (devices[i].nvme ? "NVMe SSD" : media)
             << "; storage resource " << resources[i] << '\n';
     }
     if (args.json)
@@ -18473,9 +19068,10 @@ void finish_farming_forecast(Arguments const& args, FarmingRun& farm, std::strin
 }
 
 #ifdef GROW_TEST_CONSTRUCTION
-// Reference fixtures can give temporary directories distinct physical writer
-// identities while preserving their real filesystem space and file operations.
-thread_local std::span<std::string const> fixture_rotating_drives;
+// Reference fixtures can assign temporary directories to physical writers
+// while preserving their real filesystem space and file operations.
+struct FixtureDrive { std::string id; bool nonrotating = false; };
+thread_local std::span<FixtureDrive const> fixture_drives;
 #endif
 int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* farm = nullptr,
                           std::span<NamedGroup const> named = {}, std::string unscoped_log = {})
@@ -18606,11 +19202,14 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         guards.push_back(exists ? std::optional(snapshot(path, 0)) : std::nullopt);
         devices.push_back(group_grow::storage_device(path.parent_path()));
 #ifdef GROW_TEST_CONSTRUCTION
-        if (!fixture_rotating_drives.empty())
+        if (!fixture_drives.empty())
         {
-            require(fixture_rotating_drives.size() == paths.size(), "fixture drive count differs from its destinations");
-            devices.back().drives = {fixture_rotating_drives[devices.size() - 1]};
-            devices.back().rotating = true; devices.back().nonrotating = false;
+            require(fixture_drives.size() == paths.size(), "fixture drive count differs from its destinations");
+            auto const& drive = fixture_drives[devices.size() - 1];
+            devices.back().drives.clear();
+            if (!drive.id.empty()) devices.back().drives.push_back(drive.id);
+            devices.back().rotating = !drive.id.empty() && !drive.nonrotating;
+            devices.back().nonrotating = !drive.id.empty() && drive.nonrotating;
         }
 #endif
         auto& space = spaces[devices.back().filesystem]; ++space.outputs;
@@ -18741,6 +19340,21 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
 #endif
     require(metadata < args.max_ram, "destination and storage topology metadata exceed --max-host-ram");
     enum class Work { append, recover, prepare_finish, finish, recover_finish, fallback_input };
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    struct SharedFreshAttempt
+    {
+        group_grow::SharedFreshEvidence::Routes routes;
+        group_grow::FreshTransferTiming baseline;
+        std::shared_ptr<group_grow::FreshTransferProgress> foreground;
+        uint64_t foreground_start = 0, solo_ns = 0, cutoff = 0, ordinary_ns = 0;
+        std::atomic<bool> started{false}, ready{false}, foreground_done{false};
+        std::atomic<uint64_t> staged_first{0};
+        uint64_t foreground_ns = 0;
+        group_grow::FreshTransferTiming foreground_transfer;
+        static constexpr size_t memory_bytes()
+        { return sizeof(SharedFreshAttempt) + sizeof(group_grow::FreshTransferProgress) + 128; }
+    };
+#endif
     struct Task
     {
         Work work = Work::append;
@@ -18768,11 +19382,17 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         using Generated = Producer::Generated;
         group_grow::FreshAdmission fresh_admission;
+        std::unique_ptr<group_grow::BufferedFreshInput const> buffered_fresh;
+        group_grow::FreshPublicationTiming::Shape fresh_manifest_shape;
+        std::shared_ptr<group_grow::FreshTransferProgress> fresh_progress;
+        std::shared_ptr<SharedFreshAttempt> shared_fresh;
+        std::atomic<bool> fresh_writing{false};
         std::shared_ptr<group_grow::WorkerPublication> publication;
         std::atomic<bool> cancel_generation{false}, waiting_receiver{false};
         group_grow::NotifiedFuture<Generated> generating;
         uint64_t receiving_bytes = 0, pool_hash_bytes = 0;
         std::atomic<uint64_t> accepted_peak{0}, write_due{0};
+        uint64_t admitted_write_due = 0;
         group_grow::WorkerGenerationWindow other_work{};
         uint16_t tracked_members = 0;
         // A producer can still own provisional scratch or its member vector.
@@ -18803,9 +19423,21 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         ScratchReceiveBudget scratch_receive;
         std::shared_ptr<group_grow::WorkerGenerationProgress> generation_progress;
+        uint64_t full_packed_write_started = 0, full_packed_write_ns = 0;
+        uint64_t full_fresh_started = 0, full_fresh_manifest_ns = 0;
+        uint64_t last_single_fresh = 0;
+        bool keep_fresh_route = false;
+        group_grow::FreshPublicationTiming::Shape completed_fresh_shape;
+        group_grow::FreshTransferTiming completed_fresh_transfer;
+        group_grow::FreshPublicationTiming fresh_publication;
+        group_grow::SharedFreshEvidence shared_fresh_evidence;
+        std::shared_ptr<SharedFreshAttempt> completed_shared_fresh;
+        std::array<uint16_t, 3> packed_write_shape{};
 #endif
         uint64_t remaining_pool_members = 0;
         group_grow::PoolPublicationHistory* pool_trial = nullptr;
+        std::unique_ptr<group_grow::PoolPublicationHistory> destination_publications;
+        bool output_probe = false;
         std::shared_ptr<group_grow::SharedConstructionHistory> mode_history;
         PublicationShape publication_shape;
         std::string publication_cache_key;
@@ -18866,7 +19498,36 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     group_grow::ConstructionHistories histories(2 * paths.size());
     group_grow::StreamingInputCohort stream_cohort(paths.size());
     std::array<group_grow::PoolPublicationHistory, 2> pool_publications; // incremental and external
+    auto individual_output_selection = [&](size_t owner)
+    {
+        return has_compute(args) && args.pool_output == "auto" && args.member_storage == "compact" &&
+            !devices[owner].rotating && args.construction != "external" &&
+            args.generation_overlap && args.io_overlap;
+    };
+    auto rotating_writers = [&](Destination const& d, group_grow::PoolPublicationHistory::Shape const& shape, bool external)
+    {
+        return rotating_publication_writers(writer_count, d.writer, shape, destinations,
+            [&](auto const& item) -> std::optional<PublicationWriterCandidate>
+            {
+                auto const& peer = *item;
+                if (peer.complete) return {};
+                bool const enrollable = peer.engine ?
+                    peer.pool_trial == &pool_publications[external] && peer.pool_comparable && peer.publication_shape.supply == shape.supply :
+                    !peer.guard && !peer.pending && !peer.needs_resume && !peer.needs_finish && !peer.metrics.members &&
+                    !peer.awaiting_extent && !peer.output_capacity_rejected && !peer.staging_successor &&
+                    peer.metrics.stop_reason.empty() && (external || !peer.scratch);
+                return PublicationWriterCandidate{peer.writer, unsigned(peer.requested.params.get_k()),
+                    unsigned(peer.requested.params.get_strength()), peer.maximum,
+                    devices[peer.owner].rotating, enrollable, bool(peer.engine)};
+            });
+    };
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    auto ram_publications = [&](Destination const& d) -> group_grow::PoolPublicationHistory const&
+    {
+        if (d.destination_publications) return *d.destination_publications;
+        static group_grow::PoolPublicationHistory const unmeasured;
+        return devices[d.owner].rotating ? pool_publications[0] : unmeasured;
+    };
     bool const single_pool_device = same_publication_drives(devices);
     bool concurrent_fresh_probed = false;
     group_grow::TerminalGenerationPlan terminal_plan;
@@ -19033,6 +19694,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         }
         auto destination = std::make_unique<Destination>(paths[i], farm ? farm->identity(*keys, i, farm->lanes[i].ordinal) : named.empty() ? keys->derive(i) : named[i].identity); auto& d = *destination;
         d.writer = groups[i]; d.owner = d.scratch_owner = i; d.maximum = farm ? maximum : (named.empty() ? uint16_t(args.max_members) : named[i].members);
+        if (farm && args.max_groups > 1 && args.max_total_members > d.maximum && individual_output_selection(i))
+        {
+            d.destination_publications = std::make_unique<group_grow::PoolPublicationHistory>();
+            metadata = sum(metadata, sizeof(*d.destination_publications)); fixed = sum(fixed, sizeof(*d.destination_publications));
+        }
         if (farm)
         {
             d.farm_capacity = sum(farm->lanes[i].completed_charge, farm_capacities[i]);
@@ -19169,8 +19835,37 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         group_grow::NotifiedFuture<Task::Generated> ready;
         uint64_t receiving_bytes = 0;
         uint16_t previous_reservation = 0;
+        bool stop_at_publication = false;
         ~PoolPrefetch() { cancel.store(true); if (ready.valid()) ready.wait(); }
     } pool_prefetch;
+    struct FutureInput
+    {
+        struct Result
+        {
+            std::array<std::array<uint8_t, 32>, group_grow::pool::max_generation_batch_members> ids;
+            std::optional<group_grow::Member> member;
+            std::unique_ptr<group_grow::BufferedFreshInput const> fresh;
+        };
+        size_t owner;
+        uint64_t revision, receiving_bytes, output_bytes, fallback_bytes;
+        uint16_t maximum;
+        bool encoded;
+        std::atomic<uint64_t> ordinal;
+        std::atomic<bool> cancel{false};
+        group_grow::NotifiedFuture<std::optional<Result>> receiving;
+        std::optional<Result> ready;
+        std::shared_ptr<SharedFreshAttempt> shared_fresh;
+        FutureInput(size_t lane, uint64_t policy, uint64_t bytes, uint64_t output, uint64_t fallback,
+            uint16_t members, uint64_t first, bool fresh)
+            : owner(lane), revision(policy), receiving_bytes(bytes), output_bytes(output), fallback_bytes(fallback),
+              maximum(members), encoded(fresh), ordinal(first) {}
+        ~FutureInput() { cancel.store(true); if (receiving.valid()) receiving.wait(); }
+    };
+    std::unique_ptr<FutureInput> future_prefetch;
+    std::map<uint64_t, std::unique_ptr<FutureInput>> ready_fresh;
+    // Charge the ordered map node as well as the retained file.
+    constexpr uint64_t ready_fresh_node_bytes = sizeof(decltype(ready_fresh)::value_type) + 64;
+    uint64_t future_probe_ordinal = UINT64_MAX;
     auto generation_progress = [&](Destination& d)
     {
         if (track_generation && !d.generation_progress)
@@ -19239,6 +19934,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         uint64_t bytes = prefetched.resident_bytes();
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         if (pool_prefetch.ready.valid()) bytes = sum(bytes, pool_prefetch.receiving_bytes);
+        if (future_prefetch)
+            bytes = sum(bytes, future_prefetch->receiving_bytes);
+        for (auto const& row : ready_fresh) bytes = sum(bytes, row.second->receiving_bytes);
         for (auto const& d : destinations)
         {
             if (d->generation_progress) bytes = sum(bytes, d->generation_progress->storage_bytes());
@@ -19287,6 +19985,15 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     size_t active = 0;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     std::optional<TerminalWave> terminal_wave;
+    auto has_later_publication = [&](Destination const& lane)
+    {
+        if (!farm || !farm->accepts_future(lane.owner)) return false;
+        auto const& file = farm->lanes[lane.owner]; auto const& dir = farm->state.directories[lane.owner];
+        bool const open_extent = farm->state.capacity_fill && (farm->all_replicas || farm->state.version >= 9) && dir.fill_stop.empty();
+        return !file.no_capacity && file.ordinal + 1 < args.max_groups &&
+            sum(file.completed_members, lane.maximum) < args.max_total_members &&
+            (open_extent || farm->file_maximum(lane.owner, file.ordinal + 1));
+    };
     auto terminal_publication = [&](Destination& d, unsigned members, uint64_t receive) -> std::optional<bool>
     {
         if (terminal_wave || d.terminal_attempted || (!devices[d.owner].rotating && !devices[d.owner].nonrotating) || args.member_storage != "compact" || args.resume || args.replot ||
@@ -19314,14 +20021,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             for (auto const& lane : destinations)
             {
                 if (lane->complete) continue;
-                if (farm && farm->accepts_future(lane->owner))
-                {
-                    auto const& file = farm->lanes[lane->owner]; auto const& dir = farm->state.directories[lane->owner];
-                    bool const open_extent = farm->state.capacity_fill && (farm->all_replicas || farm->state.version >= 9) && dir.fill_stop.empty();
-                    if (!file.no_capacity && file.ordinal + 1 < args.max_groups &&
-                        sum(file.completed_members, lane->maximum) < args.max_total_members &&
-                        (open_extent || farm->file_maximum(lane->owner, file.ordinal + 1))) return {};
-                }
+                if (has_later_publication(*lane)) return {};
                 if (lane.get() == &d) continue;
                 auto const& work = lane->pending;
                 if (wave.peers.size() == wave.max_peers || lane->writer == d.writer || !lane->engine || !lane->engine->incremental ||
@@ -19447,11 +20147,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         return construction_history(&histories, args, d.path, identity, grant, false,
             d.scratch ? &*d.scratch : nullptr, {}, true, &devices[d.owner], scratch);
     };
-    auto successor_room = [&](Destination const& d)
+    auto successor_room = [&](Destination const& d, uint64_t predecessor_bytes)
     {
         auto const quota = std::min(farm->state.directories[d.owner].capacity_bytes, d.farm_capacity);
         auto const remaining = quota - std::min(quota, farm->lanes[d.owner].completed_charge);
-        return remaining - std::min(remaining, d.metrics.capacity_bytes);
+        return remaining - std::min(remaining, predecessor_bytes);
     };
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     using group_grow::pool::GenerationOutput;
@@ -19488,7 +20188,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto const& lane = farm->lanes[d.owner]; auto const next = lane.ordinal + 1;
         auto const count = d.maximum;
         if (!count || count > args.batch || count > group_grow::ExternalEngine::max_runs || next >= args.max_groups ||
-            canonical_bound(d.requested, count) > successor_room(d) ||
+            canonical_bound(d.requested, count) > successor_room(d, d.metrics.capacity_bytes) ||
             sum(lane.completed_members, 2 * uint64_t(count)) > args.max_total_members ||
             farm->file_maximum(d.owner, next) != count || !group_grow::farming_grant_covers(farm->state, d.owner, next, count)) return 0.L;
         // Only forecast a route and member size already observed at this owner.
@@ -19690,8 +20390,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         // A remote receiver can progress even when its final output shares
         // a writer. Count independent physical writers for local generation.
         size_t unfinished_groups = pooled_generation ? 0 : packing_writers;
+        bool shares_writer = false;
         for (auto const& other : destinations) if (!other->complete && (pooled_generation || !seen[other->writer]))
-        { seen[other->writer] = true; ++unfinished_groups; }
+        {
+            seen[other->writer] = true; ++unfinished_groups;
+            shares_writer |= other.get() != &d && other->writer == d.writer;
+        }
         auto initial_pool_output = [&](bool external, size_t receivers)
         { return args.pool_output == "encoded" || (args.pool_output == "auto" && (external || receivers >= unfinished_groups)); };
         // A packing HDD needs no new member. Its codec work still acquires
@@ -19743,16 +20447,20 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (pipeline_hdd) size_pipeline(d.scratch || args.construction == "external");
         bool const pooled_hdd = pipeline_hdd && pooled_generation && args.io_overlap && args.generation_overlap &&
             args.member_storage == "compact" && !d.metrics.members && !d.needs_resume && !d.needs_finish;
+        // Compare whole RAM groups on the same destination. Other paths
+        // sharing its writer may receive concurrently and confound this sample.
+        bool const individual_formats = individual_output_selection(d.owner) && needs_generation && !d.guard &&
+            !d.metrics.members && !d.needs_resume && !d.needs_finish && maximum == d.maximum && !shares_writer;
         group_grow::GenerationSupply supply;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         bool spare_pool_slot = false, uncontended_pool = false;
-        if (pooled_hdd || (pooled_generation && farm && !farm->performance.scope.empty()))
+        if (pooled_hdd || individual_formats || (pooled_generation && farm && !farm->performance.scope.empty()))
         {
             auto const capacity = backend->acquire_pool_client()->generation_capacity(d.requested.params.get_k(),
                 d.requested.params.get_strength());
+            if (pooled_hdd || individual_formats) supply = {capacity.slots, capacity.roster};
             if (pooled_hdd)
             {
-                supply = {capacity.slots, capacity.roster};
                 auto const& admission = capacity.availability.admission;
                 spare_pool_slot = capacity.slots > 1 && (!admission || admission->available_slots);
                 uncontended_pool = admission && !admission->other_owner_tasks && capacity.roster && capacity.roster->complete;
@@ -19779,8 +20487,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool const allow_trial = pooled_hdd && (args.pool_output != "auto" || args.pool_writers || another_group());
         bool const tune_pool = pooled_hdd && (allow_trial || pool_publications[0].observed(pool_shape) ||
             pool_publications[1].observed(pool_shape));
+        bool const try_format = individual_formats && supply.slots && another_group();
+        bool const tune_destination = d.destination_publications && individual_formats && supply.slots &&
+            (try_format || d.destination_publications->observed(pool_shape));
         bool farming_pressure = false;
-        if (auto const& governor = args.disk_io; pooled_hdd && governor && governor->covers(devices[d.owner]))
+        if (auto const& governor = args.disk_io; (pooled_hdd || tune_destination) && governor && governor->covers(devices[d.owner]))
         {
             auto const status = governor->status();
             farming_pressure = status.farming_known && status.pressured;
@@ -19788,27 +20499,38 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         uint64_t remaining_pool_members = 0;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         std::optional<bool> finite_output;
-        if (single_pool_device && tune_pool && unfinished_groups == 1 && args.pool_output == "auto")
+        if (single_pool_device && (tune_pool || tune_destination) && unfinished_groups == 1 && args.pool_output == "auto")
         {
             remaining_pool_members = d.maximum;
             if (farm && farm->accepts_future(d.owner))
             {
                 auto const& lane = farm->lanes[d.owner];
+                auto const& directory = farm->state.directories[d.owner];
                 auto const limit = farm->state.fixed_extent && !farm->state.capacity_fill ?
-                    std::min(args.max_total_members, group_grow::farming_layout_members(farm->state.directories[d.owner])) :
-                    args.max_total_members;
+                    std::min(args.max_total_members, group_grow::farming_layout_members(directory)) : args.max_total_members;
+                auto width = args.group_members ? args.group_members : UINT16_MAX;
+                if (directory.grant_config && directory.grant_config->group_members_override &&
+                    lane.ordinal >= std::max(directory.policy_files, directory.sealed_files))
+                    width = directory.grant_config->group_members_override;
                 remaining_pool_members = group_grow::remaining_publication_members(limit, lane.completed_members, args.max_groups,
-                    lane.ordinal, args.group_members ? args.group_members : UINT16_MAX);
+                    lane.ordinal, width);
             }
-            finite_output = backend->finite_publication(pool_publications[0], pool_shape, args, remaining_pool_members);
+            finite_output = backend->finite_publication(ram_publications(d), pool_shape, args, remaining_pool_members);
         }
 #endif
+        std::array<std::optional<PublicationWriters>, 2> publication_writers;
+        auto writers_for = [&](bool external) -> PublicationWriters const&
+        {
+            auto& cohort = publication_writers[external];
+            if (!cohort) cohort = rotating_writers(d, pool_shape, external);
+            return *cohort;
+        };
         auto pool_choice = [&](bool external)
         {
-            auto const maximum = std::min(writer_count, unfinished_groups);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
             if (!external && finite_output) return group_grow::PoolPublicationHistory::Choice{1, *finite_output, false};
 #endif
+            auto const maximum = writers_for(external).comparable;
             return pool_publications[external].select(pool_shape, maximum,
                 std::max(size_t(1), startup_receivers + startup_writers), args.pool_writers, args.pool_output,
                 external || maximum == 1, allow_trial);
@@ -20153,12 +20875,13 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             if (farming_pressure) { groups = receivers = 1; writers = 0; }
             else if (tune_pool)
             {
-                auto const choice = pool_choice(bool(d.scratch));
+                bool const external = bool(d.scratch);
+                auto const choice = pool_choice(external);
                 sampling = choice.trial && !args.pool_writers;
                 // Keep feeding the worker while previously admitted HDDs are
-                // writing. A cold timing sample alone cannot price that overlap.
-                auto const width = sampling ? std::max(choice.width, receivers + writers) : choice.width;
-                groups = std::min(groups, width);
+                // writing. Also leave independent work outside the sample runnable.
+                auto const width = choice.width + writers_for(external).other;
+                groups = std::min(groups, sampling ? std::max(width, receivers + writers) : width);
                 receivers = std::min(receivers, groups); writers = groups - receivers;
             }
             bool const whole = fresh_hdd && !input_required && !d.scratch && args.construction == "auto" && maximum == d.maximum;
@@ -20252,10 +20975,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             if (args.construction == "auto") size_pipeline(true);
             auto const choice = tune_pool ? pool_choice(true) :
                 group_grow::PoolPublicationHistory::Choice{startup_receivers + startup_writers, true, false};
+            auto const receiver_limit = choice.width + (tune_pool ? writers_for(true).other : 0);
             auto recover = [&](size_t active, unsigned grant, uint16_t batch)
             { return recovery_cost(shared_fixed, true, active, grant, batch); };
             auto const streams = destination_plan(args.max_ram, shared_fixed, backend->retained(), 0,
-                unfinished_groups, workers, maximum, minimum, memory, recover, choice.width, 0, false, packing_grant);
+                unfinished_groups, workers, maximum, minimum, memory, recover, receiver_limit, 0, false, packing_grant);
             scratch_lanes = std::max(scratch_lanes, streams.active);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
             if (!args.pool_writers && choice.encoded)
@@ -20683,9 +21407,29 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         { return !preserve_fallback || group_grow::execution_singleton_fallback(args.max_ram,
             generation_fixed(checked_contributions), workspace, fallback_generation); };
         if (!fits_fallback(memory(share, batch))) return defer(ControllerWait::producer_memory);
-        bool const initial_encoded = initial_pool_output(!pooled_hdd || d.scratch, startup_receivers);
-        auto const choice = tune_pool ? pool_choice(bool(d.scratch)) : group_grow::PoolPublicationHistory::Choice{1, initial_encoded, false};
-        auto& publications = pool_publications[bool(d.scratch)];
+        bool const split_group = individual_formats && !d.scratch && batch == d.maximum && d.maximum > 1 && supply.slots > 1;
+        bool const initial_encoded = !split_group && initial_pool_output(!pooled_hdd || d.scratch, startup_receivers);
+        auto choice = tune_pool ? pool_choice(bool(d.scratch)) : group_grow::PoolPublicationHistory::Choice{1, initial_encoded, false};
+        bool const compare_destination = tune_destination && !d.scratch && batch == d.maximum && !farming_pressure;
+        auto& publications = compare_destination ? *d.destination_publications : pool_publications[bool(d.scratch)];
+        if (compare_destination)
+        {
+            // Packed members from different slots can finish one group together.
+            choice = publications.select(pool_shape, 1, 1, 1, args.pool_output, initial_encoded, try_format);
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+            if (finite_output) choice = {1, *finite_output, false};
+#endif
+        }
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        auto const& previous_fresh = d.completed_fresh_shape;
+        // An additional lane resets the aggregate comparison. Let the last sole worker
+        // keep this group if its measured whole-group route can still start immediately.
+        d.keep_fresh_route = split_group && !choice.encoded && !publications.observed(pool_shape) &&
+            !future_prefetch && !farming_pressure && d.last_single_fresh &&
+            execution_now() - d.last_single_fresh < product(args.pool_timeout_ms, 1'000'000) &&
+            previous_fresh.k == pool_shape.k && previous_fresh.strength == pool_shape.strength && previous_fresh.members == pool_shape.members;
+        if (d.keep_fresh_route) choice.encoded = true;
+#endif
         if (tune_pool && std::any_of(destinations.begin(), destinations.end(), [&](auto const& peer)
             { return peer->engine && peer->writer == d.writer; })) return defer(ControllerWait::writer_queue);
         auto cfg = configuration(options, d.metrics.capacity_bytes, sum(fixed, batch_metadata(batch)), cpu_scheduler, backend->remote_encoder());
@@ -20743,14 +21487,16 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             load.width = plan.active; d.publication_shape = load; d.mode_started = execution_now();
             if (d.mode_history) d.mode_history->publication.begin(load);
         }
-        else if (pooled_hdd) d.publication_shape.supply = supply;
+        else if (pooled_hdd || compare_destination) d.publication_shape.supply = supply;
         d.admission_wait = ControllerWait::count; d.admission_holder = nullptr;
         d.engine = std::move(engine); d.batch_cap = batch;
         d.fresh_declined = d.packed_declined = d.terminal_attempted = false;
         d.pool_encoded = choice.encoded;
         d.scratch_probe_slots = d.scratch ? probe_slots : 0;
         d.remaining_pool_members = !d.scratch ? remaining_pool_members : 0;
-        d.pool_trial = !prefetched_rollover && tune_pool && !farming_pressure && publications.begin(pool_shape, choice, execution_now()) ? &publications : nullptr;
+        d.pool_trial = !prefetched_rollover && (tune_pool || (compare_destination && !owns_prefetch)) && !farming_pressure &&
+            publications.begin(pool_shape, choice, execution_now()) ? &publications : nullptr;
+        d.output_probe = compare_destination && d.pool_trial && choice.trial && try_format;
         d.pool_comparable = true;
         d.stream_input_candidate = use_stream_input; d.stream_input_batch = use_stream_input ? batch : 0;
         d.stream_input_required = input_required;
@@ -20799,6 +21545,51 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto const durable_at = execution_now();
         if (farm && newly_published) farm->performance.published(engine.mode());
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        if (d.full_packed_write_started && newly_published && d.metrics.members == d.maximum &&
+            !d.metrics.recovered && !d.metrics.automatic_fallbacks && (!args.disk_io || !args.disk_io->pressured(&devices[d.owner])))
+        {
+            auto const shape = std::array<uint16_t, 3>{uint16_t(d.requested.params.get_k()),
+                uint16_t(d.requested.params.get_strength()), d.maximum};
+            auto const elapsed = durable_at - std::min(durable_at, d.full_packed_write_started);
+            d.full_packed_write_ns = d.packed_write_shape == shape && d.full_packed_write_ns ?
+                std::min(d.full_packed_write_ns, elapsed) : elapsed;
+            d.packed_write_shape = shape;
+        }
+        else d.full_packed_write_ns = 0;
+        d.full_packed_write_started = 0;
+        d.last_single_fresh = 0;
+        if (d.full_fresh_started && newly_published && d.metrics.members == d.maximum && !d.metrics.recovered &&
+            !d.metrics.automatic_fallbacks && (!args.disk_io || !args.disk_io->pressured(&devices[d.owner])))
+        {
+            auto const elapsed = durable_at - std::min(durable_at, d.full_fresh_started);
+            if (d.full_fresh_manifest_ns && d.completed_fresh_shape.path.front() && d.publication_shape.supply.slots == 1)
+                d.last_single_fresh = durable_at;
+            if (auto const& trial = d.completed_shared_fresh; trial && trial->started.load(std::memory_order_acquire))
+            {
+                if (d.full_fresh_manifest_ns)
+                {
+                    trial->foreground_ns = elapsed;
+                    trial->foreground_transfer = d.completed_fresh_transfer;
+                }
+                else
+                {
+                    bool const useful = d.workers == trial->routes.staged.writer_threads && trial->staged_first &&
+                        trial->staged_first < trial->foreground_transfer.last &&
+                        group_grow::SharedFreshEvidence::gained(trial->solo_ns, trial->foreground_ns, trial->ordinary_ns, elapsed);
+                    d.shared_fresh_evidence = {trial->routes, durable_at, useful};
+                    if (controller_profile())
+                        std::osyncstream(std::cerr) << "[grow-controller-timing] phase=future_fresh_shared_result owner=" << d.owner
+                            << " useful=" << useful << " foreground_ns=" << trial->foreground_ns << " solo_ns=" << trial->solo_ns
+                            << " buffered_write_ns=" << elapsed << " ordinary_ns=" << trial->ordinary_ns
+                            << " foreground_read_ns=" << trial->foreground_transfer.read_ns
+                            << " foreground_sink_ns=" << trial->foreground_transfer.sink_ns << '\n';
+                }
+            }
+            else if (d.full_fresh_manifest_ns && d.completed_fresh_shape.gpu_bytes)
+                d.fresh_publication.add(d.completed_fresh_shape, elapsed, d.full_fresh_manifest_ns, d.completed_fresh_transfer);
+        }
+        d.completed_shared_fresh.reset();
+        d.full_fresh_started = d.full_fresh_manifest_ns = 0;
         if (terminal_wave)
         {
             auto& wave = *terminal_wave;
@@ -20853,7 +21644,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         }
         if (d.pool_trial)
         {
-            d.pool_trial->publish(d.metrics.members, execution_now(), d.pool_comparable);
+            bool comparable = d.pool_comparable;
+            if (d.pool_trial == d.destination_publications.get())
+                comparable = comparable && newly_published && !d.metrics.recovered && !d.metrics.automatic_fallbacks &&
+                    d.publication_shape.supply == construction_load(args, *backend, d.requested, d.maximum, 1).supply &&
+                    (!args.disk_io || !args.disk_io->pressured(&devices[d.owner]));
+            d.pool_trial->publish(d.metrics.members, durable_at, comparable);
             d.pool_trial = nullptr;
         }
         fixed -= d.lease_bytes; --active;
@@ -20901,10 +21697,141 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         fixed -= next.metadata_bytes; metadata -= next.metadata_bytes;
         return live;
     };
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    auto stop_future_input = [&](size_t owner, std::string_view reason)
+    {
+        if (!future_prefetch || future_prefetch->owner != owner) return;
+        if (auto const& trial = future_prefetch->shared_fresh; trial && trial->started.load(std::memory_order_acquire) &&
+            !future_prefetch->cancel.load())
+            destinations[owner]->shared_fresh_evidence = {trial->routes, execution_now(), false};
+        if (!future_prefetch->cancel.exchange(true) && controller_profile())
+            std::osyncstream(std::cerr) << "[grow-controller-timing] phase="
+                << (future_prefetch->encoded ? "future_fresh_discard" : "future_packed_discard") << " owner=" << owner
+                << " ordinal=" << future_prefetch->ordinal.load() << " reason=" << reason << '\n';
+        if (!future_prefetch->receiving.valid()) future_prefetch.reset();
+    };
+    auto take_future_packed = [&](Destination& d, uint64_t ordinal, Identity const& identity, uint16_t maximum, uint64_t room)
+        -> std::optional<group_grow::Member>
+    {
+        if (!future_prefetch || future_prefetch->encoded || future_prefetch->owner != d.owner ||
+            future_prefetch->ordinal.load() != ordinal) return {};
+        if (!future_prefetch->ready)
+        {
+            stop_future_input(d.owner, "foreground_due"); return {};
+        }
+        auto const plot_id = identity.params.get_plot_params_for_index(0).get_plot_id().data();
+        if (!future_prefetch->ready->member || future_prefetch->ready->ids.front() != plot_id || future_prefetch->revision != farm->state.revision ||
+            future_prefetch->maximum != maximum || future_prefetch->output_bytes > room ||
+            !group_grow::farming_grant_covers(farm->state, d.owner, ordinal, maximum) ||
+            !farm->accepts_future(d.owner) || farm->scratch_grants_frozen || farm->lanes[d.owner].repairing() ||
+            (args.disk_io && args.disk_io->pressured(&devices[d.owner])))
+        {
+            stop_future_input(d.owner, "admission_changed"); return {};
+        }
+        auto member = std::move(future_prefetch->ready->member);
+        future_prefetch.reset();
+        return member;
+    };
+    auto credit_future_packed = [&](Destination& d)
+    {
+        if (controller_profile())
+            std::osyncstream(std::cerr) << "[grow-controller-timing] phase=future_packed_use owner=" << d.owner
+                << " ordinal=" << farm->lanes[d.owner].ordinal << " group_id=" << group_tools::hex(d.requested.params.get_plot_group_id().span())
+                << " member_id=" << group_tools::hex(d.requested.params.get_plot_params_for_index(0).get_plot_id().data()) << '\n';
+        backend->pool_members.fetch_add(1);
+        progress_generated(backend->progress);
+        ++d.metrics.generated_members; ++backend->generated_members;
+        ++total.drive_overlap_batches; ++total.generation_overlap_batches; ++total.generation_overlap_members;
+        d.pool_comparable = false;
+    };
+    auto discard_ready_fresh = [&](auto at, std::string_view reason)
+    {
+        if (controller_profile())
+            std::osyncstream(std::cerr) << "[grow-controller-timing] phase=future_fresh_discard owner=" << at->second->owner
+                << " ordinal=" << at->first << " reason=" << reason << '\n';
+        return ready_fresh.erase(at);
+    };
+    auto check_ready_fresh = [&]
+    {
+        if (ready_fresh.empty()) return false;
+        auto const owner = ready_fresh.begin()->second->owner;
+        auto const& d = *destinations[owner];
+        auto const& lane = farm->lanes[owner];
+        // The ordered prefix must still fit, including files without a
+        // staged buffer and the current writer's own allocation.
+        auto const room = successor_room(d, 0);
+        bool const pressure = args.disk_io && args.disk_io->pressured(&devices[owner]);
+        bool const plan_current = !d.complete && d.metrics.stop_reason.empty() && !d.needs_resume && !d.scratch &&
+            !d.deferred_output && !lane.repairing() && !lane.no_capacity && farm->accepts_future(owner) &&
+            !farm->scratch_grants_frozen && (!d.engine || d.engine->incremental);
+        auto const count = ready_fresh.size();
+        uint64_t output = 0, fallback = 0;
+        for (auto at = ready_fresh.begin(); at != ready_fresh.end();)
+        {
+            auto const& item = *at->second;
+            auto const ordinal = at->first;
+            if (pressure || !plan_current || ordinal < lane.ordinal || (ordinal == lane.ordinal && d.pending) ||
+                !staged_fresh_admitted(farm->state, owner, item.revision, ordinal, item.maximum))
+            {
+                at = discard_ready_fresh(at, pressure ? "storage_pressure" : "admission_changed");
+                continue;
+            }
+            auto const bound = std::max(output, item.output_bytes);
+            if (item.output_bytes > d.capacity_limit || !staged_fresh_prefix_fits(lane.ordinal, ordinal, room, bound))
+            {
+                at = discard_ready_fresh(at, "output_capacity");
+                continue;
+            }
+            output = bound; fallback = std::max(fallback, item.fallback_bytes);
+            ++at;
+        }
+        // Retain the closest input first when a foreground or system memory
+        // change consumes headroom earmarked for a complete ordinary fallback.
+        while (!ready_fresh.empty() && !future_input_memory_fits(sum(sum(fixed, retained()), backend->retained()),
+            0, fallback, args.max_ram, available_host_bytes()))
+            discard_ready_fresh(std::prev(ready_fresh.end()), "memory_pressure");
+        return count != ready_fresh.size();
+    };
+    auto take_future_fresh = [&](Destination& d, uint16_t count, std::shared_ptr<SharedFreshAttempt>& shared)
+        -> std::unique_ptr<group_grow::BufferedFreshInput const>
+    {
+        auto const ordinal = farm->lanes[d.owner].ordinal;
+        auto const parked = ready_fresh.find(ordinal);
+        auto* const candidate = parked != ready_fresh.end() ? parked->second.get() : future_prefetch.get();
+        if (!candidate || !candidate->encoded || candidate->owner != d.owner || candidate->ordinal.load() != ordinal) return {};
+        auto discard = [&](std::string_view reason)
+        {
+            if (parked != ready_fresh.end()) discard_ready_fresh(parked, reason);
+            else stop_future_input(d.owner, reason);
+        };
+        if (!candidate->ready || !candidate->ready->fresh || candidate->maximum != count ||
+            candidate->output_bytes > d.metrics.capacity_bytes ||
+            !staged_fresh_admitted(farm->state, d.owner, candidate->revision, ordinal, count) || !farm->accepts_future(d.owner) ||
+            farm->scratch_grants_frozen || farm->lanes[d.owner].repairing() ||
+            (args.disk_io && args.disk_io->pressured(&devices[d.owner])))
+        { discard("foreground_due"); return {}; }
+        for (uint16_t i = 0; i < count; ++i)
+            if (candidate->ready->ids[i] != d.requested.params.get_plot_params_for_index(i).get_plot_id().data())
+            { discard("admission_changed"); return {}; }
+        auto input = std::move(candidate->ready->fresh);
+        if (auto const& trial = candidate->shared_fresh; trial && trial->started.load(std::memory_order_acquire)) shared = trial;
+        if (parked != ready_fresh.end()) ready_fresh.erase(parked);
+        else future_prefetch.reset();
+        d.pool_comparable = false;
+        if (controller_profile())
+            std::osyncstream(std::cerr) << "[grow-controller-timing] phase=future_fresh_use owner=" << d.owner
+                << " ordinal=" << ordinal << " group_id=" << group_tools::hex(d.requested.params.get_plot_group_id().span())
+                << " members=" << count << '\n';
+        return input;
+    };
+#endif
     auto discard_farm_future = [&](Destination& d)
     {
         auto& lane = farm->lanes[d.owner];
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        stop_future_input(d.owner, "farm_stopped");
+        for (auto at = ready_fresh.begin(); at != ready_fresh.end();)
+            at = at->second->owner == d.owner ? discard_ready_fresh(at, "farm_stopped") : std::next(at);
         d.successor_receive.reset();
         if (pool_prefetch.ready.valid() && pool_prefetch.batch.owner == d.owner && pool_prefetch.batch.ram_rollover)
         {
@@ -20959,7 +21886,21 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             require(scratch_pool->try_reserve_output(d.scratch_owner, d.path.parent_path(), d.deferred_output ? 0 : d.metrics.capacity_bytes),
                 "cannot reserve the next farming output");
             update_pool_memory();
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+            // Use the actual post-publication grant before adopting private input.
+            auto const& incoming = pool_prefetch.ready.valid() && pool_prefetch.batch.owner == d.owner ?
+                pool_prefetch.batch : prefetched;
+            if (incoming.ram_rollover && incoming.owner == d.owner &&
+                (d.deferred_output || !farm->all_replicas || farm->scratch_grants_frozen ||
+                    incoming.capacity != maximum || incoming.rollover_output_bytes > d.metrics.capacity_bytes))
+                discard_farm_future(d);
+#endif
         }
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        if (future_prefetch && future_prefetch->owner == d.owner && future_prefetch->ordinal.load() == lane.ordinal &&
+            (!future_prefetch->ready || d.deferred_output || future_prefetch->output_bytes > d.metrics.capacity_bytes))
+            stop_future_input(d.owner, "foreground_due");
+#endif
         return true;
     };
     auto advance = [&](Destination& d)
@@ -21082,7 +22023,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             maximum = uint16_t(std::min<uint64_t>(farm->file_maximum(d.owner, lane.ordinal + 1),
                 args.max_total_members - members));
             if (!maximum) return false;
-            room = successor_room(d);
+            room = successor_room(d, d.metrics.capacity_bytes);
             if (!room) return false;
             owner = d.scratch_owner == d.owner ? paths.size() + d.owner : d.owner;
             identity = farm->identity(*keys, d.owner, lane.ordinal + 1);
@@ -21288,13 +22229,19 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             task->submitted_at = execution_now();
             if (terminal_wave && terminal_wave->owner == d.owner && count != terminal_wave->workers) terminal_wave.reset();
         }
+        if (task->work == Work::append && backend->mode == "pool" && d.engine->incremental &&
+            !d.metrics.members && task->members.size() == d.maximum)
+            d.full_packed_write_started = execution_now();
+#endif
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        task->fresh_writing.store(false, std::memory_order_release);
 #endif
         task->original_member_bytes = resident(task->members);
         task->finish_with_members = d.engine->external && d.engine->external->can_finish_with_members();
         bool const streamed = task->contribution_input || task->prepared_input;
         size_t const incoming = streamed ? task->prepared_members : task->members.size();
-        // Capacity fill can extend a provisional limit. The format and an
-        // explicit cohort size remain hard limits across restarts.
+        // Capacity fill can extend a provisional limit. The format and
+        // the cohort's saved group limit remain hard limits across restarts.
         bool const final_batch = d.engine->external && task->work == Work::append && incoming && d.metrics.members + incoming == d.maximum &&
             (!farm || !farm->state.capacity_fill || d.maximum == UINT16_MAX ||
                 group_grow::farming_cohort(farm->state, farm->state.directories[d.owner],
@@ -21320,7 +22267,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 wake.notify();
             }) : std::function<void(uint64_t)>{});
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-        if (farm && farm->state.capacity_fill && backend->mode == "pool" && !scratch_pool && d.engine->incremental &&
+        if (farm && farm->state.capacity_fill && backend->mode == "pool" && d.engine->incremental &&
+            (!scratch_pool || (d.output_reserved && !d.scratch && !d.engine->external && farm->all_replicas &&
+                !args.replot && !args.protected_resources && !can_lend_output(d.owner))) &&
             !d.guard && !d.metrics.members && !d.metrics.recovered && !d.needs_resume && task->work == Work::append &&
             farm->accepts_future(d.owner) && farm->file_maximum(d.owner, farm->lanes[d.owner].ordinal + 1) == d.maximum &&
             !task->select_merged && !task->members.empty() && task->members.size() == d.maximum &&
@@ -21347,9 +22296,42 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
                     if (task->fresh_members)
                     {
+                        auto admission = task->fresh_admission;
+                        if (d.keep_fresh_route && !task->buffered_fresh)
+                            admission.accept_route = [prior = d.completed_fresh_shape, writers = d.workers](auto const& lease, std::string_view path)
+                            {
+                                auto const& task = lease.task;
+                                using group_grow::pool::Kind;
+                                return path == std::string_view(prior.path.data(), prior.path.size()) && writers == prior.writer_threads &&
+                                    task.kind == (prior.gpu_bytes ? Kind::GenerateGpu : Kind::GenerateCpu) &&
+                                    task.k == prior.k && task.strength == prior.strength && task.work_units == prior.members &&
+                                    task.resources == group_grow::pool::Resources{prior.cpus, prior.slots, prior.host_bytes, prior.gpu_bytes};
+                            };
+                        if (!task->buffered_fresh && farm && destinations.size() == 1)
+                        {
+                            task->fresh_progress = std::make_shared<group_grow::FreshTransferProgress>();
+                            admission.progress = [&, task, total_chunks = PlotGroupFile::getChunkCountForK(d.requested.params.get_k())]
+                                (uint64_t chunks, uint64_t bytes, uint64_t read, uint64_t sink)
+                            { task->fresh_progress->received(execution_now(), chunks, total_chunks, bytes, read, sink); };
+                            admission.manifest_route = [task, writer_threads = d.workers](auto const& lease, auto const& path)
+                            {
+                                auto const& selected = lease.task;
+                                auto& shape = task->fresh_manifest_shape;
+                                if (path.size() != shape.path.size()) return;
+                                std::copy(path.begin(), path.end(), shape.path.begin());
+                                shape.host_bytes = selected.resources.host_bytes; shape.gpu_bytes = selected.resources.gpu_bytes;
+                                shape.cpus = selected.resources.cpu_threads; shape.slots = selected.resources.slots;
+                                shape.writer_threads = writer_threads; shape.members = uint16_t(selected.work_units);
+                                shape.k = selected.k; shape.strength = selected.strength;
+                            };
+                        }
                         auto result = d.engine->stream_fresh(*backend, d.requested, task->fresh_members,
                             args, task->contribution_bytes, task->fresh_generation_ns, &task->cancel_generation, task->other_work,
-                            task->fresh_admission);
+                            std::move(admission), task->buffered_fresh.get(), [&]
+                            {
+                                if (task->fresh_progress) task->fresh_progress->start(execution_now());
+                                task->fresh_writing.store(true, std::memory_order_release); wake.notify();
+                            });
                         if (result)
                         {
                             task->appended = *result;
@@ -21408,9 +22390,15 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool const ram_rollover = farm && farm->state.capacity_fill && d.engine;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         unsigned receiver_limit = UINT_MAX;
-        if (pool_prefetch.ready.valid()) return false;
+        uint64_t predecessor_bytes = 0, rollover_output_bytes = 0;
+        bool immediate_remote = false;
+        uint16_t funded_members = UINT16_MAX;
+        if (pool_prefetch.ready.valid() || (future_prefetch && future_prefetch->encoded && future_prefetch->receiving.valid())) return false;
         if (ram_rollover)
         {
+            auto const next = farm->lanes[d.owner].ordinal + 1;
+            if (ready_fresh.contains(next) || (future_prefetch && future_prefetch->encoded && future_prefetch->ordinal.load() == next))
+                return false;
             if (!d.pending || !d.ready.valid() || !d.pending->write_due.load(std::memory_order_acquire) ||
                 !prefetched.members.empty() || !d.metrics.stop_reason.empty() ||
                 !farm->accepts_future(d.owner) || farm->scratch_grants_frozen ||
@@ -21443,17 +22431,20 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
             if (ram_rollover)
             {
-                auto const peak = d.pending->accepted_peak.load(std::memory_order_relaxed);
                 if (maximum != d.maximum || identity.params.get_k() != d.requested.params.get_k() ||
                     identity.params.get_strength() != d.requested.params.get_strength() ||
-                    !group_grow::farming_grant_covers(farm->state, d.owner, lane.ordinal + 1, maximum) ||
-                    peak > d.capacity_limit ||
-                    d.engine->incremental->fresh_storage_bytes(canonical_bound(identity, maximum), true) >
-                        d.capacity_limit - peak) return false;
+                    !group_grow::farming_grant_covers(farm->state, d.owner, lane.ordinal + 1, maximum)) return false;
+                predecessor_bytes = d.pending->accepted_peak.load(std::memory_order_relaxed);
+                rollover_output_bytes = d.engine->incremental->fresh_storage_bytes(canonical_bound(identity, maximum), true);
+                // Each file has its own filesystem size ceiling. The farm
+                // quota is shared by both files, including this accepted peak.
+                auto const room = successor_room(d, predecessor_bytes);
+                if (rollover_output_bytes > std::min(room, d.capacity_limit)) return false;
                 auto client = backend->acquire_pool_client();
                 auto const k = identity.params.get_k(), strength = identity.params.get_strength();
-                if (client->local_available()) return false;
-                auto const capacity = client->generation_capacity(k, strength);
+                immediate_remote = bool(backend->private_schedule);
+                if (!immediate_remote && client->local_available()) return false;
+                auto const capacity = client->generation_capacity(k, strength, false);
                 auto const packed = client->generation_estimate(k, strength, GenerationOutput::Packed, 1, maximum, maximum);
                 if (!capacity.slots || !packed.measured_slots || packed.dated_prior || packed.member_ns <= 0) return false;
                 // Foreground requests already submitted can still claim their
@@ -21467,28 +22458,48 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 }
                 auto const slots = std::min<uint64_t>(capacity.slots, args.pool_inflight);
                 auto const& admission = capacity.availability.admission;
+                // The normal next file can use private compute as soon as it
+                // is ready. Lend its RAM only to an available broker receiver.
+                if (immediate_remote && (!capacity.roster || !capacity.roster->complete || !admission || !admission->available_slots)) return false;
                 if (occupied >= slots || (occupied && (packed.measured_slots < capacity.slots || !admission)) ||
                     (admission && (occupied || admission->other_owner_tasks) && !admission->available_slots)) return false;
                 receiver_limit = unsigned(slots - occupied);
-                if (occupied) receiver_limit = std::min(receiver_limit, admission->available_slots);
+                if (occupied || immediate_remote) receiver_limit = std::min(receiver_limit, admission->available_slots);
                 auto const now = execution_now(), due = d.pending->write_due.load(std::memory_order_relaxed);
+                if (now >= due) return false;
                 long double const delivery = packed.member_ns * maximum;
-                if (now >= due || std::min<long double>(due - now, delivery) <= capacity.control_ns ||
+                if (immediate_remote)
+                {
+                    // Any eligible remote backend can get this singleton.
+                    // Size its prefix using complete receipts on the current roster.
+                    auto const complete = client->publication_trial_ns(k, strength, GenerationOutput::Packed, 1, false, capacity);
+                    funded_members = hybrid_successor_members(maximum,
+                        std::min(due - now, product(args.pool_timeout_ms, 1'000'000)), complete);
+                    if (!funded_members) return false;
+                }
+                else if (std::min<long double>(due - now, delivery) <= capacity.control_ns ||
                     delivery + capacity.control_ns >= args.pool_timeout_ms * 1'000'000.L) return false;
                 if (args.pool_output == "auto")
                 {
                     group_grow::PoolPublicationHistory::Shape const shape{unsigned(k), unsigned(strength), maximum,
                         construction_load(args, *backend, identity, maximum, 1).supply};
-                    auto const choice = pool_publications[0].select(shape, 1, 1, args.pool_writers, args.pool_output, true, true);
+                    auto const& history = ram_publications(d);
+                    auto const choice = history.select(shape, 1, 1, args.pool_writers, args.pool_output, true, true);
                     auto const fresh = client->generation_estimate(k, strength, GenerationOutput::Fresh, 1, maximum, maximum);
-                    if (writer_count > 1)
+                    if (writer_count > 1 && devices[d.owner].rotating)
                     {
-                        auto const fleet = pool_publications[0].select(shape, writer_count,
-                            std::max<size_t>(1, total.execution_active), args.pool_writers, args.pool_output, false, true);
-                        if (fleet.trial || fleet.encoded) return false;
+                        auto const width = rotating_writers(d, shape, false).comparable;
+                        if (width > 1)
+                        {
+                            auto const fleet = pool_publications[0].select(shape, width,
+                                std::max<size_t>(1, total.execution_active), args.pool_writers, args.pool_output, false, true);
+                            if (fleet.trial || fleet.encoded) return false;
+                        }
                     }
-                    if (choice.trial || pool_publications[0].final_group_encoded(shape, choice.encoded, args.pool_writers != 0,
-                        packed.member_ns, fresh.member_ns)) return false;
+                    auto const incumbent = d.destination_publications && d.remaining_pool_members > maximum ?
+                        backend->finite_publication(history, shape, args, d.remaining_pool_members - maximum) : std::optional<bool>{};
+                    if (incumbent.value_or(choice.trial || history.final_group_encoded(shape, choice.encoded, args.pool_writers != 0,
+                        packed.member_ns, fresh.member_ns))) return false;
                 }
             }
 #endif
@@ -21544,11 +22555,25 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (ram_rollover)
         {
             auto const available = available_host_bytes();
-            if (cap != maximum || (available && pool_receive > *available)) return false;
-            if (cpu_scheduler->can_overlap())
+            // A RAM filesystem and the receiver draw from the same host RAM.
+            // Its active file can still fault in the entire accepted extent.
+            auto const writing_ram = devices[d.owner].ram_backed ? predecessor_bytes : 0;
+            auto const host_ram = available.value_or(UINT64_MAX);
+            auto const receiver_room = host_ram - std::min(host_ram, writing_ram);
+            if (cap != maximum || (writing_ram && !available) || pool_receive > receiver_room) return false;
+            if (scratch_pool)
+            {
+                // The receiver holds RAM only. Count the current file's
+                // accepted allocation against the space its lease will release.
+                auto const room = scratch_pool->available_for_output(d.scratch_owner, d.path.parent_path());
+                if (rollover_output_bytes > room - std::min(room, predecessor_bytes)) return false;
+            }
+            // The mixed receive may be stopped by publication itself. Its
+            // validated prefix can go straight to the ordinary writer hash.
+            if (!immediate_remote && cpu_scheduler->can_overlap())
             {
                 auto const bytes = producer.pool_hash_bytes(cap, pool_receive, held);
-                if (!available || bytes <= *available - pool_receive) hash_bytes = bytes;
+                if (bytes <= receiver_room - pool_receive) hash_bytes = bytes;
             }
         }
 #endif
@@ -21569,35 +22594,69 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             auto& pending = pool_prefetch;
             pending.batch.owner = d.owner; pending.batch.identity = identity; pending.batch.capacity = cap;
             pending.batch.ram_rollover = ram_rollover;
+            pending.batch.rollover_output_bytes = rollover_output_bytes;
             group_grow::WorkerGenerationWindow work;
-            if (!rollover)
+            if (ram_rollover)
+            {
+                // A slower worker can use only the time this funded writer
+                // still has left. The next group needs its result after that.
+                auto const due = d.pending->write_due.load(std::memory_order_acquire);
+                auto const left = due - std::min(due, execution_now());
+                work.until = std::chrono::steady_clock::now() +
+                    std::chrono::nanoseconds(std::min(left, product(args.pool_timeout_ms, 1'000'000)));
+            }
+            else if (!rollover)
                 if (auto group = generation_progress(d))
                 {
                     group->admit(0, cap);
                     pending.batch.generation_receipt = work.receipt = {std::move(group), 0};
                 }
             pending.previous_reservation = previous_reservation;
-            if (ram_rollover) d.pending->write_due.store(0, std::memory_order_relaxed);
+            pending.stop_at_publication = immediate_remote;
+            if (ram_rollover) d.pending->admitted_write_due = d.pending->write_due.exchange(0, std::memory_order_relaxed);
             pending.batch.metadata_bytes = sum(batch_metadata(cap), hash_bytes); pending.batch.members.reserve(cap);
+            auto receive_held = held;
+            if (ram_rollover)
+            {
+                auto const far_reservation = future_prefetch ? future_prefetch->receiving_bytes : 0;
+                if (auto member = take_future_packed(d, farm->lanes[d.owner].ordinal + 1, identity, maximum, rollover_output_bytes))
+                {
+                    pending.batch.members.push_back(std::move(*member));
+                    pending.batch.used_future_packed = true;
+                    receive_held -= far_reservation;
+                }
+            }
             pending.receiving_bytes = pool_receive; pending.cancel.store(false);
             uint64_t const reserved = sum(producer.fixed, hash_bytes);
+            auto const receive_cap = std::min(cap, funded_members);
             auto const target = ram_rollover ? farm->path(d.owner, farm->lanes[d.owner].ordinal + 1, identity) : d.path;
             std::string const progress = file_io::path_text(d.path) + ": prefetching pool member ";
+            if (ram_rollover && controller_profile())
+                std::osyncstream(std::cerr) << "[grow-controller-timing] phase=ram_successor_grant owner=" << d.owner
+                    << " group_id=" << group_tools::hex(identity.params.get_plot_group_id().span()) << " members=" << receive_cap
+                    << " scratch_pool=" << bool(scratch_pool) << " output_bytes=" << rollover_output_bytes
+                    << " collection=" << unsigned(identity.params.get_meta_group()) << " ordinal=" << farm->lanes[d.owner].ordinal + 1
+                    << " receivers=" << receiver_limit << " immediate_remote=" << immediate_remote << " writer_due_ns=" <<
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(work.until.time_since_epoch()).count() << '\n';
             fixed = sum(fixed, pending.batch.metadata_bytes);
-            pending.ready = group_grow::NotifiedFuture<Task::Generated>::launch(wake, [&, cap, held, reserved, progress, ram_rollover, receiver_limit, hash_bytes, target, work]
+            pending.ready = group_grow::NotifiedFuture<Task::Generated>::launch(wake, [&, cap, receive_cap, receive_held, reserved, progress, ram_rollover,
+                receiver_limit, hash_bytes, target, work, immediate_remote]
             {
                 ControllerTiming timing(ram_rollover ? "ram_successor_receive" : "prefetch_receive", pending.batch.owner);
                 Producer producer{*pending.batch.identity, nullptr, *backend, args, args.max_ram, reserved, reserved, target};
                 producer.defer_pool_history = true;
-                return retain_generation(work.receipt, cap, [&]
+                return retain_generation(work.receipt, receive_cap, [&]
                 {
-                    auto receive = [&] { return producer.fill_pool(pending.batch.members, 0, cap, held,
-                        progress, {}, &pending.cancel, nullptr, 1, work, receiver_limit); };
-                    auto const generated = ram_rollover ? receive_optional_successor(receive) : receive();
+                    auto receive = [&] { return producer.fill_pool(pending.batch.members, 0, receive_cap, receive_held,
+                        progress, {}, &pending.cancel, nullptr, 1, work, receiver_limit, immediate_remote); };
+                    auto generated = ram_rollover ? receive_optional_successor(receive) : receive();
+                    // A later remote grant may vanish after an ordered prefix
+                    // was validated. Ordinary generation resumes after it.
+                    if ((immediate_remote && !generated) || pending.batch.used_future_packed) generated = pending.batch.members.size();
                     if (hash_bytes && generated == cap)
                         pending.batch.hash = producer.hash_pool_successor(pending.batch.members, pending.cancel);
                     return Task::Generated{generated, producer.peak, producer.generation_peak,
-                        producer.pool_elapsed_ns, producer.fill_stop};
+                        pending.batch.used_future_packed ? 0 : producer.pool_elapsed_ns, producer.fill_stop};
                 });
             });
             ++total.drive_overlap_batches; ++total.generation_overlap_batches;
@@ -21630,6 +22689,291 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         (void)retained();
         return true;
     };
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    auto prefetch_future_input = [&](Destination& d)
+    {
+        if (future_prefetch || pool_prefetch.ready.valid() || destinations.size() != 1 || writer_count != 1 || !farm || !keys ||
+            !farm->state.capacity_fill || !farm->all_replicas || farm->scratch_grants_frozen ||
+            !farm->accepts_future(d.owner) || backend->mode != "pool" || backend->private_schedule ||
+            args.pool_inflight < 2 || args.protected_resources || args.replot ||
+            !args.io_overlap || !group_prefetch_enabled(args, *backend) || stream_cohort.calibrating() ||
+            !d.engine || !d.engine->incremental || d.scratch || d.deferred_output || (scratch_pool && !d.output_reserved) ||
+            devices[d.owner].ram_backed || d.guard || d.successor || d.needs_resume || d.needs_finish ||
+            !d.metrics.stop_reason.empty() || !d.pending || !d.ready.valid() || !d.maximum ||
+            !cpu_scheduler->can_overlap() || (args.disk_io && args.disk_io->pressured(&devices[d.owner])))
+            return false;
+        auto const& lane = farm->lanes[d.owner];
+        auto const& directory = farm->state.directories[d.owner];
+        auto const k = uint8_t(d.requested.params.get_k()), strength = uint8_t(d.requested.params.get_strength());
+        bool const encoded = d.pending->fresh_members && !d.pending->buffered_fresh;
+        if (encoded && !d.pending->fresh_writing.load(std::memory_order_acquire)) return false;
+        // An in-place whole-group stream releases its writer at publication.
+        // A packed writer can already be receiving its immediate successor.
+        uint64_t const first_offset = encoded ? 1 : 2;
+        auto const fresh = encoded ? d.fresh_publication.bounds(d.pending->fresh_manifest_shape) : group_grow::FreshPublicationTiming::Sample{};
+        auto const writer_ns = encoded ? fresh.whole_ns : d.full_packed_write_ns;
+        if (!writer_ns || (encoded ? args.pool_output == "packed" ||
+            d.maximum <= 1 || d.maximum > group_grow::pool::max_generation_batch_members || !d.pending->submitted_at :
+            args.pool_output == "encoded" || d.packed_write_shape != std::array<uint16_t, 3>{k, strength, d.maximum})) return false;
+        if (lane.repairing() || lane.no_capacity || future_probe_ordinal == lane.ordinal ||
+            args.batch < d.maximum ||
+            lane.ordinal < directory.layout_first || lane.ordinal >= directory.extents.size() ||
+            directory.extents.size() - lane.ordinal <= first_offset ||
+            lane.ordinal >= args.max_groups || args.max_groups - lane.ordinal <= first_offset)
+            return false;
+        auto const cohort = group_grow::farming_cohort(farm->state, directory, lane.ordinal);
+        auto const payload = canonical_bound(d.requested, d.maximum);
+        uint64_t const output = d.engine->incremental->fresh_storage_bytes(payload, true);
+        auto const growing = encoded ? output : d.pending->accepted_peak.load(std::memory_order_acquire);
+        auto const due = encoded ? sum(d.pending->submitted_at, writer_ns) :
+            std::max(d.pending->admitted_write_due, d.pending->write_due.load(std::memory_order_acquire));
+        auto const now = execution_now();
+        if (!growing || !due || (!encoded && due <= now) ||
+            d.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready) return false;
+        if (output > d.capacity_limit) return false;
+        auto room = successor_room(d, growing);
+        if (scratch_pool)
+        {
+            auto const live = scratch_pool->available_for_output(d.scratch_owner, d.path.parent_path());
+            room = std::min(room, live - std::min(live, growing));
+        }
+        auto const through_current = sum(lane.completed_members, d.maximum);
+        auto const members = args.max_total_members - std::min(args.max_total_members, through_current);
+        auto const timeout = sum(now, product(args.pool_timeout_ms, 1'000'000));
+        // A slow flush can outlast the earliest observed publication. Give the
+        // current writer no remaining time in that case. Later ordinary files
+        // can still fund work on an independent link before their own deadlines.
+        auto const first = lane.ordinal + first_offset, first_due = std::clamp(due, now, timeout);
+        uint64_t charged_output = 0, output_overage = 0;
+        auto by_time = sum(first_offset, (timeout - first_due) / writer_ns);
+        for (auto const& [ordinal, item] : ready_fresh)
+        {
+            charged_output = sum(charged_output, item->output_bytes);
+            output_overage = sum(output_overage, item->output_bytes - std::min(item->output_bytes, output));
+            if (ordinal >= first && ordinal - lane.ordinal <= by_time) by_time = sum(by_time, 1);
+        }
+        if (charged_output > room || output > room - charged_output) return false;
+        // The contiguous prefix already pays one full output allowance for
+        // each carried row. Charge any larger retained reservation as well.
+        auto const affordable = std::min({(room - output_overage) / output, members / d.maximum,
+            by_time, args.max_groups - 1 - lane.ordinal,
+            uint64_t(directory.extents.size()) - 1 - lane.ordinal});
+        auto const prefix = future_input_extent_count(farm->state, d.owner, lane.ordinal, d.maximum, affordable);
+        if (prefix < first_offset || !farm->covered()) return false;
+        auto const horizon = lane.ordinal + prefix;
+        std::vector<uint64_t> sealed;
+        sealed.reserve(ready_fresh.size());
+        for (auto const& row : ready_fresh) sealed.push_back(row.first);
+        auto const latest = future_input_file(first, horizon, first_due, writer_ns, now, {}, sealed);
+        if (!latest) return false;
+        auto const [last, last_due] = *latest;
+        auto const config = configuration(args, d.metrics.capacity_bytes, fixed, cpu_scheduler, backend->remote_encoder());
+        Producer producer{d.requested, nullptr, *backend, args, args.max_ram, fixed, fixed};
+        auto const receive = encoded ? sum(Backend::fresh_receive_bytes(args),
+            group_grow::BufferedFreshInput::memory_bytes(k, payload, config.window_bytes, config.codec_bytes)) : producer.pool_receive_bytes(0, 1);
+        auto const receive_bytes = sum(receive, sum(sizeof(FutureInput) + sizeof(Keys) + sizeof(cohort) +
+            (encoded ? SharedFreshAttempt::memory_bytes() + ready_fresh_node_bytes : 0),
+            sum(product(sealed.capacity(), sizeof(uint64_t)), sum(keys->pool.capacity(), keys->farmer.capacity()))));
+        // Keep the complete ordinary successor workspace and receiver
+        // available even while this more distant input is being transferred.
+        auto const receiving = std::max(producer.pool_receive_bytes(0, d.maximum), encoded ? Backend::fresh_receive_bytes(args) : 0);
+        auto const adjacent = pool_prefetch.ready.valid() ? pool_prefetch.receiving_bytes : prefetched.resident_bytes();
+        auto const foreground = sum(prefetch_memory(args, d.requested, config, d.maximum,
+            devices[d.owner].nonrotating), receiving - std::min(receiving, adjacent));
+        auto const occupied = sum(sum(fixed, retained()), backend->retained());
+        if (!future_input_memory_fits(occupied, receive_bytes, foreground, args.max_ram, available_host_bytes())) return false;
+        group_grow::CodecScheduler::Lease cpu(*cpu_scheduler, std::try_to_lock);
+        if (!cpu) return false;
+        future_probe_ordinal = lane.ordinal;
+        future_prefetch = std::make_unique<FutureInput>(d.owner, farm->state.revision, receive_bytes, output, foreground,
+            d.maximum, first, encoded);
+        if (controller_profile())
+            std::osyncstream(std::cerr) << "[grow-controller-timing] phase=" << (encoded ? "future_fresh_forecast" : "future_packed_forecast")
+                << " owner=" << d.owner
+                << " predecessor=" << lane.ordinal << " first=" << first << " last=" << last
+                << " writer_ns=" << writer_ns << " writer_remaining_ns=" << first_due - now
+                << " foreground_bytes=" << foreground << " receive_bytes=" << receive_bytes
+                << " ready_files=" << ready_fresh.size() << " ready_output_bytes=" << charged_output << '\n';
+        auto* const entry = future_prefetch.get();
+        auto const since = now - std::min(now, product(args.pool_timeout_ms, 1'000'000));
+        auto const tolerance = uint64_t(std::chrono::nanoseconds(group_grow::pool::receive_progress_interval).count());
+        if (encoded && d.pending->fresh_progress)
+        {
+            auto const solo = d.fresh_publication.bounds(d.pending->fresh_manifest_shape, since);
+            auto const current = d.pending->fresh_progress->snapshot();
+            if (solo.can_share_link() && (!current.last || current.healthy(solo.transfer, execution_now(), tolerance)))
+            {
+                auto trial = std::make_shared<SharedFreshAttempt>();
+                trial->routes.foreground = d.pending->fresh_manifest_shape;
+                trial->baseline = solo.transfer; trial->solo_ns = solo.whole_ns; trial->foreground = d.pending->fresh_progress;
+                trial->foreground_start = d.pending->submitted_at;
+                trial->cutoff = sum(trial->foreground_start, solo.whole_ns);
+                d.pending->shared_fresh = entry->shared_fresh = std::move(trial);
+            }
+        }
+        future_prefetch->receiving = group_grow::NotifiedFuture<std::optional<FutureInput::Result>>::launch(wake,
+            [&, entry, k, strength, first, last, first_due, last_due, writer_ns, cohort, since, tolerance,
+                sealed = std::move(sealed), evidence = d.shared_fresh_evidence,
+                job_keys = *keys, payload, window = config.window_bytes, codec = config.codec_bytes]()
+            -> std::optional<FutureInput::Result>
+        {
+            auto const until = execution_begin + std::chrono::nanoseconds(last_due);
+            group_grow::WorkerCancellation cancel{&entry->cancel, until};
+            auto client = backend->acquire_pool_client();
+            if (client->local_available()) return {};
+            auto const capacity = client->generation_capacity(k, strength, false);
+            if (capacity.slots < 2 || args.pool_inflight < capacity.slots || !capacity.availability.admission ||
+                !capacity.availability.admission->available_slots) return {};
+            auto const& trial = entry->shared_fresh;
+            auto as_shape = [&](std::string const& path, group_grow::pool::Resources const& grant)
+            {
+                auto shape = trial->routes.foreground;
+                std::copy(path.begin(), path.end(), shape.path.begin());
+                shape.cpus = grant.cpu_threads; shape.slots = grant.slots;
+                shape.host_bytes = grant.host_bytes; shape.gpu_bytes = grant.gpu_bytes;
+                return shape;
+            };
+            group_grow::WorkerSharedFresh shared;
+            if (trial)
+                shared = [&](auto const& primary, auto const& paid, auto const& spare, auto const& grant, uint64_t service)
+                {
+                    return !trial->foreground_done && sum(execution_now(), service) < trial->cutoff &&
+                        as_shape(primary, paid) == trial->routes.foreground &&
+                        evidence.permits({trial->routes.foreground, as_shape(spare, grant)}, since);
+                };
+            auto route = entry->encoded ? client->future_fresh_route(k, strength, entry->maximum, until, cancel, shared) :
+                client->future_packed_route(k, strength, until, cancel);
+            if (!route) return {};
+            auto delivery = route->service_ns;
+            bool const shared_ingress = route->shared_ordinary_ns != 0;
+            uint64_t const replay = entry->encoded ? uint64_t(std::chrono::nanoseconds(until - route->finish_by).count()) : 0;
+            if (delivery) delivery = sum(*delivery, replay);
+            auto const choice = future_input_file(first, last, first_due, writer_ns, execution_now(), delivery, sealed);
+            if (!choice || entry->cancel.load()) return {};
+            auto const [ordinal, need] = *choice;
+            auto receive_until = need;
+            if (replay)
+            {
+                receive_until -= std::min(receive_until, replay);
+                if (shared_ingress) receive_until = std::min(receive_until, trial->cutoff);
+                auto const route_deadline = uint64_t(std::chrono::nanoseconds(route->receive_by() - execution_begin).count());
+                receive_until = std::min(receive_until, route_deadline);
+                auto const service = route->service_ns.value_or(replay);
+                if (sum(execution_now(), service) >= receive_until) return {};
+                route->start_by = std::min(route->start_by, execution_begin + std::chrono::nanoseconds(receive_until - service));
+            }
+            if (shared_ingress)
+            {
+                // The manifest can precede the first body frame. Wait for
+                // actual progress without occupying the broker or a CPU permit.
+                for (;;)
+                {
+                    if (trial->foreground_done || entry->cancel.load() || std::chrono::steady_clock::now() >= route->start_by) return {};
+                    auto const live = trial->foreground->snapshot();
+                    if (live.last)
+                    {
+                        if (live.milestones.back() || !live.healthy(trial->baseline, execution_now(), tolerance)) return {};
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                trial->routes.staged = as_shape(route->data_path(), *route->resources);
+                trial->ordinary_ns = std::min(trial->solo_ns, route->shared_ordinary_ns);
+                trial->started.store(true, std::memory_order_release);
+            }
+            entry->ordinal.store(ordinal);
+            auto const identity = farming_identity(job_keys, cohort, ordinal);
+            auto const id = identity.params.get_plot_params_for_index(0).get_plot_id().data();
+            auto const deadline = execution_begin + std::chrono::nanoseconds(receive_until);
+            bool const trace = controller_profile();
+            if (trace)
+                std::osyncstream(std::cerr) << "[grow-controller-timing] phase=" << (entry->encoded ? "future_fresh_grant" : "future_packed_grant")
+                    << " owner=" << entry->owner
+                    << " ordinal=" << ordinal << " group_id=" << group_tools::hex(identity.params.get_plot_group_id().span())
+                    << " member_id=" << group_tools::hex(id) << " worker=" << route->route.identity
+                    << " writer_ns=" << writer_ns << " deadline_ns=" << receive_until << " service_ns=" << route->service_ns.value_or(0)
+                    << " shared_ingress=" << shared_ingress << " shared_measured=" << (shared_ingress && evidence.reuses(trial->routes, since)) << '\n';
+            std::optional<FutureInput::Result> result;
+            std::string_view failure;
+            uint64_t manifest_bound = 0, validated_chunks = 0, payload_bytes = 0;
+            receive_optional_successor([&]
+            {
+                FutureInput::Result delivered{};
+                delivered.ids.front() = id;
+                if (entry->encoded)
+                {
+                    cancel.deadline = deadline;
+                    cancel.check();
+                    for (uint16_t i = 1; i < entry->maximum; ++i)
+                        delivered.ids[i] = identity.params.get_plot_params_for_index(i).get_plot_id().data();
+                    auto input = std::make_unique<group_grow::BufferedFreshInput>(k, entry->maximum,
+                        fragment_bound(identity.params) / sizeof(uint64_t), payload, window, codec, cpu_scheduler);
+                    auto manifest = [&](auto bytes, auto largest, auto const& digest)
+                    {
+                        cancel.check();
+                        if (trace) manifest_bound = bytes;
+                        if (!input->begin(bytes, largest, digest)) throw group_grow::WorkerTaskDeclined();
+                    };
+                    uint64_t validation_ns = 0;
+                    auto window_sink = [&](uint64_t ordinal, std::span<std::span<uint8_t const> const> chunks, uint16_t members)
+                    {
+                        cancel.check();
+                        if (!input->append(ordinal, chunks, members, [&] { cancel.check(); }, shared_ingress ? &validation_ns : nullptr))
+                            throw group_grow::WorkerTaskDeclined();
+                    };
+                    auto chunk = [&](uint64_t ordinal, std::span<uint8_t const> bytes, uint16_t members)
+                    { window_sink(ordinal, {&bytes, 1}, members); };
+                    group_grow::FreshAdmission timing;
+                    group_grow::FreshTransferTiming transfer;
+                    transfer.start = execution_now();
+                    if (shared_ingress || trace) timing.progress = [&](uint64_t chunks, uint64_t bytes, uint64_t read, uint64_t sink)
+                    {
+                        if (trace) { validated_chunks = chunks; payload_bytes += bytes; }
+                        if (shared_ingress)
+                        {
+                            auto const now = execution_now();
+                            if (!trial->staged_first) trial->staged_first = now;
+                            transfer.received(now, chunks, PlotGroupFile::getChunkCountForK(k), bytes, read, sink);
+                        }
+                    };
+                    client->contributions(k, strength, std::span(delivered.ids).first(entry->maximum), chunk, cancel,
+                        {}, window_sink, manifest, false, false, {}, false, std::move(timing), &*route);
+                    input->seal(); delivered.fresh = std::move(input);
+                    if (shared_ingress)
+                    {
+                        trial->ready.store(true, std::memory_order_release);
+                        if (controller_profile())
+                            std::osyncstream(std::cerr) << "[grow-controller-timing] phase=future_fresh_shared_receipt ordinal=" << ordinal
+                                << " payload_bytes=" << transfer.bytes << " payload_read_ns=" << transfer.read_ns
+                                << " sink_ns=" << transfer.sink_ns << " validation_ns=" << validation_ns << '\n';
+                    }
+                }
+                else delivered.member.emplace(backend->generate_pool(identity, 0, args, &entry->cancel,
+                    group_grow::WorkerGenerationWindow(deadline), deadline, true, &*route));
+                result.emplace(std::move(delivered));
+                return 1;
+            }, trace ? &failure : nullptr);
+            if (!failure.empty() && !entry->cancel.load())
+            {
+                auto const elapsed = execution_now();
+                auto const cutoff = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::min(deadline, route->receive_by()) - execution_begin).count();
+                auto const cutoff_ns = cutoff > 0 ? uint64_t(cutoff) : 0;
+                std::osyncstream timing(std::cerr);
+                timing << "[grow-controller-timing] phase=" << (entry->encoded ? "future_fresh_receive_failure" : "future_packed_receive_failure")
+                    << " owner=" << entry->owner << " ordinal=" << ordinal << " worker=" << route->route.identity
+                    << " failure=" << failure << " elapsed_ns=" << elapsed << " deadline_ns=" << cutoff_ns
+                    << " deadline_elapsed=" << (elapsed >= cutoff_ns);
+                if (entry->encoded) timing << " manifest_payload_bound=" << manifest_bound
+                    << " validated_chunks=" << validated_chunks << " payload_bytes=" << payload_bytes;
+                timing << '\n';
+            }
+            return result;
+        });
+        total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, sum(occupied, receive_bytes));
+        return true;
+    };
+#endif
     auto prefetch_current = [&](Destination& d)
     {
         if (!d.pending || !d.pending->recycle_members || !d.ready.valid() ||
@@ -21756,7 +23100,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                         (other->successor && other->successor->io && !scratch_pool->target_io_compatible(target, other->successor->owner));
                 });
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-                busy = busy || (pool_prefetch.ready.valid() && pool_prefetch.batch.owner == d.owner);
+                // A RAM-only successor can receive while its predecessor seals.
+                busy = busy || (pool_prefetch.ready.valid() && pool_prefetch.batch.owner == d.owner &&
+                    (!pool_prefetch.batch.ram_rollover || !d.engine));
 #endif
                 if (busy) { changes.pop_back(); metadata_waiting = true; continue; }
             }
@@ -21878,6 +23224,69 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool progress = false;
         wait_reasons = 0;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        progress |= check_ready_fresh();
+        if (future_prefetch)
+        {
+            auto const owner = future_prefetch->owner;
+            auto const& d = *destinations[owner];
+            auto const& lane = farm->lanes[owner];
+            if (d.complete || future_prefetch->revision != farm->state.revision || !farm->accepts_future(owner) ||
+                farm->scratch_grants_frozen || lane.repairing() || lane.no_capacity || !d.metrics.stop_reason.empty() ||
+                d.needs_resume || d.scratch || d.deferred_output || (d.engine && !d.engine->incremental) ||
+                (d.pending && d.pending->fresh_members && !future_prefetch->encoded) ||
+                future_prefetch->ordinal.load() < lane.ordinal || (args.disk_io && args.disk_io->pressured(&devices[owner])))
+                stop_future_input(owner, "admission_changed");
+            else if (future_prefetch->ordinal.load() == lane.ordinal && d.pending)
+                stop_future_input(owner, "foreground_admitted");
+            if (future_prefetch)
+                if (auto const& trial = future_prefetch->shared_fresh; trial && trial->started.load(std::memory_order_acquire) &&
+                    !trial->ready.load(std::memory_order_acquire))
+                {
+                    auto const tolerance = uint64_t(std::chrono::nanoseconds(group_grow::pool::receive_progress_interval).count());
+                    if (!d.pending || d.pending->submitted_at != trial->foreground_start || execution_now() >= trial->cutoff ||
+                        !trial->foreground->snapshot().healthy(trial->baseline, execution_now(), tolerance))
+                        stop_future_input(owner, "shared_foreground_progress");
+                }
+            if (future_prefetch && future_prefetch->receiving.valid() &&
+                future_prefetch->receiving.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            {
+                try { future_prefetch->ready = future_prefetch->receiving.get(); }
+                catch (Interrupted const&) { throw; }
+                catch (std::exception const&)
+                { if (!future_prefetch->encoded && !future_prefetch->cancel.load()) throw; }
+                if (future_prefetch->cancel.load() || !future_prefetch->ready)
+                    stop_future_input(owner, "unavailable");
+                else if (future_prefetch->encoded && (!future_prefetch->shared_fresh ||
+                    !future_prefetch->shared_fresh->started.load(std::memory_order_acquire)))
+                {
+                    auto const ordinal = future_prefetch->ordinal.load();
+                    future_prefetch->shared_fresh.reset();
+                    future_prefetch->receiving_bytes = sum(sizeof(FutureInput) + ready_fresh_node_bytes,
+                        future_prefetch->ready->fresh->resident_bytes());
+                    // Only a completed independent buffer releases the active
+                    // receive pocket and allows another probe on this writer.
+                    if (ready_fresh.try_emplace(ordinal, std::move(future_prefetch)).second)
+                    {
+                        future_probe_ordinal = UINT64_MAX;
+                        if (controller_profile())
+                            std::osyncstream(std::cerr) << "[grow-controller-timing] phase=future_fresh_ready owner=" << owner
+                                << " ordinal=" << ordinal << " queued=" << ready_fresh.size()
+                                << " resident_bytes=" << ready_fresh.at(ordinal)->receiving_bytes << '\n';
+                    }
+                    else stop_future_input(owner, "already_ready");
+                }
+                else future_prefetch->receiving_bytes = sum(sizeof(FutureInput) +
+                    (future_prefetch->shared_fresh ? SharedFreshAttempt::memory_bytes() : 0), future_prefetch->encoded ?
+                    future_prefetch->ready->fresh->resident_bytes() : future_prefetch->ready->member->storage_bytes());
+                progress = true;
+            }
+        }
+        if (pool_prefetch.stop_at_publication && pool_prefetch.ready.valid())
+        {
+            auto const& writer = *destinations[pool_prefetch.batch.owner];
+            if (writer.ready.valid() && writer.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                pool_prefetch.cancel.store(true);
+        }
         if (pool_prefetch.ready.valid() &&
             pool_prefetch.ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
         {
@@ -21894,15 +23303,17 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             }
             if (pool_prefetch.batch.ram_rollover)
             {
-                total.generation_overlap_members = sum(total.generation_overlap_members, generated.members);
+                total.generation_overlap_members = sum(total.generation_overlap_members,
+                    generated.members - unsigned(pool_prefetch.batch.used_future_packed && generated.members));
                 if (!generated.members)
                 {
                     auto& lane = farm->lanes[d.owner];
                     (d.engine ? lane.next_reserved_members : lane.reserved_members) = pool_prefetch.previous_reservation;
                 }
             }
-            d.metrics.generated_members = sum(d.metrics.generated_members, generated.members);
-            backend->generated_members = sum(backend->generated_members, generated.members);
+            auto const delivered = generated.members - unsigned(pool_prefetch.batch.used_future_packed && generated.members);
+            d.metrics.generated_members = sum(d.metrics.generated_members, delivered);
+            backend->generated_members = sum(backend->generated_members, delivered);
             backend->generation_ns = sum(backend->generation_ns, generated.elapsed);
             backend->generation_history.add(generated.members, generated.elapsed);
             total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, generated.peak);
@@ -22150,8 +23561,29 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     {
                         d.metrics.generated_members += task.fresh_members;
                         backend->generated_members += task.fresh_members;
-                        backend->generation_ns = sum(backend->generation_ns, task.fresh_generation_ns);
-                        backend->generation_history.add(task.fresh_members, task.fresh_generation_ns);
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+                        if (task.shared_fresh && (task.buffered_fresh || task.shared_fresh->foreground_start == task.submitted_at))
+                        {
+                            d.completed_shared_fresh = task.shared_fresh;
+                            if (!task.buffered_fresh) task.shared_fresh->foreground_done.store(true);
+                        }
+                        if (task.buffered_fresh)
+                        {
+                            if (task.shared_fresh) d.full_fresh_started = task.submitted_at;
+                            ++total.drive_overlap_batches; ++total.generation_overlap_batches;
+                            total.generation_overlap_members += task.fresh_members;
+                        }
+                        else
+#endif
+                        {
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+                            d.full_fresh_started = task.submitted_at; d.full_fresh_manifest_ns = task.fresh_generation_ns;
+                            d.completed_fresh_shape = task.fresh_manifest_shape;
+                            d.completed_fresh_transfer = task.fresh_progress ? task.fresh_progress->snapshot() : group_grow::FreshTransferTiming{};
+#endif
+                            backend->generation_ns = sum(backend->generation_ns, task.fresh_generation_ns);
+                            backend->generation_history.add(task.fresh_members, task.fresh_generation_ns);
+                        }
                     }
                     size_t const committed = task.fresh_members ? task.fresh_members : task.prepared_input || task.contribution_input ? task.prepared_members : task.members.size();
                     d.metrics.max_batch_members = std::max<uint64_t>(d.metrics.max_batch_members, committed);
@@ -22766,6 +24198,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 same_identity(d.requested, *prefetched.identity);
                 uint64_t const metadata = prefetched.metadata_bytes;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+                if (prefetched.used_future_packed)
+                { credit_future_packed(d); prefetched.used_future_packed = false; }
                 task.other_work.receipt = prefetched.generation_receipt;
 #endif
                 prefetched.take(task.members, task.hash, wanted, d.batch_cap);
@@ -22780,6 +24214,16 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             uint64_t const other_held = retained() - resident(task.members);
             bool const writing = std::any_of(writers.begin(), writers.end(), [](auto const& writer) { return writer && writer->busy(); });
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+            if (farm && args.pool_output != "packed" && d.engine->incremental && !first && !d.needs_resume &&
+                !has_prefetched && !select_merged && wanted == d.maximum)
+                if (auto input = take_future_fresh(d, uint16_t(wanted), task.shared_fresh))
+                {
+                    task.fresh_members = uint16_t(wanted); task.fill_stop = Producer::FillStop::full;
+                    task.contribution_bytes = sum(input->resident_bytes(), task.shared_fresh ? SharedFreshAttempt::memory_bytes() : 0);
+                    task.buffered_fresh = std::move(input);
+                    record_pool_receive(task.fresh_members);
+                    (void)submit(d); scheduled_generation(index, first, task.scheduled.members); break;
+                }
             auto const fresh_bytes = backend->mode == "pool" ?
                 Backend::fresh_receive_grant(args, sum(sum(fixed, backend->retained()), other_held)) : 0;
             if (fresh_bytes && args.io_overlap && args.generation_overlap && !d.fresh_declined && d.engine->incremental && !first && !d.needs_resume &&
@@ -22834,7 +24278,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                         if (concurrent != Backend::FreshChoice::ordinary) direct = concurrent != Backend::FreshChoice::packed;
                     }
                 }
-                if (last && args.pool_output == "auto")
+                if (last && args.pool_output == "auto" && !d.output_probe)
                 {
                     unsigned const batch = unsigned(wanted);
                     auto const packed = backend->pool_estimate(d.requested, GenerationOutput::Packed, 1, batch, batch);
@@ -22842,11 +24286,22 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     group_grow::PoolPublicationHistory::Shape const shape{unsigned(d.requested.params.get_k()),
                         unsigned(d.requested.params.get_strength()), d.maximum,
                         construction_load(args, *backend, d.requested, d.maximum, 1).supply};
-                    bool const ordinary = pool_publications[0].final_group_encoded(shape, direct, args.pool_writers != 0,
+                    auto const& history = ram_publications(d);
+                    bool const ordinary = history.final_group_encoded(shape, direct, !devices[d.owner].rotating || args.pool_writers != 0,
                         packed.member_ns, fresh.member_ns, concurrent == Backend::FreshChoice::ordinary ? std::nullopt : std::optional(direct));
                     auto const incumbent = d.remaining_pool_members ?
-                        backend->finite_publication(pool_publications[0], shape, args, d.remaining_pool_members) : std::optional<bool>{};
-                    direct = terminal_wave ? terminal_wave->select(pool_publications[0], shape, ordinary, incumbent, prior) : incumbent.value_or(ordinary);
+                        backend->finite_publication(history, shape, args, d.remaining_pool_members) : std::optional<bool>{};
+                    direct = terminal_wave ? terminal_wave->select(history, shape, ordinary, incumbent, prior) : incumbent.value_or(ordinary);
+                    if (direct && wanted == 1 && !contribution_members && !has_later_publication(d) &&
+                        std::all_of(destinations.begin(), destinations.end(), [&](auto const& peer)
+                            { return peer.get() == &d || peer->complete; }) &&
+                        backend->prefer_terminal_packed(d.requested, first, history, shape, prior,
+                            producer.terminal_receive_bytes(other_held), task.other_work.private_singleton))
+                    {
+                        direct = d.pool_encoded = false;
+                        d.pool_comparable = false;
+                        terminal_wave.reset();
+                    }
                     if (terminal_wave && terminal_wave->route->promoted.load()) task.publication = terminal_wave->route;
                 }
                 if (auto slots = direct ? backend->fresh_group_limit(d.requested, wanted, &args) : 0)
@@ -22860,7 +24315,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                             other->requested.params.get_strength() == d.requested.params.get_strength(); }) : 0;
                     if (occupied < slots)
                     {
-                        task.fresh_admission.immediate = concurrent == Backend::FreshChoice::fresh || concurrent == Backend::FreshChoice::probe;
+                        task.fresh_admission.immediate = d.keep_fresh_route || concurrent == Backend::FreshChoice::fresh || concurrent == Backend::FreshChoice::probe;
+                        if (args.pool_output == "auto" && d.pool_trial && d.remaining_pool_members)
+                            task.fresh_admission.trial_budget_ns = d.pool_trial->fresh_trial_budget_ns(
+                                {unsigned(d.requested.params.get_k()), unsigned(d.requested.params.get_strength()),
+                                    unsigned(wanted), d.publication_shape.supply}, d.remaining_pool_members,
+                                product(args.pool_timeout_ms, 1'000'000));
                         task.contribution_bytes = fresh_bytes;
                         total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, sum(sum(fixed, retained()), backend->retained()));
                         task.fresh_members = uint16_t(wanted); task.fill_stop = Producer::FillStop::full;
@@ -22933,30 +24393,50 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 // Reserve all results and transport state before starting the
                 // receiver. The controller reads only this fixed reservation
                 // while its producer owns and mutates the actual member vector.
+                std::optional<group_grow::Member> future_input;
+                auto receive_held = other_held;
+                if (farm && !first && !d.needs_resume && d.engine->incremental && !select_merged)
+                {
+                    future_input = take_future_packed(d, farm->lanes[d.owner].ordinal, d.requested, d.maximum, d.metrics.capacity_bytes);
+                    receive_held = retained();
+                }
                 auto fits_receive = [&](size_t count)
-                { return sum(sum(sum(fixed, other_held), backend->retained()), producer.pool_receive_bytes(first, count)) <= args.max_ram; };
+                { return sum(sum(sum(fixed, receive_held), backend->retained()), producer.pool_receive_bytes(first, count)) <= args.max_ram; };
                 while (wanted && !fits_receive(wanted) && !d.needs_resume) --wanted;
                 if (!wanted || !fits_receive(wanted))
                 { d.pending.reset(); blocked(ControllerWait::producer_memory); continue; }
                 task.members.reserve(wanted);
+                if (future_input)
+                {
+                    task.other_work.private_singleton.reset();
+                    task.members.push_back(std::move(*future_input));
+                    credit_future_packed(d);
+                }
                 task.receiving_bytes = producer.pool_receive_bytes(first, wanted);
-                if (!d.engine->is_staging() && !select_merged)
-                    task.pool_hash_bytes = producer.pool_hash_bytes(wanted, task.receiving_bytes, other_held);
+                // The writer hashes the whole batch when member zero was
+                // already validated. A new receive hash starts at the suffix.
+                if (task.members.empty() && !d.engine->is_staging() && !select_merged)
+                    task.pool_hash_bytes = producer.pool_hash_bytes(wanted, task.receiving_bytes, receive_held);
                 if (task.pool_hash_bytes) task.hash = std::make_unique<group_grow::MemberBatchHash>(wanted);
                 uint64_t const reserved = sum(fixed, task.pool_hash_bytes);
                 record_pool_receive(uint16_t(wanted));
+                if (!task.members.empty()) task.other_work.receipt.received(1);
                 auto* const pending = &task;
-                task.generating = group_grow::NotifiedFuture<Task::Generated>::launch(wake, [&, pending, first, wanted, other_held, reserved, generation_destinations]
+                auto terminal_private = std::move(task.other_work.private_singleton);
+                task.generating = group_grow::NotifiedFuture<Task::Generated>::launch(wake,
+                    [&, pending, first, wanted, receive_held, reserved, generation_destinations, terminal_private = std::move(terminal_private)]() mutable
                 {
+                    auto generation = pending->other_work;
+                    generation.private_singleton = std::move(terminal_private);
                     Producer producer{d.requested, nullptr, *backend, args, args.max_ram, reserved, reserved, d.path};
                     producer.defer_pool_history = true;
                     producer.waiting_receiver = &pending->waiting_receiver;
                     return retain_generation(pending->other_work.receipt, pending->tracked_members, [&]
                     {
-                        auto const generated = producer.fill_pool(pending->members, first, wanted, other_held,
+                        auto const generated = producer.fill_pool(pending->members, first, wanted, receive_held,
                             file_io::path_text(d.path) + ": generating pool member ", {}, &pending->cancel_generation,
-                            pending->hash.get(), generation_destinations, pending->other_work);
-                        require(generated && (!d.needs_resume || pending->members.size() == wanted),
+                            pending->hash.get(), generation_destinations, std::move(generation));
+                        require(!pending->members.empty() && (!d.needs_resume || pending->members.size() == wanted),
                             "saved destination batch exceeds pool generation admission");
                         producer.admit_engine(pending->members);
                         return Task::Generated{generated, producer.peak, producer.generation_peak,
@@ -23049,7 +24529,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             (void)submit(d); scheduled_generation(index, first, grant_members); break;
         }
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-        if (!progress && !metadata_waiting && farm && farm->state.capacity_fill && !scratch_pool &&
+        if (!progress && !metadata_waiting && farm && farm->state.capacity_fill &&
             backend->mode == "pool" && prefetched.members.empty() && !pool_prefetch.ready.valid())
         {
             // Every foreground receiver and ordinary prefetch has had its turn.
@@ -23071,6 +24551,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             for (auto const& candidate : generation_ready)
                 if (prefetch(*destinations[candidate.index])) { progress = true; break; }
         }
+        if (!progress && !metadata_waiting && destinations.size() == 1)
+            progress = prefetch_future_input(*destinations.front());
 #endif
         if (!progress)
         {

@@ -369,6 +369,123 @@ void test_layout_and_limits()
               farming_assess(c, {large}, valid_tail.destinations, extents(valid_tail.destinations)).feasible,
           "fixed layout rejected a legal terminal remainder at the chunk-code boundary");
 }
+void test_k28_automatic_members()
+{
+    FarmingConfig config;
+    auto drive = hdd(512ull << 30);
+    drive.max_total_members = 190;
+    auto const partial = farming_plan(config, {drive});
+    check(partial.feasible && extents(partial.destinations) == std::vector<std::vector<uint16_t>>{{72, 72, 46}},
+          "an unmeasured k28 automatic layout did not keep two 72-member groups and its terminal remainder");
+    auto const singleton_sample = farming_plan(config, {drive}, 64ull << 20, {}, {}, FarmingMemberRange{1, 1});
+    check(singleton_sample.destinations == partial.destinations,
+          "a calibration of one size changed the automatic width policy");
+    auto flash = drive;
+    flash.nonrotating = true;
+    auto const ssd = farming_storage_profile(flash);
+    auto const nvme = farming_storage_profile(flash, true);
+    check(nvme.read_bytes_per_second > ssd.read_bytes_per_second && nvme.read_latency_seconds != ssd.read_latency_seconds &&
+          farming_storage_profile(ssd, true) == ssd && farming_storage_profile(nvme) == nvme,
+          "transport-specific defaults replaced the storage inputs retained by a saved plan");
+    auto const mixed_media = farming_plan(config, {drive, nvme});
+    check(mixed_media.feasible && extents(mixed_media.destinations) == std::vector<std::vector<uint16_t>>{{72, 72, 46}, {190}},
+          "the HDD sizing preference restricted another drive in a mixed farm");
+    auto const mixed_sampled = farming_plan(config, {drive, nvme}, 64ull << 20, {}, {}, FarmingMemberRange{71, 73});
+    check(mixed_sampled.feasible && mixed_sampled.destinations.back().group_members == 190,
+          "the widths in a harvester calibration capped an unrelated solid-state destination");
+    std::vector<FarmingDestination> fleet(12, nvme);
+    for (size_t i = 0; i < fleet.size(); ++i) { fleet[i].resource = i; fleet[i].max_total_members = 16; }
+    auto const bounded = farming_plan(config, fleet);
+    check(bounded.feasible && bounded.all_layout_combinations == false && bounded.additional_members_upper_bound == 0,
+          "bounded layout search did not recognize when every modeled member already fits");
+    auto responsive = config;
+    responsive.objective = FarmingObjective::latency;
+    auto const lowest_latency = farming_plan(responsive, {ssd});
+    check(lowest_latency.feasible && lowest_latency.destinations.front().group_members == 1 &&
+          lowest_latency.destinations.front().total_members == flash.max_total_members,
+          "a solid-state destination ignored its farming objective or sacrificed farmable capacity");
+    auto fixed = config; fixed.group_members_override = partial.destinations.front().group_members;
+    auto const replay = farming_detail::candidate(fixed, drive, 3, 256, 0, 1);
+    check(replay == partial.destinations.front(), "the reviewed cadence did not replay through the saved layout format");
+    drive.max_total_members = 145;
+    auto const balanced = farming_plan(config, {drive});
+    check(balanced.feasible && extents(balanced.destinations) == std::vector<std::vector<uint16_t>>{{73, 72}},
+          "automatic k28 did not rebalance to avoid an extra short file");
+    check(balanced.destinations.front() == farming_detail::candidate(config, drive, 2, 256, 0, 1),
+          "the reviewed balanced layout did not replay through the saved layout format");
+
+    drive.max_total_members = 120;
+    auto const energy = farming_plan(config, {drive}, 64ull << 20, {}, {}, FarmingMemberRange{24, 40});
+    config.objective = FarmingObjective::latency;
+    auto const latency = farming_plan(config, {drive}, 64ull << 20, {}, {}, FarmingMemberRange{24, 40});
+    check(energy.feasible && latency.feasible && extents(energy.destinations) == std::vector<std::vector<uint16_t>>{{40, 40, 40}} &&
+          extents(latency.destinations) == std::vector<std::vector<uint16_t>>{{24, 24, 24, 24, 24}} &&
+          energy.dynamic_work_seconds_per_sp < latency.dynamic_work_seconds_per_sp &&
+          latency.response_bound_seconds < energy.response_bound_seconds,
+          "the configured reader objective did not choose among calibrated k28 groups");
+
+    config = {};
+    drive.max_total_members = 500; drive.max_groups = 2;
+    auto const capped = farming_plan(config, {drive});
+    auto const calibrated = farming_plan(config, {drive}, 64ull << 20, {}, {}, FarmingMemberRange{50, 52});
+    check(capped.feasible && capped.group_count_limited && extents(capped.destinations) == std::vector<std::vector<uint16_t>>{{73, 73}} &&
+          calibrated.feasible && calibrated.group_count_limited && extents(calibrated.destinations) == std::vector<std::vector<uint16_t>>{{52, 52}},
+          "the file cap either exceeded the selected range or lost feasible storage membership");
+    auto family = drive; family.max_groups = UINT64_MAX;
+    config.fixed_collection = true;
+    auto const one_family = farming_plan(config, {family});
+    check(one_family.feasible && one_family.group_count_limited &&
+          extents(one_family.destinations) == std::vector<std::vector<uint16_t>>{{73}},
+          "the inherited family limit exceeded the automatic k28 range");
+    config = {};
+    config.group_members_override = 100;
+    auto const explicit_width = farming_plan(config, {drive}, 64ull << 20, {}, {}, FarmingMemberRange{50, 52});
+    check(explicit_width.feasible && !explicit_width.group_count_limited &&
+          extents(explicit_width.destinations) == std::vector<std::vector<uint16_t>>{{100, 100}},
+          "automatic sizing changed an explicit k28 group size");
+
+    config = {};
+    drive.max_total_members = 148; drive.max_groups = 3;
+    FarmingConstruction::Lane opening[] = {{UINT16_MAX, 4096, 8192, 4}};
+    auto const first = farming_plan(config, {drive}, 64ull << 20, {},
+        {opening, [](uint16_t members) { return (uint64_t(members) << 30) + (8ull << 20); }},
+        FarmingMemberRange{71, 72});
+    check(first.feasible && first.destinations.front().opening_members == 4 &&
+          extents(first.destinations) == std::vector<std::vector<uint16_t>>{{4, 72, 72}},
+          "a tightly funded first file prevented ordinary calibrated suffix groups");
+
+    drive.max_total_members = 500; drive.max_groups = 1;
+    auto const single = farming_detail::candidate(config, drive, 1, 256, 0, 1, 48);
+    config.deadline_seconds = farming_assess(config, {drive}, {single}, {{48}}).response_bound_seconds;
+    auto const smaller = farming_plan(config, {drive}, 64ull << 20, {}, {}, FarmingMemberRange{71, 73});
+    check(smaller.feasible && !smaller.group_count_limited && extents(smaller.destinations) == std::vector<std::vector<uint16_t>>{{48}},
+          "a reader ceiling prevented an earlier feasible group below the sampled range");
+
+    config = {};
+    auto const frozen = explicit_width.destinations.front();
+    auto old_drive = drive; old_drive.max_groups = 2;
+    auto const extended = farming_plan(config, {old_drive, drive}, 64ull << 20, std::span(&frozen, 1), {}, FarmingMemberRange{50, 52});
+    check(extended.feasible && extended.destinations.front() == frozen && extended.destinations[1].file_members(0) == 52,
+          "the new automatic cap changed a saved assignment or failed to apply to a new one");
+
+    auto capacity = [&](unsigned members, uint64_t resource, bool nonrotating = false)
+    {
+        auto destination = hdd(uint64_t(std::ceil(farming_detail::member_bytes(config) * members)) + (32ull << 20) + 4096);
+        destination.resource = resource; destination.nonrotating = nonrotating;
+        return destination;
+    };
+    std::vector<FarmingDestination> const drives{capacity(190, 7), capacity(145, 7), capacity(143, 8, true)};
+    auto const mixed = farming_plan(config, drives);
+    auto const counts = extents(mixed.destinations);
+    auto const assessed = farming_assess(config, drives, mixed.destinations, counts);
+    auto const& a = mixed.destinations[0]; auto const& b = mixed.destinations[1]; auto const& c = mixed.destinations[2];
+    check(mixed.feasible && counts == std::vector<std::vector<uint16_t>>{{72, 72, 46}, {73, 72}, {143}} &&
+          a.schedule == b.schedule && a.resource_lanes == 2 && b.resource_lanes == 2 &&
+          a.resource_rank != b.resource_rank && c.schedule != a.schedule && c.resource_lanes == 1 &&
+          assessed.feasible && assessed.max_eligible_families_per_resource == 1 &&
+          assessed.response_bound_seconds == mixed.response_bound_seconds,
+          "heterogeneous k28 volumes lost capacity, independent sizing or their shared family certificate");
+}
 void test_adversarial_scheduler()
 {
     FarmingConfig c;
@@ -1234,6 +1351,54 @@ void test_small_exhaustive()
         drives[1] = drive;
     }
 }
+void test_joint_cache_assignment()
+{
+    FarmingConfig config;
+    config.filter_bits = config.future_filter_bits = 3;
+    config.reader = FarmingReader::cached;
+    config.index_cache_bytes = 192ull << 20; // Six k28 indexes fit.
+    config.harvester_cores = 3; config.lookup_workers = 2;
+    config.deadline_seconds = 0.344L;
+    config.objective = FarmingObjective::latency;
+    std::vector<FarmingDestination> drives;
+    auto add = [&](unsigned members, unsigned files, long double latency, long double bandwidth)
+    {
+        auto drive = hdd((members + 4) * 1100000000ull);
+        drive.nonrotating = !drives.empty();
+        drive.resource = drives.size();
+        drive.max_total_members = members; drive.max_groups = files;
+        drive.read_latency_seconds = latency; drive.read_bytes_per_second = bandwidth;
+        drives.push_back(drive);
+    };
+    add(4, 3, 0.024L, 533000000); add(40, 4, 0.018L, 489000000); add(20, 2, 0.021L, 225000000);
+    auto const selected = farming_plan(config, drives, 64ull << 20, {}, {}, FarmingMemberRange{1, 64});
+    check(selected.feasible && selected.all_layout_combinations == true &&
+          selected.destinations[0].files == 1 && selected.destinations[1].files == 3 && selected.destinations[2].files == 2,
+          "joint layout search missed the cache allocation that an individual-drive move cannot reach");
+
+    // Each disk has one identity family. File order cannot change this
+    // family's largest activation. Enumerate all partitions of its members
+    // independently of the production layout generator and search.
+    std::vector<std::vector<uint16_t>> counts(drives.size());
+    auto enumerate = [&](auto&& self, size_t lane, unsigned remaining, unsigned smallest) -> void
+    {
+        if (!remaining)
+        {
+            if (lane + 1 < drives.size()) self(self, lane + 1, unsigned(drives[lane + 1].max_total_members), 1);
+            else check(!farming_detail::better(config, farming_assess(config, drives, selected.destinations, counts), selected),
+                       "an independent full-capacity file partition beats the selected layout");
+            return;
+        }
+        if (counts[lane].size() == drives[lane].max_groups) return;
+        for (unsigned width = smallest; width <= remaining; ++width)
+        {
+            counts[lane].push_back(uint16_t(width));
+            self(self, lane, remaining - width, width);
+            counts[lane].pop_back();
+        }
+    };
+    enumerate(enumerate, 0, unsigned(drives[0].max_total_members), 1);
+}
 void test_cached_search_boundary()
 {
     FarmingConfig config;
@@ -1324,14 +1489,14 @@ void test_extent_member_churn()
 }
 void test_cached_comparison_bound()
 {
-    FarmingConfig config; config.objective = FarmingObjective::latency;
+    FarmingConfig config; config.k = 26; config.objective = FarmingObjective::latency;
     config.harvester_cores = config.lookup_workers = 1;
     config.max_eligible_families_per_resource = 1024;
     config.memory_bytes = 4000000000ull;
     config.deadline_seconds = config.challenge_seconds = 1000000;
     auto drive = hdd(1000000000000000ull);
     drive.max_groups = drive.max_total_members = 262144;
-    auto small = hdd(10000000000ull); small.max_groups = small.max_total_members = 6;
+    auto small = hdd(30000000000ull); small.max_groups = small.max_total_members = 128;
     auto cold = farming_plan(config, {drive, small});
     config.reader = FarmingReader::cached; config.index_cache_bytes = 536870912;
     auto cached = farming_plan(config, {drive, small});
@@ -1341,8 +1506,8 @@ void test_cached_comparison_bound()
 }
 void test_fleet()
 {
-    FarmingConfig c;
-    auto drive = hdd();
+    FarmingConfig c; c.k = 26;
+    auto drive = hdd(5900000000000ull);
     std::vector<FarmingDestination> drives(60, drive);
     auto failed = farming_plan(c, drives);
     check(!failed.feasible && !failed.reason.empty() && failed.response_bound_seconds > c.deadline_seconds &&
@@ -1376,7 +1541,8 @@ void test_fleet()
         for (unsigned files = 1; files <= 256; ++files)
         {
             auto option = farming_detail::candidate(c, drive, files, 256, 0, 1);
-            check(option.files == files, "balanced file-count neighbor omitted");
+            if (!option.files) continue;
+            check(option.files == files, "balanced file-count neighbor changed the requested geometry");
             std::vector<FarmingDrivePlan> options(drives.size(), option);
             for (size_t lane = 0; lane < options.size(); ++lane) options[lane].schedule = lane;
             check(!farming_detail::better(c, forecast(c, drives, options),
@@ -1410,7 +1576,7 @@ void test_fleet()
         record << "objective=" << (objective == FarmingObjective::energy ? "energy" : "latency")
                << " cores=6 workers=6 files=" << selected.destinations[0].files
                << " group=" << selected.destinations[0].group_members
-               << " metas=" << selected.destinations[0].collection_slots
+               << " collection_slots=" << selected.destinations[0].collection_slots
                << " max_eligible=" << selected.max_eligible_families_per_resource
                << " bound_s=" << selected.response_bound_seconds
                << " work=" << selected.dynamic_work_seconds_per_sp
@@ -1429,8 +1595,10 @@ void test_fleet()
         for (auto const& d : almost)
         {
             options.push_back(farming_detail::candidate(c, d, files, 256, 0, 1));
+            check(!options.back().files || options.back().files == files, "heterogeneous neighbor changed the requested geometry");
             options.back().schedule = options.size() - 1;
         }
+        if (std::any_of(options.begin(), options.end(), [](auto const& option) { return !option.files; })) continue;
         check(!farming_detail::better(c, forecast(c, almost, options), mixed),
               "manifest asymmetry lost a uniform better layout");
     }
@@ -1496,6 +1664,7 @@ int main()
     try
     {
         test_layout_and_limits();
+        test_k28_automatic_members();
         test_adversarial_scheduler();
         test_filter_exclusion();
         test_storage_profiles();
@@ -1510,6 +1679,7 @@ int main()
         test_capacity_refinement();
         test_large_frozen_expansion();
         test_small_exhaustive();
+        test_joint_cache_assignment();
         test_cached_search_boundary();
         test_cached_comparison_bound();
         test_extent_member_churn();

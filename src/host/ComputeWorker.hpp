@@ -51,10 +51,18 @@ using WorkerPackedSink = std::function<void(PackedFragmentTile const&, uint64_t 
 using WorkerPackedReset = std::function<void()>;
 using WorkerFreshManifest = std::function<void(uint64_t payload_bound, uint64_t largest_chunk,
     std::array<uint8_t, 32> const& members_digest)>;
+using WorkerFreshProgress = std::function<void(uint64_t accepted_chunks, uint64_t payload_bytes, uint64_t payload_ns, uint64_t sink_ns)>;
+using WorkerSharedFresh = std::function<bool(std::string const& foreground_path, pool::Resources const& foreground,
+    std::string const& staged_path, pool::Resources const& staged, uint64_t service_ns)>;
 struct FreshAdmission
 {
     bool automatic = false, immediate = false;
     std::shared_ptr<pool::GenerationRoster const> measured_roster;
+    uint64_t trial_budget_ns = 0;
+    std::function<void(pool::Lease const&, std::string const&)> manifest_route;
+    WorkerFreshProgress progress;
+    // Revalidate an observed route against the actual lease and data channel before Work.
+    std::function<bool(pool::Lease const&, std::string_view)> accept_route;
 };
 using WorkerContributionSink = std::function<void(uint64_t ordinal,
     std::span<uint8_t const> encoded, uint16_t members)>;
@@ -123,6 +131,23 @@ struct WorkerPackedRoute
             route.instance == lease.worker_instance && route.endpoint == lease.endpoint &&
             (!trial || (trial->width == lease.task.work_units && trial->fits(lease.task.resources)));
     }
+};
+struct WorkerFutureRoute
+{
+    pool::GenerationRoute route;
+    std::optional<pool::Resources> resources;
+    std::optional<uint64_t> service_ns;
+    std::chrono::steady_clock::time_point start_by, finish_by;
+    uint32_t ingress_interface = 0, foreground_ingress_interface = 0;
+    pool::GenerationOutput output = pool::GenerationOutput::Packed;
+    unsigned width = 1;
+    struct Placement;
+    std::shared_ptr<Placement> placement;
+    uint64_t shared_ordinary_ns = 0;
+    std::string const& data_path() const;
+    // A reserved ordinary delivery can shorten the receive window before the replay deadline.
+    std::chrono::steady_clock::time_point receive_by() const;
+    bool matches(pool::Lease const&, uint8_t k, uint8_t strength) const;
 };
 enum class ContributionProbe { None, ColdPool, NewWorker };
 struct WorkerGenerationEstimate
@@ -233,10 +258,17 @@ struct WorkerTaskOptions
     // Expected completion of other known work on independent destinations.
     WorkerGenerationWindow other_work{};
     WorkerPackedRoute const* packed_route = nullptr;
+    WorkerFutureRoute const* future_route = nullptr;
     bool fresh_read_ahead = true;
     bool immediate_fresh = false;
+    std::chrono::steady_clock::time_point remote_start_by{};
     std::shared_ptr<WorkerPublication> publication;
     std::optional<pool::GenerationPreference> preferred_generation;
+    std::function<void(pool::Lease const&, std::string const&)> fresh_manifest_route;
+    WorkerFreshProgress fresh_progress;
+    std::chrono::steady_clock::time_point private_finish_by = std::chrono::steady_clock::time_point::max();
+    std::function<bool(pool::Lease const&, std::string_view)> accept_fresh_route;
+    bool immediate_remote() const { return remote_start_by != std::chrono::steady_clock::time_point{}; }
 };
 class WorkerAlreadyRunning : public std::runtime_error
 {
@@ -433,9 +465,33 @@ struct WorkerLocalGrant
 {
     WorkerService* service = nullptr;
     pool::Resources resources;
-    bool delivered = false;
+    bool started = true, delivered = false;
     std::optional<int> local_device;
     virtual ~WorkerLocalGrant() = default;
+};
+
+// A terminal owner can hand its exact already-admitted private member to the
+// existing receiver. Copies of the generation window never duplicate the grant.
+class WorkerPrivateSingleton
+{
+public:
+    WorkerPrivateSingleton(uint8_t k, uint8_t strength, std::array<uint8_t, 32> id, std::unique_ptr<WorkerLocalGrant> grant)
+        : k_(k), strength_(strength), id_(id), grant_(std::move(grant)) {}
+    std::unique_ptr<WorkerLocalGrant> take(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& id)
+    {
+        std::unique_ptr<WorkerLocalGrant> grant;
+        {
+            std::lock_guard lock(mutex_);
+            grant = std::move(grant_);
+        }
+        if (k != k_ || strength != strength_ || id != id_) return {};
+        return grant;
+    }
+private:
+    uint8_t k_, strength_;
+    std::array<uint8_t, 32> id_;
+    std::mutex mutex_;
+    std::unique_ptr<WorkerLocalGrant> grant_;
 };
 struct WorkerClientConfig
 {
@@ -461,9 +517,11 @@ struct WorkerClientConfig
     WorkerService* local_service = nullptr;
     std::function<std::shared_ptr<WorkerService>()> local_service_provider;
     // A queued broker request may take an immediately available private grant.
-    // Local-only work and explicit outage fallback can wait for a grant.
+    // The predicate can defer a fitting grant on a recent exact receipt. It
+    // runs under the private admission lock and must only compare its price.
+    using DeferPrivate = std::function<bool(std::chrono::nanoseconds)>;
     std::function<std::unique_ptr<WorkerLocalGrant>(uint8_t, uint8_t, unsigned, pool::GenerationOutput,
-        WorkerCancellation const&, bool wait)> acquire_private_generation;
+        WorkerCancellation const&, bool wait, DeferPrivate const&)> acquire_private_generation;
     std::function<WorkerGenerationCapacity(uint8_t, uint8_t)> private_generation_capacity;
     std::function<void(WorkerTaskObservation const&)> observe;
     std::function<void(WorkerTaskObservation const&, std::string_view)> generation_failed;
@@ -499,9 +557,11 @@ public:
     WorkerClient(WorkerClient const&) = delete;
     WorkerClient& operator=(WorkerClient const&) = delete;
     // True only if this client checked all packed fields and their narrow deltas on receipt.
+    // A remote start deadline admits optional work only on an immediately available remote slot.
     bool generate(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const& plot_id,
                   WorkerPackedSink const&, WorkerCancellation = {}, WorkerTaskIdentity = {},
-                  WorkerGenerationWindow other_work = {}, WorkerPackedReset const& reset = {});
+                  WorkerGenerationWindow other_work = {}, WorkerPackedReset const& reset = {},
+                  std::chrono::steady_clock::time_point remote_start_by = {}, WorkerFutureRoute const* future_route = nullptr);
     // A funded multi-receiver owner can reclaim the untouched range when a
     // paid route changes before Work. Otherwise this sink stays ordered.
     bool generate_packed(uint8_t k, uint8_t strength, std::span<std::array<uint8_t, 32> const> plot_ids,
@@ -513,7 +573,7 @@ public:
         WorkerContributionSink const&, WorkerCancellation = {}, WorkerTaskIdentity = {},
         WorkerContributionWindowSink const& = {}, WorkerFreshManifest const& = {}, bool independent = false,
         bool coalesce_singletons = true, WorkerGenerationWindow other_work = {},
-        bool fresh_read_ahead = true, FreshAdmission fresh = {});
+        bool fresh_read_ahead = true, FreshAdmission fresh = {}, WorkerFutureRoute const* future_route = nullptr);
     // Zero means all members were delivered. A positive width releases the
     // unstarted lease for independent delivery of that prefix and its remainder.
     unsigned try_contributions(uint8_t k, uint8_t strength,
@@ -539,6 +599,11 @@ public:
         std::span<std::array<uint8_t, 32> const> ids) const;
     // Remote-only formats query broker capacity without private generation slots.
     WorkerGenerationCapacity generation_capacity(uint8_t k, uint8_t strength, bool include_private = true) const;
+    // Optional distinct GPU for a later member. The offer never reserves a slot.
+    std::optional<WorkerFutureRoute> future_packed_route(uint8_t k, uint8_t strength,
+        std::chrono::steady_clock::time_point need_by, WorkerCancellation = {}) const;
+    std::optional<WorkerFutureRoute> future_fresh_route(uint8_t k, uint8_t strength, unsigned width,
+        std::chrono::steady_clock::time_point need_by, WorkerCancellation = {}, WorkerSharedFresh const& = {}) const;
     // Recheck a previously withdrawn batch against a complete signed price at its exact width.
     std::optional<WorkerPackedRoute> priced_packed_route(uint8_t k, uint8_t strength, unsigned width,
         WorkerCancellation cancel) const;
@@ -561,7 +626,7 @@ public:
     unsigned suggested_batch_members(uint8_t k, uint8_t strength, unsigned maximum,
         pool::GenerationOutput output = pool::GenerationOutput::Packed) const;
     unsigned suggested_generation_concurrency(uint8_t k, uint8_t strength, unsigned maximum,
-        pool::GenerationOutput output = pool::GenerationOutput::Packed) const;
+        pool::GenerationOutput output = pool::GenerationOutput::Packed, bool include_private = true) const;
     // A positive ready-work horizon uses first deliveries to size receivers.
     WorkerGenerationEstimate generation_estimate(uint8_t k, uint8_t strength, pool::GenerationOutput output,
         unsigned active, unsigned batch, uint64_t horizon_members = 0) const;
