@@ -4001,7 +4001,9 @@ printf '%s\n' "${COMPREPLY[@]}"
     configured = many / "farm.yaml"
     configured.write_text("harvester:\n  plot_directories:\n" + "".join(f"  - {json.dumps(str(path), ensure_ascii=False)}\n" for path in roots), encoding="utf-8")
     survey = json.loads(run("plan", "--inventory", "--farm-config", configured, "-M", "512M", "--json").stdout)
-    assert [Path(root["path"]) for root in survey["roots"]] == roots
+    configured_roots = [Path(root["path"]) for root in survey["roots"]]
+    assert configured_roots == sorted(roots, key=str)
+    assert [(configured_roots[plot["root"]], plot["relative_path"]) for plot in survey["plots"]] == [(roots[-1], "last.plot")]
     limited = run("fill", "--plan-only", "--directory-only", "--paths0-from", "-", "-M", "16M",
                   input="".join(f"{path}\0" for path in roots), code=2)
     assert "farming destination metadata exceeds --max-host-ram" in limited.stderr

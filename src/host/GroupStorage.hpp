@@ -1403,8 +1403,15 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
                 name << std::setw(2) << unsigned(btrfs.fsid[i]);
             }
             result.filesystem = "btrfs:" + name.str();
+            auto const system = file_io::native_path("/sys/fs/btrfs") / name.str();
+            // Unrestricted siblings can reclaim space for one another. Once
+            // quota accounting is active, each subvolume has its own budget.
+            btrfs_ioctl_get_subvol_info_args subvolume{};
             std::error_code error;
-            auto devices = fs::directory_iterator(file_io::native_path("/sys/fs/btrfs") / name.str() / "devices", error);
+            if (!::ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO, &subvolume) &&
+                fs::is_directory(system / "qgroups" / ("0_" + std::to_string(subvolume.treeid)), error))
+                result.filesystem += ":subvol:" + std::to_string(subvolume.treeid);
+            auto devices = fs::directory_iterator(system / "devices", error);
             while (!error && devices != fs::directory_iterator{} && roots.size() < btrfs.num_devices)
             { roots.push_back(devices->path()); devices.increment(error); }
             if (error || devices != fs::directory_iterator{} || roots.size() != btrfs.num_devices) roots.clear();

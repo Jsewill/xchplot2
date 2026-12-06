@@ -681,8 +681,11 @@ use the individual drive for a new replot plan.
 
 ZFS datasets, Btrfs subvolumes and recognized thin volumes can share a
 physical allocation pool. The planner also respects the volume quotas it can
-read. On Btrfs it checks the subvolume's quota and, when the kernel exposes
-their relationships, its parent quota groups. When the provider
+read. On Btrfs, two directories in the same subvolume share its allowance.
+Sibling subvolumes can have different allowances under a shared parent
+quota. If your account can read parent limits but the kernel hides which
+subvolumes they cover, the planner shares the smallest visible parent
+allowance across the selected subvolumes. When the provider
 exposes pool space, the planner also budgets that space across the selected
 volumes. If it can identify a shared pool but cannot read its free space, it
 uses the largest visible volume allowance as a conservative estimate. Check

@@ -5202,8 +5202,8 @@ void replot_execution_resource_bindings(fs::path const& root)
         "current aliases failed to coalesce physical pools at their conservative capacity and reservation envelope");
     require(bound.storage_bindings.size() == 2 && bound.storage_bindings[0].reviewed_device == source.device &&
         bound.storage_bindings[0].current_device == actual_source.device && bound.storage_bindings[0].inode == actual_source.inode &&
-        replot_filesystem(bound, source.storage.filesystem) == actual_source.storage.filesystem &&
-        replot_filesystem(bound, destination.storage.filesystem) == actual_destination.storage.filesystem &&
+        replot_filesystem(bound, source) == actual_source.storage.filesystem &&
+        replot_filesystem(bound, destination) == actual_destination.storage.filesystem &&
         replot_filesystem(bound, "unbound-filesystem") == "unbound-filesystem", "verified root bindings lost current devices or changed an unbound filesystem label");
     for (auto const& drive : actual_source.storage.drives) require(physical.find("drive:" + drive) == pool, "current physical drive alias escaped its verified root pool");
     if (actual_source.storage.drives.empty()) require(physical.find("storage:unknown:" + host) == pool, "unknown current drive scope escaped conservative aliasing");
