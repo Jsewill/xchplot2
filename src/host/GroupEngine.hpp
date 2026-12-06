@@ -366,6 +366,9 @@ inline int create_group_target(std::string const& path, Config const& config, Id
     std::copy(initial.memo.begin(), initial.memo.end(), marker.begin() + sizeof(header));
     auto const bytes = sizeof(header) + initial.memo.size();
     require(std::fwrite(marker.data(), 1, bytes, temporary.file) == bytes, "cannot write fresh farm group identity");
+#ifdef __linux__
+    auto const writer = farm_metadata_detail::PublicationFile::writer(temporary.file);
+#endif
     file_io::Stat expected{};
     temporary.sync_and_close(&expected);
     grow_failpoint("farm-target-prepared");
@@ -376,7 +379,13 @@ inline int create_group_target(std::string const& path, Config const& config, Id
     if (fd < 0) return fd;
     file_io::Stat opened{};
     std::array<uint8_t, sizeof(Header) + UINT8_MAX> observed{};
-    if (file_io::inspect_fd(fd, &opened) || !file_io::same_file(expected, opened) || opened.st_nlink != 1 ||
+    if (file_io::inspect_publication_fd(fd, &opened) ||
+#ifdef __linux__
+        !writer.matches_fd(fd, opened) ||
+#else
+        !file_io::same_file(expected, opened) ||
+#endif
+        opened.st_nlink != 1 ||
         opened.st_size != expected.st_size || file_io::read_at(fd, observed.data(), bytes, 0) != file_io::Count(bytes) ||
         !std::equal(marker.begin(), marker.begin() + bytes, observed.begin()))
     {
@@ -686,9 +695,8 @@ inline bool growth_needs_cow_headroom(int fd)
     return true;
 }
 
-// Keep rejecting extents positively identified as shared. When the mapping
-// API is unavailable, return the complete prefix that might need a CoW copy.
-inline uint64_t possible_shared_prefix(int fd, uint64_t bytes, char const* shared, char const* unavailable)
+template<class Observe>
+inline bool inspect_file_extents(int fd, uint64_t bytes, uint32_t flags, Observe observe, char const* unavailable)
 {
     alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
     for (uint64_t position = 0; position < bytes;)
@@ -696,23 +704,31 @@ inline uint64_t possible_shared_prefix(int fd, uint64_t bytes, char const* share
         data.fill(0);
         auto* map = reinterpret_cast<struct fiemap*>(data.data());
         map->fm_start = position; map->fm_length = bytes - position;
-        map->fm_flags = FIEMAP_FLAG_SYNC; map->fm_extent_count = 64;
+        map->fm_flags = flags; map->fm_extent_count = 64;
         if (::ioctl(fd, FS_IOC_FIEMAP, map))
         {
             int const error = errno;
             if (!extent_map_unavailable(error)) throw std::system_error(error, std::generic_category(), unavailable);
-            return filesystem_can_share_extents(growth_filesystem(fd)) ? bytes : 0;
+            return false;
         }
         if (!map->fm_mapped_extents) break;
         auto const* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
-        for (uint32_t i = 0; i < map->fm_mapped_extents; ++i)
-            require(!(extents[i].fe_flags & FIEMAP_EXTENT_SHARED), shared);
+        for (uint32_t i = 0; i < map->fm_mapped_extents; ++i) observe(extents[i]);
         auto const& last = extents[map->fm_mapped_extents - 1];
         uint64_t const next = grow_add(last.fe_logical, last.fe_length);
         require(next > position, "invalid construction extent map"); position = next;
         if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
     }
-    return 0;
+    return true;
+}
+// Keep rejecting extents positively identified as shared. When the mapping
+// API is unavailable, return the complete prefix that might need a CoW copy.
+inline uint64_t possible_shared_prefix(int fd, uint64_t bytes, char const* shared, char const* unavailable)
+{
+    auto const mapped = inspect_file_extents(fd, bytes, FIEMAP_FLAG_SYNC, [&](auto const& extent) {
+        require(!(extent.fe_flags & FIEMAP_EXTENT_SHARED), shared);
+    }, unavailable);
+    return !mapped && filesystem_can_share_extents(growth_filesystem(fd)) ? bytes : 0;
 }
 #endif
 inline std::array<uint8_t, 32> construction_digest(ConstructionInspection const& inspected,
@@ -1110,7 +1126,8 @@ inline uint64_t Engine::memory_bytes(uint8_t k, Config const& config, uint16_t b
     if (compact_members == batch_members)
         result = grow_add(result, uint64_t(batch_members) * sizeof(uint64_t));
     result = grow_add(result, ParallelEncoder::memory_bytes(config.workers, !config.cpu_scheduler));
-    return grow_add(result, sizeof(Engine) + sizeof(Record) + sizeof(WindowWorker) + record_bytes * 2 + PackingCheckpointHistory::memory_bytes());
+    return grow_add(result, sizeof(Engine) + sizeof(Record) + sizeof(WindowWorker) + record_bytes * 2 +
+        PackingCheckpointHistory::memory_bytes() + sizeof(DurableWriteHistory));
 }
 
 inline uint64_t Engine::memory_bytes(Members members) const
@@ -2053,6 +2070,9 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
     uint64_t buffered = 0, writeback = record.new_frontier;
     bool observed_payload = false, observed_checkpoint = false;
     uint64_t timed_chunks = 0, timed_ns = 0, checkpoint_sync_ns = 0;
+    uint64_t checkpoint_write_ns = stats_.write_ns;
+    DurableWriteHistory durable_writes;
+    long double reported_service = 0;
     auto report_write = [&](long double remaining_ns)
     {
         file_io::Stat file{};
@@ -2140,6 +2160,19 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
                 checkpoint_sync_ns = stats_.sync_ns - before_sync;
                 if (short_write_ns) report_write(short_write_ns + checkpoint_sync_ns);
             }
+            else if (fresh_write_ && observed_checkpoint && next.remaining && durable_writes.add(buffered,
+                stats_.write_ns - checkpoint_write_ns, stats_.sync_ns - before_sync, std::chrono::steady_clock::now()) &&
+                std::abs(durable_writes.service - reported_service) > reported_service * construction_margin(1))
+            {
+                // Cached payload windows can finish long before the drive
+                // settles. Reprice only completed bulk write/flush intervals.
+                auto const bytes_per_chunk = static_cast<long double>(buffered) / (record.remaining - next.remaining);
+                auto const payload = static_cast<long double>(timed_ns) * next.remaining / timed_chunks;
+                report_write(std::max(payload + (stats_.sync_ns - before_sync),
+                    durable_writes.service * bytes_per_chunk * next.remaining));
+                reported_service = durable_writes.service;
+            }
+            checkpoint_write_ns = stats_.write_ns;
             release_clean(record.new_frontier, next.new_frontier);
             auto const cost = elapsed_ns(flushing);
             tune_checkpoint(checkpoint_history, buffered, elapsed_ns(interval), cost, next.remaining ? payload_bound - next.new_frontier : 0);
@@ -2159,14 +2192,16 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
         {
             timed_chunks += count;
             timed_ns += flush ? window_ns : elapsed_ns(window_start);
-            if (timed_ns && (!observed_payload || checkpoint_sync_ns))
+            if (timed_ns && (!observed_payload || (flush && checkpoint_sync_ns)))
             {
                 // Elapsed payload work already includes overlapping encode
                 // and I/O waits. Only the final checkpoint is priced separately:
                 // it cannot overlap another window and tuning may change the rest.
                 report_write(static_cast<long double>(timed_ns) * next.remaining / timed_chunks + checkpoint_sync_ns);
+                // A checkpoint can precede the first steady payload window.
+                // Its cheap flush cannot stand in for the next durable write.
+                observed_checkpoint = observed_payload && checkpoint_sync_ns != 0;
                 observed_payload = true;
-                observed_checkpoint = checkpoint_sync_ns != 0;
             }
         }
     }

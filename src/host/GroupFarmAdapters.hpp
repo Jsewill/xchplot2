@@ -397,7 +397,7 @@ class RetirementConfigReader
     struct Line { size_t indent; std::string text; bool adjacent; };
     std::vector<Line> lines_;
     std::map<std::string, std::shared_ptr<Node>> anchors_;
-    size_t at_ = 0, nodes_ = 0;
+    size_t at_ = 0;
     uint64_t bytes_ = 0, limit_;
     void charge(uint64_t bytes)
     { require(bytes <= limit_ - std::min(bytes_, limit_), "retirement configuration exceeds its parse grant"); bytes_ += bytes; }
@@ -512,7 +512,7 @@ class RetirementConfigReader
         return "s" + std::string(value);
     }
     std::shared_ptr<Node> node(char kind)
-    { require(++nodes_ <= 16384, "retirement configuration exceeds its node bound"); charge(sizeof(Node) + 256); auto result = std::make_shared<Node>(); result->kind = kind; return result; }
+    { charge(sizeof(Node) + 256); auto result = std::make_shared<Node>(); result->kind = kind; return result; }
     std::shared_ptr<Node> scalar_list(std::string_view text)
     {
         require(text.ends_with(']'), "unsupported YAML flow sequence");
@@ -683,7 +683,7 @@ public:
             }
             auto text = trim(line); if (text.empty()) { adjacent = false; continue; }
             require(text != "---" && text != "..." && !text.starts_with('%'), "unsupported YAML directive");
-            charge(2 * line.capacity() + sizeof(Line) + 64); lines_.push_back({indent, std::string(text), adjacent});
+            charge(2 * text.size() + sizeof(Line) + 64); lines_.push_back({indent, std::string(text), adjacent});
             adjacent = !comment;
         }
     }
@@ -748,7 +748,7 @@ public:
         require(options.limits.memory_bytes >= 32 * 1024 * 1024, process_memory_shortage);
         require(options.root.is_absolute() && options.executable.is_absolute(), "native farm adapter requires explicit absolute executable and Chia root");
         config_stamp_ = inventory_detail::stamp(inventory_detail::stat(config_.handle));
-        require(config_stamp_.bytes <= std::min<uint64_t>(1024 * 1024, options.limits.memory_bytes / 32), "native farm adapter config exceeds its byte bound");
+        require(config_stamp_.bytes <= options.limits.memory_bytes / 32, "native farm adapter config exceeds its memory grant");
         std::string contents(size_t(config_stamp_.bytes), '\0'); size_t at = 0;
         while (at < contents.size())
         {
@@ -806,6 +806,7 @@ public:
     }
     void running(calibration_process::Clock::time_point observed = {}) const
     { check_adapter_running(options_.limits, until_, observed); }
+    uint64_t memory_bytes() const { return options_.limits.memory_bytes; }
     void unchanged() const
     {
         running();
@@ -1043,12 +1044,13 @@ struct ServiceConnection
     std::string node, host;
     uint64_t type = 0, local = 0, server = 0, peer = 0;
     long double created = 0;
-    bool operator==(ServiceConnection const&) const = default;
+    auto operator<=>(ServiceConnection const&) const = default;
 };
 inline std::vector<ServiceConnection> service_connections(Session& session, AdapterOperation operation)
 {
     auto response = session.rpc(operation); auto const& rows = inventory_detail::required_field(response, "connections");
-    require(rows.kind == Json::array && rows.items.size() <= 128, "target service connection view exceeds its bounded peer count");
+    require(rows.kind == Json::array && rows.items.size() <= session.memory_bytes() / (16 * (sizeof(ServiceConnection) + 256)),
+        "target service connections exceed their observation memory grant");
     std::vector<ServiceConnection> result; result.reserve(rows.items.size());
     for (auto const& row : rows.items)
     {
@@ -1061,9 +1063,10 @@ inline std::vector<ServiceConnection> service_connections(Session& session, Adap
         require(value.type >= 1 && value.type <= 8 && (value.local || operation == AdapterOperation::harvester_connections) &&
             value.local <= 65535 && value.server <= 65535 && value.peer && value.peer <= 65535,
             "target service connection has unsupported role or port metadata");
-        require(std::find(result.begin(), result.end(), value) == result.end(), "target service reports duplicate connection records");
         result.push_back(std::move(value));
     }
+    std::sort(result.begin(), result.end());
+    require(std::adjacent_find(result.begin(), result.end()) == result.end(), "target service reports duplicate connection records");
     return result;
 }
 inline std::pair<ServiceConnection, ServiceConnection> service_pair(std::vector<ServiceConnection> const& first,
@@ -1072,14 +1075,33 @@ inline std::pair<ServiceConnection, ServiceConnection> service_pair(std::vector<
 {
     std::optional<std::pair<ServiceConnection, ServiceConnection>> result;
     require(first_peer.empty() == second_peer.empty(), "native peer identity binding must identify both sides of a service link");
-    for (auto const& a : first) for (auto const& b : second)
-        if (a.type == second_role && b.type == first_role &&
-            (first_peer.empty() ? (!loopback_peer(a.host).empty() && loopback_peer(a.host) == loopback_peer(b.host) &&
-                a.server && (b.server || allow_first_unadvertised) && a.local == b.server && b.local == a.server) :
-                (a.node == first_peer && b.node == second_peer)))
+    using Link = std::tuple<std::string, uint64_t, uint64_t>;
+    std::map<Link, ServiceConnection const*> peers;
+    for (auto const& b : second)
+    {
+        if (b.type != first_role || (!second_peer.empty() && b.node != second_peer)) continue;
+        Link key;
+        if (second_peer.empty())
         {
-            require(!result, "target service connection pairing is ambiguous"); result = std::pair{a, b};
+            auto host = loopback_peer(b.host);
+            if (host.empty() || (!b.server && !allow_first_unadvertised)) continue;
+            key = {std::move(host), b.local, b.server};
         }
+        auto [at, fresh] = peers.try_emplace(std::move(key), &b);
+        if (!fresh) at->second = nullptr;
+    }
+    for (auto const& a : first)
+    {
+        if (a.type != second_role || (!first_peer.empty() && a.node != first_peer)) continue;
+        Link key;
+        if (first_peer.empty())
+        {
+            auto host = loopback_peer(a.host); if (host.empty() || !a.server) continue;
+            key = {std::move(host), a.server, a.local};
+        }
+        auto const at = peers.find(key); if (at == peers.end()) continue;
+        require(at->second && !result, "target service connection pairing is ambiguous"); result = std::pair{a, *at->second};
+    }
     require_service_available(result.has_value(), "target services lack a matched active peer connection; remote links require explicit reciprocal TLS node identities"); return *result;
 }
 inline void service_network(Session& session, AdapterOperation operation, NetworkProjection const& reviewed)
@@ -1103,7 +1125,7 @@ class TargetServices
     {
         if (!pool_key_.empty()) { pool.mode = "og-public-key-route"; pool_mode = pool.mode; return; }
         auto response = session_.rpc(AdapterOperation::farmer_pool_state); auto const& pools = inventory_detail::required_field(response, "pool_state");
-        require(pools.kind == Json::array && pools.items.size() <= 128, "target farmer pool-state view exceeds its bound");
+        require(pools.kind == Json::array, "target farmer pool-state view is not an array");
         bool selected = false; TargetPoolState observed;
         for (auto const& row : pools.items)
         {
@@ -1149,7 +1171,8 @@ class TargetServices
     Json const& receiver(Json const& response) const
     {
         auto const& rows = inventory_detail::required_field(response, "harvesters");
-        require(rows.kind == Json::array && rows.items.size() <= 128, "target farmer harvester view exceeds its bounded count");
+        require(rows.kind == Json::array && rows.items.size() <= session_.memory_bytes() /
+            (16 * (sizeof(OtherHarvesterObservation) + sizeof(ReceiverGeneration) + 256)), "target farmer harvester observations exceed their memory grant");
         Json const* found = nullptr;
         for (auto const& row : rows.items)
         {
@@ -1706,8 +1729,8 @@ inline FarmAdapterTable parse_farm_adapters(profile_detail::Json const& document
     };
     shape(*supplied, {"schema", "target_route", "routes"}); require(integer(*supplied, "schema") == 1, "unsupported local farm adapter schema");
     result.target_route = string(*supplied, "target_route"); auto const& routes = required_field(*supplied, "routes");
-    require(routes.kind == profile_detail::Json::array && !routes.items.empty() && routes.items.size() <= 64,
-        "local farm adapter route count exceeds its bound");
+    require(routes.kind == profile_detail::Json::array && !routes.items.empty() && routes.items.size() <= limits.memory_bytes / (4 * sizeof(FarmAdapterRoute)),
+        "local farm adapter routes exceed their memory grant");
     std::set<std::string> ids, roots;
     auto path = [&](std::string const& text)
     {
@@ -1760,13 +1783,14 @@ inline FarmAdapterTable parse_farm_adapters(profile_detail::Json const& document
 inline FarmAdapterTable read_farm_adapters(std::istream& in, InventoryLimits const& limits = {})
 {
     inventory_detail::validate_limits(limits); auto text = profile_detail::read_text(in, std::min(limits.max_output_bytes, limits.memory_bytes / 16));
-    auto parsed = profile_detail::JsonReader(text, limits.memory_bytes / 2).read_native(); return parse_farm_adapters(parsed, limits);
+    auto parsed = profile_detail::JsonReader(text, limits.memory_bytes / 2, limits.memory_bytes / 1024).read_native();
+    return parse_farm_adapters(parsed, limits);
 }
 // Local profile export only. Public inventories and migration reviews retain
 // reader provenance but never serialize executable/configuration authority.
 inline void write_farm_adapters_json(std::ostream& out, FarmAdapterTable const& table)
 {
-    inventory_detail::require(!table.routes.empty() && table.routes.size() <= 64, "invalid local farm adapter export scope");
+    inventory_detail::require(!table.routes.empty(), "invalid local farm adapter export scope");
     auto quote = [&](std::string const& text) { pos2gpu::write_json_text(out, text); };
     out << "{\"schema\":1,\"target_route\":"; quote(table.target_route); out << ",\"routes\":["; bool comma = false;
     for (auto const& route : table.routes)
@@ -2170,7 +2194,6 @@ inline void observe_harvester_inventory(FarmInventory& inventory, HarvesterAdapt
     record_retirement_reader(inventory, session);
     if (preparation)
     {
-        inventory_detail::require(preparation->size() < max_preparation_entries, "too many reader configuration observations");
         preparation->push_back({"readers[" + session.reader_identity() + "].configured_num_threads", std::to_string(session.configured_lookup_workers()),
             "observed", session.source(), "Selected config harvester.num_threads; running service may need restart. Not an OS CPU cap, whole-service queue bound or spare-resource grant."});
     }

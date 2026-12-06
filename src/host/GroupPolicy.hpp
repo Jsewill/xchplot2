@@ -259,7 +259,7 @@ public:
         };
         if (auto choice = candidate(ordinary)) return *choice;
         if (fixed_width) return best;
-        auto next_width = [](size_t n) { return n < 4 ? n + 1 : n * 2; };
+        auto next_width = [](size_t n) { return n < 4 ? n + 1 : n > SIZE_MAX / 2 ? SIZE_MAX : n * 2; };
         auto rate = [&](size_t width, bool encoded)
         {
             auto const* result = measured(width);
@@ -400,9 +400,9 @@ public:
     }
 private:
     struct Result { size_t width = 0; bool tried[2]{}; GenerationHistory times[2]; };
-    // 1, 2, 3 and powers of two through the 1024-destination limit, or an
-    // explicit writer count trimmed to the remaining destinations.
-    std::array<Result, 16> results_{};
+    // Powers of two through the largest representable writer width, plus
+    // early trials, refinements and explicit widths trimmed to remaining work.
+    std::array<Result, std::numeric_limits<size_t>::digits + 5> results_{};
     Shape shape_{}; Choice current_{};
     size_t live_ = 0;
     uint64_t started_ = 0, members_ = 0;
@@ -444,8 +444,8 @@ struct ConstructionHistory : ConstructionSamples
     unsigned overlap_workers = 0, overlap_staging_workers = 0;
 };
 
-// Histories belong to one run. Only identical, known physical-drive sets and
-// compatible plot/producer settings can share them; group IDs and capacity
+// Histories belong to one run. Only identical backing drives or live NAS mounts
+// and compatible plot/producer settings can share them; group IDs and capacity
 // are intentionally absent because rates are normalized and admission is exact.
 struct ConstructionContext
 {
@@ -651,9 +651,17 @@ struct ExecutionWork
     bool known = false, io_overlap = false;
     long double scratch_bytes = 0, destination_bytes = 0;
     unsigned missing = 0;
+    long double scratch_write_bytes = 0, destination_write_bytes = 0;
+    uint32_t ingress_interface = 0;
+    long double ingress_bytes = 0;
+    void price_destination_writes(long double ns_per_byte)
+    { destination = std::max(destination, destination_write_bytes * ns_per_byte); }
     // Repeated fresh files retain their per-publication writes and syncs.
     void add_files(ExecutionWork const& file, uint64_t count)
     {
+        if (!batches) ingress_interface = file.ingress_interface;
+        if (ingress_interface != file.ingress_interface) ingress_interface = 0;
+        ingress_bytes = ingress_interface ? ingress_bytes + file.ingress_bytes * count : 0;
         known = batches ? known && file.known : file.known;
         io_overlap = file.io_overlap;
         batches += file.batches * count;
@@ -661,6 +669,7 @@ struct ExecutionWork
         scratch_read += file.scratch_read * count; scratch_write += file.scratch_write * count;
         destination += file.destination * count;
         scratch_bytes += file.scratch_bytes * count; destination_bytes += file.destination_bytes * count;
+        scratch_write_bytes += file.scratch_write_bytes * count; destination_write_bytes += file.destination_write_bytes * count;
         missing |= file.missing;
     }
 };
@@ -711,7 +720,7 @@ struct ExecutionLane
 {
     ExecutionWork work;
     size_t destination = 0;
-    struct Scratch { size_t resource; long double weight; long double transfer_ns = 0; bool rotating = false; };
+    struct Scratch { size_t resource; long double weight; long double transfer_ns = 0; bool rotating = false; long double byte_fraction = 0; };
     std::vector<Scratch> scratch;
     bool parallel_scratch = false;
     bool committed = false;
@@ -727,7 +736,83 @@ struct ExecutionLane
     // this writer still owns its terminal output.
     std::vector<size_t> retained_scratch;
     bool successor_active = false;
+    struct Link { size_t id; long double generation = 0, scratch = 0, destination = 0; };
+    std::vector<Link> links;
+    bool opaque_backing = false;
 };
+// Bind each phase before replacing destination/scratch indices with their
+// writer groups. Independent disks retain their own service and queues.
+inline std::pair<size_t, bool> execution_links(std::span<ExecutionLane> lanes, std::span<StorageDevice const> devices)
+{
+    struct Path { size_t read, write; uint64_t rate; bool shared = false; size_t first; };
+    std::map<std::string_view, Path> paths;
+    size_t count = 0;
+    for (size_t i = 0; i < devices.size(); ++i) for (auto const& link : devices[i].links)
+    {
+        auto [at, added] = paths.try_emplace(link.id, Path{count, count, link.bytes_per_second, false, i});
+        auto& path = at->second;
+        if (added)
+        {
+            ++count;
+            if (link.full_duplex) path.write = count++;
+        }
+        else
+        {
+            path.shared |= path.first != i;
+            if (link.bytes_per_second && (!path.rate || link.bytes_per_second < path.rate)) path.rate = link.bytes_per_second;
+            if (!link.full_duplex) path.write = path.read;
+        }
+    }
+    bool unmeasured = false;
+    for (auto& lane : lanes)
+    {
+        auto const& work = lane.work;
+        lane.opaque_backing = storage_backing_unknown(devices[lane.destination]) ||
+            std::any_of(lane.scratch.begin(), lane.scratch.end(), [&](auto const& part) { return storage_backing_unknown(devices[part.resource]); }) ||
+            std::any_of(lane.retained_scratch.begin(), lane.retained_scratch.end(), [&](size_t id) { return storage_backing_unknown(devices[id]); });
+        auto use = [&](size_t id, long double ns, long double ExecutionLane::Link::*phase)
+        {
+            if (!ns) return;
+            auto at = std::find_if(lane.links.begin(), lane.links.end(), [&](auto const& item) { return item.id == id; });
+            if (at == lane.links.end()) at = lane.links.insert(at, {id});
+            (*at).*phase += ns;
+        };
+        auto storage = [&](size_t index, long double bytes, long double writes, long double service, long double ExecutionLane::Link::*phase)
+        {
+            auto const& device = devices[index];
+            auto const reads = std::max(0.L, bytes - writes);
+            writes *= static_cast<long double>(device.array.physical_columns) / device.array.columns;
+            for (auto const& link : device.links)
+            {
+                auto const& path = paths.at(link.id);
+                if (path.rate)
+                {
+                    use(path.read, reads * 1000000000 / path.rate, phase);
+                    use(path.write, writes * 1000000000 / path.rate, phase);
+                }
+                else if (path.shared && bytes)
+                {
+                    // No negotiated or concurrent rate. Forecast the observed
+                    // single-stream service serially and disclose uncertainty.
+                    use(path.read, service, phase); unmeasured = true;
+                }
+            }
+        };
+        if (work.ingress_interface && work.ingress_bytes)
+        {
+            auto at = paths.find(storage_detail::network_link(work.ingress_interface));
+            if (at != paths.end())
+            {
+                if (at->second.rate) use(at->second.read, work.ingress_bytes * 1000000000 / at->second.rate, &ExecutionLane::Link::generation);
+                else unmeasured = true;
+            }
+        }
+        storage(lane.destination, work.destination_bytes, work.destination_write_bytes, work.destination, &ExecutionLane::Link::destination);
+        for (auto const& part : lane.scratch) storage(part.resource, work.scratch_bytes * part.byte_fraction,
+            work.scratch_write_bytes * part.byte_fraction, (work.scratch_read + work.scratch_write) * part.byte_fraction, &ExecutionLane::Link::scratch);
+    }
+    return {count, unmeasured};
+}
 struct ExecutionReady
 {
     size_t index = 0, deferrals = 0;
@@ -736,6 +821,8 @@ struct ExecutionReady
     uint16_t members_to_pack = UINT16_MAX;
     bool tight_capacity = false;
     long double time_to_write = 0;
+    long double write_ns_per_byte = 0;
+    bool zoned = false;
 };
 
 // A cold compact-input trial compares whole durable cohorts in this run.
@@ -747,7 +834,7 @@ class StreamingInputCohort
 public:
     enum class Phase { cold, trial, baseline, accepted, rejected, uncalibrated };
     explicit StreamingInputCohort(size_t owners) : owners_(owners)
-    { require(owners && owners <= 1024, "invalid compact-input cohort owner count"); }
+    { require(owners, "empty compact-input cohort"); }
     bool calibrating() const { return phase_ == Phase::trial || phase_ == Phase::baseline; }
     bool stream_allowed(size_t active) const
     { return phase_ == Phase::accepted || (phase_ == Phase::cold && !active) || (phase_ == Phase::trial && !draining_); }
@@ -860,7 +947,9 @@ inline bool execution_generation_precedes(ExecutionReady const& a, ExecutionRead
         a.time_to_write != b.time_to_write) return a.time_to_write < b.time_to_write;
     if (a.members_to_pack != b.members_to_pack) return a.members_to_pack < b.members_to_pack;
     if (a.known != b.known) return a.known;
-    return a.known && a.remaining > b.remaining;
+    if (a.known && a.remaining != b.remaining) return a.remaining > b.remaining;
+    if (a.write_ns_per_byte != b.write_ns_per_byte) return a.write_ns_per_byte < b.write_ns_per_byte;
+    return a.zoned < b.zoned;
 }
 inline size_t execution_generation_order(std::span<ExecutionReady const> ready)
 {
@@ -879,7 +968,8 @@ inline size_t execution_generation_order(std::span<ExecutionReady const> ready)
 }
 inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane const> lanes,
     size_t active, unsigned workers, unsigned granted, size_t resources, bool generation_overlap,
-    long double concurrent_scratch_bandwidth = 0, size_t target = SIZE_MAX, long double concurrent_storage_bandwidth = 0)
+    long double concurrent_scratch_bandwidth = 0, size_t target = SIZE_MAX, long double concurrent_storage_bandwidth = 0,
+    size_t links = 0)
 {
     ExecutionEstimate result;
     if (lanes.empty() || !active || active > lanes.size() || !workers || !granted || !resources) return result;
@@ -899,7 +989,7 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
         bool unmeasured = false;
     };
     std::vector<State> states(lanes.size());
-    std::vector<long double> demand(resources);
+    std::vector<long double> demand(resources), transport(links);
     std::vector<size_t> scratch_indices(resources, SIZE_MAX);
     size_t const max_blocks = std::max(size_t(1), size_t(4096) / lanes.size());
     long double cpu = 0, scratch_bytes = 0, destination_bytes = 0;
@@ -934,6 +1024,11 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
         }
         if (scratch && !weights) return {};
         scratch_bytes += work.scratch_bytes; destination_bytes += work.destination_bytes;
+        for (auto const& link : lane.links)
+        {
+            if (link.id >= links) return {};
+            transport[link.id] += link.generation + link.scratch + link.destination;
+        }
         demand[lane.destination] += work.destination;
         long double scratch_service = 0;
         for (auto const& part : lane.scratch)
@@ -955,6 +1050,8 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
     result.cpu = cpu / std::min<long double>(workers, active * static_cast<long double>(granted));
     bound(result.generation, ExecutionLimit::generation); bound(result.cpu, ExecutionLimit::codec);
     bound(*std::max_element(demand.begin(), demand.end()), ExecutionLimit::disk);
+    for (auto ns : transport) bound(ns, ExecutionLimit::shared_storage);
+    std::fill(transport.begin(), transport.end(), 0);
     if (concurrent_scratch_bandwidth > 0) bound(scratch_bytes / concurrent_scratch_bandwidth, ExecutionLimit::shared_storage);
     if (concurrent_storage_bandwidth > 0)
         bound((scratch_bytes + destination_bytes) / concurrent_storage_bandwidth, ExecutionLimit::shared_storage);
@@ -964,7 +1061,7 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
     auto later = [](Event const& a, Event const& b)
     { return std::tie(a.at, a.sequence) > std::tie(b.at, b.sequence); };
     std::priority_queue<Event, std::vector<Event>, decltype(later)> events(later);
-    size_t sequence = 0, live = 0, published = 0;
+    size_t sequence = 0, live = 0, published = 0, opaque = 0;
     std::vector<unsigned> held(resources), targets(resources);
     std::vector<long double> disk(resources);
     std::priority_queue<long double, std::vector<long double>, std::greater<>> codecs;
@@ -973,6 +1070,7 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
     auto admit = [&](size_t i, long double at)
     {
         live += 1 + lanes[i].successor_active; ++targets[lanes[i].destination];
+        opaque += lanes[i].opaque_backing;
         for (auto const& part : lanes[i].scratch) if (part.rotating) ++held[part.resource];
         for (auto resource : lanes[i].retained_scratch) ++held[resource];
         events.push({std::max(at, lanes[i].ready_after), sequence++, i, generate});
@@ -987,15 +1085,24 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
         std::priority_queue<size_t, std::vector<size_t>, std::greater<>> writers;
         bool queued = false;
     };
-    std::vector<Waiters> waits(2 * resources);
+    size_t const any_active = 2 * resources, opaque_active = any_active + 1;
+    std::vector<Waiters> waits(opaque_active + 1);
+    auto busy = [&](size_t key)
+    {
+        if (key == any_active) return live != 0;
+        if (key == opaque_active) return opaque != 0;
+        return (key % 2 ? targets[key / 2] : held[key / 2]) != 0;
+    };
     auto wake = [&](size_t key)
     {
         auto& wait = waits[key];
-        if (!wait.queued && !wait.writers.empty() && !(key % 2 ? targets[key / 2] : held[key / 2]))
+        if (!wait.queued && !wait.writers.empty() && !busy(key))
         { ready.emplace(wait.writers.top(), key); wait.queued = true; }
     };
     auto blocker = [&](ExecutionLane const& lane) -> size_t
     {
+        if (lane.opaque_backing && live) return any_active;
+        if (opaque) return opaque_active;
         if (held[lane.destination]) return 2 * lane.destination;
         if (lane.exclusive_destination && targets[lane.destination]) return 2 * lane.destination + 1;
         for (auto const& part : lane.scratch) if (part.rotating)
@@ -1013,7 +1120,7 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
             if (key != SIZE_MAX)
             {
                 auto& wait = waits[key]; wait.queued = false;
-                if (key % 2 ? targets[key / 2] : held[key / 2]) continue;
+                if (busy(key)) continue;
                 if (i != wait.writers.top()) { wake(key); continue; }
                 wait.writers.pop();
             }
@@ -1037,6 +1144,7 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
         if (stage == publish)
         {
             ++published; live -= 1 + lane.successor_active; --targets[lane.destination];
+            opaque -= lane.opaque_backing; wake(opaque_active); wake(any_active);
             result.completion = std::max(result.completion, at);
             if (i == target) result.target_release = at;
             wake(2 * lane.destination + 1);
@@ -1047,6 +1155,17 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
                 ready.emplace(child, SIZE_MAX);
             fill(at); continue;
         }
+        auto transfer = [&](long double start, long double ExecutionLane::Link::*phase)
+        {
+            auto finish = start;
+            for (auto const& link : lane.links) if (auto ns = link.*phase; ns > 0)
+            {
+                auto& free = transport[link.id];
+                free = std::max(start, free) + ns / state.blocks;
+                finish = std::max(finish, free);
+            }
+            return finish;
+        };
         if (stage == generate)
         {
             // Already received input can go straight to its consumer even if
@@ -1054,7 +1173,8 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
             auto ready = at;
             if (work.generation > 0)
             {
-                producer = std::max({producer, at, generation_overlap ? 0.L : writers}) + work.generation / state.blocks;
+                auto const start = std::max({producer, at, generation_overlap ? 0.L : writers});
+                producer = std::max(start + work.generation / state.blocks, transfer(start, &ExecutionLane::Link::generation));
                 ready = producer;
             }
             events.push({std::max(ready, state.consumer), sequence++, i, consume});
@@ -1080,7 +1200,9 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
             shared_scratch = std::max(io_start, shared_scratch) + work.scratch_bytes / concurrent_scratch_bandwidth / state.blocks;
             scratch_done = std::max(scratch_done, shared_scratch);
         }
+        scratch_done = std::max(scratch_done, transfer(io_start, &ExecutionLane::Link::scratch));
         auto written = work.io_overlap ? io_start : scratch_done;
+        auto const transported = transfer(written, &ExecutionLane::Link::destination);
         if (work.destination)
         {
             auto& free = disk[lane.destination];
@@ -1092,7 +1214,7 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
                 (work.scratch_bytes + work.destination_bytes) / concurrent_storage_bandwidth / state.blocks;
             written = std::max(written, shared_storage);
         }
-        state.consumer = std::max({cpu_done, scratch_done, written});
+        state.consumer = std::max({cpu_done, scratch_done, written, transported});
         writers = std::max(writers, state.consumer);
         if (++state.consumed == state.blocks) events.push({state.consumer, sequence++, i, publish});
         else events.push({generation_overlap ? start : state.consumer, sequence++, i, generate});
@@ -1154,13 +1276,15 @@ inline std::optional<size_t> execution_terminal_first(std::span<ExecutionReady c
     std::vector<long double> tail(lanes.size());
     std::set<size_t> writers;
     long double max_cpu = 0, min_generation = std::numeric_limits<long double>::max();
+    size_t links = 0;
     for (size_t i = 0; i < lanes.size(); ++i)
     {
         auto const& work = lanes[i].work;
         if (!ready[i].known || !work.known || work.generation <= 0 || work.destination <= 0 || work.batches != 1 ||
             ready[i].tight_capacity || ready[i].deferrals >= ready.size() || lanes[i].committed || lanes[i].ready_after ||
             !lanes[i].scratch.empty() || work.scratch_read || work.scratch_write || work.scratch_bytes ||
-            !writers.insert(lanes[i].destination).second) return {};
+            lanes[i].opaque_backing || !writers.insert(lanes[i].destination).second) return {};
+        for (auto const& link : lanes[i].links) links = std::max(links, link.id + 1);
         auto const cpu = work.cpu / std::min(workers, grant) + work.serial;
         tail[i] = work.io_overlap ? std::max(cpu, work.destination) : cpu + work.destination;
         max_cpu = std::max(max_cpu, cpu); min_generation = std::min(min_generation, work.generation);
@@ -1217,7 +1341,7 @@ inline std::optional<size_t> execution_terminal_first(std::span<ExecutionReady c
     follow({});
     order = projected;
     auto const codecs = std::max(1u, workers / grant);
-    if (order.size() > exact_terminal_batches && (codecs >= order.size() || max_cpu <= codecs * min_generation))
+    if (!links && order.size() > exact_terminal_batches && (codecs >= order.size() || max_cpu <= codecs * min_generation))
     {
         // Every release has a free codec grant, including reuse after at
         // least one generation interval per grant. Each writer is independent.
@@ -1275,8 +1399,9 @@ inline std::optional<size_t> execution_terminal_first(std::span<ExecutionReady c
     std::vector<ExecutionLane> schedule(lanes.size());
     auto estimate = [&]
     {
-        for (size_t i = 0; i < projected.size(); ++i) schedule[i] = {lanes[projected[i]].work, projected[i]};
-        return pipeline_execution_estimate(schedule, schedule.size(), workers, grant, schedule.size(), true);
+        for (size_t i = 0; i < projected.size(); ++i)
+        { schedule[i] = lanes[projected[i]]; schedule[i].destination = projected[i]; }
+        return pipeline_execution_estimate(schedule, schedule.size(), workers, grant, schedule.size(), true, 0, SIZE_MAX, 0, links);
     };
     auto const ordinary = estimate();
     if (!ordinary.known) return {};
@@ -1802,6 +1927,7 @@ inline ExecutionWork construction_execution_work(ConstructionForecast const& for
     if (!merging)
     {
         result.destination_bytes = forecast.incremental.read + forecast.incremental.write;
+        result.destination_write_bytes = forecast.incremental.write;
         output(forecast.incremental, history);
         auto const rates = execution_cpu_rates(history);
         if (rates) cpu(forecast.incremental, *rates); else result.missing |= missing_cpu;
@@ -1821,7 +1947,7 @@ inline ExecutionWork construction_execution_work(ConstructionForecast const& for
         if (packing_cpu) cpu(pack, *packing_cpu); else result.missing |= missing_cpu;
         if (external)
         {
-            result.destination_bytes = pack.write;
+            result.destination_bytes = result.destination_write_bytes = pack.write;
             auto const packed_read = execution_io_rate(packing, true, true);
             auto const written = execution_io_rate(contributions, true, false);
             auto read = execution_io_rate(contributions, true, true);
@@ -1830,6 +1956,7 @@ inline ExecutionWork construction_execution_work(ConstructionForecast const& for
             result.scratch_read = runs.read * read.value_or(0) + pack.read * packed_read.value_or(0);
             result.scratch_write = runs.write * written.value_or(0);
             result.scratch_bytes = runs.read + pack.read + runs.write;
+            result.scratch_write_bytes = runs.write;
             auto median = [](ConstructionSamples const& samples, auto field) -> std::optional<long double>
             {
                 if (!samples.count) return {};
@@ -1857,6 +1984,7 @@ inline ExecutionWork construction_execution_work(ConstructionForecast const& for
         else
         {
             result.destination_bytes = all.read + all.write;
+            result.destination_write_bytes = all.write;
             output(runs, history.contributions); output(pack, history.packing); output(place, history.layout);
         }
     }

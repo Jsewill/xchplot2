@@ -13,7 +13,14 @@ static std::optional<file_io::Stat> failed_directory;
 static std::optional<file_io::Stat> missing_directory_handle;
 static int directory_handle_error = EOPNOTSUPP;
 static bool deny_receipt_link = false;
+static bool no_exclusive_rename = false, interrupt_reserved_claim = false;
 static fs::path surviving_link;
+extern "C" int __real_renameat2(int, char const*, int, char const*, unsigned);
+extern "C" int __wrap_renameat2(int from, char const* old_name, int to, char const* new_name, unsigned flags)
+{
+    if (no_exclusive_rename && flags == RENAME_NOREPLACE) { errno = EOPNOTSUPP; return -1; }
+    return __real_renameat2(from, old_name, to, new_name, flags);
+}
 extern "C" int __real_linkat(int, char const*, int, char const*, int);
 extern "C" int __wrap_linkat(int from, char const* old_name, int to, char const* new_name, int flags)
 {
@@ -32,6 +39,7 @@ extern "C" int __wrap_name_to_handle_at(int fd, char const* path, struct file_ha
 extern "C" int __real_renameat(int from, char const* old_name, int to, char const* new_name);
 extern "C" int __wrap_renameat(int from, char const* old_name, int to, char const* new_name)
 {
+    if (interrupt_reserved_claim && std::string_view(old_name) == "source.plot") { errno = EIO; return -1; }
     if (!surviving_link.empty() && std::string_view(old_name).starts_with("apply-source-") &&
         ::linkat(to, new_name, AT_FDCWD, surviving_link.c_str(), 0)) return -1;
     return __real_renameat(from, old_name, to, new_name);
@@ -93,6 +101,26 @@ void protect(fs::path const& path)
 }
 void protocol(fs::path const& root)
 {
+#ifdef GROW_TEST_WRAP_FSYNC
+    auto reserved = fixture(root, "private-slot");
+    no_exclusive_rename = true;
+    (void)binding(reserved);
+    interrupt_reserved_claim = true;
+    rejects([&] { (void)take(reserved); }, "an interrupted claim reported completion");
+    interrupt_reserved_claim = false;
+    auto private_name = claim(reserved);
+    require(read(source(reserved)) == "reviewed source bytes" && fs::hard_link_count(private_name) == 2,
+        "reserving the claim changed the original");
+    auto parked_slot = private_name; parked_slot += ".parked";
+    fs::rename(private_name, parked_slot); write(private_name, "foreign private file");
+    rejects([&] { (void)take(reserved, true); }, "a foreign claim occupied the reserved slot");
+    require(read(private_name) == "foreign private file" && read(source(reserved)) == "reviewed source bytes",
+        "refusing an occupied slot lost a file");
+    fs::remove(private_name); fs::rename(parked_slot, private_name);
+    (void)take(reserved, true); remove(reserved);
+    require(missing(reserved), "the interrupted private claim never completed");
+    no_exclusive_rename = false;
+#endif
     auto normal = fixture(root, "normal");
     check_replot_retirement_support(normal.roots[0], source(normal).parent_path());
 #ifdef GROW_TEST_WRAP_FSYNC

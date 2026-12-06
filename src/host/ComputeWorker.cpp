@@ -4089,6 +4089,7 @@ public:
         uint64_t oldest_utc = 0;
         unsigned const samples = horizon_members ? 1 : 3;
         bool measured_packed_batch = output == GenerationOutput::Packed && batch <= pool::max_generation_batch_members;
+        uint32_t common_ingress = 0; long double wire_bytes = 0;
         for (size_t i = 0; i < count_; ++i)
         {
             auto const& item = histories_[i];
@@ -4118,6 +4119,14 @@ public:
             size_t worker = 0; while (worker < workers && peers[worker]->peer.worker != item.peer.worker) ++worker;
             if (worker == workers) peers[workers++] = &item;
             worker_slots[worker] = std::max(worker_slots[worker], item.slots);
+            // A fleet estimate is not a committed route. Charge only a link
+            // traversed by every measured alternative and its smallest payload.
+            if (!measured) { common_ingress = item.ingress; wire_bytes = rate.wire_bytes; }
+            else
+            {
+                if (common_ingress != item.ingress) common_ingress = 0;
+                wire_bytes = std::min(wire_bytes, rate.wire_bytes);
+            }
             routes[measured++] = {1 / rate.service, rate.link / rate.service, item.slots, worker, item.ingress};
         }
         if (!measured) return {};
@@ -4137,8 +4146,9 @@ public:
             if (enough) high = middle;
             else low = middle + 1;
         }
+        if (!roster_ || !roster_->complete || workers != roster_->routes.size() || prior_samples || !wire_bytes) common_ingress = 0;
         return {1 / (horizon_members ? throughput(fleet, worker_slots, low) : fastest), low, slots,
-            prior_samples != 0, prior_samples, oldest_utc, measured_packed_batch};
+            prior_samples != 0, prior_samples, oldest_utc, measured_packed_batch, common_ingress, common_ingress ? wire_bytes : 0};
     }
     long double publication_trial_ns(uint8_t k, uint8_t strength, pool::Kind kind, GenerationOutput output,
         unsigned width, unsigned members, unsigned receivers, pool::GenerationRoster const& roster,
@@ -4964,6 +4974,7 @@ private:
         {
             long double service = 0, link = 0;
             unsigned samples = 0;
+            long double wire_bytes = 0;
             void add(WorkerTaskObservation const& task)
             {
                 auto const& t = task.generation;
@@ -4982,6 +4993,7 @@ private:
                 // Prefer time in actual reads. Synchronous receiver callbacks
                 // can occupy a sender even when the link has room.
                 update(link, std::min(t.send_ns, t.frame_read_ns ? t.frame_read_ns : t.frame_wait_ns));
+                update(wire_bytes, task.output_bytes);
             }
         };
         Peer peer;

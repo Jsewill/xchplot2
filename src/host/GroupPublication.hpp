@@ -2,6 +2,7 @@
 // publication share its filesystem and never copy the plot payload.
 #pragma once
 #include "host/GroupFarmMetadata.hpp"
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -905,6 +906,21 @@ namespace linked_move
 {
 inline constexpr char attribute[] = "user.xchplot2.group-move";
 using farm::inventory_detail::Handle;
+using farm_metadata_detail::PublicationFile;
+inline file_io::Stat current_file(Handle const& file)
+{
+    file_io::Stat info{};
+    require(!file_io::inspect_publication_fd(file.fd, &info), "cannot inspect the current group publication handle");
+    return info;
+}
+inline Handle lock_mergerfs_name(int directory, char const* name, PublicationFile const& expected, bool writable)
+{
+    Handle guard(::openat(directory, name, (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    require(guard.fd >= 0 && expected.matches_fd(guard.fd, current_file(guard)) &&
+        !file_io::lock_file(guard.fd, file_io::lock_exclusive | file_io::lock_nonblocking),
+        "the other mergerfs publication name changed or is already in use; preserve both names and resume");
+    return guard;
+}
 struct Entry
 {
     fs::path path;
@@ -916,7 +932,7 @@ struct Entry
     std::optional<file_io::Stat> inspect() const
     {
         file_io::Stat info{};
-        if (!::fstatat(directory.fd, path.filename().c_str(), &info, AT_SYMLINK_NOFOLLOW)) return info;
+        if (!file_io::inspect_publication_at(directory.fd, path.filename().c_str(), &info)) return info;
         if (errno == ENOENT) return {};
         throw fs::filesystem_error("inspect group move entry", path, {errno, std::generic_category()});
     }
@@ -926,28 +942,35 @@ struct Entry
         require(!file_io::inspect_link(path.parent_path(), &named) && file_io::same_file(owner, named),
             "group publication directory changed: " + file_io::path_text(path.parent_path()));
     }
-    std::string identity() const
+    std::string identity(fs::path const& branch = {}) const
     {
         check();
-        auto identity = farm_metadata_detail::native_directory_identity(path.parent_path());
-        check();
+        // The default mergerfs inode calculation hashes directory paths. A
+        // native pin follows the file's particular parent through a rename.
+        auto backing = branch.empty() ? std::nullopt : pin_mergerfs_directory(directory.fd, branch);
+        auto const id_path = backing ? fs::path("/proc/self/fd") / std::to_string(backing->fd) : path.parent_path();
+        auto identity = farm_metadata_detail::native_directory_identity(id_path);
         // Some file servers return no filesystem ID. Keep the live mount
         // number in that case, so a different volume cannot claim a receipt.
         struct statfs mount{};
-        if (::fstatfs(directory.fd, &mount))
+        if (::fstatfs(backing ? backing->fd : directory.fd, &mount))
             throw fs::filesystem_error("inspect group publication filesystem", path.parent_path(), {errno, std::generic_category()});
         auto const bytes = std::as_bytes(std::span(&mount.f_fsid, 1));
         if (std::all_of(bytes.begin(), bytes.end(), [](std::byte b) { return b == std::byte{}; }))
-            identity += ':' + std::to_string(owner.st_dev);
+            identity += ':' + std::to_string(backing ? farm::inventory_detail::stat(*backing).st_dev : owner.st_dev);
+        if (!branch.empty()) identity.insert(0, backing ? "native " : "share ");
+        check();
         auto const name = path.filename().native();
         return std::to_string(identity.size()) + ':' + identity + std::to_string(name.size()) + ':' + name;
     }
 };
-inline std::string receipt(Entry const& from, Entry const& to, file_io::Stat const& file)
+inline std::string receipt(Entry const& from, Entry const& to, file_io::Stat const& file, PublicationFile const* backing = nullptr)
 {
-    return "xchplot2.group-move.1 " + std::to_string(file.st_ino) + ' ' +
+    auto const file_id = backing ? "xchplot2.group-move.2 " + backing->backing_id() : "xchplot2.group-move.1 " + std::to_string(file.st_ino);
+    auto const branch = backing ? backing->branch : fs::path{};
+    return file_id + ' ' +
         std::to_string(file.st_size) + ' ' + std::to_string(file.st_mtim.tv_sec) + ' ' + std::to_string(file.st_mtim.tv_nsec) +
-        '\n' + from.identity() + '\n' + to.identity();
+        '\n' + from.identity(branch) + '\n' + to.identity(branch);
 }
 inline std::string read_receipt(int fd, size_t bound)
 {
@@ -957,18 +980,23 @@ inline std::string read_receipt(int fd, size_t bound)
     require(n > 0, "cannot read the group publication receipt; preserve the output and its .partial file");
     value.resize(size_t(n)); return value;
 }
-inline void finish(Entry const& from, Entry const& to, Handle& file, file_io::Stat const& held, int* writer)
+inline void finish(Entry const& from, Entry const& to, Handle& file, PublicationFile const& identity, int* writer)
 {
+    auto const& held = identity.observed;
     from.check(); to.check();
-    auto check_file = [&](file_io::Stat const& named) {
-        require(file_io::is_regular(named.st_mode) && file_io::same_file(held, named) && held.st_size == named.st_size &&
+    auto check_file = [&](file_io::Stat const& named, bool matches) {
+        require(file_io::is_regular(named.st_mode) && matches && held.st_size == named.st_size &&
             held.st_mtim.tv_sec == named.st_mtim.tv_sec && held.st_mtim.tv_nsec == named.st_mtim.tv_nsec,
             "group publication entry changed; preserve both names and inspect the saved job");
     };
+    auto check_entry = [&](Entry const& entry, file_io::Stat const& named) {
+        check_file(named, identity.matches_name(entry.directory.fd, entry.path.filename().c_str(), named));
+    };
+    auto check_handle = [&](int fd, file_io::Stat const& info) { check_file(info, identity.matches_fd(fd, info)); };
     auto source = from.inspect(), destination = to.inspect();
-    if (source) check_file(*source);
-    if (destination) check_file(*destination);
-    require((source || destination) && farm::inventory_detail::stat(file).st_nlink == unsigned(bool(source)) + unsigned(bool(destination)),
+    if (source) check_entry(from, *source);
+    if (destination) check_entry(to, *destination);
+    require((source || destination) && current_file(file).st_nlink == unsigned(bool(source)) + unsigned(bool(destination)),
         "group publication has an unexpected hard link. Preserve all entries. On NFS, close readers holding its previous name and resume the original command");
     if (!destination)
     {
@@ -986,13 +1014,24 @@ inline void finish(Entry const& from, Entry const& to, Handle& file, file_io::St
     }
     require(!file_io::flush(to.directory.fd), "cannot sync the new group publication name; resume the original command");
     from.check(); to.check();
-    destination = to.inspect(); require(destination.has_value(), "new group publication name disappeared"); check_file(*destination);
+    destination = to.inspect(); require(destination.has_value(), "new group publication name disappeared"); check_entry(to, *destination);
     if (source) {
         source = from.inspect();
         require(source && source->st_nlink == 2 && destination->st_nlink == 2, "group publication links changed; preserve both names");
-        check_file(*source);
+        check_entry(from, *source);
         struct statfs volume{};
         if (::fstatfs(file.fd, &volume)) throw fs::filesystem_error("inspect group publication filesystem", from.path, {errno, std::generic_category()});
+        Handle retained;
+        if (writer && identity.backing) {
+            file_io::Stat active{};
+            require(*writer >= 0 && !file_io::inspect_publication_fd(*writer, &active), "cannot inspect the mergerfs construction lock");
+            check_handle(*writer, active);
+            retained = lock_mergerfs_name(to.directory.fd, to.path.filename().c_str(), identity, true);
+            from.check(); to.check(); source = from.inspect(); destination = to.inspect();
+            require(source && destination && source->st_nlink == 2 && destination->st_nlink == 2,
+                "mergerfs publication names changed during lock transfer; preserve both names and resume");
+            check_entry(from, *source); check_entry(to, *destination);
+        }
         if (volume.f_type == NFS_SUPER_MAGIC) {
             // Unlinking an open NFS dentry leaves a server-side .nfs link.
             // Both authorized names and the move receipt are durable here.
@@ -1000,12 +1039,12 @@ inline void finish(Entry const& from, Entry const& to, Handle& file, file_io::St
             // before removing anything. A competing writer can win the lease.
             auto const intent = receipt(from, to, held);
             Handle survivor(::openat(to.directory.fd, to.path.filename().c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-            check_file(farm::inventory_detail::stat(survivor));
+            check_handle(survivor.fd, current_file(survivor));
             require(read_receipt(file.fd, intent.size()) == intent, "group publication receipt changed before transferring its lock");
             if (writer) {
                 file_io::Stat active{};
                 require(*writer >= 0 && !file_io::inspect_fd(*writer, &active), "cannot inspect the group construction lock");
-                check_file(active);
+                check_handle(*writer, active);
                 if (file_io::close_file(std::exchange(*writer, -1)))
                     throw fs::filesystem_error("close previous group construction handle", from.path, {errno, std::generic_category()});
             }
@@ -1016,7 +1055,7 @@ inline void finish(Entry const& from, Entry const& to, Handle& file, file_io::St
             source = from.inspect(); destination = to.inspect();
             require(source && destination && source->st_nlink == 2 && destination->st_nlink == 2 &&
                 read_receipt(survivor.fd, intent.size()) == intent, "NFS group publication changed during lock transfer. Preserve both names and resume the original command");
-            check_file(*source); check_file(*destination);
+            check_entry(from, *source); check_entry(to, *destination);
             file = std::move(survivor);
             if (writer) {
                 *writer = ::fcntl(file.fd, F_DUPFD_CLOEXEC, 0);
@@ -1024,17 +1063,22 @@ inline void finish(Entry const& from, Entry const& to, Handle& file, file_io::St
             }
         }
         require(!::unlinkat(from.directory.fd, from.path.filename().c_str(), 0), "cannot remove the previous group name; resume the original command");
+        if (retained.fd >= 0) {
+            auto const previous = *writer; *writer = std::exchange(retained.fd, -1);
+            if (file_io::close_file(previous))
+                throw fs::filesystem_error("close previous mergerfs group construction handle", from.path, {errno, std::generic_category()});
+        }
     }
     require(!file_io::flush(from.directory.fd), "cannot sync the previous group name; resume the original command");
     from.check(); to.check(); destination = to.inspect();
     require(!from.inspect() && destination, "group publication name changed before completion");
-    check_file(*destination);
+    check_entry(to, *destination);
     require(destination->st_nlink == 1,
         "the group still has an additional hard link. Close readers holding its previous name on NFS, preserve the group and resume the original command");
     // Some network clients resolve metadata operations using the dentry of
     // the open handle. Reopen the surviving name after unlinking its sibling.
     Handle completed(::openat(to.directory.fd, to.path.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-    check_file(farm::inventory_detail::stat(completed));
+    check_handle(completed.fd, current_file(completed));
     if (::fremovexattr(completed.fd, attribute) && errno != ENODATA)
         throw fs::filesystem_error("remove completed group publication receipt", to.path, {errno, std::generic_category()});
     if (file_io::flush(completed.fd))
@@ -1048,23 +1092,23 @@ inline void check_owner(Entry const& from, Entry const& to, file_io::Stat const&
     require(file.st_uid == ::geteuid() && !(file.st_mode & 0022) && trusted(from.owner) && trusted(to.owner),
         "this filesystem lacks exclusive rename; use an owner-controlled or sticky directory with an owner-writable group file");
 }
-inline void move(fs::path const& source, fs::path const& destination, file_io::Stat const& before, int* writer)
+inline void move(fs::path const& source, fs::path const& destination, PublicationFile const& identity, int* writer)
 {
     Entry from(source), to(destination);
     Handle file(::openat(from.directory.fd, source.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-    auto const held = farm::inventory_detail::stat(file);
-    require(file_io::same_file(before, held) && file_io::is_regular(held.st_mode) && held.st_nlink == 1,
+    auto const held = current_file(file);
+    require(identity.matches_fd(file.fd, held) && file_io::is_regular(held.st_mode) && held.st_nlink == 1,
         "group publication source changed before the move");
     if (to.inspect()) throw fs::filesystem_error("group publication destination is occupied", destination, std::make_error_code(std::errc::file_exists));
     check_owner(from, to, held);
-    auto const intent = receipt(from, to, held);
+    auto const intent = receipt(from, to, held, identity.backing ? &identity : nullptr);
     if (::fsetxattr(file.fd, attribute, intent.data(), intent.size(), XATTR_CREATE)) {
         int const error = errno;
         if (error != EEXIST) throw fs::filesystem_error("this destination needs exclusive rename or user extended attributes and hard links to publish groups; use a supported destination", source, {error, std::generic_category()});
         require(read_receipt(file.fd, intent.size()) == intent, "group publication receipt changed; resume the original command");
     }
     require(!file_io::flush(file.fd), "cannot sync group publication receipt");
-    finish(from, to, file, held, writer);
+    finish(from, to, file, identity, writer);
 }
 // A normal directory can contain a large number of completed plots. A
 // writer scans their concrete names for receipts before looking up alternate
@@ -1076,17 +1120,31 @@ inline bool marked(fs::path const& path)
     if (size < 0) throw fs::filesystem_error("inspect group publication receipt", path, {errno, std::generic_category()});
     return true;
 }
-inline void recover(fs::path const& requested, fs::path const& alternate_public = {})
+inline bool same_move_files(fs::path const& first, file_io::Stat const& a, fs::path const& second, file_io::Stat const& b)
+{
+    if (file_io::same_file(a, b)) return true;
+    if (a.st_dev != b.st_dev || !file_io::is_regular(a.st_mode) || !file_io::is_regular(b.st_mode)) return false;
+    Handle file(::open(first.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
+    if (file.fd < 0 || !file_io::same_file(a, current_file(file))) return false;
+    PublicationFile const identity(file.fd, a);
+    return identity.matches_name(AT_FDCWD, second.c_str(), b);
+}
+inline void recover(fs::path const& requested, fs::path const& alternate_public = {}, fs::path const& sealed_stage = {},
+    std::function<void(int)> const& verify_seal = {})
 {
     auto const target = destination_path(requested);
     auto const alternate = alternate_public.empty() ? target : destination_path(alternate_public);
     require(same_entry(target.parent_path(), alternate.parent_path()), "group publication destination directory changed");
     file_io::Stat staged{}, final{};
-    auto work = existing_sibling(target, ".partial", "group.partial", staged);
-    bool const published = !file_io::inspect_link(alternate, &final);
+    std::optional<std::string> work;
+    if (sealed_stage.empty()) work = existing_sibling(target, ".partial", "group.partial", staged);
+    else if (!file_io::inspect_publication_link(sealed_stage, &staged)) work = file_io::path_text(sealed_stage);
+    else require(errno == ENOENT, "cannot inspect the reviewed migration stage");
+    if (work) require(!file_io::inspect_publication_link(*work, &staged), "cannot inspect the private group publication name");
+    bool const published = !file_io::inspect_publication_link(alternate, &final);
     require(published || errno == ENOENT, "cannot inspect the group publication destination");
     if (!work && !published) return;
-    if (work && published && !file_io::same_file(staged, final))
+    if (work && published && !same_move_files(file_io::native_path(*work), staged, alternate, final))
     {
         if (*work != file_io::path_text(target) + ".partial" ||
             !unrelated_short_sibling(alternate, final, file_io::native_path(*work), staged) || !marked(alternate)) return;
@@ -1096,12 +1154,13 @@ inline void recover(fs::path const& requested, fs::path const& alternate_public 
     if (!file_io::is_regular(observed.st_mode)) return;
     auto const opened = work ? file_io::native_path(*work) : alternate;
     Handle file(::open(opened.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW));
-    auto const held = farm::inventory_detail::stat(file);
+    auto const held = current_file(file);
     require(file_io::same_file(observed, held), "group publication changed before recovery");
     // A volume without xattrs simply has no link-based move to complete.
     auto const receipt_size = ::fgetxattr(file.fd, attribute, nullptr, 0);
     if (receipt_size < 0 && (errno == ENODATA || errno == ENOTSUP)) return;
     require(receipt_size > 0 && receipt_size <= 65536, "cannot inspect group publication receipt");
+    PublicationFile const identity(file.fd, held);
     struct statfs volume{};
     if (::fstatfs(file.fd, &volume)) throw fs::filesystem_error("inspect group recovery filesystem", opened, {errno, std::generic_category()});
     if (volume.f_type == NFS_SUPER_MAGIC) {
@@ -1112,31 +1171,44 @@ inline void recover(fs::path const& requested, fs::path const& alternate_public 
     }
     require(!file_io::lock_file(file.fd, file_io::lock_exclusive | file_io::lock_nonblocking), "group publication is already in use");
     Entry visible(alternate);
-    auto const hidden_path = work ? file_io::native_path(*work) : file_io::native_path(partial(target));
+    // mergerfs maintains local flock locks separately at each hard-link
+    // name. Hold both while recovering an interrupted two-name move.
+    Handle other_name;
+    if (work && published && identity.backing)
+        other_name = lock_mergerfs_name(visible.directory.fd, visible.path.filename().c_str(), identity, false);
+    auto const hidden_path = work ? file_io::native_path(*work) : sealed_stage.empty() ? file_io::native_path(partial(target)) : sealed_stage;
     std::optional<Entry> hidden;
     file_io::Stat parent{};
     if (!file_io::inspect_link(hidden_path.parent_path(), &parent)) hidden.emplace(hidden_path);
     else require(!work && errno == ENOENT, "cannot inspect the previous private publication directory");
     auto const intent = read_receipt(file.fd, size_t(receipt_size));
-    auto const publish = hidden ? receipt(*hidden, visible, held) : std::string{};
-    auto const hide = hidden ? receipt(visible, *hidden, held) : std::string{};
+    auto const backing = intent.starts_with("xchplot2.group-move.2 ") && identity.backing ? &identity : nullptr;
+    auto expected = [&](Entry const& from, Entry const& to) { return receipt(from, to, held, backing); };
+    auto const publish = hidden ? expected(*hidden, visible) : std::string{};
+    if (!sealed_stage.empty())
+    {
+        require(hidden && intent == publish && verify_seal, "the interrupted publication differs from the reviewed stage and destination; preserve both files and resume with the original job");
+        verify_seal(file.fd);
+        check_owner(*hidden, visible, held); finish(*hidden, visible, file, identity, nullptr); return;
+    }
+    auto const hide = hidden ? expected(visible, *hidden) : std::string{};
     if (intent != publish && intent != hide)
     {
         // A named grow can hide the old public name before choosing the
         // next published member count. Check the original hide pair first.
         Entry original(target);
-        if (hidden && alternate != target && intent == receipt(original, *hidden, held))
-        { check_owner(original, *hidden, held); finish(original, *hidden, file, held, nullptr); return; }
+        if (hidden && alternate != target && intent == expected(original, *hidden))
+        { check_owner(original, *hidden, held); finish(original, *hidden, file, identity, nullptr); return; }
         if (!work && published && held.st_nlink == 1)
             if (auto key = pin_work_directory(target, false))
             {
                 for (auto const* name : {literal_partial, "group.partial"})
                 {
                     Entry payload(key->path / name);
-                    if (intent == receipt(visible, payload, held))
-                    { check_owner(visible, payload, held); finish(visible, payload, file, held, nullptr); return; }
-                    if (intent == receipt(payload, visible, held))
-                    { check_owner(payload, visible, held); finish(payload, visible, file, held, nullptr); return; }
+                    if (intent == expected(visible, payload))
+                    { check_owner(visible, payload, held); finish(visible, payload, file, identity, nullptr); return; }
+                    if (intent == expected(payload, visible))
+                    { check_owner(payload, visible, held); finish(payload, visible, file, identity, nullptr); return; }
                 }
             }
         // After the final unlink only the real visible name may survive.
@@ -1157,15 +1229,16 @@ inline void recover(fs::path const& requested, fs::path const& alternate_public 
         {
             text.remove_prefix(line + 1);
             std::string_view directory_id, leaf;
-            if (field(directory_id) && field(leaf) && text == "\n" + visible.identity() && leaf.ends_with(".partial") &&
+            if (field(directory_id) && field(leaf) && text == "\n" + visible.identity(backing ? backing->branch : fs::path{}) &&
+                leaf.ends_with(".partial") &&
                 leaf.find('/') == leaf.npos && leaf.find('\0') == leaf.npos)
             {
                 bool completed = false;
                 auto candidate = [&](fs::path const& name) {
                     if (completed) return;
                     Entry from(name);
-                    if (intent != receipt(from, visible, held)) return;
-                    check_owner(from, visible, held); finish(from, visible, file, held, nullptr); completed = true;
+                    if (intent != expected(from, visible)) return;
+                    check_owner(from, visible, held); finish(from, visible, file, identity, nullptr); completed = true;
                 };
                 candidate(target.parent_path() / std::string(leaf));
                 if (!completed && (leaf == "group.partial" || leaf == literal_partial))
@@ -1184,7 +1257,7 @@ inline void recover(fs::path const& requested, fs::path const& alternate_public 
     }
     auto const& from = intent == publish ? *hidden : visible;
     auto const& to = intent == publish ? visible : *hidden;
-    check_owner(from, to, held); finish(from, to, file, held, nullptr);
+    check_owner(from, to, held); finish(from, to, file, identity, nullptr);
 }
 } // namespace linked_move
 #endif
@@ -1202,7 +1275,7 @@ inline void rename(std::string const& from, std::string const& to, int* writer =
     // The construction owner retains its exclusive file lock across this
     // operation. A no-replace rename rejects a competing destination name.
     file_io::Stat before{}, after{};
-    require(!file_io::inspect_link(from, &before) && file_io::is_regular(before.st_mode) && before.st_nlink == 1,
+    require(!file_io::inspect_publication_link(from, &before) && file_io::is_regular(before.st_mode) && before.st_nlink == 1,
         "group publication requires its exclusively owned regular file");
     auto parent_of = [](std::string const& name) {
         auto path = file_io::native_path(name).parent_path();
@@ -1232,12 +1305,18 @@ inline void rename(std::string const& from, std::string const& to, int* writer =
     farm::inventory_detail::Handle payload(file_io::open_file(from, file_io::read_only | file_io::no_follow | file_io::close_on_exec));
     auto held_payload = farm::inventory_detail::stat(payload);
     require(file_io::same_file(before, held_payload), "group output changed before publication: " + from);
+#elif defined(__linux__)
+    auto identity = [&] {
+        farm::inventory_detail::Handle file(file_io::open_file(from, file_io::read_only | file_io::no_follow | file_io::close_on_exec | O_NONBLOCK));
+        require(file.fd >= 0 && file_io::same_file(before, linked_move::current_file(file)), "group output changed before publication: " + from);
+        return farm_metadata_detail::PublicationFile(file.fd, before);
+    }();
 #endif
     if (file_io::rename_file(from, to, false)) {
         int const error = errno;
 #ifdef __linux__
         if (error == ENOSYS || error == ENOTSUP || error == EINVAL)
-            linked_move::move(file_io::native_path(from), file_io::native_path(to), before, writer);
+            linked_move::move(file_io::native_path(from), file_io::native_path(to), identity, writer);
         else
 #endif
         throw fs::filesystem_error("rename group output without replacing an occupied path",
@@ -1251,11 +1330,16 @@ inline void rename(std::string const& from, std::string const& to, int* writer =
 #ifdef _WIN32
     held_payload = farm::inventory_detail::stat(payload);
     auto const& published_id = held_payload;
-#else
+#elif !defined(__linux__)
     auto const& published_id = before;
 #endif
-    require(!file_io::inspect_link(to, &after) && file_io::is_regular(after.st_mode) && after.st_nlink == 1 &&
-        file_io::same_file(published_id, after) && before.st_size == after.st_size &&
+    require(!file_io::inspect_publication_link(to, &after) && file_io::is_regular(after.st_mode) && after.st_nlink == 1 &&
+#ifdef __linux__
+        identity.matches_name(AT_FDCWD, file_io::native_path(to).c_str(), after) &&
+#else
+        file_io::same_file(published_id, after) &&
+#endif
+        before.st_size == after.st_size &&
         file_io::modified_time(before).tv_sec == file_io::modified_time(after).tv_sec &&
         file_io::modified_time(before).tv_nsec == file_io::modified_time(after).tv_nsec,
         "group output changed during publication: " + to);
@@ -1272,11 +1356,12 @@ inline void check_publication_support(fs::path const& target)
         file_io::Stat held{};
         require(!file_io::inspect_fd(::fileno(probe.file), &held), "cannot inspect the group publication probe");
         farm::inventory_detail::Handle writer(::fcntl(::fileno(probe.file), F_DUPFD_CLOEXEC, 0));
+        farm_metadata_detail::PublicationFile const identity(writer.fd, held);
         probe.renamed = true; // Cleanup below accepts only the inode we opened.
         auto discard = [&](fs::path const& name) {
             file_io::Stat existing{};
             if (file_io::inspect_link(name, &existing)) return errno == ENOENT;
-            return !file_io::same_file(held, existing) || !file_io::unlink_file(name);
+            return !identity.matches_name(AT_FDCWD, name.c_str(), existing) || !file_io::unlink_file(name);
         };
         try {
             probe.sync_and_close();

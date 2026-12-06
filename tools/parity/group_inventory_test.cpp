@@ -146,6 +146,20 @@ void inventory(fs::path const& directory)
     require(farm_inventory_text(restored) == text && text.find(std::string(64, '9')) == std::string::npos &&
         text.find("9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a") == std::string::npos, "inventory lost determinism or exposed local memo secret");
     {
+        auto pooled = observed;
+        pooled.version = 4;
+        auto const index = size_t(&find("og.plot") - observed.plots.data());
+        auto& saved = pooled.plots[index].identity;
+        saved.backing_object = std::string(64, 'a');
+        auto const encoded = farm_inventory_text(pooled);
+        require(farm_inventory_text(parse_farm_inventory(encoded)) == encoded, "pooled inventory lost its backing-file identity");
+        auto moved = saved; ++moved.stamp.inode;
+        require(matches_inventory_identity(saved, moved, true) && !matches_inventory_identity(saved, moved) &&
+            !matches_inventory_identity(og.identity, moved, true), "virtual inode change lacked a reviewed rename and backing identity");
+        moved.backing_object.assign(64, 'b');
+        require(!matches_inventory_identity(saved, moved, true), "a different backing file was accepted after a rename");
+    }
+    {
         auto legacy_catalog = observed; legacy_catalog.version = 1;
         for (auto& root : legacy_catalog.roots) root.durable = {};
         for (auto& plot : legacy_catalog.plots) plot.identity.durable = {};
@@ -283,7 +297,10 @@ void inventory(fs::path const& directory)
         rejects([&] { index.read_mounts(expired, stop, UINT64_MAX); }, "private mount scan ignored its operation deadline");
     }
 #endif
-    rejects([&] { (void)inventory_detail::catalog_deadline({}, 100001); }, "catalog allowance ignored the entry bound");
+    rejects([&] { (void)inventory_detail::catalog_deadline(tiny, tiny.max_files + 1); }, "catalog allowance ignored the entry bound");
+    auto wide_catalog = InventoryLimits{}; wide_catalog.max_files = UINT64_MAX;
+    require(inventory_detail::catalog_deadline(wide_catalog, wide_catalog.max_files) == std::chrono::steady_clock::time_point::max(),
+        "a large catalog allowance wrapped its monotonic deadline");
     auto malicious = observed; malicious.plots[0].relative_path = "../outside";
     rejects([&] { (void)farm_inventory_text(malicious); }, "parent path escaped inventory root");
     malicious.plots[0].relative_path = "/outside";
@@ -363,6 +380,8 @@ int fake_adapter(int argc, char** argv)
             if (!flag("solver-disconnected")) peers.push_back({8, 8447, 8666, 8666, '5'});
         }
         if (service == "full_node") peers = {{3, 8444, 8447, 61935, '2'}};
+        if (service == "full_node" && flag("many-readers"))
+            for (unsigned i = 0; i < 129; ++i) peers.push_back({1, 8444, 8444, 50000 + i, '8'});
         if (service == "solver" && !flag("solver-disconnected")) peers = {{3, 8666, flag("solver-mismatch") ? 8449u : 8447u, 61936, '2'}};
         std::cout << "{\"success\":true,\"connections\":[";
         for (size_t i = 0; i < peers.size(); ++i)
@@ -380,7 +399,10 @@ int fake_adapter(int argc, char** argv)
             << "\",\"pool_url\":\"" << ((flag("pool-external") || flag("pool-uninitialized")) ? "https://pool.example" : "")
             << "\",\"launcher_id\":\"" << std::string(64, '1') << "\",\"owner_public_key\":\"" << std::string(96, '6')
             << "\",\"target_puzzle_hash\":\"" << std::string(64, '2') << "\",\"version\":" << (flag("pool-version-invalid") ? 3 : flag("pool-v2") ? 2 : 1)
-            << "},\"current_difficulty\":" << (flag("pool-uninitialized") ? "null" : "17") << ",\"authentication_token_timeout\":5}]}";
+            << "},\"current_difficulty\":" << (flag("pool-uninitialized") ? "null" : "17") << ",\"authentication_token_timeout\":5}";
+        if (flag("many-readers")) for (unsigned i = 0; i < 129; ++i)
+            std::cout << ",{\"p2_singleton_puzzle_hash\":\"" << stream_state::digest(std::to_string(i)) << "\"}";
+        std::cout << "]}";
     }
     else if (endpoint == "get_harvesters" || endpoint == "get_harvesters_summary")
     {
@@ -394,6 +416,10 @@ int fake_adapter(int argc, char** argv)
             << ",\"last_sync_time\":" << (flag("farmer-first-sync") ? "null" : flag("farmer-zero-sync") ? "0" : flag("farmer-future-sync") ? "99999999999" : flag("sync-churn") ? "2.25" : "1.25") << ",\"plots\":";
         if (endpoint == "get_harvesters_summary") std::cout << count; else std::cout << raw.substr(start, end - start + 1);
         std::cout << '}';
+        if (flag("many-readers")) for (unsigned i = 0; i < 129; ++i)
+            std::cout << ",{\"connection\":{\"node_id\":\"" << stream_state::digest(std::to_string(i)) <<
+                "\",\"host\":\"outside\",\"port\":8448},\"syncing\":null,\"last_sync_time\":1.25,\"plots\":" <<
+                (endpoint == "get_harvesters_summary" ? "0" : "[]") << '}';
         if (flag("other-harvester"))
         {
             std::cout << ",{\"connection\":{\"node_id\":\"" << std::string(64, '9') << "\",\"host\":\"10.0.0.9\",\"port\":61939},\"syncing\":" << (flag("other-harvester-syncing") ? "{}" : "null") << ",\"last_sync_time\":"
@@ -831,6 +857,10 @@ void adapters(fs::path const& directory)
     pooled = observe_target_prerequisites(options, projection, 28, 2, service);
     require(pooled.ready && pooled.pool.protocol_version == 2, "RewardPuzzle v2 route was refused");
     fs::remove(root / "pool-v2"); fs::remove(root / "pool-external");
+    { std::ofstream many(root / "many-readers"); many << '1'; }
+    require(observe_target_prerequisites(options, projection, 28, 2, service).ready,
+        "a large farmer peer, pool or harvester view hid the reviewed target");
+    fs::remove(root / "many-readers");
     { std::ofstream other(root / "other-harvester"); other << '1'; }
     auto other_receivers = observe_target_prerequisites(options, projection, 28, 2, service);
     require(other_receivers.ready && other_receivers.other_harvesters.size() == 1 && other_receivers.other_harvesters[0].files == 1 && other_receivers.other_harvesters[0].members == 4,
@@ -1502,7 +1532,7 @@ void many_inventory_roots(fs::path const& directory)
     std::vector<fs::path> roots;
     std::ostringstream config;
     config << "self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n";
-    for (size_t i = 0; i < 1024; ++i)
+    for (size_t i = 0; i < 1025; ++i)
     {
         roots.push_back(directory / std::to_string(i));
         fs::create_directory(roots.back());
@@ -1511,38 +1541,41 @@ void many_inventory_roots(fs::path const& directory)
     write(roots.back() / "last.plot", legacy(false));
     auto catalog = scan_farm_inventory(roots);
     require(catalog.complete && catalog.roots.size() == roots.size() && catalog.plots.size() == 1 &&
-        catalog.plots.front().root == roots.size() - 1, "inventory missed the final plot directory at the supported limit");
+        catalog.plots.front().root == roots.size() - 1, "inventory missed the last plot directory");
     HarvesterAdapterOptions reader; reader.root = directory; reader.executable = calibration_process::executable();
     fs::create_directory(directory / "config");
     auto const yaml = directory / "config" / "config.yaml";
-    { std::ofstream out(yaml); out << config.str(); }
+    { std::ofstream out(yaml); out << '#' << std::string(1024 * 1024, 'x') << '\n' << config.str(); }
     { adapter_detail::Session session(reader); record_retirement_reader(catalog, session); }
     require(catalog.retirement_readers.size() == 1 && catalog.retirement_readers.front().configurations.size() == 1 &&
         catalog.retirement_readers.front().configurations.front().plot_directories.size() == roots.size(),
         "native reader lost retirement compatibility for a supported plot directory list");
     auto const saved = farm_inventory_text(catalog);
     require(farm_inventory_text(parse_farm_inventory(saved)) == saved, "large directory list changed across saved inventory recovery");
-    auto limited = reader.limits; --limited.max_roots;
+    auto limited = reader.limits; limited.max_roots = roots.size() - 1;
     rejects([&] { (void)parse_farm_inventory(saved, limited); }, "saved inventory escaped a smaller configured directory limit");
-    roots.push_back(directory / "one-too-many");
-    fs::create_directory(roots.back());
-    rejects([&] { (void)scan_farm_inventory(roots); }, "inventory accepted more than 1024 plot directories");
-    { std::ofstream out(yaml, std::ios::app); out << "  - "; profile_detail::quote(out, file_io::path_text(roots.back())); out << '\n'; }
+    rejects([&] { (void)scan_farm_inventory(roots, limited); }, "inventory scan escaped an explicit root limit");
+    reader.limits = limited;
     require(adapter_detail::Session(reader).retirement_context().retirement_identity.empty(),
-        "oversized native plot directory list gained retirement authority");
+        "native plot directories outside the selected limit gained retirement authority");
     // Distinct filesystems still need resource entries beside the host's CPU and memory.
-    catalog.plots.clear(); catalog.roots.resize(126);
+    catalog.plots.clear(); catalog.roots.resize(129);
+    catalog.retirement_readers.clear();
     for (size_t i = 0; i < catalog.roots.size(); ++i) {
         catalog.roots[i].storage.filesystem = "volume-" + std::to_string(i);
         catalog.roots[i].storage.drives = {"drive-" + std::to_string(i)};
+        auto const id = stream_state::digest(std::to_string(i));
+        catalog.retirement_readers.push_back({id, id, {{id, {catalog.roots[i].path}}}});
     }
-    require(make_inventory_resource_template(catalog, {}).resources.size() == 128, "valid automatic storage topology was rejected");
-    auto next = catalog.roots.back(); next.path = file_io::path_text(roots[126]); next.storage.filesystem = "volume-126"; next.storage.drives = {"drive-126"};
-    catalog.roots.push_back(next);
-    bool named = false;
-    try { (void)make_inventory_resource_template(catalog, {}); }
-    catch (std::runtime_error const& error) { named = std::string_view(error.what()).find(next.path) != std::string_view::npos; }
-    require(named, "resource topology failed to identify the first filesystem beyond the physical profile limit");
+    require(parse_farm_inventory(farm_inventory_text(catalog)).retirement_readers.size() == catalog.roots.size(),
+        "saved inventory dropped retirement provenance from a large reader set");
+    auto profile = make_inventory_resource_template(catalog, {});
+    require(profile.resources.size() == catalog.roots.size() + 2, "automatic storage topology lost an independent filesystem");
+    std::ostringstream output; write_profile_json(output, profile); std::istringstream input(output.str());
+    auto recovered = read_profile(input); resource_detail::Graph graph(recovered);
+    auto const& last = catalog.roots.back().storage;
+    require(graph.find("storage:" + last.filesystem) == graph.find("drive:" + last.drives.front()) &&
+        graph.resources.size() == profile.resources.size(), "saved farm profile lost a physical alias or resource");
     fs::remove_all(directory);
 }
 void large_catalog(fs::path const& directory)

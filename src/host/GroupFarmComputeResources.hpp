@@ -48,7 +48,6 @@ inline ResourcePreparation prepare_compute_resources(Profile& profile, pos2gpu::
             }
             return canonical;
         }
-        require(profile.resources.size() < max_resources, "compute setup exceeds the physical resource limit");
         profile.resources.push_back({id, host, {}, kind, capacity, capacity != 0});
         return id;
     };

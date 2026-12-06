@@ -1019,6 +1019,20 @@ void live_generation_routes()
     auto measured = [&] { return planning.estimate(18, 2, value.kind, value.generation_output, 3, 1, now, 6).measured_slots; };
     auto fresh = value; fresh.work_units = 3; fresh.generation_output = pool::GenerationOutput::Fresh;
     auto const deadline = now + std::chrono::nanoseconds(600);
+    {
+        auto routes = std::make_unique<Planning>(10000); auto roster = std::make_shared<pool::GenerationRoster>();
+        roster->complete = true; roster->routes = {first};
+        routes->capacity(18, 2, roster, routes->selections(), now);
+        auto observed = value; observed.ingress_interface = 7; observed.output_bytes = 4096;
+        auto selection = routes->selected(observed, old, now);
+        routes->observed(observed, old, selection, now); routes->released(observed.worker_identity, selection);
+        auto forecast = [&] { return routes->estimate(18, 2, value.kind, value.generation_output, 1, 1, now, 1); };
+        require(forecast().ingress_interface == 7 && forecast().wire_bytes_per_member == observed.output_bytes,
+            "a live worker route did not expose its measured ingress payload");
+        auto expanded = std::make_shared<pool::GenerationRoster>(*roster); expanded->routes.push_back(second);
+        routes->capacity(18, 2, expanded, routes->selections(), now);
+        require(!forecast().ingress_interface, "an unmeasured alternative gave the fleet a single physical network path");
+    }
     offers({first, second});
     require(planning.needs_first_member(fresh, now, deadline) && !planning.needs_first_member(fresh, now),
         "a cold optional whole group went to an unmeasured worker or blocked explicitly requested output");

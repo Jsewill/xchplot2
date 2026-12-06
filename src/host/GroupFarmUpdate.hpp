@@ -257,15 +257,15 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
     }
     size_t count = 0;
     in >> result.capacity >> result.headroom >> result.max_groups >> result.max_total_members >> count;
-    require(in && count && count <= 1024 && result.max_groups && result.max_total_members, "invalid farming update limits");
+    require(in && count && count <= uint64_t(in.rdbuf()->in_avail()) && result.max_groups && result.max_total_members, "invalid farming update limits");
+    std::set<std::filesystem::path> paths;
+    std::set<std::string> identities;
     for (size_t i = 0; i < count; ++i)
     {
         std::string text, identity; in >> std::quoted(text) >> std::quoted(identity);
         auto directory = file_io::native_path(text);
         require(in && directory.is_absolute() && !identity.empty() && identity.size() <= 256, "invalid farming update destination");
-        require(std::find(result.directories.begin(), result.directories.end(), directory) == result.directories.end() &&
-            std::find(result.directory_identities.begin(), result.directory_identities.end(), identity) == result.directory_identities.end(),
-            "duplicate farming update destination");
+        require(paths.insert(directory).second && identities.insert(identity).second, "duplicate farming update destination");
         result.directories.push_back(std::move(directory));
         result.directory_identities.push_back(std::move(identity));
     }
@@ -276,11 +276,11 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
         require(in && targets <= count && (result.action.empty() || result.action == "pause" || result.action == "drain" ||
             result.action == "resume" || result.action == "retire") && (!targets || !result.action.empty()),
             "invalid farming control request");
+        std::set<std::string> selected;
         for (size_t i = 0; i < targets; ++i)
         {
             std::string identity; in >> std::quoted(identity);
-            require(in && std::find(result.directory_identities.begin(), result.directory_identities.end(), identity) != result.directory_identities.end() &&
-                std::find(result.action_destinations.begin(), result.action_destinations.end(), identity) == result.action_destinations.end(),
+            require(in && identities.contains(identity) && selected.insert(identity).second,
                 "farming control target is not a distinct destination of this job");
             result.action_destinations.push_back(std::move(identity));
         }

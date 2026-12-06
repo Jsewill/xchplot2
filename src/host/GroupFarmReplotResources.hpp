@@ -279,7 +279,6 @@ inline void require_target_service_scope(Profile const& profile,
         if (harvester != farmer || farmer != full_node) require(network(cohort.new_farming), "remote target farming omits its reviewed network envelope");
         if (harvester != solver || farmer != solver) require(network(cohort.proof_reserve), "remote target full proofs omit their reviewed network envelope");
     }
-    require(other_harvesters.size() <= max_workloads, "too many observed outside harvesters");
     std::set<std::string> observed;
     for (auto const& other : other_harvesters)
     {
@@ -302,7 +301,6 @@ inline std::vector<std::string> replot_physical_storage(Profile const& profile,
     std::vector<std::filesystem::path> const& directories, std::string const& host)
 {
     using namespace resource_detail;
-    require(directories.size() <= InventoryLimits::maximum_roots, "migration storage mapping exceeds 1024 plot or scratch directories");
     Graph graph(profile); std::set<size_t> used; std::vector<std::string> result;
     for (auto const& path : directories)
     {
@@ -313,6 +311,10 @@ inline std::vector<std::string> replot_physical_storage(Profile const& profile,
         { require(graph.find(name) == index, "migration physical storage alias differs from reviewed resource"); };
         if (device.drives.empty()) alias("storage:unknown:" + host);
         else for (auto const& drive : device.drives) alias("drive:" + drive);
+        // Old reviews can predate persistent LUN aliases. A reviewed alias,
+        // when present, must still resolve to the same storage resource.
+        for (auto const& drive : device.aliases)
+            if (graph.names.contains("drive:" + drive)) alias("drive:" + drive);
         if (used.insert(index).second) result.push_back(resource.id);
     }
     return result;
@@ -392,7 +394,6 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     result.controller_ram_bytes = supervision.controller_ram_bytes; result.adapter_ram_bytes = supervision.adapter_ram_bytes;
     result.adapter_cpu_threads = supervision.adapter_cpu_threads; result.adapter_timeout_us = supervision.adapter_timeout_us;
     std::vector<std::filesystem::path> outputs, scratch = args.temporary;
-    require(state.directories.size() <= InventoryLimits::maximum_roots, "migration execution exceeds 1024 destination directories");
     for (auto const& directory : state.directories)
     {
         auto const path = file_io::native_path(directory.directory);
@@ -508,7 +509,7 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
     using namespace resource_detail;
     validate_replot_review(review); validate_replot_progress(review, journal);
     auto const policy = verification.value_or(replot_verification_policy(review.verification));
-    require(journal.batch <= review.batches.size() && remaining.size() <= max_workloads,
+    require(journal.batch <= review.batches.size(),
         "remaining replot assessment exceeds its immutable boundary");
     require(journal.retired_prefix == (journal.batch < review.batches.size() ? review.batches[size_t(journal.batch)].first_source : review.sources.size()),
         "remaining replot assessment has a different retired source prefix");
@@ -628,22 +629,35 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
 inline FarmingAssessment replot_native_farming_assessment(FarmingState const& state, uint64_t memory_limit)
 {
     using namespace resource_detail;
-    require(state.fixed_extent && !state.capacity_fill && !state.directories.empty() && state.directories.size() <= InventoryLimits::maximum_roots,
+    require(state.fixed_extent && !state.capacity_fill && !state.directories.empty(),
             "migration requires a fixed ordinary farming forecast");
+    auto const count = state.directories.size();
+    uint64_t retained = multiply(count, sizeof(StorageDevice) + sizeof(FarmingDestination) +
+        sizeof(FarmingDrivePlan) + sizeof(std::vector<uint16_t>) + 8 * sizeof(size_t));
+    require(retained < memory_limit / 2, "migration destinations exceed their assessment memory grant");
     std::vector<StorageDevice> devices; std::vector<FarmingDestination> destinations; std::vector<FarmingDrivePlan> layouts;
-    std::vector<std::vector<uint16_t>> members; uint64_t files = 0;
+    std::vector<std::vector<uint16_t>> members;
+    devices.reserve(count); destinations.reserve(count); layouts.reserve(count); members.reserve(count);
+    StorageProbeCache probes;
     for (auto const& directory : state.directories)
     {
-        files = add(files, directory.layout.files);
-        require(files <= farming_detail::maximum_files && multiply(files, sizeof(uint16_t) + 16) < memory_limit / 2,
-                "migration native forecast exceeds its assessment memory grant");
-        devices.push_back(storage_device(file_io::native_path(directory.directory)));
+        devices.push_back(storage_device(file_io::native_path(directory.directory), nullptr, &probes));
+        retained = add(retained, multiply(storage_snapshot_bytes(devices.back()) - sizeof(StorageDevice), 2));
+        retained = add(retained, multiply(directory.layout.files, sizeof(uint16_t)));
+        require(retained < memory_limit / 2, "migration native forecast exceeds its assessment memory grant");
         destinations.push_back(directory.storage); layouts.push_back(directory.layout); members.emplace_back();
         auto& values = members.back(); values.reserve(size_t(directory.layout.files));
         for (uint64_t file = 0; file < directory.layout.files; ++file) values.push_back(directory.layout.file_members(file));
     }
-    auto const physical = writer_groups(devices);
-    for (size_t i = 0; i < destinations.size(); ++i) destinations[i].resource = physical[i];
+    auto const physical = farming_writer_groups(devices, state.directories);
+    auto const read_ceilings = storage_read_ceilings(devices, physical);
+    for (size_t i = 0; i < destinations.size(); ++i)
+    {
+        auto& storage = destinations[i]; storage.resource = physical[i];
+        storage.opaque_backing = storage_backing_unknown(devices[i]);
+        storage.read_bytes_per_second = std::min(farming_storage_profile(storage).read_bytes_per_second,
+            static_cast<long double>(read_ceilings[i]));
+    }
     // Keep the ordinary model's complete conditional quality/RAM admission.
     // Its eligibility-weighted CPU/I/O means never become mixed burst bounds.
     return farming_assess(state.config, destinations, layouts, members, memory_limit / 2);
@@ -792,6 +806,6 @@ public:
         }
     }
     static uint64_t memory_bytes(Profile const& profile)
-    { return resource_detail::add(resource_detail::multiply(profile_memory(profile), 4), 16 * 1024 * 1024); }
+    { return resource_detail::add(resource_detail::multiply(profile_memory(profile), 4), AssessmentCache::memory_bytes(profile)); }
 };
 } // namespace group_grow::farm

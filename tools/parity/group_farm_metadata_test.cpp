@@ -270,6 +270,27 @@ void recoverable_publication(fs::path const& directory)
             check(fs::remove(actual), "could not release the counted publication");
         }
     }
+    // A migration knows its exact stage, public name and sealed bytes from
+    // the private journal. A receipt alone cannot move an unverified file.
+    {
+        auto const stage = directory / ".migration-stage", output = directory / "replacement.gplot";
+        std::string const expected = "verified replacement";
+        { std::ofstream file(stage); file << expected; }
+        interrupt_unlink = true;
+        rejects([&] { publication::rename(stage.string(), output.string()); }, "migration publication ignored an interruption");
+        interrupt_unlink = false;
+        rejects([&] { publication::linked_move::recover(output, {}, stage, [](int) { throw std::runtime_error("wrong seal"); }); },
+            "a recovery rejected by the content verifier was committed");
+        check(fs::equivalent(stage, output), "a rejected seal removed one of the reviewed names");
+        bool verified = false;
+        publication::linked_move::recover(output, {}, stage, [&](int fd) {
+            std::string bytes(expected.size(), '\0');
+            check(::pread(fd, bytes.data(), bytes.size(), 0) == ssize_t(bytes.size()) && bytes == expected, "the sealed bytes changed");
+            verified = true;
+        });
+        check(verified && !fs::exists(stage) && !publication::linked_move::marked(output) && fs::remove(output),
+            "the sealed migration move did not finish at its reviewed public name");
+    }
     // A previously visible group can keep either its chosen name or its
     // automatic name in a native key, even when the adjacent suffix fits.
     for (auto const* payload : {publication::literal_partial, "group.partial"})

@@ -165,12 +165,12 @@ void load_harvester_profile(pos2gpu::GroupOptions& result, bool migration = fals
         {
             {
                 using namespace group_grow::profile_detail;
-                auto const memory = std::min(result.max_ram / 8, parsing_memory_bytes);
-                auto const document = JsonReader(read_text(input, std::min<uint64_t>(profile_bytes, memory / 4)), memory).read_native();
+                auto const memory = result.max_ram / 8;
+                auto const document = JsonReader(read_text(input, memory / 4), memory, memory / 512).read_native();
                 (void)apply_group_compute_settings(result, document);
             }
             input.clear(); input.seekg(0);
-            auto profile = group_grow::read_replot_farming_profile(input, std::min(result.max_ram / 8, uint64_t(256 * mib)));
+            auto profile = group_grow::read_replot_farming_profile(input, result.max_ram / 8);
             if (profile) result.farming_profile = std::make_shared<group_grow::FarmingProfile>(std::move(*profile));
             return;
         }
@@ -431,28 +431,34 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     bool literal = false;
     int progress = -1;
     bool status_timeout_set = false;
+    std::optional<uint64_t> list_budget;
+    uint64_t listed_bytes = 0;
     auto path = [](std::string const& value)
     { return group_grow::file_io::absolute_path(group_grow::file_io::native_path(value)); };
     auto destination = [&](std::string const& value, bool positional = true)
     {
         require(!value.empty(), "empty destination path");
+        auto location = path(value);
+        if (!positional)
+        {
+            listed_bytes = sum(listed_bytes, sum(3 * sizeof(fs::path),
+                product(location.native().capacity() + 1, 2 * sizeof(fs::path::value_type))));
+            require(listed_bytes < *list_budget, "destination list exceeds --max-host-ram");
+        }
         // Retain the existing `--replot INVENTORY` spelling. New jobs can
         // omit the inventory; --replot-inventory selects one explicitly.
-        if (result.replot && fs::is_regular_file(path(value)))
+        if (result.replot && fs::is_regular_file(location))
         {
             require(result.replot_inventory.empty(), "supply only one replot inventory");
-            result.replot_inventory = path(value); return;
+            result.replot_inventory = std::move(location); return;
         }
         if (positional && (command == "plan" || command == "fill" || command == "status" || action))
             result.positional_destination_indices.push_back(result.target.empty() ? 0 : result.destinations.size() + 1);
-        if (result.target.empty()) result.target = path(value);
+        if (result.target.empty()) result.target = std::move(location);
         else
         {
             require(command != "grow" && command != "plot", "unexpected destination " + value);
-            if (result.destinations.size() >= 1023)
-                throw std::runtime_error("too many destinations. Positional paths and path lists together accept up to 1024 entries. "
-                    "Check for repeated paths. The first extra entry is " + value);
-            result.destinations.push_back(path(value));
+            result.destinations.push_back(std::move(location));
         }
     };
     // Validate inspection's narrow input scope before options such as path
@@ -463,6 +469,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         std::string_view const key = argv[i];
         if (key == "--") break;
         scope.select(key);
+        if ((key == "-M" || key == "--max-host-ram") && i + 1 < argc)
+            list_budget = number(argv[i + 1], argv[i]);
         if (key == "--replot" || key == "--replot-inventory") result.replot = true;
         else if (key == "--no-replot") result.replot = false;
         if (key == "--replot-proof-worker") proof_worker = true;
@@ -580,7 +588,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 while (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with('-'))
                 {
                     std::string const value = argv[++i];
-                    require(!value.empty() && paths.size() < 1024, "invalid path list for " + key);
+                    require(!value.empty(), "invalid path list for " + key);
                     paths.push_back(path(value));
                 }
                 require(paths.size() > before, key + " requires one or more paths (use ./ for names starting with '-'); end the list with another option or --");
@@ -598,7 +606,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--manifest") result.manifest = path(value);
             else if (key == "--destination" && !command.empty())
             {
-                require(!value.empty() && result.action_destinations.size() < 1024, "invalid destination selector");
+                require(!value.empty(), "invalid destination selector");
                 result.action_destinations.push_back(path(value));
             }
             else if (key == "--save-plan") result.save_plan = path(value);
@@ -620,7 +628,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             {
                 require(!value.empty(), "empty replot source root selector");
                 auto& roots = key == "--replot-source-root" ? result.replot_source_roots : result.replot_exclude_roots;
-                require(roots.size() < 1024, "too many replot source root selectors");
                 roots.push_back(path(value));
             }
             else if (key == "--replot-max-source-files" || key == "--replot-max-source-bytes")
@@ -631,8 +638,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--save-profile") result.save_profile = path(value);
             else if (key == "--resource-setting")
             {
-                require(!value.empty() && value.size() <= 4096 && result.farming_resource_settings.size() < 4096,
-                    "invalid resource setting or too many resource settings");
+                require(!value.empty() && value.size() <= 4096, "invalid resource setting");
                 result.farming_resource_settings.push_back(value);
             }
             else if (key == "--timeout-ms")
@@ -653,7 +659,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             {
                 require((command == "fill" || command == "plan") && !value.empty() && i + 1 < argc && *argv[i + 1],
                     "--harvester-log requires a fill destination and a forwarded log file");
-                require(result.harvester_logs.size() < 1024, "too many harvester log bindings");
                 auto const& binding = result.harvester_logs.emplace_back(path(value), path(argv[++i]));
                 group_grow::farm::inventory_detail::bounded_text(group_grow::file_io::path_text(binding.first));
                 group_grow::farm::inventory_detail::bounded_text(group_grow::file_io::path_text(binding.second));
@@ -684,20 +689,32 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 require(value == "-" || file.is_open(), "cannot open destination list: " + value);
                 auto& input = value == "-" ? std::cin : file;
                 bool const nul = key == "--paths0-from";
+                if (!list_budget) list_budget = group_grow::profile_detail::available_memory();
                 size_t count = 0;
-                for (std::string line; std::getline(input, line, nul ? '\0' : '\n');)
+                std::string line;
+                auto take = [&]
                 {
                     if (!nul && !line.empty() && line.back() == '\r') line.pop_back();
-                    if (line.empty()) continue;
+                    if (line.empty()) return;
                     require(line.find('\0') == line.npos, "NUL in a line-delimited destination list; use --paths0-from");
-                    destination(line, false); ++count;
+                    destination(line, false); ++count; line.clear();
+                };
+                for (char c; input.get(c);)
+                {
+                    if (c == (nul ? '\0' : '\n')) take();
+                    else
+                    {
+                        require(line.size() < (*list_budget - listed_bytes) / 4, "destination list exceeds --max-host-ram");
+                        line.push_back(c);
+                    }
                 }
                 require(input.eof() && !input.bad(), "cannot read destination list: " + value);
+                take();
                 require(count, "destination list is empty: " + value);
             }
             else if (key == "--discover-drives" || key == "--mounts-under")
             {
-                require(!value.empty() && result.mounts_under.size() < 1024, "invalid mount discovery root");
+                require(!value.empty(), "invalid mount discovery root");
                 result.mounts_under.push_back(path(value));
             }
             else if ((key == "--compute" || key.starts_with("--pool-") || key.starts_with("--offer-")) && set_group_compute_setting(result, key, value)) {}
@@ -710,7 +727,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--fixture-inputs") result.fixtures = fs::path(reinterpret_cast<char8_t const*>(value.c_str()));
             else if (key == "--temp-dir" || key == "-t")
             {
-                require(result.temporary.size() < 1024, "too many temporary directories");
                 result.temporary.push_back(path(value));
             }
             else if (key == "--temp-capacity-bytes")
@@ -721,7 +737,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--destination-temp") { result.destination_temp = value; result.destination_temp_set = true; }
             else if (key == "--destination" && command.empty())
             {
-                require(result.destinations.size() < 1023, "too many destinations");
                 result.destinations.push_back(path(value));
             }
             else if (key == "--k" || key == "-k") { result.k = number(value.c_str(), argv[i - 1]); result.k_set = true; }

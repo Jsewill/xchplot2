@@ -2,6 +2,9 @@
 #pragma once
 #include "host/GroupEngine.hpp"
 #include "host/GroupFarmService.hpp"
+#include "host/GroupFilePlacement.hpp"
+#include "host/GroupVolumeCapacity.hpp"
+#include "host/GroupStorageTopology.hpp"
 #include "host/Utf8.hpp"
 #include <atomic>
 #include <cstring>
@@ -17,6 +20,7 @@
 #ifdef _WIN32
 #include <winioctl.h>
 #include <nvme.h>
+#include <ntddscsi.h>
 #else
 #include <sys/resource.h>
 #endif
@@ -90,16 +94,38 @@ inline uint64_t maximum_file_bytes(std::string const& path)
     return limit;
 }
 
-struct StorageDevice
+inline uint64_t new_file_bytes(std::filesystem::path const& directory, uint64_t opaque_pool_limit = UINT64_MAX)
 {
-    std::string filesystem;
-    std::vector<std::string> drives;
-    // Each flag requires every underlying drive to have that known type.
-    // Both remain false for mixed media or an unknown rotation classification.
-    bool nonrotating = false, rotating = false;
-    bool ram_backed = false;
-    bool nvme = false; // Every resolved leaf uses an NVMe controller.
-};
+    auto const placement = file_placement(directory);
+    auto room = placement.pool == FilePlacement::Pool::ordinary ? UINT64_MAX : placement.file_room().value_or(opaque_pool_limit);
+    if (room < opaque_pool_limit && placement.could_place(opaque_pool_limit)) room = opaque_pool_limit;
+    return std::min(maximum_file_bytes(file_io::path_text(directory)), room);
+}
+
+inline std::vector<BackingCapacity> storage_backing(std::filesystem::path const& directory, StorageDevice const& device,
+    file_io::Space const& space)
+{
+#ifdef _WIN32
+    if (device.thin && !device.pool_id.empty())
+    {
+        unsigned const data = device.array.layout.empty() ? 1 : device.array.columns;
+        unsigned const physical = device.array.layout.empty() ? unsigned(std::max<size_t>(1, device.drives.size())) : device.array.physical_columns;
+        return {{device.pool_id, device.pool_free_bytes, true, space.committed_free_bytes, data, physical}};
+    }
+    return {};
+#else
+    (void)space;
+    auto backing = capacity_detail::backing(directory);
+    if (device.pool_id.starts_with("zfs:"))
+        for (auto& limit : backing) if (limit.pool.starts_with("zfs:"))
+        {
+            limit.pool = device.pool_id;
+            if (device.pool_free_bytes != UINT64_MAX) limit.available = device.pool_free_bytes;
+        }
+    return backing;
+#endif
+}
+
 inline void add_destination_temporary(std::vector<std::filesystem::path>& roots, std::string_view policy,
     std::filesystem::path const& directory, StorageDevice const& device)
 {
@@ -110,9 +136,12 @@ inline void add_destination_temporary(std::vector<std::filesystem::path>& roots,
 }
 inline uint64_t storage_snapshot_bytes(StorageDevice const& device)
 {
-    uint64_t bytes = sizeof(device) + device.filesystem.size() + 1;
-    for (auto const& drive : device.drives)
-        bytes = grow_add(bytes, sizeof(std::string) + drive.size() + 1);
+    uint64_t bytes = sizeof(device) + device.filesystem.capacity() + device.remote_endpoint.capacity() +
+        device.pool_id.capacity() + device.array.layout.capacity() + 4;
+    bytes = grow_add(bytes, (device.drives.capacity() + device.aliases.capacity()) * sizeof(std::string) + device.links.capacity() * sizeof(StorageLink));
+    for (auto const& drive : device.drives) bytes = grow_add(bytes, drive.capacity() + 1);
+    for (auto const& alias : device.aliases) bytes = grow_add(bytes, alias.capacity() + 1);
+    for (auto const& link : device.links) bytes = grow_add(bytes, link.id.capacity() + 1);
     return bytes;
 }
 
@@ -150,9 +179,10 @@ public:
     static bool shares_storage(StorageDevice const& a, StorageDevice const& b)
     {
         if (!a.filesystem.empty() && a.filesystem == b.filesystem) return true;
-        for (auto const& drive : a.drives)
-            if (std::find(b.drives.begin(), b.drives.end(), drive) != b.drives.end()) return true;
-        return false;
+        if (!a.remote_endpoint.empty() && a.remote_endpoint == b.remote_endpoint) return true;
+        for (auto const& link : a.links)
+            if (std::any_of(b.links.begin(), b.links.end(), [&](auto const& other) { return other.id == link.id; })) return true;
+        return !a.drives.empty() && !b.drives.empty() && storage_may_overlap(a, b);
     }
     bool covers(StorageDevice const& device) const
     {
@@ -189,15 +219,38 @@ public:
     void register_device(StorageDevice const& device, std::optional<uint64_t> filesystem = {})
     {
         std::lock_guard lock(mutex_);
+        register_writer_locked(device);
         if (!(device.nonrotating && !device.drives.empty()))
         {
             if (device.drives.empty()) register_drive(unresolved(device));
             else for (auto const& name : device.drives) register_drive(name);
         }
-        if (filesystem)
-        { require(filesystems_.contains(*filesystem) || filesystems_.size() < 4096, "too many disk feedback filesystems"); filesystems_.try_emplace(*filesystem, device); }
+        if (filesystem) filesystems_.try_emplace(*filesystem, device);
     }
     void register_directory(std::filesystem::path const& directory);
+    void register_writer(StorageDevice const& device)
+    { std::lock_guard lock(mutex_); register_writer_locked(device); }
+    // Only completed construction extents and durable publications enter
+    // this history. Kernel read traffic and buffered pwrite calls alone
+    // cannot establish a drive's sustainable write service.
+    void observe_durable_write(StorageDevice const& device, uint64_t bytes, uint64_t write_ns, uint64_t sync_ns,
+                              Clock::time_point now = Clock::now())
+    {
+        std::lock_guard lock(mutex_);
+        if (auto at = writes_.find(write_key(device)); at != writes_.end()) at->second.add(bytes, write_ns, sync_ns, now);
+    }
+    void observe_durable_write(uint64_t filesystem, uint64_t bytes, uint64_t write_ns, uint64_t sync_ns)
+    {
+        std::lock_guard lock(mutex_);
+        if (auto at = filesystems_.find(filesystem); at != filesystems_.end())
+            writes_.at(write_key(at->second)).add(bytes, write_ns, sync_ns, Clock::now());
+    }
+    long double write_ns_per_byte(StorageDevice const& device) const
+    {
+        std::lock_guard lock(mutex_);
+        auto const at = writes_.find(write_key(device));
+        return at == writes_.end() ? 0 : at->second.service;
+    }
     // Fresh installed-reader challenge completion times, not RPC/process wall
     // times. The declared deadline remains the resource gate's responsibility.
     void observe_farming(uint64_t response_ns, uint64_t deadline_ns = 0, bool missed = false,
@@ -225,6 +278,8 @@ public:
     {
         if (device.nonrotating || device.drives.empty()) return 0;
         std::lock_guard lock(mutex_); poll_locked(now);
+        auto const writer = writes_.find(write_key(device));
+        auto const write_cost = writer == writes_.end() ? 0 : writer->second.service;
         long double result = -1;
         for (auto const& name : device.drives) if (auto at = drives_.find(name); at != drives_.end())
         {
@@ -233,7 +288,8 @@ public:
             // including a slow drive; observations are not permanent bans.
             bool const busy = now < drive.foreign_until;
             bool const probe = drive.selected ? selection_ - drive.selected >= 2 * drives_.size() : !busy;
-            result = std::max(result, probe ? -1.L : (busy ? 1000000.L : 0.L) + std::max(drive.ns_per_byte, drive.device_ns_per_byte));
+            result = std::max(result, probe ? -1.L : (busy ? 1000000.L : 0.L) +
+                std::max({drive.ns_per_byte, drive.device_ns_per_byte, write_cost}));
         }
         return result;
     }
@@ -256,6 +312,11 @@ public:
             occupied = std::max(occupied, drive.occupied_fraction(now));
         }
         return service > 0 ? (1 - occupied) / service : 0;
+    }
+    long double write_bandwidth(StorageDevice const& device, Clock::time_point now = Clock::now())
+    {
+        auto const bulk = bandwidth(device, now), service = write_ns_per_byte(device);
+        return service ? (bulk ? std::min(bulk, 1 / service) : 1 / service) : bulk;
     }
     // Only combine rates observed during the same busy interval. In
     // particular, isolated drive peaks cannot establish a shared HBA rate.
@@ -423,6 +484,8 @@ public:
     uint64_t memory_bytes() const
     {
         std::lock_guard lock(mutex_); uint64_t bytes = initial_memory_bytes(pending_.capacity());
+        for (auto const& [key, value] : writes_)
+            bytes += sizeof(key) + key.capacity() + 1 + sizeof(value) + 4 * sizeof(void*);
         bytes += sources_.capacity() * sizeof(Source);
         for (auto const& source : sources_)
         {
@@ -430,15 +493,13 @@ public:
                 source.scope.devices.capacity() * sizeof(StorageDevice);
             for (auto const& device : source.scope.devices)
             {
-                bytes += device.filesystem.capacity() + 1 + device.drives.capacity() * sizeof(std::string);
-                for (auto const& drive : device.drives) bytes += drive.capacity() + 1;
+                bytes += storage_snapshot_bytes(device) - sizeof(device);
             }
         }
         for (auto const& [name, drive] : drives_) { (void)drive; bytes += sizeof(Drive) + sizeof(std::string) + 4 * sizeof(void*) + name.capacity() + 1; }
         for (auto const& [id, device] : filesystems_)
         {
-            (void)id; bytes += sizeof(StorageDevice) + 5 * sizeof(void*) + device.filesystem.capacity() + 1 + device.drives.capacity() * sizeof(std::string);
-            for (auto const& drive : device.drives) bytes += drive.capacity() + 1;
+            (void)id; bytes += storage_snapshot_bytes(device) + 5 * sizeof(void*);
         }
         return bytes;
     }
@@ -492,6 +553,13 @@ private:
         }
     };
     std::map<std::string, Drive> drives_;
+    // Single-disk partitions share a writer. A multi-disk volume supplies
+    // only its aggregate time, which cannot be assigned to individual leaves.
+    static std::string const& write_key(StorageDevice const& device)
+    { return device.drives.size() == 1 ? device.drives.front() : device.filesystem; }
+    std::map<std::string, DurableWriteHistory> writes_;
+    void register_writer_locked(StorageDevice const& device)
+    { writes_.try_emplace(write_key(device)); }
     std::map<uint64_t, StorageDevice> filesystems_;
     StorageDevice unknown_device_;
     Sampler sampler_;
@@ -520,7 +588,7 @@ private:
     long double baseline_rate_ = 0;
     bool waiting_ = false, trial_ = false;
     void register_drive(std::string const& name)
-    { require(drives_.contains(name) || drives_.size() < 4096, "too many disk feedback resources"); drives_.try_emplace(name); }
+    { drives_.try_emplace(name); }
     std::string unresolved(StorageDevice const& device) const
     { return scoped() && !device.filesystem.empty() ? "filesystem " + device.filesystem : unknown_drive; }
     template<class Operation> void for_drives(StorageDevice const& device, Operation operation)
@@ -829,33 +897,9 @@ class FarmingPathExclusions
     using Path = std::filesystem::path;
     std::vector<Path> paths_;
 #ifdef __linux__
-    // mountinfo gives each bind mount its root *inside* the filesystem.
-    // A subtree can be bound without any of its excluded ancestors appearing
-    // in the visible name. Compare those filesystem-relative directories.
-    struct Mount { uint64_t parent; std::string device; Path root, point; };
-    std::map<uint64_t, Mount> mounts_;
-    using Location = std::pair<std::string, Path>;
+    std::optional<FarmingMountTable> mounts_;
+    using Location = FarmingMountTable::Location;
     std::set<Location> protected_;
-    static Location location(Mount const& mount, Path const& path)
-    {
-        return {mount.device, farming_path_on_mount(path, mount.point, mount.root)};
-    }
-    Location location(Path const& path) const
-    {
-        auto parent = path;
-        for (;; parent = parent.parent_path())
-        {
-            int fd = ::open(parent.c_str(), O_PATH | O_CLOEXEC);
-            if (fd >= 0)
-            {
-                struct Close { int fd; ~Close() { ::close(fd); } } close{fd};
-                auto const id = farming_mount_id(fd);
-                require(id && mounts_.contains(*id), "cannot identify farm mount while checking exclusions");
-                return location(mounts_.at(*id), path);
-            }
-            require((errno == ENOENT || errno == ENOTDIR) && parent != parent.root_path(), "cannot inspect path for farm exclusions");
-        }
-    }
     bool protects(Location where) const
     {
         for (;; where.second = where.second.parent_path())
@@ -870,10 +914,7 @@ public:
     {
         if (exclusions.empty()) return;
 #ifdef __linux__
-        std::ifstream mounts("/proc/self/mountinfo");
-        require(mounts.is_open(), "cannot open mounted filesystem list for farm exclusions");
-        visit_farming_mounts(mounts, [&](auto id, auto parent, auto const& device, auto root, auto point, auto const&)
-            { mounts_.emplace(id, Mount{parent, device, std::move(root), std::move(point)}); });
+        mounts_.emplace();
 #endif
         for (auto const& excluded : exclusions)
         {
@@ -882,7 +923,7 @@ public:
             paths_.push_back(absolute);
             if (canonical != absolute) paths_.push_back(canonical);
 #ifdef __linux__
-            protected_.insert(location(canonical));
+            protected_.insert(mounts_->location(canonical));
 #endif
         }
 #ifdef __linux__
@@ -892,11 +933,11 @@ public:
         do
         {
             before = protected_.size();
-            for (auto const& [id, mount] : mounts_)
+            for (auto const& [id, mount] : mounts_->records)
             {
-                auto parent = mounts_.find(mount.parent);
-                if (parent != mounts_.end() && farming_mount_within(mount.point, parent->second.point) &&
-                    protects(location(parent->second, mount.point))) protected_.emplace(mount.device, mount.root);
+                auto parent = mounts_->records.find(mount.parent);
+                if (parent != mounts_->records.end() && farming_mount_within(mount.point, parent->second.point) &&
+                    protects(FarmingMountTable::location(parent->second, mount.point))) protected_.emplace(mount.device, mount.root);
             }
         } while (before != protected_.size());
 #endif
@@ -910,7 +951,7 @@ public:
         for (auto const& excluded : paths_)
             if (farming_mount_within(absolute, excluded) || farming_mount_within(canonical, excluded)) return true;
 #ifdef __linux__
-        return protects(location(canonical));
+        return protects(mounts_->location(canonical));
 #else
         for (auto parent = canonical;;)
         {
@@ -953,8 +994,57 @@ inline bool farming_mount_below(std::filesystem::path const& mount, std::filesys
     return farming_mount_within(mount, root) && !farming_mount_within(root, mount);
 }
 
+// Two names for the same tree can have unrelated inode/device IDs through
+// FUSE. A plan must not count them twice or retire one source through both.
+inline std::map<std::filesystem::path, std::filesystem::path> pooled_directory_aliases(
+    std::span<std::filesystem::path const> directories)
+{
+    namespace fs = std::filesystem;
+    std::map<fs::path, fs::path> aliases;
+#ifdef __linux__
+    if (directories.size() < 2) return aliases;
+    std::vector<std::pair<fs::path, fs::path>> direct;
+    std::vector<std::pair<fs::path, FilePlacement>> shares;
+    for (auto const& directory : directories)
+    {
+        auto path = farming_mount_path(file_io::resolved_path(directory));
+        auto placement = file_placement(path);
+        if (placement.pool == FilePlacement::Pool::ordinary) direct.emplace_back(std::move(path), directory);
+        else shares.emplace_back(directory, std::move(placement));
+    }
+    if (shares.empty()) return aliases;
+    FarmingMountTable mounts;
+    std::map<FarmingMountTable::Location, fs::path> native;
+    for (auto const& [path, directory] : direct) native.emplace(mounts.location(path), directory);
+    for (auto const& [directory, placement] : shares)
+    {
+        for (auto const& backing : placement.backing_directories)
+        {
+            auto const path = mounts.location(fs::weakly_canonical(backing));
+            auto const child = native.lower_bound(path);
+            if (child != native.end() && child->first.first == path.first && farming_mount_within(child->first.second, path.second))
+            { aliases.emplace(directory, child->second); break; }
+            auto parent = path;
+            for (;;)
+            {
+                auto const at = native.find(parent);
+                if (at != native.end()) { aliases.emplace(directory, at->second); break; }
+                if (!parent.second.has_relative_path()) break;
+                parent.second = parent.second.parent_path();
+            }
+            if (aliases.contains(directory)) break;
+        }
+        if (!aliases.contains(directory)) for (auto const& backing : placement.backing_directories)
+            native.emplace(mounts.location(fs::weakly_canonical(backing)), directory);
+    }
+#else
+    (void)directories;
+#endif
+    return aliases;
+}
+
 inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::filesystem::path const> scopes,
-    bool descendants_only, bool include_read_only = false)
+    bool descendants_only, bool include_read_only = false, [[maybe_unused]] uint64_t memory_limit = UINT64_MAX)
 {
     namespace fs = std::filesystem;
     FarmingDestinationDiscovery result;
@@ -1003,6 +1093,9 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
         // Btrfs can report an anonymous device, and mounted shares need no
         // local block device. Include shares when their scope was requested.
         auto const type = uint32_t(filesystem.f_type);
+        auto const pool = type == FUSE_SUPER_MAGIC ? file_placement(*canonical).pool : FilePlacement::Pool::ordinary;
+        if (pool == FilePlacement::Pool::unraid && (*canonical == "/mnt/user" || *canonical == "/mnt/user0"))
+        { skip("Unraid share root. Select a share directory such as /mnt/user/plots to plot through it"); continue; }
         file_io::Stat info{};
         if (file_io::inspect_path(*canonical, &info)) { skip("cannot inspect mount device"); continue; }
         auto const device = std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev));
@@ -1011,7 +1104,7 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
         constexpr uint32_t ntfs_magic = 0x5346544e, zfs_magic = 0x2fc12fc1;
         bool const local = type == EXT4_SUPER_MAGIC || type == XFS_SUPER_MAGIC || type == BTRFS_SUPER_MAGIC ||
             type == ntfs_magic || type == zfs_magic || type == F2FS_SUPER_MAGIC ||
-            type == MSDOS_SUPER_MAGIC || type == file_io::exfat_magic;
+            type == MSDOS_SUPER_MAGIC || type == file_io::exfat_magic || pool == FilePlacement::Pool::mergerfs;
         if (!block && !local && !(scoped && filesystem.f_blocks > 0))
         { skip("storage backing could not be selected automatically. Specify its directory to use it"); continue; }
         if (::access(path.c_str(), W_OK | X_OK))
@@ -1037,12 +1130,19 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
         DWORD flags = 0;
         bool const inspected = ::GetVolumeInformationW(volume.data(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0);
         DWORD length = 0;
-        (void)::GetVolumePathNamesForVolumeNameW(volume.data(), nullptr, 0, &length);
-        require(length <= 1024 * 1024, "mounted volume path list exceeds its bound");
+        std::vector<wchar_t> paths(MAX_PATH + 1);
+        while (!::GetVolumePathNamesForVolumeNameW(volume.data(), paths.data(), DWORD(paths.size()), &length))
+        {
+            require(::GetLastError() == ERROR_MORE_DATA && length > paths.size(), "cannot read mounted volume paths");
+            MEMORYSTATUSEX status{}; status.dwLength = sizeof(status);
+            require(::GlobalMemoryStatusEx(&status) && length <= std::min<uint64_t>(paths.max_size(),
+                std::min<uint64_t>(memory_limit, status.ullAvailPhys) / (4 * sizeof(wchar_t))),
+                "mounted volume aliases exceed the discovery memory grant");
+            paths.resize(length);
+        }
         if (!length) continue;
-        std::vector<wchar_t> paths(length);
-        require(::GetVolumePathNamesForVolumeNameW(volume.data(), paths.data(), length, &length),
-            "cannot read mounted volume paths");
+        require(length <= paths.size() && !paths[length - 1] && (length == 1 || !paths[length - 2]),
+            "invalid mounted volume path list");
         for (auto path = paths.data(); *path; path += std::wcslen(path) + 1)
         {
             fs::path const mounted(path);
@@ -1108,17 +1208,25 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
         catch (std::runtime_error const& error) { result.skipped.emplace_back(path, error.what()); }
         return true;
     });
+    auto const aliases = pooled_directory_aliases(candidates);
+    std::erase_if(candidates, [&](auto const& path) {
+        auto const alias = aliases.find(path);
+        if (alias == aliases.end()) return false;
+        result.identities.erase(path);
+        result.skipped.emplace_back(path, "pooled view overlaps selected storage at " + file_io::path_text(alias->second));
+        return true;
+    });
     std::sort(result.skipped.begin(), result.skipped.end());
     result.skipped.erase(std::unique(result.skipped.begin(), result.skipped.end()), result.skipped.end());
     return result;
 }
 
-inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem::path const& under = {})
+inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem::path const& under = {}, uint64_t memory_limit = UINT64_MAX)
 {
-    if (under.empty()) return farming_destination_discovery({}, false);
+    if (under.empty()) return farming_destination_discovery(std::span<std::filesystem::path const>{}, false, false, memory_limit);
     require(std::filesystem::is_directory(under), "--discover-drives requires an existing directory: " + file_io::path_text(under));
     std::array const scope{farming_mount_path(file_io::resolved_path(under))};
-    return farming_destination_discovery(scope, false);
+    return farming_destination_discovery(scope, false, false, memory_limit);
 }
 
 inline std::vector<std::filesystem::path> farming_destination_candidates(std::filesystem::path const& under = {})
@@ -1236,7 +1344,8 @@ inline std::string nvme_subsystem(HANDLE disk)
 // Windows maps a volume's extents to physical disk numbers. Volume GUIDs
 // identify filesystems, never evidence that their backing disks are separate.
 // Dated measurements can also request the device GUID for each Windows disk.
-inline StorageDevice storage_device(std::filesystem::path const& directory, std::vector<std::string>* windows_disk_guids = nullptr)
+inline StorageDevice storage_device(std::filesystem::path const& directory, std::vector<std::string>* windows_disk_guids = nullptr,
+    StorageProbeCache* probes = nullptr)
 {
     namespace fs = std::filesystem;
     if (windows_disk_guids) windows_disk_guids->clear();
@@ -1247,9 +1356,42 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
     int fd = file_io::open_file(directory.c_str(), file_io::read_only | file_io::directory | file_io::close_on_exec);
     require(fd >= 0, "cannot open destination device directory");
     struct Close { int fd; ~Close() { file_io::close_file(fd); } } close{fd};
+    require(!file_io::inspect_fd(fd, &info), "cannot inspect opened destination device");
+    result.filesystem = std::to_string(uint64_t(info.st_dev));
     struct statfs filesystem{}; require(!::fstatfs(fd, &filesystem), "cannot inspect destination filesystem device");
     result.ram_backed = ram_backed_filesystem(uint64_t(filesystem.f_type));
-    if (unsigned(filesystem.f_type) == 0x9123683eu)
+    bool const zfs = unsigned(filesystem.f_type) == 0x2fc12fc1u;
+    bool const nas = unsigned(filesystem.f_type) == 0x6969u || unsigned(filesystem.f_type) == 0xff534d42u ||
+        unsigned(filesystem.f_type) == 0xfe534d42u;
+    if (nas || zfs)
+    {
+        auto mount = farming_mount_info(fd);
+        if (!mount) return result;
+        if (nas)
+        {
+            if (mount->type == "nfs" || mount->type == "nfs4" || mount->type == "cifs" || mount->type == "smb3")
+                storage_detail::network_mount(result, mount->options, mount->type.starts_with("nfs") ? 2049 : 445);
+            return result;
+        }
+        if (mount->type != "zfs") return result;
+        auto const name = mount->source.substr(0, mount->source.find('/'));
+        storage_detail::ZpoolLayout local;
+        auto* pool = &local;
+        if (probes)
+        {
+            auto [at, fresh] = probes->zpools.try_emplace(name); pool = &at->second;
+            if (fresh) *pool = storage_detail::inspect_zpool(name);
+        }
+        else local = storage_detail::inspect_zpool(name);
+        result.array = pool->array; result.pool_id = pool->pool_id; result.pool_free_bytes = pool->available;
+        for (auto const& disk : pool->disks)
+        {
+            struct stat value{};
+            if (::stat(disk.c_str(), &value) || !S_ISBLK(value.st_mode)) { result.array = {}; return result; }
+            roots.push_back(fs::path("/sys/dev/block") / (std::to_string(major(value.st_rdev)) + ":" + std::to_string(minor(value.st_rdev))));
+        }
+    }
+    else if (unsigned(filesystem.f_type) == 0x9123683eu)
     {
         struct btrfs_ioctl_fs_info_args btrfs{};
         if (!::ioctl(fd, BTRFS_IOC_FS_INFO, &btrfs))
@@ -1263,12 +1405,14 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
             result.filesystem = "btrfs:" + name.str();
             std::error_code error;
             auto devices = fs::directory_iterator(file_io::native_path("/sys/fs/btrfs") / name.str() / "devices", error);
-            if (!error) for (auto const& device : devices) roots.push_back(device.path());
+            while (!error && devices != fs::directory_iterator{} && roots.size() < btrfs.num_devices)
+            { roots.push_back(devices->path()); devices.increment(error); }
+            if (error || devices != fs::directory_iterator{} || roots.size() != btrfs.num_devices) roots.clear();
         }
     }
     else roots.push_back(file_io::native_path("/sys/dev/block") /
         (std::to_string(major(info.st_dev)) + ":" + std::to_string(minor(info.st_dev))));
-    std::set<std::string> visited, leaves;
+    std::set<std::string> visited, leaves, physical_ids, aliases;
     bool unknown = roots.empty(), nonrotating = true, all_rotating = true, all_nvme = true;
     std::function<void(fs::path, unsigned)> walk = [&](fs::path path, unsigned depth)
     {
@@ -1279,9 +1423,57 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         if (!visited.insert(file_io::path_text(path)).second) return;
         auto slaves = fs::directory_iterator(file_io::native_path(path / "slaves"), error);
         if (error) { unknown = true; return; }
-        bool child = false;
-        for (auto const& slave : slaves) { child = true; walk(slave.path(), depth + 1); }
-        if (child) return;
+        size_t children = 0;
+        while (!error && slaves != fs::directory_iterator{})
+        { ++children; walk(slaves->path(), depth + 1); slaves.increment(error); }
+        if (error || slaves != fs::directory_iterator{}) { unknown = true; return; }
+        if (children)
+        {
+            if (!depth && roots.size() == 1 && !zfs)
+            {
+                auto const level = storage_detail::attribute(path / "md/level");
+                auto const members = storage_detail::unsigned_attribute(storage_detail::attribute(path / "md/raid_disks"));
+                auto const degraded = storage_detail::attribute(path / "md/degraded");
+                auto const action = storage_detail::attribute(path / "md/sync_action");
+                if (members == children && members == physical_ids.size() &&
+                    (level == "raid0" || (degraded == "0" && action == "idle")))
+                {
+                    unsigned copies = 0;
+                    if (level == "raid10")
+                    {
+                        auto layout = storage_detail::unsigned_attribute(storage_detail::attribute(path / "md/layout"));
+                        copies = unsigned(layout & 255) * unsigned((layout >> 8) & 255);
+                    }
+                    result.array = storage_detail::array_layout(level, unsigned(members), copies);
+                }
+            }
+            return;
+        }
+        // A loop/file, zvol, network block device or virtual controller can hide
+        // the same backing media as another volume even when dev_t differs.
+        bool const nvme_subsystem = fs::exists(path.parent_path() / "subsysnqn", error) &&
+            path.string().find("/virtual/nvme-subsystem/") != std::string::npos;
+        if ((!nvme_subsystem && path.string().find("/virtual/") != std::string::npos) ||
+            path.string().find("/virtio") != std::string::npos || path.string().find("/session") != std::string::npos ||
+            path.string().find("/rport-") != std::string::npos ||
+            path.string().find("/vmbus") != std::string::npos)
+        { unknown = true; return; }
+        for (auto parent = path; parent.has_relative_path(); parent = parent.parent_path())
+        {
+            auto const host = parent.filename().string();
+            if (!host.starts_with("host") || host.size() == 4 || host.find_first_not_of("0123456789", 4) != host.npos) continue;
+            auto driver = storage_detail::attribute(parent / "scsi_host" / host / "proc_name");
+            if (driver == "megaraid_sas" || driver == "hpsa" || driver == "smartpqi" || driver == "aacraid" ||
+                driver == "arcmsr" || driver == "vmw_pvscsi" || driver == "storvsc_host")
+            { unknown = true; return; }
+            break;
+        }
+        auto links = storage_detail::block_links(path);
+        if (leaves.empty()) result.links = std::move(links);
+        else std::erase_if(result.links, [&](auto const& link)
+            { return std::find(links.begin(), links.end(), link) == links.end(); });
+        auto const zoned = storage_detail::attribute(path / "queue/zoned");
+        result.zoned |= zoned == "host-managed" || zoned == "host-aware";
         std::ifstream dev(path / "dev"); std::string device;
         if (!(dev >> device)) { unknown = true; return; }
         std::ifstream rotational(path / "queue/rotational"); unsigned rotating = 1;
@@ -1294,23 +1486,41 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         // All namespaces/paths belonging to one NVMe subsystem share a writer.
         std::ifstream nqn(path.parent_path() / "subsysnqn"); std::string subsystem;
         if (nqn >> subsystem) device = "nvme:" + subsystem;
+        else if (path.filename().string().starts_with("nvme")) { unknown = true; return; }
         else all_nvme = false;
         leaves.insert(device);
+        auto const wwid = storage_detail::attribute(path / "device/wwid");
+        if (wwid.starts_with("naa.") || wwid.starts_with("eui."))
+        { aliases.insert("scsi:" + wwid); physical_ids.insert("scsi:" + wwid); }
+        else physical_ids.insert(device);
     };
     for (auto const& root : roots) walk(root, 0);
     if (!unknown && !leaves.empty())
     {
-        result.drives.assign(leaves.begin(), leaves.end());
+        result.drives.assign(leaves.begin(), leaves.end()); result.aliases.assign(aliases.begin(), aliases.end());
         result.nonrotating = nonrotating;
         result.rotating = all_rotating;
         result.nvme = nonrotating && all_nvme;
+        if (zfs && physical_ids.size() != roots.size()) result.array = {};
     }
+    else { result.array = {}; result.links.clear(); }
 #elif defined(_WIN32)
     std::error_code error; auto path = fs::absolute(directory, error);
     if (error) return result;
     std::wstring mount(32768, L'\0');
     if (!::GetVolumePathNameW(pos2gpu::private_storage_path(path).c_str(), mount.data(), DWORD(mount.size()))) return result;
     result.ram_backed = ::GetDriveTypeW(mount.c_str()) == DRIVE_RAMDISK;
+    if (::GetDriveTypeW(mount.c_str()) == DRIVE_REMOTE)
+    {
+        HANDLE handle = ::CreateFileW(pos2gpu::private_storage_path(path).c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (handle != INVALID_HANDLE_VALUE)
+        {
+            struct Close { HANDLE handle; ~Close() { ::CloseHandle(handle); } } close{handle};
+            try { storage_detail::smb_mount(handle, result, probes ? &probes->smb : nullptr); } catch (std::system_error const&) {}
+        }
+        return result;
+    }
     std::array<wchar_t, 64> name{};
     if (!::GetVolumeNameForVolumeMountPointW(mount.c_str(), name.data(), DWORD(name.size()))) return result;
     std::wstring volume(name.data());
@@ -1324,7 +1534,6 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         ~NativeFile() { if (value != INVALID_HANDLE_VALUE) ::CloseHandle(value); }
     } source{::CreateFileW(volume.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr)};
     if (source.value == INVALID_HANDLE_VALUE) return result;
-    constexpr DWORD maximum_extents = 1024;
     std::vector<uint8_t> encoded(sizeof(VOLUME_DISK_EXTENTS));
     std::set<DWORD> disks;
     for (unsigned attempt = 0; attempt < 3; ++attempt)
@@ -1334,11 +1543,15 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         bool const complete = ::DeviceIoControl(source.value, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
             nullptr, 0, encoded.data(), DWORD(encoded.size()), &returned, nullptr);
         if (!complete && ::GetLastError() != ERROR_MORE_DATA) return result;
-        if (returned < sizeof(DWORD) || !extents->NumberOfDiskExtents || extents->NumberOfDiskExtents > maximum_extents) return result;
+        constexpr size_t header = offsetof(VOLUME_DISK_EXTENTS, Extents);
+        if (returned < sizeof(DWORD) || !extents->NumberOfDiskExtents ||
+            extents->NumberOfDiskExtents > (std::numeric_limits<DWORD>::max() - header) / sizeof(DISK_EXTENT)) return result;
         size_t const required = offsetof(VOLUME_DISK_EXTENTS, Extents) + size_t(extents->NumberOfDiskExtents) * sizeof(DISK_EXTENT);
         if (!complete)
         {
-            if (required <= encoded.size()) return result;
+            MEMORYSTATUSEX status{}; status.dwLength = sizeof(status);
+            if (required <= encoded.size() || !::GlobalMemoryStatusEx(&status) ||
+                required > status.ullAvailPhys / 8 || required > encoded.max_size()) return result;
             encoded.resize(required); continue;
         }
         if (returned < required || returned > encoded.size()) return result;
@@ -1369,8 +1582,27 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
         if (device->Size < sizeof(STORAGE_DEVICE_DESCRIPTOR) || device->Size > returned || device->Version < sizeof(STORAGE_DEVICE_DESCRIPTOR)) return result;
         // Virtual disks and storage arrays can share backing media despite
         // having distinct disk numbers. Their unresolved topology serializes.
-        if (device->BusType == BusTypeUnknown || device->BusType == BusTypeVirtual || device->BusType == BusTypeFileBackedVirtual ||
-            device->BusType == BusTypeSpaces || device->BusType == BusTypeRAID || device->BusType >= BusTypeMax) return result;
+        if (device->BusType == BusTypeSpaces)
+        {
+            if (disks.size() != 1) return result;
+            if (!probes) storage_detail::inspect_spaces(number, result);
+            else
+            {
+                auto [at, fresh] = probes->spaces.try_emplace(number);
+                if (fresh) storage_detail::inspect_spaces(number, at->second);
+                auto filesystem_name = std::move(result.filesystem); result = at->second; result.filesystem = std::move(filesystem_name);
+            }
+            return result;
+        }
+        if (device->BusType == BusTypeUnknown || device->BusType == BusTypeScsi || device->BusType == BusTypeVirtual || device->BusType == BusTypeFileBackedVirtual ||
+            device->BusType == BusTypeiScsi || device->BusType == BusTypeFibre || device->BusType == BusTypeRAID || device->BusType >= BusTypeMax) return result;
+        if (disks.size() == 1 && (device->BusType == BusTypeSas || device->BusType == BusTypeUsb))
+        {
+            SCSI_ADDRESS address{};
+            if (::DeviceIoControl(disk.value, IOCTL_SCSI_GET_ADDRESS, nullptr, 0, &address, sizeof(address), &returned, nullptr) &&
+                returned >= sizeof(address) && address.Length == sizeof(address))
+                result.links.push_back({"scsi-port:" + std::to_string(address.PortNumber), 0});
+        }
         if (windows_disk_guids)
         {
             STORAGE_DEVICE_NUMBER_EX id{};
@@ -1413,9 +1645,9 @@ inline void DiskIoGovernor::register_directory(std::filesystem::path const& dire
 inline std::vector<size_t> writer_groups(std::span<StorageDevice const> devices)
 {
     std::vector<size_t> groups(devices.size(), 0);
-    // Unknown topology might overlap any known device. Serialize the whole
-    // job in that case rather than infer physical independence from st_dev.
-    if (std::any_of(devices.begin(), devices.end(), [](auto const& item) { return item.drives.empty(); })) return groups;
+    // Unresolved volumes share a writer and conflict with every other writer
+    // at admission. This conflict is not transitive between two known disks.
+    // Distinct IPs/shares can still be aliases of one multi-homed NAS.
     for (size_t i = 0; i < groups.size(); ++i) groups[i] = i;
     // Join aliases by their leaves once, including volumes spanning more
     // than one disk. Keep group numbers in first-destination order.
@@ -1428,12 +1660,23 @@ inline std::vector<size_t> writer_groups(std::span<StorageDevice const> devices)
         return i;
     };
     std::map<std::string_view, size_t> leaves;
+    size_t remote = SIZE_MAX, memory = SIZE_MAX, opaque = SIZE_MAX;
     for (size_t i = 0; i < devices.size(); ++i)
-        for (auto const& drive : devices[i].drives)
+    {
+        auto join = [&](auto& index, std::string_view key)
         {
-            auto [at, added] = leaves.try_emplace(drive, i);
+            auto [at, added] = index.try_emplace(key, i);
             if (!added) groups[root(i)] = root(at->second);
+        };
+        for (auto const& drive : devices[i].drives) join(leaves, drive);
+        for (auto const& alias : devices[i].aliases) join(leaves, alias);
+        if (devices[i].drives.empty())
+        {
+            auto& shared = devices[i].ram_backed ? memory : !devices[i].remote_endpoint.empty() ? remote : opaque;
+            if (shared == SIZE_MAX) shared = i;
+            else groups[root(i)] = root(shared);
         }
+    }
     for (size_t i = 0; i < groups.size(); ++i) groups[i] = root(i);
     std::vector<size_t> names(groups.size(), SIZE_MAX);
     size_t next = 0;
@@ -1444,5 +1687,105 @@ inline std::vector<size_t> writer_groups(std::span<StorageDevice const> devices)
         group = name;
     }
     return groups;
+}
+// An unavailable directory retains its saved filesystem name. Link its forecast
+// to a matching observed writer when that name identifies exactly one group.
+// Its backing remains opaque for admission, since native device numbers can be
+// reused after a reboot. An unmatched directory cannot join two observed disks.
+inline std::vector<size_t> farming_forecast_groups(std::span<StorageDevice const> devices)
+{
+    auto groups = writer_groups(devices);
+    if (std::none_of(devices.begin(), devices.end(), storage_backing_unknown)) return groups;
+    std::map<std::string_view, size_t> known;
+    for (size_t i = 0; i < devices.size(); ++i) if (!storage_backing_unknown(devices[i]) && !devices[i].filesystem.empty())
+    {
+        auto [at, fresh] = known.try_emplace(devices[i].filesystem, groups[i]);
+        if (!fresh && at->second != groups[i]) at->second = SIZE_MAX;
+    }
+    for (size_t i = 0; i < devices.size(); ++i) if (storage_backing_unknown(devices[i]))
+    {
+        auto at = known.find(devices[i].filesystem);
+        if (at != known.end() && at->second != SIZE_MAX) groups[i] = at->second;
+    }
+    return groups;
+}
+// Older plans serialized the entire job around any unresolved destination. Preserve that more conservative assignment
+// when the same directory now exposes additional topology.
+inline bool refined_storage(StorageDevice const& device)
+{ return device.drives.empty() || !device.pool_id.empty() || device.array.layout.starts_with("zfs-"); }
+template<class Directories>
+inline std::vector<size_t> farming_writer_groups(std::span<StorageDevice const> devices,
+    Directories const& saved, std::span<size_t const> present = {})
+{
+    auto groups = writer_groups(devices);
+    if (saved.empty() || std::any_of(saved.begin(), saved.end(), [&](auto const& d) { return d.resource != saved.front().resource; }))
+        return groups;
+    auto const count = present.empty() ? std::min(saved.size(), devices.size()) : present.size();
+    bool refined = false;
+    std::set<size_t> previous;
+    for (size_t i = 0; i < count; ++i)
+    {
+        auto const& old = saved[present.empty() ? i : present[i]];
+        refined |= !old.storage.known_device && refined_storage(devices[i]);
+        previous.insert(groups[i]);
+    }
+    if (!refined || previous.size() < 2) return groups;
+    std::map<size_t, size_t> names;
+    for (auto& group : groups)
+    {
+        if (previous.contains(group)) group = *previous.begin();
+        group = names.try_emplace(group, names.size()).first->second;
+    }
+    return groups;
+}
+// Split a transport ceiling among distinct active physical resources, once per
+// writer even when several paths or subvolumes alias it. Opaque links provide
+// no independent read gain over one conservative unsampled volume.
+inline std::vector<uint64_t> storage_read_ceilings(std::span<StorageDevice const> devices, std::span<size_t const> writers,
+    std::span<size_t const> forecast_jobs = {})
+{
+    require(devices.size() == writers.size() && (forecast_jobs.empty() || forecast_jobs.size() == devices.size()),
+        "storage resource count differs from destination count");
+    struct Path { std::set<size_t> writers; uint64_t ceiling = UINT64_MAX; size_t first_job = SIZE_MAX; bool shared_jobs = false; };
+    std::map<std::string_view, Path> paths;
+    for (size_t i = 0; i < devices.size(); ++i) for (auto const& link : devices[i].links)
+    {
+        auto& path = paths[link.id]; path.writers.insert(writers[i]);
+        if (link.bytes_per_second) path.ceiling = std::min(path.ceiling, link.bytes_per_second);
+        if (!forecast_jobs.empty())
+        {
+            if (path.first_job == SIZE_MAX) path.first_job = forecast_jobs[i];
+            else path.shared_jobs |= path.first_job != forecast_jobs[i];
+        }
+    }
+    std::vector<uint64_t> rates(devices.size(), UINT64_MAX);
+    for (size_t i = 0; i < devices.size(); ++i) for (auto const& link : devices[i].links)
+    {
+        auto const& path = paths.at(link.id);
+        // A saved forecast already includes its own service envelope. Only
+        // introduce transport sharing for newly competing jobs and writers.
+        if (!forecast_jobs.empty() && (!path.shared_jobs || path.writers.size() == 1)) continue;
+        auto ceiling = path.ceiling;
+        if (ceiling == UINT64_MAX)
+        {
+            if (path.writers.size() == 1) continue;
+            ceiling = uint64_t(farming_storage_profile({}).read_bytes_per_second);
+        }
+        rates[i] = std::min(rates[i], std::max<uint64_t>(1, ceiling / path.writers.size()));
+    }
+    return rates;
+}
+inline FarmingDestination farming_device_profile(StorageDevice const& device, FarmingDestination value, uint64_t ceiling = UINT64_MAX)
+{
+    bool const estimate_rate = !value.read_bytes_per_second;
+    bool const estimate_queues = !value.read_concurrency;
+    value.known_device = !device.drives.empty() && (device.rotating || device.nonrotating);
+    value.opaque_backing = storage_backing_unknown(device);
+    value.nonrotating = value.known_device && device.nonrotating;
+    value = farming_storage_profile(value, device.nvme);
+    if (value.known_device && estimate_rate) value.read_bytes_per_second *= device.array.columns;
+    if (value.known_device && estimate_queues) value.read_concurrency = value.read_concurrency * std::min(1024u / value.read_concurrency, device.array.read_queues);
+    value.read_bytes_per_second = std::min(value.read_bytes_per_second, static_cast<long double>(ceiling));
+    return value;
 }
 } // namespace group_grow

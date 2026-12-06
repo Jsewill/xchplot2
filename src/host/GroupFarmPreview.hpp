@@ -36,6 +36,7 @@ inline std::string farming_preview_text(FarmingPreview const& preview)
 inline FarmingPreview parse_farming_preview(std::string const& body, uint64_t memory_limit = 256 * 1024 * 1024,
     FarmingStateLoad mode = FarmingStateLoad::recovery)
 {
+    require(body.size() < memory_limit / 4, "farming preview exceeds its parsing memory budget");
     std::istringstream in(body);
     std::string version, source, state;
     std::getline(in, version);
@@ -45,7 +46,8 @@ inline FarmingPreview parse_farming_preview(std::string const& body, uint64_t me
     preview.version = version == "ordinary-group-farming-preview-v1" ? 1 : 2;
     size_t count = 0;
     in >> std::quoted(preview.source_digest) >> std::quoted(source) >> count;
-    require(in && count <= 1024 && ((source.empty() && preview.source_digest.empty()) ||
+    require(in && count <= uint64_t(in.rdbuf()->in_avail()) && count < memory_limit / sizeof(decltype(preview.relocations)::value_type) &&
+        ((source.empty() && preview.source_digest.empty()) ||
         (!source.empty() && preview.source_digest.size() == 64 &&
             preview.source_digest.find_first_not_of("0123456789abcdef") == std::string::npos)),
         "invalid farming preview source");

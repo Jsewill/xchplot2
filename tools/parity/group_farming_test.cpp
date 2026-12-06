@@ -721,13 +721,13 @@ void test_extent_admission()
     bool bounded = false;
     try
     {
-        farming_assess(c, {hdd()}, plan.destinations, counts);
+        farming_assess(c, {hdd()}, plan.destinations, counts, 1024 * 1024);
     }
     catch (FarmingResourceError const& error)
     {
-        bounded = !error.memory_budget;
+        bounded = error.memory_budget;
     }
-    check(bounded, "permanent file work limit was not distinguished from RAM pressure");
+    check(bounded, "a complete large extent escaped its event memory grant");
     c = {};
     c.deadline_seconds = 20;
     c.challenge_seconds = 0.1L;
@@ -1504,6 +1504,21 @@ void test_cached_comparison_bound()
               !farming_detail::better(config, cold, cached),
           "optional cache descent exceeded its comparison budget or discarded a certified baseline");
 }
+void test_large_automatic_layout()
+{
+    FarmingConfig config; config.k = 26;
+    config.max_eligible_families_per_resource = 4096;
+    config.deadline_seconds = config.challenge_seconds = 1000000;
+    constexpr uint64_t files = 300000;
+    auto const one = farming_detail::size(farming_detail::member_bytes(config) + std::ldexp(2.0L, config.k - 6) + 256);
+    auto drive = hdd(one * files);
+    drive.max_file_bytes = one;
+    drive.max_groups = drive.max_total_members = files;
+    auto plan = farming_plan(config, {drive});
+    check(plan.feasible && plan.destinations.front().files == files && plan.destinations.front().total_members == files &&
+          plan.all_layout_combinations == false && !plan.additional_members_upper_bound,
+          "large automatic layouts must remain eligible and report the coverage of their search");
+}
 void test_fleet()
 {
     FarmingConfig c; c.k = 26;
@@ -1659,6 +1674,18 @@ void test_capacity_refinement()
     check(cached.feasible && cached.member_cap == 16 && assess(cached.member_cap).feasible && configs == original,
           "capacity refinement changed committed cohort costs or missed their cache boundary");
 }
+void test_wide_resource_schedule()
+{
+    auto drive = hdd(); drive.resource = 7; drive.max_groups = drive.max_total_members = 1;
+    std::vector<FarmingDestination> drives(size_t(UINT16_MAX) + 2, drive);
+    auto const physical = farming_detail::topology(drives);
+    auto const lane = drives.size() - 1;
+    auto config = FarmingConfig{}; config.group_members_override = 1;
+    auto layout = farming_detail::candidate(config, drive, 1, 256, physical.ranks[lane], physical.lanes[lane]);
+    check(physical.resources.size() == 1 && layout.files == 1 && layout.resource_file(0) == lane &&
+        layout.resource_file(1) == drives.size() + lane, "a large shared resource wrapped its identity schedule");
+    rejects([&] { (void)layout.resource_file(UINT64_MAX); }, "a large resource accepted an overflowing ordinal");
+}
 int main()
 {
     try
@@ -1678,10 +1705,12 @@ int main()
         test_numerical_adjustments();
         test_capacity_refinement();
         test_large_frozen_expansion();
+        test_wide_resource_schedule();
         test_small_exhaustive();
         test_joint_cache_assignment();
         test_cached_search_boundary();
         test_cached_comparison_bound();
+        test_large_automatic_layout();
         test_extent_member_churn();
         test_explicit_family_tradeoff();
         test_sparse_automatic_search();

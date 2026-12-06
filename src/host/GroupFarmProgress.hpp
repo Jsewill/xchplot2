@@ -73,7 +73,7 @@ inline FarmingProgressAssignment assignment(FarmingCohort const& value)
 }
 inline std::vector<FarmingProgressAssignment> assignments(FarmingState const& state, FarmingDirectory const& directory, uint64_t files)
 {
-    std::vector<FarmingProgressAssignment> result; result.reserve(directory.cohorts.size() + 1);
+    std::vector<FarmingProgressAssignment> result; result.reserve(size_t(std::min<uint64_t>(files, grow_add(directory.cohorts.size(), 1))));
     for (size_t i = 0; i <= directory.cohorts.size(); ++i)
     {
         auto const cohort = i < directory.cohorts.size() ? directory.cohorts[i] : farming_cohort(state, directory, directory.layout_first);
@@ -113,7 +113,7 @@ inline void validate(FarmingProgress const& value)
         value.source_policy_revision <= value.source_revision, "invalid farming progress binding");
     text(value.fingerprint, 256); text(value.directory_identity, 256); text(value.summary.observed_at, 128);
     text(value.summary.writer_state, 128); require(!value.summary.writer_state.empty(), "farming progress lacks writer observation state");
-    require(value.granted_extents.size() <= farming_detail::maximum_files && value.extents.size() <= value.granted_extents.size() &&
+    require(value.extents.size() <= value.granted_extents.size() &&
         value.granted_sealed_files <= value.sealed_files && value.sealed_files <= value.extents.size() &&
         value.granted_sealed_files <= value.granted_extents.size() && stop(value.granted_fill_stop) && stop(value.fill_stop) &&
         (value.fill_stop.empty() || value.sealed_files == value.extents.size()) &&
@@ -132,16 +132,16 @@ inline void validate(FarmingProgress const& value)
             (file >= value.granted_sealed_files || extent == value.granted_extents[file]),
             "farming progress enlarged or changed an immutable member grant");
     }
-    require(value.assignments.size() <= 1025 && bool(value.assignments.size()) == bool(value.granted_extents.size()),
+    require(value.assignments.size() <= value.granted_extents.size() && bool(value.assignments.size()) == bool(value.granted_extents.size()),
         "invalid farming progress identity coverage");
     for (size_t i = 0; i < value.assignments.size(); ++i)
     {
         auto const& row = value.assignments[i]; auto const& plan = row.layout;
         FarmingConfig config; config.k = row.k; config.strength = row.strength; farming_detail::validate(config, {});
         require((!i ? !row.first_file : value.assignments[i - 1].first_file < row.first_file) &&
-            row.first_file < value.granted_extents.size() && row.identity_resources && row.identity_resources <= 1024 &&
+            row.first_file < value.granted_extents.size() && row.identity_resources &&
             row.identity_resource < row.identity_resources && row.identity_epoch < value.source_revision &&
-            plan.resource_lanes && plan.resource_lanes <= 1024 && plan.resource_rank < plan.resource_lanes &&
+            plan.resource_lanes && plan.resource_rank < plan.resource_lanes &&
             plan.collection_bits <= 8 && plan.collection_slots && plan.collection_slots <= (1u << plan.collection_bits),
             "invalid farming progress identity assignment");
     }
@@ -326,24 +326,26 @@ inline FarmingProgressOverlay overlay_farming_progress(FarmingState& state, size
 }
 inline uint64_t farming_progress_size_bound(FarmingState const& state, size_t lane)
 {
-    require(lane < state.directories.size() && farming_grants(state, state.directories[lane]).size() <= farming_detail::maximum_files &&
-        state.directories[lane].cohorts.size() <= 1024, "farming progress size exceeds its work bound");
+    require(lane < state.directories.size(), "invalid farming progress directory");
     auto const& directory = state.directories[lane];
-    return 8192 + farming_grants(state, directory).size() * 16 + (directory.cohorts.size() + 1) * 512;
+    return grow_add(grow_add(8192, farming_detail::product(farming_grants(state, directory).size(), 16)),
+        farming_detail::product(grow_add(directory.cohorts.size(), 1), 512));
 }
 inline uint64_t farming_progress_memory_bound(FarmingState const& state, size_t lane)
 {
     auto const bytes = farming_progress_size_bound(state, lane); auto const& directory = state.directories[lane];
-    return 64 * 1024 + bytes * 4 + farming_grants(state, directory).size() * sizeof(uint16_t) * 4 +
-        (directory.cohorts.size() + 1) * sizeof(FarmingProgressAssignment) * 4;
+    return grow_add(grow_add(64 * 1024, farming_detail::product(farming_grants(state, directory).size(), sizeof(uint16_t) * 4)),
+        grow_add(farming_detail::product(bytes, 4),
+            farming_detail::product(grow_add(directory.cohorts.size(), 1), sizeof(FarmingProgressAssignment) * 4)));
 }
 inline uint64_t farming_progress_memory_bound(FarmingProgress const& progress)
 {
     farming_progress_detail::validate(progress);
-    uint64_t const bytes = 8192 + progress.granted_extents.size() * 16 + progress.assignments.size() * 512;
-    return 64 * 1024 + bytes * 4 +
-        (progress.granted_extents.capacity() + progress.extents.capacity()) * sizeof(uint16_t) * 2 +
-        progress.assignments.capacity() * sizeof(FarmingProgressAssignment) * 4;
+    uint64_t const bytes = grow_add(8192, grow_add(farming_detail::product(progress.granted_extents.size(), 16),
+        farming_detail::product(progress.assignments.size(), 512)));
+    return grow_add(grow_add(64 * 1024, farming_detail::product(bytes, 4)), grow_add(
+        farming_detail::product(grow_add(progress.granted_extents.capacity(), progress.extents.capacity()), sizeof(uint16_t) * 2),
+        farming_detail::product(progress.assignments.capacity(), sizeof(FarmingProgressAssignment) * 4)));
 }
 inline std::string farming_progress_text(FarmingProgress const& value)
 {
@@ -386,14 +388,15 @@ inline FarmingProgress parse_farming_progress(std::string const& body, uint64_t 
     result.version = magic == "ordinary-group-farming-progress-v2" ? 2 : 1;
     in >> std::quoted(result.job_id) >> std::quoted(result.fingerprint) >> std::quoted(result.directory_identity) >> std::quoted(result.source_policy)
         >> result.source_revision >> result.source_policy_revision >> result.sequence >> result.capacity_bytes >> result.progress_reserved_bytes >> result.headroom_bytes;
-    uint64_t expanded = body.size() * 4 + 64 * 1024;
+    uint64_t expanded = grow_add(farming_detail::product(body.size(), 4), 64 * 1024);
     require(expanded <= memory_limit, "farming progress exceeds its parsing memory budget");
     auto extents = [&](std::vector<uint16_t>& values, uint64_t& sealed, std::string& reason)
     {
         uint64_t count = 0; in >> sealed >> std::quoted(reason) >> count;
-        require(in && count <= farming_detail::maximum_files && count * sizeof(uint16_t) <= memory_limit - expanded,
+        require(in && count <= uint64_t(in.rdbuf()->in_avail()) &&
+            count <= (memory_limit - expanded) / (3 * sizeof(uint16_t)),
             "farming progress extents exceed their parsing memory budget");
-        expanded += count * sizeof(uint16_t); values.reserve(size_t(count));
+        expanded += count * (3 * sizeof(uint16_t));
         for (uint64_t file = 0; file < count; ++file)
         {
             unsigned value = 0; in >> value;
@@ -403,19 +406,19 @@ inline FarmingProgress parse_farming_progress(std::string const& body, uint64_t 
     extents(result.granted_extents, result.granted_sealed_files, result.granted_fill_stop);
     extents(result.extents, result.sealed_files, result.fill_stop);
     uint64_t rows = 0; in >> rows;
-    require(in && rows <= 1025 && rows * sizeof(FarmingProgressAssignment) <= memory_limit - expanded,
+    require(in && rows <= result.granted_extents.size() && rows <= uint64_t(in.rdbuf()->in_avail()) &&
+        rows <= (memory_limit - expanded) / (3 * sizeof(FarmingProgressAssignment)),
         "farming progress identity rows exceed their parsing memory budget");
-    result.assignments.reserve(size_t(rows));
     for (uint64_t i = 0; i < rows; ++i)
     {
         FarmingProgressAssignment row; auto& p = row.layout;
-        unsigned k = 0, strength = 0, slots = 0, bits = 0, collection = 0, rank = 0, lanes = 0;
+        unsigned k = 0, strength = 0, slots = 0, bits = 0, collection = 0;
         in >> row.first_file >> row.identity_resources >> row.identity_resource >> row.identity_epoch >> k >> strength >> p.schedule >> slots
-            >> bits >> collection >> rank >> lanes;
-        require(in && k <= UINT8_MAX && strength <= UINT8_MAX && slots <= UINT16_MAX && bits <= 8 && collection <= UINT8_MAX &&
-            rank <= UINT16_MAX && lanes <= UINT16_MAX, "invalid farming progress identity row");
+            >> bits >> collection >> p.resource_rank >> p.resource_lanes;
+        require(in && k <= UINT8_MAX && strength <= UINT8_MAX && slots <= UINT16_MAX && bits <= 8 && collection <= UINT8_MAX,
+            "invalid farming progress identity row");
         row.k = uint8_t(k); row.strength = uint8_t(strength); p.collection_slots = uint16_t(slots); p.collection_bits = uint8_t(bits);
-        p.collection_base = uint8_t(collection); p.resource_rank = uint16_t(rank); p.resource_lanes = uint16_t(lanes); result.assignments.push_back(row);
+        p.collection_base = uint8_t(collection); result.assignments.push_back(row);
     }
     auto& summary = result.summary;
     in >> std::quoted(summary.observed_at) >> std::quoted(summary.writer_state) >> summary.completed_files >> summary.completed_members

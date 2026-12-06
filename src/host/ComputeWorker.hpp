@@ -159,6 +159,8 @@ struct WorkerGenerationEstimate
     unsigned prior_min_samples = 0;
     uint64_t prior_oldest_utc = 0;
     bool measured_packed_batch = false;
+    uint32_t ingress_interface = 0;
+    long double wire_bytes_per_member = 0;
 };
 struct WorkerStats
 {

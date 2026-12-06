@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(pos2-gpu VERSION 0.15.0 LANGUAGES C CXX)
+project(pos2-gpu VERSION 0.15.1 LANGUAGES C CXX)
 include(cmake/BuildVersion.cmake)
 
 if(WIN32)

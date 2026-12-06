@@ -50,7 +50,8 @@ std::atomic<unsigned> writes_before_failure{0};
 std::atomic<bool> reject_retired_receipt{false};
 std::atomic<bool> reject_atomic_retirement{false};
 std::atomic<unsigned> retirement_flags{0};
-std::atomic<bool> slow_checkpoint_writes{false}, slow_next_sync{false};
+std::atomic<bool> slow_checkpoint_writes{false};
+std::atomic<unsigned> next_sync_ms{0};
 std::atomic<bool> observe_oversized_partial{false};
 std::atomic<uint64_t> oversized_partial_reads{0};
 std::atomic<bool> observe_index_writes{false};
@@ -241,7 +242,7 @@ extern "C" int __wrap_fsync(int fd)
 {
     hold_shared_storage(fd, true);
     summary_gate_observer.observe(fd);
-    if (slow_next_sync.exchange(false)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (auto const delay = next_sync_ms.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     {
         std::lock_guard lock(segment_sync_failure.mutex); auto& state = segment_sync_failure;
         if (state.armed && (!state.after_payload || state.payload))
@@ -1201,24 +1202,26 @@ void fresh_checkpoint_forecast(fs::path const& root)
         Engine engine(path.string(), cfg, false, initial_identity(22)); engine.confirm_identity();
         unsigned observations = 0;
         uint64_t first_sync = 0, measured_sync = 0;
-        long double revised = 0;
+        long double revised = 0, sustained = 0;
         engine.fresh_write([&](uint64_t peak, long double remaining)
         {
             require(peak && remaining > 0, "fresh output offered an empty service forecast");
             if (!observations++)
             {
                 first_sync = engine.stats().sync_ns;
-                slow_next_sync = intermediate;
+                if (intermediate) next_sync_ms = 10;
             }
-            else
+            else if (observations == 2)
             {
                 measured_sync = engine.stats().sync_ns - first_sync;
                 revised = remaining;
+                next_sync_ms = 1000;
             }
+            else if (!sustained) sustained = remaining;
         });
         require(engine.append(Members(raw)).accepted, "fresh checkpoint forecast input was refused");
         if (intermediate)
-            require(observations == 2 && measured_sync >= 10000000 && revised >= measured_sync &&
+            require(observations >= 3 && measured_sync >= 10000000 && revised >= measured_sync && sustained >= 100000000 &&
                 contents(path) == reference, "fresh output lost a measured future sync or changed ordinary bytes");
         else
         {
@@ -1613,11 +1616,19 @@ void pipeline_barriers(fs::path const& root, ExternalConfig const& ext)
         {
             auto options = cfg; options.window_bytes = window;
             single.bandwidth = std::make_shared<DiskIoGovernor>(DiskIoGovernor::Sampler{});
+            single.bandwidth->register_directory(single.scratch.front().directory);
+            // The first real, synced extent crosses the service window even
+            // on a fast test filesystem, without slowing a syscall or writing
+            // a calibration file.
+            single.bandwidth->observe_durable_write(source, DurableWriteHistory::minimum_bytes,
+                DurableWriteHistory::interval_ns - 2, 1, DiskIoGovernor::Clock::time_point{});
             auto const path = root / ("single-scratch-" + std::to_string(window));
             auto const stats = complete(path, input, single, false, options);
             require(stats.merge_inputs == 2 && contents(path) == expected &&
                 (single.bandwidth->bandwidth(source) > 0) == (independent && window > cfg.window_bytes),
                 "single HDD read-ahead exceeded its cache or changed the packed output");
+            require(single.bandwidth->write_ns_per_byte(source) > 0,
+                "the single-root external writer did not account its completed extents");
         }
     }
     std::vector<FragmentRegion> regions;

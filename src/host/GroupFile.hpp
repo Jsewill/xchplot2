@@ -138,7 +138,7 @@ inline bool refs_group_inode(uint64_t low, uint64_t high, uint64_t& inode)
     inode = (high << 32) | low;
     return true;
 }
-struct Space { uint64_t f_bsize = 0, f_frsize = 0, f_blocks = 0, f_bavail = 0; };
+struct Space { uint64_t f_bsize = 0, f_frsize = 0, f_blocks = 0, f_bavail = 0, committed_free_bytes = 0; };
 struct IoVec { void* iov_base; size_t iov_len; };
 inline bool is_regular(unsigned mode) { return mode == _S_IFREG; }
 inline bool is_directory(unsigned mode) { return mode == _S_IFDIR; }
@@ -301,7 +301,27 @@ inline int space_handle(HANDLE file, Space* out)
         !::GetDiskFreeSpaceExW(volume.c_str(), &user_free, &all, &free)) return failed();
     uint64_t const unit = uint64_t(sectors) * bytes;
     if (!unit) { errno = EINVAL; return -1; }
-    *out = {unit, unit, all.QuadPart / unit, user_free.QuadPart / unit}; return 0;
+    *out = {unit, unit, all.QuadPart / unit, user_free.QuadPart / unit};
+    // GetDiskSpaceInformationW also accounts for thin Storage Spaces and
+    // the caller's quota. Resolve at runtime for older systems and SDKs.
+    struct Allocation
+    {
+        ULONGLONG actual_total, actual_available, actual_unavailable, caller_total, caller_available, caller_unavailable;
+        ULONGLONG used, reserved, volume_reserve, committed, pool_available;
+        DWORD sectors, sector_bytes;
+    };
+    using Query = HRESULT (WINAPI*)(LPCWSTR, Allocation*);
+    static auto const query = reinterpret_cast<Query>(::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "GetDiskSpaceInformationW"));
+    Allocation storage{};
+    if (query && query(volume.c_str(), &storage) == S_OK)
+    {
+        uint64_t const cluster = uint64_t(storage.sectors) * storage.sector_bytes;
+        if (cluster && storage.caller_available <= UINT64_MAX / cluster)
+            out->f_bavail = std::min(out->f_bavail, storage.caller_available * cluster / unit);
+        if (cluster && storage.committed <= UINT64_MAX / cluster)
+            out->committed_free_bytes = storage.committed * cluster;
+    }
+    return 0;
 }
 inline int space_fd(int fd, Space* out) { return space_handle(handle(fd), out); }
 template <typename Path> inline int space_path(Path const& path, Space* out)
@@ -698,6 +718,42 @@ inline bool same_file(Stat const& a, Stat const& b)
     return a.st_dev == b.st_dev && a.st_ino_high == b.st_ino_high && native_inode_low(a) == native_inode_low(b);
 #else
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+#endif
+}
+
+// A FUSE or network client can retain the former link count separately at
+// each name. Publication checks need a current observation of that entry.
+#ifndef _WIN32
+inline int inspect_publication_at(int directory, char const* name, Stat* out)
+{
+#ifdef __linux__
+    int const flags = *name ? AT_SYMLINK_NOFOLLOW : AT_EMPTY_PATH;
+    struct statx current{};
+    int const status = ::statx(directory, name, flags | AT_STATX_FORCE_SYNC, STATX_BASIC_STATS, &current);
+    if (status && errno != ENOSYS && errno != EOPNOTSUPP && errno != EINVAL) return -1;
+#endif
+    int const result = *name ? ::fstatat(directory, name, out, AT_SYMLINK_NOFOLLOW) : ::fstat(directory, out);
+#ifdef __linux__
+    if (!result && !status && (current.stx_mask & (STATX_INO | STATX_NLINK)) == (STATX_INO | STATX_NLINK) &&
+        (out->st_ino != current.stx_ino || out->st_nlink != current.stx_nlink)) { errno = ESTALE; return -1; }
+#endif
+    return result;
+}
+#endif
+template<typename Path> inline int inspect_publication_link(Path const& path, Stat* out, FileUse use = FileUse::group)
+{
+#ifdef __linux__
+    (void)use; return inspect_publication_at(AT_FDCWD, native_path(path).c_str(), out);
+#else
+    return inspect_link(path, out, use);
+#endif
+}
+inline int inspect_publication_fd(int fd, Stat* out, FileUse use = FileUse::group)
+{
+#ifdef __linux__
+    (void)use; return inspect_publication_at(fd, "", out);
+#else
+    return inspect_fd(fd, out, use);
 #endif
 }
 

@@ -159,7 +159,6 @@ namespace profile_detail
 inline void profile_require(bool condition, char const* message)
 { if (!condition) throw std::runtime_error(message); }
 inline constexpr size_t profile_bytes = 16 * 1024 * 1024;
-inline constexpr size_t config_bytes = 1024 * 1024;
 inline constexpr uint64_t parsing_memory_bytes = 256 * 1024 * 1024;
 struct Json
 {
@@ -520,7 +519,7 @@ inline FarmingProfile read_farming_profile(std::istream& in, uint64_t max_memory
 inline std::optional<FarmingProfile> read_replot_farming_profile(std::istream& in, uint64_t max_memory_bytes = profile_detail::parsing_memory_bytes)
 {
     using namespace profile_detail;
-    auto const document = JsonReader(read_text(in, std::min<uint64_t>(profile_bytes, max_memory_bytes / 4)), max_memory_bytes).read_native();
+    auto const document = JsonReader(read_text(in, max_memory_bytes / 4), max_memory_bytes, max_memory_bytes / 512).read_native();
     // Resource-only migration inputs do not claim an ordinary reader profile.
     // Their resource policy is validated separately by the migration planner.
     auto const* kind = field(document, "kind");
@@ -609,8 +608,8 @@ inline std::wstring windows_argument(std::wstring_view value)
 }
 struct ProcessResult
 { bool started = false, timed_out = false, limit_exceeded = false; int exit_code = -1; std::string output; };
-inline ProcessResult run_chia(std::filesystem::path const& executable, std::filesystem::path const& root,
-    char const* endpoint, std::chrono::milliseconds timeout, uint64_t limit)
+inline ProcessResult run_query(std::filesystem::path const& executable, std::vector<std::filesystem::path> const& parameters,
+    std::chrono::milliseconds timeout, uint64_t limit)
 {
     ProcessResult result; auto const deadline = std::chrono::steady_clock::now() + timeout;
 #ifdef _WIN32
@@ -621,8 +620,8 @@ inline ProcessResult run_chia(std::filesystem::path const& executable, std::file
     HANDLE input = ::CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
         &attributes, OPEN_EXISTING, 0, nullptr);
     if (input == INVALID_HANDLE_VALUE) { ::CloseHandle(read); ::CloseHandle(write); return result; }
-    std::wstring command = windows_argument(executable.wstring()) + L" --root-path " + windows_argument(root.wstring()) + L" rpc harvester ";
-    for (char const* c = endpoint; *c; ++c) command += wchar_t(*c);
+    std::wstring command = windows_argument(executable.wstring());
+    for (auto const& parameter : parameters) command += L" " + windows_argument(parameter.wstring());
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); startup.dwFlags = STARTF_USESTDHANDLES;
     startup.hStdOutput = write; startup.hStdError = write; startup.hStdInput = input;
     PROCESS_INFORMATION process{};
@@ -679,7 +678,8 @@ inline ProcessResult run_chia(std::filesystem::path const& executable, std::file
     if (!error) error = ::posix_spawn_file_actions_adddup2(&actions, pipe.fd[1], STDERR_FILENO);
     if (!error) error = ::posix_spawn_file_actions_addclose(&actions, pipe.fd[0]);
     if (!error) error = ::posix_spawn_file_actions_addclose(&actions, pipe.fd[1]);
-    std::vector<std::string> arguments{executable.string(), "--root-path", root.string(), "rpc", "harvester", endpoint};
+    std::vector<std::string> arguments{executable.string()};
+    for (auto const& parameter : parameters) arguments.push_back(parameter.string());
     std::vector<char*> argv; for (auto& argument : arguments) argv.push_back(argument.data()); argv.push_back(nullptr);
     pid_t child = 0;
     if (!error) error = ::posix_spawnp(&child, argv.front(), &actions, nullptr, argv.data(), environ);
@@ -723,6 +723,9 @@ inline ProcessResult run_chia(std::filesystem::path const& executable, std::file
 #endif
     return result;
 }
+inline ProcessResult run_chia(std::filesystem::path const& executable, std::filesystem::path const& root,
+    char const* endpoint, std::chrono::milliseconds timeout, uint64_t limit)
+{ return run_query(executable, {"--root-path", root, "rpc", "harvester", endpoint}, timeout, limit); }
 inline std::string process_status(ProcessResult const& value)
 {
     if (!value.started) return "unavailable: Chia CLI could not be started";
@@ -746,7 +749,7 @@ inline ChiaConfig read_chia_config(std::istream& input, uint64_t max_memory_byte
 {
     ChiaConfig result; result.status = "unsupported: expected conventional harvester.num_threads YAML scalar";
     auto unsupported = [&] { result.workers.reset(); result.local_rpc = false; result.rpc_hostname.clear(); return result; };
-    auto contents = read_text(input, std::min<uint64_t>(config_bytes, max_memory_bytes / 4)); std::istringstream lines(std::move(contents));
+    auto contents = read_text(input, max_memory_bytes / 4); std::istringstream lines(std::move(contents));
     bool harvester = false, seen_harvester = false, seen_workers = false, seen_host = false;
     size_t direct_indent = 0;
     for (std::string line; std::getline(lines, line);)

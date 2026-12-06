@@ -93,27 +93,28 @@ inline std::optional<FarmingStorageSample> sample_storage(std::filesystem::path 
             if (failed.load()) return {};
             return {ns(start), *std::max_element(longest.begin(), longest.end())};
         };
-        struct Batch { Timing small, large; };
+        struct Batch { Timing sector_read, bulk_read; };
         std::array<std::array<Batch, 3>, 2> timings{};
         for (unsigned round = 0; round < 2; ++round)
             for (unsigned order = 0; order < 3; ++order)
             {
                 auto const depth = round ? 2 - order : order;
                 auto& trial = timings[round][depth];
-                trial.small = time_reads(1u << depth, alignment, round);
-                trial.large = time_reads(1u << depth, bulk, round);
-                if (!trial.small.elapsed || !trial.large.elapsed || !trial.small.longest) return {};
+                trial.sector_read = time_reads(1u << depth, alignment, round);
+                trial.bulk_read = time_reads(1u << depth, bulk, round);
+                if (!trial.sector_read.elapsed || !trial.bulk_read.elapsed || !trial.sector_read.longest) return {};
             }
         unsigned best = 0;
         for (unsigned depth = 1; depth < 3; ++depth)
             if (std::all_of(timings.begin(), timings.end(), [&](auto const& round)
-                { return round[depth].small.elapsed < round[best].small.elapsed && round[depth].large.elapsed < round[best].large.elapsed; }))
+                { return round[depth].sector_read.elapsed < round[best].sector_read.elapsed &&
+                    round[depth].bulk_read.elapsed < round[best].bulk_read.elapsed; }))
                 best = depth;
         uint64_t latency = 0, transfer = 0;
         for (auto const& round : timings)
         {
-            latency = std::max({latency, round[0].small.longest, round[best].small.longest});
-            transfer = std::max({transfer, round[0].large.elapsed, round[best].large.elapsed});
+            latency = std::max({latency, round[0].sector_read.longest, round[best].sector_read.longest});
+            transfer = std::max({transfer, round[0].bulk_read.elapsed, round[best].bulk_read.elapsed});
         }
         return FarmingStorageSample{{}, uint64_t(count) * bulk * 1000000000 / transfer, latency, 1u << best};
     }

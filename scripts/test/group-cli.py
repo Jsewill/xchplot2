@@ -299,9 +299,9 @@ def rewrite_plan(record, *, producer=None, legacy=False, model=None, schema=None
     body = record[:-65]
     assert record[-65:] == hashlib.sha256(body).hexdigest().encode() + b"\n"
     rows = farming_plan_rows(body)
-    version = re.fullmatch(rb"ordinary-group-farming-v([6789]|10)\n", rows[0])
-    assert version, rows[0]
-    version = int(version[1])
+    header = re.fullmatch(rb"ordinary-group-farming-v(11-policy-)?([6789]|10)\n", rows[0])
+    assert header, rows[0]
+    version = int(header[2])
     assert not legacy or schema is None, "choose one fixture schema"
     target = 5 if legacy else schema if schema is not None else version
     assert 5 <= target <= version, "unsupported fixture downgrade"
@@ -312,6 +312,37 @@ def rewrite_plan(record, *, producer=None, legacy=False, model=None, schema=None
     metadata = rows[8].split()
     assert len(metadata) == 2 and metadata[1] in (b"0", b"1")
     config = 10 + (5 if metadata[1] == b"1" else 0)
+    if header[1] and (legacy or schema is not None):
+        # One shared writer has the same service bound under the old model.
+        # A mixed schedule with an opaque writer has no equivalent downgrade.
+        estimate = config + 1 + (version >= 7) + (version >= 8)
+        if version >= 9:
+            estimate += 2 + int(rows[estimate + 1])
+        if version >= 10:
+            estimate += 1 + int(shlex.split(rows[estimate].decode())[2])
+        def old_storage(index):
+            fields = rows[index].split()
+            mask = int(fields[0])
+            if mask & 512:
+                assert fields[-1] in (b"0", b"1")
+                rows[index] = b" ".join([str(mask - 512).encode(), *fields[1:-1]]) + b"\n"
+        old_storage(estimate + 3)
+        cursor = estimate + 4
+        resources = set()
+        for _ in range(int(rows[estimate + 2])):
+            resources.add(shlex.split(rows[cursor].decode())[3])
+            old_storage(cursor + 3)
+            cursor += 5
+            if version >= 7:
+                cursor += 1 + 3 * int(rows[cursor].split()[2])
+            if version >= 8:
+                cursor += 1
+            if version >= 9:
+                cursor += 2 + int(rows[cursor].split()[-1])
+        assert cursor == len(rows) and len(resources) == 1, "partial storage topology cannot become a historical fixture"
+        rows[0] = f"ordinary-group-farming-v{version}\n".encode()
+        if model is None:
+            rows[2] = (b'"group-farming-5"\n' if version >= 8 else b'"group-farming-4"\n' if version == 7 else b'"group-farming-3"\n')
     if version >= 10 and target < 10:
         scratch = config + 5 + int(rows[config + 4])
         roots = int(shlex.split(rows[scratch].decode())[2])
@@ -1623,7 +1654,7 @@ def check_farm_updates(run, command, verify, root):
     planned = json.loads(run("plan", directory, "--capacity-bytes", "64M", "--headroom-bytes", "1M",
                              "--group-members", 3, "--strength", 3, "--max-groups", 2, "--max-total-members", 5,
                              "--farming-max-eligible-groups", 2, "--save-plan", review, "--json").stdout)
-    assert planned["feasible"] and planned["model"] == "group-farming-5"
+    assert planned["feasible"] and planned["model"] in ("group-farming-5", "group-farming-6")
     assert planned["destinations"][0]["files"] == 2 and planned["destinations"][0]["members"] == 5
     assert planned["destinations"][0]["group_members"] == 3
     assert json.loads(run("plan", "--assess-jobs", review, "--json").stdout)["feasible"]
@@ -3960,8 +3991,23 @@ printf '%s\n' "${COMPREPLY[@]}"
     streamed = json.loads(run("plan", "--paths0-from", "-", "--json", input=f"{a}\0{b}\0").stdout)
     assert selected == streamed and len(selected["destinations"]) == 2
     run("plan", "--paths-from", "-", input="", code=2)
-    excessive = run("plan", a, "--paths-from", "-", input=(str(b) + "\n") * 1024, code=2)
-    assert "too many destinations" in excessive.stderr
+    many = farm / "inventory roots"
+    many.mkdir()
+    roots = [many / str(i) for i in range(1025)]
+    for directory in roots:
+        directory.mkdir()
+    (roots[-1] / "last.plot").write_bytes(b"unidentified")
+    survey = json.loads(run("plan", "--inventory", roots[0], "--paths-from", "-", "-M", "512M", "--json",
+                            input="".join(f"{path}\n" for path in roots[1:])).stdout)
+    assert [Path(root["path"]) for root in survey["roots"]] == roots
+    assert [(plot["root"], plot["relative_path"]) for plot in survey["plots"]] == [(len(roots) - 1, "last.plot")]
+    configured = many / "farm.yaml"
+    configured.write_text("harvester:\n  plot_directories:\n" + "".join(f"  - {json.dumps(str(path), ensure_ascii=False)}\n" for path in roots), encoding="utf-8")
+    survey = json.loads(run("plan", "--inventory", "--farm-config", configured, "-M", "512M", "--json").stdout)
+    assert [Path(root["path"]) for root in survey["roots"]] == roots
+    limited = run("fill", "--plan-only", "--directory-only", "--paths0-from", "-", "-M", "16M",
+                  input="".join(f"{path}\0" for path in roots), code=2)
+    assert "farming destination metadata exceeds --max-host-ram" in limited.stderr
     print("PASS private replicated jobs, path lists and keyless recovery from any member", flush=True)
 
     # Publication precedes opening the compute connection. Preserve that saved

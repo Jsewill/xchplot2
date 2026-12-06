@@ -3,9 +3,11 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <compare>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -57,7 +59,8 @@ struct FarmingDestination
     bool known_device = false, nonrotating = false;
     long double read_bytes_per_second = 0, read_latency_seconds = 0;
     unsigned read_concurrency = 0;
-    bool operator==(FarmingDestination const&) const = default;
+    bool opaque_backing = false; // The volume could be using any known reader's disks.
+    auto operator<=>(FarmingDestination const&) const = default;
 };
 struct FarmingConstruction
 {
@@ -66,7 +69,7 @@ struct FarmingConstruction
         uint16_t max_members = UINT16_MAX;
         uint64_t receipt_bytes = 0, staging_bytes = 0;
         uint16_t first_members = UINT16_MAX;
-        bool operator==(Lane const&) const = default;
+        auto operator<=>(Lane const&) const = default;
     };
     std::span<Lane const> lanes;
     std::function<uint64_t(uint16_t)> file_bytes;
@@ -91,7 +94,7 @@ struct FarmingDrivePlan
     uint16_t group_members = 0, collection_slots = 1;
     uint8_t collection_bits = 8, collection_base = 0;
     bool fixed_members = false;
-    uint16_t resource_rank = 0, resource_lanes = 1;
+    uint64_t resource_rank = 0, resource_lanes = 1;
     uint16_t opening_members = 0;
     // Forecast counts only. A fixed cadence can leave a smaller terminal file
     // that live growth may fill as outer limits grow.
@@ -293,6 +296,8 @@ inline FarmingDestination farming_storage_profile(FarmingDestination value, bool
 }
 namespace farming_detail
 {
+// Bound candidate enumeration in one automatic search. Fixed layouts and
+// complete saved farms are assessed against their actual event memory grant.
 inline constexpr uint64_t maximum_files = 262144, maximum_candidates = 1048576;
 inline void farming_require(bool condition, char const* message)
 { if (!condition) throw std::runtime_error(message); }
@@ -300,6 +305,29 @@ inline void resource_require(bool condition, char const* message)
 { if (!condition) throw FarmingResourceError(message); }
 inline uint64_t ceiling(uint64_t value, uint64_t unit)
 { return value / unit + bool(value % unit); }
+// Cover both ends of a large search and the neighboring layouts where a
+// calibrated group, capacity constraint or publication cadence changes.
+inline std::vector<uint64_t> sampled_counts(uint64_t maximum, std::initializer_list<uint64_t> anchors)
+{
+    std::vector<uint64_t> result;
+    if (!maximum) return result;
+    result.push_back(maximum);
+    for (uint64_t n = 1; n <= maximum;)
+    {
+        result.push_back(n);
+        if (n > maximum / 2) break;
+        n *= 2;
+    }
+    for (auto n : anchors) if (n && n <= maximum)
+    {
+        if (n > 1) result.push_back(n - 1);
+        result.push_back(n);
+        if (n < maximum) result.push_back(n + 1);
+    }
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
 inline uint64_t size(long double value)
 {
     farming_require(std::isfinite(value) && value >= 0 && value < static_cast<long double>(UINT64_MAX),
@@ -309,6 +337,11 @@ inline uint64_t size(long double value)
 inline void add(uint64_t& target, uint64_t value)
 {
     farming_require(value <= UINT64_MAX - target, "farming count overflows"); target += value;
+}
+inline uint64_t product(uint64_t count, uint64_t bytes)
+{
+    farming_require(!bytes || count <= UINT64_MAX / bytes, "farming size overflows");
+    return count * bytes;
 }
 struct PlanningMemory
 {
@@ -406,7 +439,6 @@ inline void validate(FarmingConfig const& config, std::vector<FarmingDestination
         std::isfinite(config.io_work_weight), "invalid farming reader constraints");
     farming_require(config.objective == FarmingObjective::energy || config.objective == FarmingObjective::latency,
         "invalid farming objective");
-    farming_require(destinations.size() <= 1024, "too many farming destinations");
     unsigned const slots = 1u << std::min({8u, filter(config, false), filter(config, true)});
     farming_require(!config.collection_slots_override || config.collection_slots_override <= slots,
         "farming collection slots alias under a forecast filter");
@@ -422,55 +454,89 @@ struct Resource
     FarmingDestination storage;
     uint64_t files = 0, members = 0, families = 0, family_members = 0;
     uint16_t largest = 0;
+    struct Reads
+    {
+        uint64_t families = 0;
+        uint16_t largest = 0;
+        long double transfer = 0, read = 0, rate = std::numeric_limits<long double>::max(), latency = 0;
+        unsigned queues = std::numeric_limits<unsigned>::max();
+        void include(Reads const& other)
+        {
+            add(families, other.families); largest = std::max(largest, other.largest);
+            transfer += other.transfer; read = std::max(read, other.read);
+            rate = std::min(rate, other.rate); latency = std::max(latency, other.latency); queues = std::min(queues, other.queues);
+        }
+    } reads;
 };
+// Each known device may encounter all hidden-volume requests. A request to a
+// hidden volume may face any active device. Keep actual jobs and identity
+// schedules separate so that two unrelated known disks never share a queue.
+inline uint64_t reader_contention(std::vector<Resource>& resources)
+{
+    Resource::Reads all, hidden;
+    uint64_t largest_known = 0;
+    for (auto& resource : resources) if (resource.families)
+    {
+        auto& reads = resource.reads; reads.families = resource.families; reads.largest = resource.largest;
+        reads.rate = resource.storage.read_bytes_per_second; reads.latency = resource.storage.read_latency_seconds;
+        reads.queues = resource.storage.read_concurrency; all.include(reads);
+        if (resource.storage.opaque_backing) hidden.include(reads);
+        else largest_known = std::max(largest_known, resource.families);
+    }
+    if (hidden.families) for (auto& resource : resources) if (resource.families)
+    {
+        if (resource.storage.opaque_backing) resource.reads = all;
+        else resource.reads.include(hidden);
+    }
+    add(largest_known, hidden.families); return largest_known;
+}
 struct Topology
 {
     std::vector<size_t> resource;
-    std::vector<uint16_t> ranks, lanes;
+    std::vector<size_t> ranks, lanes;
     std::vector<Resource> resources;
 };
-inline Topology topology(std::vector<FarmingDestination> const& destinations)
+inline Topology topology(std::vector<FarmingDestination> const& destinations, size_t first_new = 0)
 {
     Topology value;
     value.resource.resize(destinations.size()); value.ranks.resize(destinations.size()); value.lanes.resize(destinations.size());
+    std::map<uint64_t, size_t> known;
+    std::vector<size_t> counts;
     for (size_t lane = 0; lane < destinations.size(); ++lane)
     {
-        size_t before = lane;
-        for (size_t other = 0; other < lane; ++other)
-            if (destinations[lane].resource != UINT64_MAX && destinations[lane].resource == destinations[other].resource)
-            { before = other; break; }
+        auto index = value.resources.size();
+        auto const id = destinations[lane].resource;
+        if (id != UINT64_MAX) index = known.try_emplace(id, index).first->second;
         auto profile = farming_storage_profile(destinations[lane]);
-        value.resource[lane] = before == lane ? value.resources.size() : value.resource[before];
-        if (before == lane) value.resources.push_back({profile});
+        value.resource[lane] = index;
+        if (index == value.resources.size()) { value.resources.push_back({profile}); counts.push_back(0); }
         else
         {
-            auto& shared = value.resources[value.resource[lane]].storage;
+            auto& shared = value.resources[index].storage;
             shared.read_bytes_per_second = std::min(shared.read_bytes_per_second, profile.read_bytes_per_second);
             shared.read_latency_seconds = std::max(shared.read_latency_seconds, profile.read_latency_seconds);
             shared.read_concurrency = std::min(shared.read_concurrency, profile.read_concurrency);
+            shared.opaque_backing |= profile.opaque_backing;
         }
+        if (lane >= first_new) value.ranks[lane] = counts[index]++;
     }
-    for (size_t lane = 0; lane < destinations.size(); ++lane)
-        for (size_t other = 0; other < destinations.size(); ++other)
-            if (value.resource[lane] == value.resource[other])
-            { if (other < lane) ++value.ranks[lane]; ++value.lanes[lane]; }
+    for (size_t lane = first_new; lane < destinations.size(); ++lane) value.lanes[lane] = counts[value.resource[lane]];
     return value;
 }
 struct AssessmentTopology
 {
     Topology physical;
-    std::vector<uint16_t> ranks, lanes;
+    std::vector<size_t> ranks, lanes;
     std::vector<size_t> first;
 };
 inline AssessmentTopology assessment_topology(Topology physical, std::vector<FarmingDrivePlan> const& layouts)
 {
     AssessmentTopology value; value.physical = std::move(physical);
     value.ranks.resize(layouts.size()); value.lanes.resize(layouts.size()); value.first.resize(layouts.size());
+    std::map<uint64_t, size_t> schedules;
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
-        size_t first = lane;
-        for (size_t other = 0; other < lane; ++other)
-            if (layouts[other].schedule == layouts[lane].schedule) { first = other; break; }
+        auto first = schedules.try_emplace(layouts[lane].schedule, lane).first->second;
         value.first[lane] = first;
         value.ranks[lane] = value.lanes[first]++;
     }
@@ -491,7 +557,8 @@ inline void certify(FarmingConfig const& config, std::vector<Resource> const& re
             [](Resource const& a, Resource const& b) { return a.families < b.families; });
         auto const identity = resource->storage.resource == UINT64_MAX ?
             "unidentified storage resource" : "storage resource " + std::to_string(resource->storage.resource);
-        result.reason = "farming " + identity + " requires " + std::to_string(resource->families) +
+        result.reason = "farming " + (resource->families == result.max_eligible_families_per_resource ? identity :
+            "storage with potentially shared backing") + " requires " + std::to_string(result.max_eligible_families_per_resource) +
             " simultaneous eligible families; declared limit is " + std::to_string(config.max_eligible_families_per_resource);
     }
     else if (result.reader_memory_bytes > config.memory_bytes)
@@ -527,8 +594,8 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     std::vector<FarmingDrivePlan> const& layouts, std::vector<std::vector<uint16_t>> const* extents,
     PlanningMemory& memory, AssessmentTopology const* prepared, CohortServices services)
 {
-    struct CohortEvent { uint64_t family, schedule; uint32_t resource, lane; uint16_t members; bool end; };
-    struct Active { uint32_t lane; uint16_t members; uint64_t count; };
+    struct CohortEvent { uint64_t family, schedule; size_t resource, lane; uint16_t members; bool end; };
+    struct Active { size_t lane; uint16_t members; uint64_t count; };
     struct Work
     {
         uint64_t files = 0, members = 0;
@@ -536,31 +603,27 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     };
     struct Demand
     {
-        uint64_t count; uint32_t resource;
+        uint64_t count; size_t resource;
         long double cpu = 0, stage = 0, transfer = 0, read = 0, scratch = 0;
     };
-    struct DeviceWork { long double transfer = 0, read = 0; };
-    uint64_t event_count = 0, expanded_files = 0;
+    uint64_t event_count = 0;
     long double indexes = 0;
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
         validate(services.configs[lane], {});
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
         if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots)
-        {
-            resource_require(count <= maximum_files - expanded_files, "farming assessment exceeds its file work bound");
-            expanded_files += count; add(event_count, count * 2);
-        }
+            add(event_count, product(count, 2));
         else add(event_count, layouts[lane].opening_members ? 6 : 4);
         indexes += count * std::ldexp(8.0L, services.cost(lane).k - 6);
     }
-    PlanningReservation allocation(memory, 64 * 1024 + event_count *
-        (sizeof(CohortEvent) + sizeof(Demand) + sizeof(Active)) + destinations.size() * 1024);
+    uint64_t bytes = 64 * 1024;
+    add(bytes, product(event_count, sizeof(CohortEvent) + sizeof(Demand) + sizeof(Active)));
+    add(bytes, product(destinations.size(), 1024)); PlanningReservation allocation(memory, bytes);
     AssessmentTopology local;
     if (!prepared) { local = assessment_topology(topology(destinations), layouts); prepared = &local; }
     auto resources = prepared->physical.resources;
     std::vector<Work> work(layouts.size());
-    std::vector<DeviceWork> device_work(resources.size());
     std::vector<CohortEvent> events; events.reserve(size_t(event_count));
     long double const cache = config.reader == FarmingReader::cached ?
         std::min(static_cast<long double>(config.index_cache_bytes), indexes) : 0;
@@ -597,8 +660,8 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
             farming_require(members && shape(parameters, members), "farming extent has an invalid modeled chunk shape");
             uint64_t const begin = plan.family(begin_file), end = plan.family(end_file - 1);
             farming_require(end != UINT64_MAX, "farming family extent overflows");
-            events.push_back({begin, plan.schedule, uint32_t(resource), uint32_t(lane), members, false});
-            events.push_back({end + 1, plan.schedule, uint32_t(resource), uint32_t(lane), members, true});
+            events.push_back({begin, plan.schedule, resource, lane, members, false});
+            events.push_back({end + 1, plan.schedule, resource, lane, members, true});
         };
         if (extents || plan.resource_lanes > plan.collection_slots)
             for (uint64_t file = 0; file < item.files; ++file)
@@ -658,35 +721,31 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
             }
             add(resources[resource].families, demand.count);
             total_cpu += demand.count * demand.cpu; largest_stage = std::max(largest_stage, demand.stage);
-            device_work[resource].transfer += demand.count * demand.transfer;
-            device_work[resource].read = std::max(device_work[resource].read, demand.read);
+            resources[resource].reads.transfer += demand.count * demand.transfer;
+            resources[resource].reads.read = std::max(resources[resource].reads.read, demand.read);
             demands.push_back(demand);
         }
     }
     FarmingAssessment result;
     uint64_t jobs = 0;
-    for (auto const& resource : resources)
-    {
-        add(jobs, resource.families);
-        result.max_eligible_families_per_resource = std::max(result.max_eligible_families_per_resource, resource.families);
-    }
+    for (auto const& resource : resources) add(jobs, resource.families);
+    result.max_eligible_families_per_resource = reader_contention(resources);
     if (!jobs) { result.feasible = true; result.planning_memory_bytes = memory.peak; return result; }
     unsigned const workers = unsigned(std::min<uint64_t>(config.lookup_workers, jobs));
     long double const cpu_wait = ((workers - 1) / config.harvester_cores) * largest_stage;
     long double total = 0, largest = 0;
     for (auto const& demand : demands)
     {
-        auto const& resource = resources[demand.resource]; auto const& storage = resource.storage;
-        auto const& device = device_work[demand.resource];
-        uint64_t const outstanding = std::min<uint64_t>(workers, resource.families);
+        auto const& device = resources[demand.resource].reads;
+        uint64_t const outstanding = std::min<uint64_t>(workers, device.families);
         // FIFO waits cannot exceed either the outstanding-operation bound or
         // all other families' work in this finite signage-point batch.
         long double const cpu_interference = std::min(reads * cpu_wait, std::max(0.0L, total_cpu - demand.cpu));
         long double const io_interference = std::min(reads * (outstanding - 1) * device.read,
             std::max(0.0L, device.transfer - demand.transfer));
         long double const duration = demand.cpu + cpu_interference +
-            reads * ceiling(outstanding, storage.read_concurrency) * storage.read_latency_seconds +
-            (demand.transfer + io_interference) / storage.read_bytes_per_second;
+            reads * ceiling(outstanding, device.queues) * device.latency +
+            (demand.transfer + io_interference) / device.rate;
         total += demand.count * duration; largest = std::max(largest, duration);
     }
     result.response_bound_seconds = std::min(total / workers + (1 - 1.0L / workers) * largest,
@@ -719,7 +778,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     result.reader_memory_bytes = size(scratch); result.planning_memory_bytes = memory.peak;
     certify(config, resources, result); return result;
 }
-struct Event { uint64_t family, schedule; uint32_t resource; uint16_t members; bool end; };
+struct Event { uint64_t family, schedule; size_t resource; uint16_t members; bool end; };
 inline FarmingAssessment assess(FarmingConfig const& config, std::vector<FarmingDestination> const& destinations,
     std::vector<FarmingDrivePlan> const& layouts, std::vector<std::vector<uint16_t>> const* extents,
     PlanningMemory& memory, AssessmentTopology const* prepared = nullptr,
@@ -735,20 +794,17 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
         for (size_t lane = 0; lane < cohort_configs.size(); ++lane)
             if (!same_service(config, services.cost(lane)))
                 return assess_cohorts(config, destinations, layouts, extents, memory, prepared, services);
-    uint64_t event_count = 0, files = 0, expanded_files = 0;
+    uint64_t event_count = 0, files = 0;
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
-        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots)
-        {
-            resource_require(count <= maximum_files - expanded_files, "farming assessment exceeds its file work bound");
-            expanded_files += count;
-        }
         add(files, count);
-        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots) add(event_count, count * 2);
+        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots) add(event_count, product(count, 2));
         else add(event_count, layouts[lane].opening_members ? 6 : 4);
     }
-    PlanningReservation allocation(memory, 64 * 1024 + event_count * (sizeof(Event) + 8) + destinations.size() * 512);
+    uint64_t bytes = 64 * 1024;
+    add(bytes, product(event_count, sizeof(Event) + 8));
+    add(bytes, product(destinations.size(), 512)); PlanningReservation allocation(memory, bytes);
     AssessmentTopology local;
     if (!prepared) { local = assessment_topology(topology(destinations), layouts); prepared = &local; }
     auto resources = prepared->physical.resources;
@@ -785,8 +841,8 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
             farming_require(members && shape(parameters, members), "farming extent has an invalid modeled chunk shape");
             uint64_t const begin = plan.family(first), end = plan.family(last - 1);
             farming_require(end != UINT64_MAX, "farming family extent overflows");
-            events.push_back({begin, plan.schedule, uint32_t(resource_index), members, false});
-            events.push_back({end + 1, plan.schedule, uint32_t(resource_index), members, true});
+            events.push_back({begin, plan.schedule, resource_index, members, false});
+            events.push_back({end + 1, plan.schedule, resource_index, members, true});
             resource.largest = std::max(resource.largest, members);
         };
         if (extents || plan.resource_lanes > plan.collection_slots)
@@ -839,8 +895,8 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     for (auto const& resource : resources)
     {
         add(jobs, resource.families); largest_members = std::max<uint64_t>(largest_members, resource.largest);
-        result.max_eligible_families_per_resource = std::max(result.max_eligible_families_per_resource, resource.families);
     }
+    result.max_eligible_families_per_resource = reader_contention(resources);
     if (!jobs) { result.feasible = true; result.planning_memory_bytes = memory.peak; return result; }
     long double const entries = std::ldexp(1.0L, config.k - 6), expanded = entries * 8;
     long double const compressed = entries * config.compressed_index_bytes_per_entry;
@@ -869,21 +925,22 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     {
         if (!resource.families) continue;
         auto const& storage = resource.storage;
-        uint64_t const outstanding = std::min<uint64_t>(workers, resource.families);
+        auto const& device = resource.reads;
+        uint64_t const outstanding = std::min<uint64_t>(workers, device.families);
         // At most outstanding FIFO reads are pending on this device. Their
         // seeks take at most ceil(outstanding/concurrency) latency waves;
         // shared transfer bytes are charged serially. Future requests cannot
         // overtake the read being bounded.
-        long double const chunk_max = chunk_per_member * resource.largest;
+        long double const chunk_max = chunk_per_member * device.largest;
         // A long request can meet replacement workers at each read stage.
         // Bound these independently, and also cap the interference by all
         // other families' complete transfer work in this finite SP batch.
         long double const interference = std::min(reads * (outstanding - 1) * std::max({index_read, header_read, chunk_max / 4}),
-            (resource.families - 1) * (index_read + header_read + chunk_max));
+            (device.families - 1) * (index_read + header_read + chunk_max));
         long double const fixed = index_cpu + cpu_stages * cpu_wait +
-            reads * ceiling(outstanding, storage.read_concurrency) * storage.read_latency_seconds +
-            (index_read + header_read + interference) / storage.read_bytes_per_second;
-        long double const member = config.chain_seconds_per_member + chunk_per_member / storage.read_bytes_per_second;
+            reads * ceiling(outstanding, device.queues) * device.latency +
+            (index_read + header_read + interference) / device.rate;
+        long double const member = config.chain_seconds_per_member + chunk_per_member / device.rate;
         total += resource.families * fixed + resource.family_members * member;
         largest = std::max(largest, fixed + resource.largest * member);
         result.cpu_work_seconds_per_sp += eligibility * (resource.members * config.chain_seconds_per_member + resource.files * index_cpu);
@@ -908,7 +965,7 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     return result;
 }
 inline FarmingDrivePlan candidate(FarmingConfig const& config, FarmingDestination const& destination,
-    uint64_t files, uint16_t slots, uint16_t rank, uint16_t lanes, uint16_t max_file_members = UINT16_MAX,
+    uint64_t files, uint16_t slots, uint64_t rank, uint64_t lanes, uint16_t max_file_members = UINT16_MAX,
     uint16_t first_members = UINT16_MAX)
 {
     FarmingDrivePlan plan; plan.collection_slots = slots; plan.resource_rank = rank; plan.resource_lanes = lanes;
@@ -976,7 +1033,7 @@ inline FarmingAdjustments farming_adjustments(FarmingConfig const& config, std::
     validate(config, {});
     farming_require(maximum_evaluations && maximum_evaluations <= 1024, "invalid farming adjustment work bound");
     PlanningMemory memory{planning_memory_limit};
-    memory.add(64 * 1024 + destinations.size() * 1024 + sizeof(FarmingAdjustment) * 5);
+    memory.add(64 * 1024 + sizeof(FarmingAdjustment) * 5); memory.add(product(destinations.size(), 1024));
     auto const prepared = assessment_topology(topology(destinations), layouts);
     FarmingAdjustments result; result.alternatives.reserve(5);
     auto evaluate = [&](FarmingConfig const& proposed)
@@ -1073,20 +1130,13 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     PlanningMemory memory{planning_memory_limit};
     // The per-lane working allowance includes selected/seed/retained-original
     // layouts, the search's chosen/original copies and topology/sweep scratch.
-    memory.add(64 * 1024 + destinations.size() * 1024);
-    auto topology_value = topology(destinations);
+    memory.add(64 * 1024); memory.add(product(destinations.size(), 1024));
+    auto topology_value = topology(destinations, frozen.size());
     uint64_t schedule = 0;
     for (auto const& layout : frozen)
     {
         farming_require(layout.schedule < UINT64_MAX, "farming schedule exhausted");
         schedule = std::max(schedule, layout.schedule + 1);
-    }
-    for (size_t lane = frozen.size(); lane < destinations.size(); ++lane)
-    {
-        topology_value.ranks[lane] = topology_value.lanes[lane] = 0;
-        for (size_t other = frozen.size(); other < destinations.size(); ++other)
-            if (topology_value.resource[lane] == topology_value.resource[other])
-            { if (other < lane) ++topology_value.ranks[lane]; ++topology_value.lanes[lane]; }
     }
     unsigned const slots_limit = 1u << std::min({8u, filter(config, false), filter(config, true)});
     uint16_t const slots = config.fixed_collection ? 1 : config.collection_slots_override ? config.collection_slots_override : uint16_t(slots_limit);
@@ -1104,6 +1154,8 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         return std::pair{cadence, cadence ? uint64_t(entry.group_members) : entry.files};
     };
     uint64_t generated = 0;
+    bool sampled_tables = false;
+    std::map<std::pair<FarmingDestination, FarmingConstruction::Lane>, size_t> table_by_destination;
     for (size_t lane = 0; lane < destinations.size(); ++lane)
     {
         if (lane < frozen.size())
@@ -1114,11 +1166,10 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             continue;
         }
         size_t before = lane;
-        for (size_t other = frozen.size(); other < lane; ++other)
+        if (topology_value.lanes[lane] == 1)
         {
-            auto a = destinations[lane], b = destinations[other]; a.resource = b.resource = UINT64_MAX;
-            if (a == b && publication(lane) == publication(other) && topology_value.lanes[lane] == 1 && topology_value.lanes[other] == 1)
-            { before = other; break; }
+            auto shape = destinations[lane]; shape.resource = UINT64_MAX;
+            before = table_by_destination.try_emplace(std::pair{shape, publication(lane)}, lane).first->second;
         }
         farming_require(schedule <= UINT64_MAX - topology_value.resource[lane], "farming schedule exhausted");
         if (before != lane) tables[lane] = tables[before];
@@ -1160,12 +1211,6 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                 width_limit = uint16_t(std::min<long double>(width_limit, std::max(1.0L, chain_limit)));
             }
             auto const cadences = auto_k28 && maximum ? std::min<uint64_t>({width_limit, publication(lane).first_members, available}) : 0;
-            uint64_t const table_limit = config.group_members_override ? 1 : maximum;
-            resource_require(config.group_members_override || maximum <= maximum_files, "farming search exceeds its file-count work bound");
-            resource_require(table_limit <= maximum_candidates - generated, "farming search exceeds its candidate work bound");
-            generated += table_limit;
-            memory.add((table_limit + 1) * sizeof(FarmingDrivePlan) + 128);
-            tables[lane] = std::make_shared<std::vector<FarmingDrivePlan>>(); auto& table = *tables[lane]; table.reserve(size_t(table_limit + 1));
             auto fixed_count = [&](FarmingDestination const& trial, uint16_t width)
             {
                 if (!width) return uint64_t(0);
@@ -1188,13 +1233,33 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                 else count = fixed_count(trial, width);
                 return candidate(sizing, trial, count, slots, topology_value.ranks[lane], topology_value.lanes[lane], width);
             };
+            auto const work_left = maximum_candidates - generated;
+            auto const candidates_fit = (memory.limit - memory.used) / (2 * sizeof(FarmingDrivePlan));
+            bool const sampled_lane = !config.group_members_override && (maximum > maximum_files ||
+                maximum > work_left || cadences > work_left - maximum ||
+                maximum >= candidates_fit || cadences >= candidates_fit - maximum);
+            std::vector<uint64_t> counts, widths;
+            if (sampled_lane)
+            {
+                sampled_tables = true;
+                counts = sampled_counts(maximum, {fixed_count(destination, per_file), fixed_count(destination, width_limit),
+                    fixed_count(destination, range.minimum), fixed_count(destination, range.maximum),
+                    fixed_count(destination, default_k28_group_members), slots});
+                widths = sampled_counts(cadences, {range.minimum, range.maximum, default_k28_group_members, width_limit});
+            }
+            PlanningReservation sample_memory(memory, (counts.capacity() + widths.capacity()) * sizeof(uint64_t));
+            auto const table_limit = config.group_members_override ? 1 : sampled_lane ? uint64_t(counts.size()) : maximum;
+            generated += std::min(work_left, table_limit);
+            memory.add((table_limit + 1) * sizeof(FarmingDrivePlan) + 128);
+            tables[lane] = std::make_shared<std::vector<FarmingDrivePlan>>(); auto& table = *tables[lane]; table.reserve(size_t(table_limit + 1));
             if (config.group_members_override)
             {
                 auto value = fixed(config, destination, per_file);
                 if (value.files) table.push_back(value);
             }
-            else for (uint64_t count = 1; count <= maximum; ++count)
+            else for (uint64_t i = 0; i < table_limit; ++i)
             {
+                auto const count = sampled_lane ? counts[size_t(i)] : i + 1;
                 auto trial = destination;
                 if (construction.file_bytes) trial.max_total_members = construction_extent(construction, lane, destination, count, width_limit, false);
                 auto value = candidate(config, trial, count, slots, topology_value.ranks[lane], topology_value.lanes[lane], per_file, publication(lane).first_members);
@@ -1206,17 +1271,18 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                 // all groups out of range for the sake of one short tail.
                 auto trial = destination; trial.max_groups = maximum;
                 auto sizing = config;
-                for (uint64_t width = 1; width <= cadences; ++width)
+                auto const choices = sampled_lane ? uint64_t(widths.size()) : cadences;
+                for (uint64_t i = 0; i < choices; ++i)
                 {
-                    resource_require(generated < maximum_candidates, "farming search exceeds its candidate work bound");
-                    ++generated;
+                    auto const width = sampled_lane ? widths[size_t(i)] : i + 1;
+                    if (generated < maximum_candidates) ++generated;
                     sizing.group_members_override = uint16_t(width);
                     auto value = fixed(sizing, trial, uint16_t(width));
                     if (!value.files || value.total_members < width) continue;
                     if (table.size() == table.capacity())
                     {
                         auto const previous = table.capacity();
-                        auto const capacity = std::min(previous * 2, size_t(table_limit + cadences + 1));
+                        auto const capacity = std::min(previous * 2, size_t(table_limit + choices + 1));
                         memory.add(capacity * sizeof(FarmingDrivePlan)); table.reserve(capacity);
                         memory.used -= previous * sizeof(FarmingDrivePlan);
                     }
@@ -1225,11 +1291,11 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                     // the file count changes. In one family a wider cadence
                     // only raises the largest lookup and shortens its tail.
                     // Retain the first width on either side of the sampled floor.
-                    if ((sampled || !farming_hdd_sizing(destination)) && !construction.file_bytes &&
+                    if (!sampled_lane && (sampled || !farming_hdd_sizing(destination)) && !construction.file_bytes &&
                         value.families == 1 && value.total_members < value.files * width)
                     {
                         auto const last = width < range.minimum ? std::min(cadences, uint64_t(range.minimum) - 1) : cadences;
-                        width += largest_fitting_extent(last - width,
+                        i += largest_fitting_extent(last - width,
                             [&](uint64_t offset) { return fixed_count(trial, uint16_t(width + offset)) == value.files; });
                     }
                 }
@@ -1428,7 +1494,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         }
     }
     bool const single_drive = destinations.size() - frozen.size() <= 1 && !comparison_limited;
-    result.all_layout_combinations = single_drive || variable.empty() || combinations <= available;
+    result.all_layout_combinations = !sampled_tables && (single_drive || variable.empty() || combinations <= available);
     if (!single_drive && !variable.empty() && combinations <= available)
     {
         auto trial = selected;
@@ -1461,7 +1527,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     }
     // Each retained lane is checked once more as the exact proposed forecast.
     best = assess(config, destinations, selected, nullptr, memory, &assessment);
-    if (!*result.all_layout_combinations && rank_capacity)
+    if (!*result.all_layout_combinations && rank_capacity && !sampled_tables)
     {
         uint64_t additional = 0;
         for (size_t lane = frozen.size(); lane < tables.size(); ++lane)
