@@ -140,6 +140,8 @@ private:
     unsigned count_ = 0;
 };
 
+class WorkerPrivateSingleton;
+
 // Other destinations can hide a transfer until their funded work finishes.
 // At startup the controller can count fitting members before it can time them.
 struct WorkerGenerationWindow
@@ -155,6 +157,7 @@ struct WorkerGenerationWindow
     unsigned receivers = 1;
     std::shared_ptr<const std::vector<Covered>> covered;
     WorkerGenerationReceipt receipt;
+    std::shared_ptr<WorkerPrivateSingleton> private_singleton;
 
     WorkerGenerationWindow(Clock::time_point end = {}, uint64_t members = 0, unsigned funded_receivers = 1)
         : until(end), unpriced_members(members), receivers(funded_receivers) {}

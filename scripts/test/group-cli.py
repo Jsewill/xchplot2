@@ -2979,6 +2979,63 @@ printf '%s\n' "${COMPREPLY[@]}"
                               "--save-profile", profile_file, "--json").stdout)
     assert json.loads(profile_file.read_text(encoding="utf-8")) == exported["farming_profile"]
     assert "destination_candidates" not in exported
+
+    # The public previews must distinguish a cold sizing preference from a
+    # measured scope and keep a saved tail and its grant across exact replay.
+    sizing_destination = root / "k28 sizing"
+    sizing_destination.mkdir()
+    sizing_pool = root / "sizing compute pool"
+    sizing_runtime = ["--backend", "cpu", "--compute", "auto", "--compute-directory", sizing_pool, "-M", "512M", "-j", 1]
+    sizing_options = [sizing_destination, *sizing_runtime, "-k", 28, "-s", 2, "--max-groups", 1,
+                      "--capacity-bytes", "2G", "--headroom-bytes", 0, "--json"]
+    cold_sizing = json.loads(run("plan", *sizing_options).stdout)
+    cold_policy = cold_sizing["group_sizing"]
+    destination = cold_sizing["destinations"][0]
+    solid_state = destination["known_device"] and destination["nonrotating"]
+    if solid_state:
+        assert cold_policy["reason"] == "solid-state-model" and "target_members" not in cold_policy
+        cold_limit = destination["group_members"]
+    else:
+        assert cold_policy["reason"] == "k28-default" and cold_policy["target_members"] == 72
+        assert cold_policy["preferred_members"] == {"min": 71, "max": 73}
+        cold_limit = 73
+    assert cold_policy["layout_search"] == "complete" and destination["group_members"] < 71
+    assert destination["allocation_group_member_limit"] == cold_limit
+    assert cold_sizing["completion_forecast"]["remaining_member_limit"] == cold_limit
+    assert json.loads(run("fill", "--plan-only", *sizing_options).stdout)["group_sizing"] == cold_policy
+    manual_sizing = json.loads(run("plan", *sizing_options, "--group-members", 3).stdout)
+    assert manual_sizing["group_sizing"]["reason"] == "explicit"
+    assert manual_sizing["destinations"][0]["allocation_group_member_limit"] == 3
+
+    sizing_profile = root / "k28 sizing profile.json"
+    sizing_scope = dict(k=28, strength=2, reader=exported["farming_profile"]["reader"],
+                        method="pos2-group-reference-reader-gsz-1", margin=2,
+                        host_name="fixture", captured_at="2026-11-03T00:00:00Z")
+    multi_width = (cold_policy["reason"], cold_limit) if solid_state else ("reader-calibrated", 96)
+    single_width = cold_policy["reason"] if solid_state else "k28-default-single-width"
+    for coverage, reason, limit in (({"min": 60, "max": 96}, *multi_width),
+                                    ({"min": 1, "max": 1}, single_width, cold_limit),
+                                    (None, cold_policy["reason"], cold_limit)):
+        scope = dict(sizing_scope)
+        if coverage:
+            scope["sampled_members"] = coverage
+        profile = dict(exported["farming_profile"], schema_version=3 if coverage else 2, reader_calibration=scope)
+        sizing_profile.write_text(json.dumps(profile), encoding="utf-8")
+        sized = json.loads(run("plan", *sizing_options, "--harvester", sizing_profile).stdout)
+        assert sized["group_sizing"]["reason"] == reason
+        assert sized["group_sizing"].get("sampled_members") == coverage
+        assert sized["destinations"][0]["allocation_group_member_limit"] == limit
+        assert sized["farming_profile"]["chain_seconds_per_member"] == profile["chain_seconds_per_member"]
+    sizing_review = root / "k28 sizing review.plan"
+    saved_sizing = json.loads(run("plan", *sizing_options, "--save-plan", sizing_review).stdout)
+    sizing_record = sizing_review.read_bytes()
+    for mode in (("plan",), ("fill", "--plan-only")):
+        replay = json.loads(run(*mode, "--from-plan", sizing_review, *sizing_runtime, "--json").stdout)
+        assert replay["group_sizing"]["reason"] == "saved-layout"
+        assert "group_count_limited" not in replay["group_sizing"]
+        assert replay["destinations"] == saved_sizing["destinations"]
+    assert sizing_review.read_bytes() == sizing_record and not list(sizing_destination.iterdir()) and not sizing_pool.exists()
+
     profile_before = profile_file.read_bytes(), profile_file.stat().st_mtime_ns
     run("plan", "--save-profile", profile_file, code=2)
     assert (profile_file.read_bytes(), profile_file.stat().st_mtime_ns) == profile_before
@@ -3112,6 +3169,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     run("plan", *review_options, "--save-plan", review, code=2)
     assert review.read_bytes() == saved_review
     inspected = json.loads(run("plan", review, "--json").stdout)
+    assert inspected["group_sizing"]["reason"] == "saved-layout"
     assert inspected["destinations"] == reviewed["destinations"]
     assert inspected["farming_profile"] == reviewed["farming_profile"]
     assert json.loads(run("plan", "--from-plan", review, "--json").stdout) == inspected
@@ -3224,7 +3282,8 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert 0 < latency["p50_ns"] <= latency["p95_ns"] == latency["p99_ns"] == latency["max_ns"]
     calibrated_profile = calibrated["farming_profile"]
     scope = calibrated_profile["reader_calibration"]
-    assert calibrated_profile["schema_version"] == 3 and (scope["k"], scope["strength"]) == header(calibration_plot)[1:3]
+    assert calibrated_profile["schema_version"] == 3 and measured["direct_reads"] is None  # Two samples only.
+    assert (scope["k"], scope["strength"]) == header(calibration_plot)[1:3]
     assert scope["sampled_members"] == calibrated["sampled_members"]
     assert scope["reader"] == calibrated_profile["reader"] and scope["method"] == "pos2-group-reference-reader-gsz-1"
     for phase in (measured["phases"]["retained_lookup"], distinct):
@@ -3888,6 +3947,10 @@ printf '%s\n' "${COMPREPLY[@]}"
 
     candidates = json.loads(run("plan", "--json").stdout)
     assert candidates["destination_candidates"] and isinstance(candidates["destinations"], list)
+    for candidate in candidates["destinations"]:
+        assert candidate["media"] in ("SSD", "HDD", "unknown")
+        if candidate.get("transport") == "NVMe":
+            assert candidate["media"] == "SSD"
     paths_file = farm / "destinations.txt"
     paths_file.write_text(f"{b}\n{a}\n", encoding="utf-8")
     selected = json.loads(run("plan", "--paths-from", paths_file, "--json").stdout)
@@ -7835,10 +7898,11 @@ def check_compute(binary, root):
         assert digest(plot) == digest(reference)
         print("PASS remote capacity probes preserve the published prefix across group rollover", flush=True)
         # A remote worker can fill the next group's RAM pocket while the only
-        # destination is writing. Every successor still enters the ordinary writer.
+        # destination is writing. The default scratch policy still grants each
+        # output; incremental assembly does not use the scratch it permits.
         series = ["-k", 22, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "--group-members", 1,
                   "--batch-members", 1, "--leave-free", 0, "--max-groups", 3, "--max-total-members", 3,
-                  "--capacity-bytes", "192M", "--destination-temp", "off", "--construction", "incremental",
+                  "--capacity-bytes", "192M", "--construction", "incremental",
                   "--window-bytes", "64K", "--checkpoint-bytes", "64K", "-M", "1G", "-j", 2,
                   "--compute-output", "packed", "--backend", "cpu", "--compute-local", "off", *network,
                   "--json", "--config", os.devnull]
@@ -7846,39 +7910,75 @@ def check_compute(binary, root):
             return [(int(begin), int(end)) for begin, end in
                     re.findall(r"phase=" + phase + r" [^\n]*?begin_ns=(\d+) end_ns=(\d+)", log)]
 
+        mixed_series = series.copy()
+        local_option = mixed_series.index("--compute-local")
+        del mixed_series[local_option:local_option + 2]
+        mixed_series[mixed_series.index("-M") + 1] = "1536M"
+        mixed_series += ["--offer-ram", "512M", "--offer-cpus", 1]
         hashes = []
-        for name, overrides in (("serial", ["--generation-overlap", "off"]), ("overlap", [])):
+        for name, command in (("serial", [*series, "--generation-overlap", "off"]),
+                              ("overlap", series), ("mixed", mixed_series)):
             target = root / ("ram-series-" + name)
             target.mkdir()
-            process = pool.Process([binary, "fill", target, *series, *overrides, "--phase-timing", "on"], root / (target.name + ".log"))
+            process = pool.Process([binary, "fill", target, *command, "--phase-timing", "on"], root / (target.name + ".log"))
             processes.append(process)
             log = process.finish()
             report = json.loads(log.splitlines()[-1])
             assert report["members"] == report["generated_members"] == report["pool_packed_members"] == 3
+            assert report["peak_active_destinations"] == report["writer_groups"] == 1
+            if name != "mixed":
+                # Two slots on this one remote worker still share its delivery path.
+                assert "phase=future_packed_grant " not in log, log
             paths = list(target.rglob("*.gplot"))
             assert len(paths) == 3
-            hashes.append({header(path)[0]: digest(path) for path in paths})
+            hashes.append({header(path): digest(path) for path in paths})
+            assert len(hashes[-1]) == len(paths)
             writes, publications, receives = (intervals(log, phase) for phase in ("fresh_payload", "publish", "ram_successor_receive"))
             assert len(writes) == len(publications) == 3
             assert all(writes[i][1] <= publications[i][0] <= publications[i][1] <= writes[i + 1][0] for i in range(2))
-            if name == "overlap":
-                assert receives and report["generation_overlap_members"] == len(receives)
-                assert any(start <= receiving < end for start, end in writes for receiving, _ in receives)
-                assert report["peak_modeled_bytes"] <= 1 << 30 and report["scratch_peak_bytes"] == 0
+            if name != "serial":
+                mixed = name == "mixed"
+                grants = re.findall(r"phase=ram_successor_grant owner=0 group_id=\w+ members=1 scratch_pool=1[^\n]*"
+                                    rf"immediate_remote={int(mixed)}\b", log)
+                assert len(grants) == len(receives), log
+                if mixed:
+                    assert 0 < report["pool_offered_ram_bytes"] <= 512 << 20, report
+                    assert report["generation_overlap_members"] <= len(receives), report
+                else:
+                    assert grants and report["generation_overlap_members"] == len(receives), log
+                    rollover_sizes = [int(value) for value in re.findall(r"phase=ram_successor_grant [^\n]*?output_bytes=(\d+)", log)]
+                if report["generation_overlap_members"]:
+                    assert any(start <= receiving < end for start, end in writes for receiving, _ in receives)
+                assert report["peak_modeled_bytes"] <= (1536 if mixed else 1024) << 20 and report["scratch_peak_bytes"] == 0
                 for path in paths:
                     verify(path, 100)
             else:
                 assert not receives and not report["generation_overlap_members"]
-        assert hashes[0] == hashes[1], "prefetched RAM successors differ from ordinary publication"
-        print("PASS authenticated RAM successor generation overlaps ordered single-destination writes with byte parity", flush=True)
+        assert hashes[0] == hashes[1] == hashes[2], "prefetched RAM successors differ from ordinary publication"
+        print("PASS default scratch policy and mixed compute preserve ordered byte-identical RAM rollover", flush=True)
+        if sys.platform == "linux":
+            import resource
+            target = root / "ram-series-file-limit"
+            target.mkdir()
+            # Either file fits on its own. Charging the predecessor to the
+            # successor's single-file ceiling would forbid all overlap.
+            ceiling = max(rollover_sizes) + 4096
+            command = [binary, "fill", target, *series, "--destination-temp", "off", "--phase-timing", "on"]
+            result = subprocess.run([str(arg) for arg in command], capture_output=True, text=True, timeout=180,
+                                    preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (ceiling, ceiling)))
+            assert result.returncode == 0, result.stderr
+            report = json.loads(result.stdout.splitlines()[-1])
+            assert report["generation_overlap_members"] and report["new_durable_members"] == 3, report
+            assert {header(path): digest(path) for path in target.glob("*.gplot")} == hashes[0]
         peers = [root / ("ram-peer-" + str(i)) for i in range(2)]
         for peer in peers:
             peer.mkdir()
         reference_peers = [root / ("ram-peer-reference-" + str(i)) for i in range(2)]
         for peer in reference_peers:
             peer.mkdir()
-        pool.run([binary, "fill", *reference_peers, *series, "--generation-overlap", "off"])
-        process = pool.Process([binary, "fill", *peers, *series, "--phase-timing", "on"], root / "ram-peers.log")
+        no_scratch = [*series, "--destination-temp", "off"]
+        pool.run([binary, "fill", *reference_peers, *no_scratch, "--generation-overlap", "off"])
+        process = pool.Process([binary, "fill", *peers, *no_scratch, "--phase-timing", "on"], root / "ram-peers.log")
         processes.append(process)
         log = process.finish()
         report = json.loads(log.splitlines()[-1])
@@ -7897,8 +7997,8 @@ def check_compute(binary, root):
             assert len(writes[-1]) == len(publications[-1]) == 3
             assert all(writes[-1][i][1] <= publications[-1][i][0] <= publications[-1][i][1] <= writes[-1][i + 1][0]
                        for i in range(2))
-            outputs = sorted(peer.glob("*.gplot"), key=lambda path: header(path)[0])
-            ordinary = sorted(reference_peer.glob("*.gplot"), key=lambda path: header(path)[0])
+            outputs = sorted(peer.glob("*.gplot"), key=header)
+            ordinary = sorted(reference_peer.glob("*.gplot"), key=header)
             assert len(outputs) == len(ordinary) == 3
             for path, reference_path in zip(outputs, ordinary):
                 assert digest(path) == digest(reference_path)

@@ -476,6 +476,38 @@ inline void run(fs::path const& parent)
     check(std::all_of(total_limit.directories.begin(), total_limit.directories.end(), [](auto const& directory)
         { return directory.grant_extents == std::vector<uint16_t>{8}; }),
         "independent grants exceeded a total-member cap or displaced a terminal top-up with another ordinal");
+    auto short_tail = before;
+    short_tail.config.k = short_tail.identity_k = 28; short_tail.config.group_members_override = 0;
+    short_tail.max_groups = short_tail.max_total_members = 1;
+    short_tail.directories.resize(1);
+    auto& tail = short_tail.directories.front();
+    tail.identity_resources = 1; tail.capacity_bytes = tail.storage.capacity_bytes = 2ull << 30;
+    tail.layout.files = tail.layout.total_members = tail.layout.group_members = 1;
+    tail.extents = {1};
+    initialize_farming_grants(short_tail);
+    limit_planned_farming_grant(tail, {});
+    auto const short_assessment = expand_farming_grants(short_tail, 64 * 1024 * 1024);
+    check(short_assessment.feasible && !short_tail.config.group_members_override &&
+        tail.grant_config->group_members_override == 73 && tail.grant_extents == std::vector<uint16_t>{1},
+        "a k28 short tail replaced its future group ceiling or exceeded the current member budget");
+    tail.policy_files = tail.sealed_files = 1;
+    short_tail.max_groups = 2; short_tail.max_total_members = 200;
+    tail.capacity_bytes = tail.storage.capacity_bytes = 128ull << 30;
+    auto const extended = expand_farming_grants(short_tail, 64 * 1024 * 1024);
+    check(extended.feasible && tail.extents == std::vector<uint16_t>{1} &&
+        tail.grant_extents == std::vector<uint16_t>{1, 73},
+        "new k28 room failed to keep the saved tail or admit a bounded future ordinal");
+    auto const tail_body = farming_state_text(short_tail);
+    check(farming_state_text(parse_farming_state(tail_body, 64 * 1024 * 1024)) == tail_body,
+        "the automatic k28 grant ceiling changed on reload");
+    auto measured = short_tail;
+    auto& nominal = measured.directories.front();
+    nominal.layout.group_members = 68; nominal.layout.total_members = 68; nominal.extents = {68};
+    initialize_farming_grants(measured);
+    limit_planned_farming_grant(nominal, FarmingMemberRange{60, 80});
+    auto const measured_assessment = expand_farming_grants(measured, 64 * 1024 * 1024);
+    check(measured_assessment.feasible && nominal.grant_extents == std::vector<uint16_t>{68, 68},
+        "a calibrated group used the sample maximum instead of its selected nominal width");
     auto const body = farming_state_text(state);
     auto restored = parse_farming_state(body, 64 * 1024 * 1024);
     check(farming_state_text(restored) == body && restored.directories[0].grant_config == state.directories[0].grant_config,

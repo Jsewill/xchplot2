@@ -122,8 +122,13 @@ directory. If there are no mounts beneath it, the directory itself is the
 destination. Use `--directory-only` to target the parent itself, or pass
 specific directories to write into a subdirectory on each drive.
 
-`fill` chooses how many plot members to put in each file and uses the space
-available within the farming limits. To continue a saved job, run
+`fill` chooses the group size for each destination. On HDDs and unidentified
+drives, a new k28 job targets 72 members per file until it has reader
+measurements at different sizes. SSDs and NVMe drives use their respective
+storage and harvester estimates. A smaller group can use the space left on a
+drive or start a replot on a nearly full one. [Automatic group sizing](REFERENCE.md#farming-layout)
+
+To continue a saved job, run
 `xchplot2 fill` with any member destination, for example
 `xchplot2 fill /mnt/farm/disk1`. It restores the saved keys and can rebuild
 a completed group that was deleted. [Fill recovery](#continue-a-stopped-or-interrupted-fill)
@@ -201,6 +206,19 @@ for future dashboards. To open Farm explorer with a light background, run
 Use `pause`, `drain`, `resume` and `retire` to control
 the job or individual destinations. You can also
 [revise an existing fill](REFERENCE.md#revising-a-running-fill) as capacity changes.
+
+To reserve more free space on an ordinary fill, preview the change against
+one of its destinations and apply it with `fill`.
+
+```bash
+xchplot2 plan /mnt/plots --leave-free 100G --save-plan revised.plan
+xchplot2 fill revised.plan
+```
+
+The new free-space reserve applies to future work. Completed plots and groups
+already under construction keep their assignments. Keep the job's `.xchplot2`
+records for resume. To start an independent job on the same drive, choose a new
+empty directory.
 
 For a full PoS1 destination, start with the [replot quick start](#replot-a-full-pos1-farm).
 You can limit retirement to selected drives or a number of old files, cap early

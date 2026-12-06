@@ -79,6 +79,20 @@ inline void initialize_farming_grants(FarmingState& state, size_t first = 0)
         directory.grant_config = state.config;
     }
 }
+inline void limit_planned_farming_grant(FarmingDirectory& directory, std::optional<FarmingMemberRange> sampled)
+{
+    auto& config = *directory.grant_config;
+    if (config.k != 28 || config.group_members_override) return;
+    // A tail can be smaller than the nominal group the lane is allowed to
+    // fill. Keep its future grant useful if actual files leave space.
+    auto const width = directory.layout.group_members;
+    if (!sampled && farming_hdd_sizing(directory.storage))
+        config.group_members_override = default_k28_member_range.maximum;
+    else if (sampled && farming_hdd_sizing(directory.storage) && width < sampled->minimum)
+        config.group_members_override = sampled->maximum;
+    else
+        config.group_members_override = std::max<uint16_t>(1, width);
+}
 inline bool farming_grant_covers(FarmingState const& state, size_t lane, uint64_t file, uint16_t members)
 {
     if (state.version < 9 || lane >= state.directories.size() || !members) return false;
@@ -192,8 +206,8 @@ inline FarmingAssessment expand_farming_grants(FarmingState& state, uint64_t mem
         extend(lane, file, minimum ? uint16_t(std::min<unsigned>(high, unsigned(members[lane][file]) + 1)) : high);
     };
     // Reserve a next member before another ordinal so a partial terminal keeps
-    // priority under an explicit total-member limit. The forecast's automatic
-    // group size is not a member cap; format, shape and joint admission are.
+    // priority under a total-member limit. Its saved group limit, format,
+    // shape and joint admission still govern how much can be added.
     for (size_t lane = 0; lane < state.directories.size(); ++lane)
         if (eligible(lane)) extend_terminal(lane, true);
     // Admit every feasible lane's next ordinal before maximizing automatic

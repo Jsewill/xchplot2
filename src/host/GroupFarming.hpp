@@ -72,6 +72,16 @@ struct FarmingConstruction
     std::function<uint64_t(uint16_t)> file_bytes;
     bool separate_output = false;
 };
+struct FarmingMemberRange { uint16_t minimum, maximum; };
+inline constexpr uint16_t default_k28_group_members = 72;
+inline constexpr FarmingMemberRange default_k28_member_range{71, 73};
+inline bool farming_hdd_sizing(FarmingDestination const& storage)
+{ return !storage.known_device || !storage.nonrotating; }
+inline FarmingMemberRange farming_auto_member_range(FarmingDestination const& storage, std::optional<FarmingMemberRange> sampled)
+{
+    if (!farming_hdd_sizing(storage)) return {1, UINT16_MAX};
+    return sampled && sampled->minimum < sampled->maximum ? *sampled : default_k28_member_range;
+}
 struct FarmingDrivePlan
 {
     // Additions use a new identity schedule. Its family/collection interleave stays
@@ -83,8 +93,8 @@ struct FarmingDrivePlan
     bool fixed_members = false;
     uint16_t resource_rank = 0, resource_lanes = 1;
     uint16_t opening_members = 0;
-    // Forecast counts only. For explicit fixed groups, live growth may fill a
-    // forecast terminal partial file up to group_members as outer limits grow.
+    // Forecast counts only. A fixed cadence can leave a smaller terminal file
+    // that live growth may fill as outer limits grow.
     uint16_t file_members(uint64_t ordinal) const
     {
         if (!files || ordinal >= files) return group_members;
@@ -150,6 +160,11 @@ struct FarmingPlan : FarmingAssessment
     uint64_t index_bytes = 0;
     long double cpu_utilization = 0, worker_utilization = 0;
     uint64_t candidates_evaluated = 0;
+    bool group_count_limited = false;
+    // A live search can report its coverage. Replaying recorded assignments
+    // does not run that search again.
+    std::optional<bool> all_layout_combinations;
+    std::optional<uint64_t> additional_members_upper_bound;
 };
 struct FarmingRequirements
 {
@@ -267,12 +282,12 @@ inline FarmingRequirements farming_requirements(FarmingConfig const& config, Far
         assessment.response_bound_seconds > config.challenge_seconds,
         !std::isfinite(assessment.response_bound_seconds) || !std::isfinite(assessment.dynamic_work_seconds_per_sp)};
 }
-inline FarmingDestination farming_storage_profile(FarmingDestination value)
+inline FarmingDestination farming_storage_profile(FarmingDestination value, bool nvme = false)
 {
     if (!value.read_bytes_per_second) value.read_bytes_per_second = !value.known_device ?
-        125000000.0L : value.nonrotating ? 500000000.0L : 250000000.0L;
+        125000000.0L : !value.nonrotating ? 250000000.0L : nvme ? 1000000000.0L : 500000000.0L;
     if (!value.read_latency_seconds) value.read_latency_seconds = !value.known_device ?
-        0.020L : value.nonrotating ? 0.0002L : 0.010L;
+        0.020L : !value.nonrotating ? 0.010L : nvme ? 0.001L : 0.0002L;
     if (!value.read_concurrency) value.read_concurrency = value.known_device && value.nonrotating ? 4 : 1;
     return value;
 }
@@ -1042,13 +1057,18 @@ inline FarmingAdjustments farming_adjustments(FarmingConfig const& config, std::
 }
 inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<FarmingDestination> const& destinations,
     uint64_t planning_memory_limit = 64ull * 1024 * 1024, std::span<FarmingDrivePlan const> frozen = {},
-    FarmingConstruction const& construction = {})
+    FarmingConstruction const& construction = {}, std::optional<FarmingMemberRange> calibrated_members = {})
 {
     using namespace farming_detail;
     validate(config, destinations);
     farming_require(frozen.size() <= destinations.size(), "saved farming layout exceeds destination count");
     farming_require(construction.lanes.size() == destinations.size() || (construction.lanes.empty() && !construction.file_bytes),
         "construction limits differ from the destination count");
+    bool const auto_k28 = config.k == 28 && !config.group_members_override;
+    farming_require(!auto_k28 || !calibrated_members ||
+        (calibrated_members->minimum && calibrated_members->minimum <= calibrated_members->maximum),
+        "invalid farming calibration member range");
+    bool const sampled = calibrated_members && calibrated_members->minimum < calibrated_members->maximum;
     auto const publication = [&](size_t lane) { return construction.lanes.empty() ? FarmingConstruction::Lane{} : construction.lanes[lane]; };
     PlanningMemory memory{planning_memory_limit};
     // The per-lane working allowance includes selected/seed/retained-original
@@ -1075,6 +1095,14 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     // therefore dominates smaller automatic schedules and leaves growth room.
     std::vector<std::shared_ptr<std::vector<FarmingDrivePlan>>> tables(destinations.size());
     std::vector<FarmingDrivePlan> selected(destinations.size());
+    auto const by_files = [](auto const& a, auto const& b) { return a.files < b.files; };
+    auto const search_key = [&](FarmingDrivePlan const& entry)
+    {
+        // Similar lanes can share a balanced count or a fixed cadence even
+        // when their terminal files use different amounts of capacity.
+        bool const cadence = auto_k28 && entry.fixed_members;
+        return std::pair{cadence, cadence ? uint64_t(entry.group_members) : entry.files};
+    };
     uint64_t generated = 0;
     for (size_t lane = 0; lane < destinations.size(); ++lane)
     {
@@ -1097,6 +1125,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         else
         {
             auto destination = destinations[lane];
+            auto const range = farming_auto_member_range(destination, calibrated_members);
             uint64_t maximum = destination.max_groups;
             if (topology_value.lanes[lane] > slots)
             {
@@ -1111,9 +1140,9 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                 maximum = std::min(maximum, positions > topology_value.ranks[lane] ?
                     ceiling(positions - topology_value.ranks[lane], topology_value.lanes[lane]) : 0);
             }
-            maximum = std::min(maximum, destination.max_total_members);
-            maximum = std::min(maximum, uint64_t(std::min(static_cast<long double>(UINT64_MAX - 1),
-                std::floor(destination.capacity_bytes / member_bytes(config)))));
+            auto const available = std::min(destination.max_total_members,
+                uint64_t(std::min(static_cast<long double>(UINT64_MAX - 1), std::floor(destination.capacity_bytes / member_bytes(config)))));
+            maximum = std::min(maximum, available);
             // A construction limit can leave some capacity unused. Credit only
             // the members that fit the file count admitted on this resource.
             if (publication(lane).max_members != UINT16_MAX && !config.group_members_override) destination.max_groups = maximum;
@@ -1121,87 +1150,174 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             if (construction.file_bytes && destination.max_file_bytes != UINT64_MAX)
                 per_file = uint16_t(largest_fitting_extent(per_file, [&](uint64_t members)
                     { return construction.file_bytes(uint16_t(members)) <= destination.max_file_bytes; }));
+            auto width_limit = auto_k28 ? std::min(per_file, range.maximum) : per_file;
+            if (auto_k28 && !farming_hdd_sizing(destination))
+            {
+                // Even a fully cached group alone on an idle harvester pays
+                // the serial member-chain cost. Round outwards at the deadline.
+                auto const chain_limit = std::ceil(std::min(config.deadline_seconds, config.challenge_seconds) /
+                    config.chain_seconds_per_member);
+                width_limit = uint16_t(std::min<long double>(width_limit, std::max(1.0L, chain_limit)));
+            }
+            auto const cadences = auto_k28 && maximum ? std::min<uint64_t>({width_limit, publication(lane).first_members, available}) : 0;
             uint64_t const table_limit = config.group_members_override ? 1 : maximum;
-            resource_require(table_limit <= maximum_files, "farming search exceeds its file-count work bound");
+            resource_require(config.group_members_override || maximum <= maximum_files, "farming search exceeds its file-count work bound");
             resource_require(table_limit <= maximum_candidates - generated, "farming search exceeds its candidate work bound");
             generated += table_limit;
             memory.add((table_limit + 1) * sizeof(FarmingDrivePlan) + 128);
             tables[lane] = std::make_shared<std::vector<FarmingDrivePlan>>(); auto& table = *tables[lane]; table.reserve(size_t(table_limit + 1));
-            if (config.group_members_override)
+            auto fixed_count = [&](FarmingDestination const& trial, uint16_t width)
             {
-                // Fixed groups fill their limit on this filesystem. Only the
-                // last file can be partial under the outer extent limits.
+                if (!width) return uint64_t(0);
+                uint64_t const overhead = size(std::ldexp(2.0L, config.k - 6) + 256);
+                long double const denominator = member_bytes(config) * width + overhead;
+                uint64_t const full = uint64_t(std::min(static_cast<long double>(UINT64_MAX - 1), std::floor(trial.capacity_bytes / denominator)));
+                auto count = std::min(trial.max_groups,
+                    full + bool(trial.capacity_bytes >= full * denominator + overhead + member_bytes(config)));
+                if (trial.max_total_members != UINT64_MAX) count = std::min(count, ceiling(trial.max_total_members, width));
+                return count;
+            };
+            auto fixed = [&](FarmingConfig const& sizing, FarmingDestination trial, uint16_t width)
+            {
                 uint64_t count = 0;
                 if (construction.file_bytes)
                 {
-                    destination.max_total_members = construction_extent(construction, lane, destination, destination.max_groups, per_file, true);
-                    if (per_file) count = ceiling(destination.max_total_members, per_file);
+                    trial.max_total_members = construction_extent(construction, lane, trial, trial.max_groups, width, true);
+                    if (width) count = ceiling(trial.max_total_members, width);
                 }
-                else if (per_file)
-                {
-                    uint64_t const overhead = size(std::ldexp(2.0L, config.k - 6) + 256);
-                    long double const denominator = member_bytes(config) * per_file + overhead;
-                    uint64_t const full = uint64_t(std::min(static_cast<long double>(UINT64_MAX - 1), std::floor(destination.capacity_bytes / denominator)));
-                    count = std::min(destination.max_groups,
-                        full + bool(destination.capacity_bytes >= full * denominator + overhead + member_bytes(config)));
-                    if (destination.max_total_members != UINT64_MAX) count = std::min(count, ceiling(destination.max_total_members, per_file));
-                }
-                auto value = candidate(config, destination, count, slots, topology_value.ranks[lane], topology_value.lanes[lane], per_file);
+                else count = fixed_count(trial, width);
+                return candidate(sizing, trial, count, slots, topology_value.ranks[lane], topology_value.lanes[lane], width);
+            };
+            if (config.group_members_override)
+            {
+                auto value = fixed(config, destination, per_file);
                 if (value.files) table.push_back(value);
             }
             else for (uint64_t count = 1; count <= maximum; ++count)
             {
                 auto trial = destination;
-                if (construction.file_bytes) trial.max_total_members = construction_extent(construction, lane, destination, count, per_file, false);
+                if (construction.file_bytes) trial.max_total_members = construction_extent(construction, lane, destination, count, width_limit, false);
                 auto value = candidate(config, trial, count, slots, topology_value.ranks[lane], topology_value.lanes[lane], per_file, publication(lane).first_members);
-                if (value.files) table.push_back(value);
+                if (value.files && value.group_members <= width_limit) table.push_back(value);
+            }
+            if (cadences)
+            {
+                // Preserve a full cadence when balancing every file would move
+                // all groups out of range for the sake of one short tail.
+                auto trial = destination; trial.max_groups = maximum;
+                auto sizing = config;
+                for (uint64_t width = 1; width <= cadences; ++width)
+                {
+                    resource_require(generated < maximum_candidates, "farming search exceeds its candidate work bound");
+                    ++generated;
+                    sizing.group_members_override = uint16_t(width);
+                    auto value = fixed(sizing, trial, uint16_t(width));
+                    if (!value.files || value.total_members < width) continue;
+                    if (table.size() == table.capacity())
+                    {
+                        auto const previous = table.capacity();
+                        auto const capacity = std::min(previous * 2, size_t(table_limit + cadences + 1));
+                        memory.add(capacity * sizeof(FarmingDrivePlan)); table.reserve(capacity);
+                        memory.used -= previous * sizeof(FarmingDrivePlan);
+                    }
+                    table.push_back(value);
+                    // A storage-limited cadence keeps the same extent until
+                    // the file count changes. In one family a wider cadence
+                    // only raises the largest lookup and shortens its tail.
+                    // Retain the first width on either side of the sampled floor.
+                    if ((sampled || !farming_hdd_sizing(destination)) && !construction.file_bytes &&
+                        value.families == 1 && value.total_members < value.files * width)
+                    {
+                        auto const last = width < range.minimum ? std::min(cadences, uint64_t(range.minimum) - 1) : cadences;
+                        width += largest_fitting_extent(last - width,
+                            [&](uint64_t offset) { return fixed_count(trial, uint16_t(width + offset)) == value.files; });
+                    }
+                }
             }
             if (table.empty()) table.push_back(candidate(config, destination, 0, slots, topology_value.ranks[lane], topology_value.lanes[lane]));
             for (auto& value : table) value.schedule = schedule + topology_value.resource[lane];
         }
-        selected[lane] = tables[lane]->back();
+        auto const& table = *tables[lane];
+        selected[lane] = auto_k28 ? *std::max_element(table.begin(), table.end(), by_files) : table.back();
         selected[lane].schedule = schedule + topology_value.resource[lane];
     }
     // Candidate file counts change, but their physical resources and saved
     // identity schedules stay fixed throughout the search.
     auto const assessment = assessment_topology(topology_value, selected);
-    // When fixed publication costs differ between layouts, comparing work
-    // alone would reward leaving space empty. Prefer the largest feasible
-    // extent, then use the configured reader objective among equal extents.
+    using SizingCost = std::tuple<uint64_t, uint64_t, uint64_t>;
+    auto const lane_sizing_cost = [&](size_t lane, FarmingDrivePlan const& layout) -> SizingCost
+    {
+        if (!farming_hdd_sizing(destinations[lane])) return {};
+        auto const range = farming_auto_member_range(destinations[lane], calibrated_members);
+        uint64_t smaller = 0, distance = 0;
+        bool in_range = false, short_tail = false;
+        layout.member_runs([&](uint64_t begin, uint64_t end, uint16_t members)
+        {
+            if (!begin && layout.opening_members) return;
+            if (members < range.minimum)
+            {
+                short_tail = end == layout.files;
+                add(smaller, (end - begin - short_tail) * members);
+            }
+            else
+            {
+                in_range = true;
+                if (!sampled)
+                    add(distance, (end - begin) * unsigned(std::abs(int(members) - default_k28_group_members)));
+            }
+        });
+        return {in_range ? smaller : layout.total_members, in_range && short_tail, distance};
+    };
+    auto const sizing_cost = [&](std::vector<FarmingDrivePlan> const& layouts)
+    {
+        uint64_t outside = 0, tails = 0, distance = 0;
+        for (size_t lane = frozen.size(); lane < layouts.size(); ++lane)
+        {
+            auto const [members, tail, delta] = lane_sizing_cost(lane, layouts[lane]);
+            add(outside, members); add(tails, tail); add(distance, delta);
+        }
+        return std::tuple{outside, tails, distance};
+    };
+    // Compare certified capacity before layout preferences and reader work.
     auto prefer = [&](FarmingAssessment const& a, std::vector<FarmingDrivePlan> const& left,
         FarmingAssessment const& b, std::vector<FarmingDrivePlan> const& right)
     {
-        if (construction.file_bytes && a.feasible && b.feasible)
+        if ((construction.file_bytes || auto_k28) && a.feasible && b.feasible)
         {
             uint64_t first = 0, second = 0;
             for (size_t lane = 0; lane < left.size(); ++lane) { add(first, left[lane].total_members); add(second, right[lane].total_members); }
             if (first != second) return first > second;
+            if (auto_k28)
+            {
+                auto const x = sizing_cost(left), y = sizing_cost(right);
+                if (x != y) return x < y;
+            }
         }
         return better(config, a, b);
     };
     FarmingPlan result;
     auto best = assess(config, destinations, selected, nullptr, memory, &assessment); ++result.candidates_evaluated;
-    bool optional_search = false;
+    bool comparison_limited = false;
     auto search = [&](std::vector<size_t> const& unit)
     {
         auto chosen = selected; auto original = selected;
         bool improved = false;
         for (auto const& option : *tables[unit.front()])
         {
-            if (optional_search && result.candidates_evaluated == maximum_candidates) break;
+            if (result.candidates_evaluated == maximum_candidates) { comparison_limited = true; break; }
             bool matched = true;
+            auto const key = search_key(option);
             for (auto lane : unit)
             {
                 auto const& table = *tables[lane];
-                auto found = std::lower_bound(table.begin(), table.end(), option.files,
-                    [](auto const& entry, uint64_t files) { return entry.files < files; });
-                if (found == table.end() || found->files != option.files) { matched = false; break; }
+                auto found = std::lower_bound(table.begin(), table.end(), key,
+                    [&](auto const& entry, auto const& value) { return search_key(entry) < value; });
+                if (found == table.end() || search_key(*found) != key) { matched = false; break; }
                 selected[lane] = *found;
                 selected[lane].schedule = schedule + topology_value.resource[lane];
             }
             if (!matched) { selected = original; continue; }
             auto proposed = assess(config, destinations, selected, nullptr, memory, &assessment); ++result.candidates_evaluated;
-            resource_require(result.candidates_evaluated <= maximum_candidates, "farming search exceeds its comparison work bound");
             if (prefer(proposed, selected, best, chosen)) { best = std::move(proposed); chosen = selected; improved = true; }
             selected = original;
         }
@@ -1249,7 +1365,8 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         {
             if (lane >= frozen.size())
             {
-                seed[lane] = tables[lane]->front();
+                auto const& table = *tables[lane];
+                seed[lane] = auto_k28 ? *std::min_element(table.begin(), table.end(), by_files) : table.front();
                 seed[lane].schedule = schedule + topology_value.resource[lane];
             }
             add(files, seed[lane].files);
@@ -1264,13 +1381,93 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             auto original = selected; auto previous = best;
             selected = std::move(seed);
             best = assess(config, destinations, selected, nullptr, memory, &assessment); ++result.candidates_evaluated;
-            optional_search = true;
             coordinates();
             if (!prefer(best, selected, previous, original)) { selected = std::move(original); best = std::move(previous); }
         }
     }
+    // Changing two drives together can win even after every individual move
+    // loses, particularly at a shared reader-cache boundary. Check the full
+    // product of the generated choices whenever it fits the work allowance.
+    struct LaneBound { uint64_t members = 0; SizingCost sizing{}; };
+    std::vector<LaneBound> bounds(tables.size());
+    bool const rank_capacity = best.feasible && (construction.file_bytes || auto_k28);
+    bool minimum_sizing = auto_k28 && rank_capacity;
+    uint64_t allowed_loss = 0;
+    for (size_t lane = frozen.size(); lane < tables.size() && rank_capacity; ++lane)
+    {
+        auto& bound = bounds[lane];
+        for (auto const& option : *tables[lane])
+        {
+            if (option.total_members < bound.members) continue;
+            auto const cost = auto_k28 ? lane_sizing_cost(lane, option) : SizingCost{};
+            if (option.total_members > bound.members || cost < bound.sizing)
+                bound = {option.total_members, cost};
+        }
+        add(allowed_loss, bound.members - selected[lane].total_members);
+        if (minimum_sizing) minimum_sizing = lane_sizing_cost(lane, selected[lane]) == bound.sizing;
+    }
+    // A feasible incumbent at the independent capacity and sizing optima
+    // makes every individually inferior choice irrelevant to the farm.
+    auto competitive = [&](size_t lane, FarmingDrivePlan const& option)
+    {
+        auto const& bound = bounds[lane];
+        return !rank_capacity || (bound.members - option.total_members <= allowed_loss &&
+            (!minimum_sizing || allowed_loss || lane_sizing_cost(lane, option) == bound.sizing));
+    };
+    std::vector<size_t> variable;
+    uint64_t combinations = 1;
+    auto const available = (maximum_candidates - result.candidates_evaluated) / std::max<size_t>(1, destinations.size());
+    for (size_t lane = frozen.size(); lane < tables.size(); ++lane)
+    {
+        auto const choices = uint64_t(std::count_if(tables[lane]->begin(), tables[lane]->end(),
+            [&](auto const& option) { return competitive(lane, option); }));
+        if (choices > 1)
+        {
+            variable.push_back(lane);
+            combinations = combinations > available / choices ? available + 1 : combinations * choices;
+        }
+    }
+    bool const single_drive = destinations.size() - frozen.size() <= 1 && !comparison_limited;
+    result.all_layout_combinations = single_drive || variable.empty() || combinations <= available;
+    if (!single_drive && !variable.empty() && combinations <= available)
+    {
+        auto trial = selected;
+        auto visit = [&](auto&& self, size_t depth) -> void
+        {
+            if (depth == variable.size())
+            {
+                auto proposed = assess(config, destinations, trial, nullptr, memory, &assessment);
+                ++result.candidates_evaluated;
+                if (prefer(proposed, trial, best, selected)) { best = std::move(proposed); selected = trial; }
+                return;
+            }
+            auto const lane = variable[depth];
+            for (auto const& option : *tables[lane])
+            {
+                if (!competitive(lane, option)) continue;
+                trial[lane] = option;
+                trial[lane].schedule = schedule + topology_value.resource[lane];
+                self(self, depth + 1);
+            }
+        };
+        try { visit(visit, 0); }
+        catch (FarmingResourceError const&)
+        {
+            // A more expensive optional combination cannot invalidate a
+            // previously assessed feasible layout under the same budget.
+            if (!best.feasible) throw;
+            result.all_layout_combinations = false;
+        }
+    }
     // Each retained lane is checked once more as the exact proposed forecast.
     best = assess(config, destinations, selected, nullptr, memory, &assessment);
+    if (!*result.all_layout_combinations && rank_capacity)
+    {
+        uint64_t additional = 0;
+        for (size_t lane = frozen.size(); lane < tables.size(); ++lane)
+            add(additional, bounds[lane].members - selected[lane].total_members);
+        result.additional_members_upper_bound = additional;
+    }
     static_cast<FarmingAssessment&>(result) = best;
     result.destinations = std::move(selected);
     result.index_bytes = (uint64_t(1) << (config.k - 6)) * 8;
@@ -1291,6 +1488,21 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                 break;
             }
             result.reason = "no encodable farming layout fits the file/family constraints";
+        }
+    if (auto_k28 && result.feasible)
+        for (size_t lane = frozen.size(); lane < destinations.size(); ++lane)
+        {
+            auto const& layout = result.destinations[lane];
+            auto const& storage = destinations[lane];
+            auto const range = farming_auto_member_range(storage, calibrated_members);
+            if (!layout.files || layout.group_members != range.maximum ||
+                layout.total_members != layout.files * range.maximum - (layout.opening_members ? range.maximum - layout.opening_members : 0) ||
+                layout.total_members >= storage.max_total_members) continue;
+            bool const family_full = (layout.resource_lanes > slots ? layout.files : layout.family(layout.files)) >= config.max_eligible_families_per_resource;
+            if (layout.files != storage.max_groups && !family_full) continue;
+            if (construction.file_bytes ? construction_extent(construction, lane, storage, layout.files + 1, range.maximum, false) > layout.total_members :
+                (layout.files + 1) * (std::ldexp(2.0L, config.k - 6) + 256) + (layout.total_members + 1) * member_bytes(config) <= storage.capacity_bytes)
+            { result.group_count_limited = true; break; }
         }
     return result;
 }

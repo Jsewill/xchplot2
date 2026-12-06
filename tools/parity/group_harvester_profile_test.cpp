@@ -326,6 +326,19 @@ void calibration_scope_tests()
         profile(extended.str()).reader_calibration == ranged.reader_calibration, "scoped membership did not survive profile export");
     rejects([&] { profile("{\"reader_calibration\":true,\"sampled_members\":{\"min\":4,\"max\":7},\"farming_profile\":" + extended.str() + '}'); },
         "conflicting report/profile membership range was accepted");
+    auto measured = ranged;
+    auto& devices = measured.reader_calibration->storage;
+    devices.push_back({std::string(64, 'a'), 180000000, 750000, 2});
+    std::ostringstream measured_json; write_farming_profile_json(measured_json, measured);
+    check(measured_json.str().find("\"schema_version\":4") != std::string::npos &&
+        profile(measured_json.str()).reader_calibration == measured.reader_calibration, "scoped storage costs did not survive profile export");
+    auto invalid = [&] { std::ostringstream out; write_farming_profile_json(out, measured); };
+    devices.push_back(devices.front());
+    rejects(invalid, "duplicate storage scope was exported");
+    devices.pop_back(); devices.front().concurrency = 3;
+    rejects(invalid, "unmeasured storage concurrency was exported");
+    devices.front().concurrency = 2; devices.front().device_key.clear();
+    rejects(invalid, "an unidentified storage sample was exported");
     ranged.reader_calibration->sampled_min_members = 8;
     rejects([&] { std::ostringstream invalid; write_farming_profile_json(invalid, ranged); }, "inverted calibration membership range was exported");
 }

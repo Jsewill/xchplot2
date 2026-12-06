@@ -2251,6 +2251,173 @@ case with the RTX worker limited to 4.75 GiB of host RAM. With this
 fixed limit, the earlier scheduler took 6.54 s/member. The version that
 accounts for live worker capacity and transfer time took 4.37 s/member.
 
+#### Reassigning a slow member during RAM assembly
+
+On December 4–5, 2026, David repeated the 48-member fill on the same
+sixteen HDDs while farming. The workers sent packed members. David used
+eight CPU threads, 32 GiB of plotting RAM and no disk scratch to assemble
+three members per file. Each run started with a fresh broker and plotting
+cache. The RTX had enough host RAM for three members at a time. Each cell
+gives seconds per member, followed by elapsed time until the last group
+reached disk.
+
+| Scheduler | RTX + Radeon | RTX + Radeon + Arc |
+|---|---:|---:|
+| Check transfer at its start | 3.368 (161.67 s) | 3.628 (174.15 s) |
+| Check transfer throughout reception | 3.516 (168.76 s) | 3.582 (171.95 s) |
+| Also consider a batch on a busy worker | 3.388 (162.62 s) | 3.601 (172.86 s) |
+| Price the whole next member and allow a wider batch trial | 4.479 (215.00 s) | 4.295 (206.14 s) |
+
+In the first three-GPU run, the Arc took 14.08 s to start sending one
+member and 141.13 s to transfer it. Its group was last to publish. With
+checks throughout reception, the host saw the transfer estimate rise to
+158 s remaining and reassigned the member to the RTX. That group reached
+disk 124.2 s earlier. Other groups were still running, so the last group
+reached disk 2.202 s earlier. All sixteen files matched the reference hashes.
+
+With transfer checks alone, the RTX generated the final group in one batch
+with the wired pair and as three separate requests with the Arc enrolled.
+The last input arrived 5.603 s later in the three-GPU run. The same HDD
+reached durable publication 2.412 s sooner after that receipt.
+
+Allowing a busy worker to keep a batch together gave the three-GPU run
+ten RTX pairs. The RTX produced the final group in two requests with
+the Arc enrolled and in one request with the wired pair. Of the 10.24 s
+difference in time to publication, 10.17 s elapsed before the final
+input reached David. Each figure comes from one fill on shared machines.
+
+In the fourth pair, the RTX delivered 39 members in both runs. The
+Radeon delivered nine with the wired pair and eight when the Arc supplied
+one. The Arc took about 139 s to return its member while other groups
+advanced. Later, the host moved an unfinished Radeon member to the RTX.
+The three-GPU fill finished 8.859 s earlier. Neither run issued a wider
+trial batch. The RTX received different CPU allocations during the two
+fills, and the absolute times also varied between pairs.
+
+With the Radeon excluded, the same build took 4.529 s/member on the RTX
+alone and 3.906 s/member with the RTX and Arc. In the latter run the Arc
+returned one member in about 131 s. The RTX delivered the other 47.
+Both runs produced the same sixteen files.
+
+For a repeat with the same CPU ceiling, the wired pair ran first and the
+trio second. Every RTX assignment received six CPU threads. The pair took
+176.87 s (3.685 s/member), with 42 members from the RTX and six from the
+Radeon. Adding the Arc brought that down to 168.12 s (3.503 s/member),
+a 4.95% reduction in elapsed time. The Arc supplied one member while
+the RTX supplied 41. In both runs the RTX delivered the final group
+as one batch. Its inputs reached David 8.66 s earlier in the trio,
+accounting for almost the entire 8.75 s gain. All sixteen hashes matched
+in both runs, and a sampled group from each passed full-proof verification.
+Coverage for reusing a transfer time after a resource change and trying an
+unmeasured batch size comes from the scheduling regression tests.
+
+#### Publishing successive groups to one SATA SSD
+
+David published 24 k=28, strength 2 members to one Btrfs SATA SSD while
+farming. Each file contained three members. The plotting host had eight
+CPU threads and a 32 GiB RAM budget for assembly, with destination scratch
+available. The RTX 4090 connected over 10 GbE, the Radeon RX 6700 XT over
+1 GbE and the Arc B580 over Wi-Fi. Each run started with a fresh broker and
+plotting cache. Elapsed time ends when the eighth file is durable.
+
+| Scheduler | Workers available | Elapsed | Seconds per member |
+|---|---|---:|---:|
+| Previous | RTX + Radeon | 205.83 s | 8.58 |
+| Overlap successive groups | RTX + Radeon | 162.68 s | 6.78 |
+| Whole groups, RTX-only control | RTX | 132.36 s | 5.52 |
+
+In the second run, the owner received members for six successor groups while
+writing the preceding file. The RTX supplied all 24 members in each run.
+In the RTX-only control it encoded each complete group and streamed it directly
+to the writer. All three fills used RAM for assembly and zero bytes of scratch.
+The timings include generation, transfer, assembly and publication.
+
+A six-member control used the same input and produced two byte-identical
+files in each mode. With the RTX and Radeon available, requiring individual
+members took 48.81 s. Requiring whole-group streams took 33.12 s. The RTX
+delivered all six members in both runs and received eight CPU threads per
+grant. Its available host RAM differed. With the owner's RAM limited to
+2 GiB and external construction selected, the same files took 87.23 s
+and scratch peaked at 6.90 GiB.
+
+On a 36-member run with the two wired GPUs, a slow SSD sync kept the scheduler
+from using the second link. The RTX produced all 36 members in 264.04 s
+(7.33 s/member). After the controller allowed an independent transfer to
+use the time available before a later file, the Radeon supplied three
+members and the fill took 234.31 s (6.51 s/member). The remaining files
+then gave the Radeon less time than its measured delivery for another
+group. All twelve files matched the earlier runs.
+
+David then ran the same build and the same 36 members with one, two and
+three GPUs available. The broker and timing cache started empty each time.
+Each file contained three members, and all assembly used RAM.
+
+| Available GPUs | Members in published files | First file | Last file | Seconds per member |
+|---|---|---:|---:|---:|
+| RTX | 36 RTX | 13.84 s | 203.93 s | 5.66 |
+| RTX + Radeon | 33 RTX, 3 Radeon | 27.74 s | 238.13 s | 6.61 |
+| RTX + Radeon + Arc | 33 RTX, 3 Radeon | 30.35 s | 184.37 s | 5.12 |
+
+The wired pair opened by requesting individual members. Its first file took
+13.90 s longer than the RTX-only run. Preparing the tenth file on the Radeon
+saved 8.09 s on that file. The ten other RTX files took 28.39 s longer in
+total, including 21.70 s before the worker announced the encoded file sizes.
+The RTX received the same eight CPU threads, host RAM and GPU memory for
+these matched requests. In the three-GPU run, the Radeon again delivered
+the tenth file. The owner withdrew the Arc trial in time to publish the
+last file from the RTX. The Arc contributed no published members. The ten
+other RTX files spent 17.27 s less waiting for SSD sync than in the solo
+run. All twelve files matched across configurations and passed full-proof
+sampling. Each configuration ran once on the live farm.
+
+A fresh repeat of the same 36-member fill measured how the controller
+handled a second wired GPU and a third GPU that lost its device during a
+request. The group width was fixed at three for comparison.
+
+| Available GPUs | Members in published files | First file | Last file | Seconds per member |
+|---|---|---:|---:|---:|
+| RTX | 36 RTX | 16.72 s | 218.25 s | 6.06 |
+| RTX + Radeon | 33 RTX, 3 Radeon | 27.48 s | 213.01 s | 5.92 |
+| RTX + Radeon + Arc | 36 RTX | 32.95 s | 201.35 s | 5.59 |
+
+The Radeon supplied the tenth file in the wired run. In the three-GPU run,
+the controller reassigned the failed Arc request and completed all twelve
+files. Only the RTX supplied members for publication in that run. Variation
+in RTX service and SSD sync time matters when comparing these single runs.
+All twelve file hashes matched across runs. Two files per run were sampled
+for full-proof verification.
+
+A shorter run gave David's CPU two plotting threads and 12 GiB within the
+same 32 GiB owner budget, with both wired GPUs available. The previous
+build published six members in 171.46 s (28.58 s/member). The revised
+build finished in 92.97 s (15.50 s/member). In the earlier run David
+generated the last member on its CPU. In the repeat the RTX handled it,
+bringing the split to five RTX members and one CPU member. Both timings
+include the first file and end at the second file's durable publication.
+
+#### Publishing one member to the plotting machine's NVMe
+
+A cold `fill` wrote one k28, strength 2 member to a Btrfs NVMe destination
+using 7 GiB of owner RAM and zero scratch. With the local RTX 4090 alone,
+the file was durable in 7.94 s. With a remote RX 6700 XT also available over
+a 1 GbE link, the same file took 20.45 s. In both runs the local RTX supplied
+the published member. Both files were byte-identical and passed 27 full proofs.
+
+In the second run, the Radeon first generated the member and announced its
+encoded sizes. The owner declined that transfer before receiving plot data,
+then generated the same member locally. A single cold publication measures
+startup and placement as well as plotting. It provides no steady-state rate.
+
+A follow-up used a RAM destination, a 2 GiB output quota and 7 GiB of
+owner RAM. With the older Radeon worker, the owner calculated that the
+file needed 3.07 GiB and declined the stream. The final size was
+1,002,483,749 bytes. Forcing encoded delivery fell back to individual
+members and took 33.07 s. With the corrected size estimate,
+the worker streamed the file on its first attempt in 21.21 s. Its peak
+file reservation was 1.08 GiB. With automatic placement and the same two
+GPUs available, the local RTX supplied the member in 6.56 s. The two
+routes produced identical files and passed full-proof verification.
+
 #### Adding a worker to a running fill
 
 On November 22, 2026, David published the same 48 k=28 members on 16
@@ -2544,8 +2711,9 @@ For a layout of 10,000 members on each of four HDDs, a target of 73 used
 reader profile gave 73 the lowest modeled recurring work of the three,
 1.67% below 71. The model used four harvester cores, four lookup workers,
 the default storage service estimates and an eight-second response deadline.
-With automatic sizing it selected groups of up to 1,667 members on four
-drives and up to 385 on all 16 test drives at the same per-drive workload.
+The planner used in that benchmark extrapolated beyond the sampled sizes.
+It selected groups of up to 1,667 members on four drives and up to 385 on
+all 16 test drives at the same per-drive workload.
 The corresponding modeled response bounds were 7.08 s and 7.78 s. The
 November 17 builds and reader measurements covered 71 through 73 members.
 See [farming layout and reader calibration](REFERENCE.md#farming-layout).

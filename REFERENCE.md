@@ -698,8 +698,8 @@ xchplot2 fill /disk-b/plots
 ```
 
 `fill` always plans a farming layout, including with an explicit
-`--group-members N`. Omit that option or use `auto` to select file membership
-from the farming profile. Files start at index zero; the planner assigns
+`--group-members N`. Omit that option or use `auto` for
+[automatic group sizing](#farming-layout). Files start at index zero; the planner assigns
 shared-ID families and collections across physical storage resources.
 `--max-groups N` limits files per directory, and `--max-total-members N`
 limits membership per directory. Without those limits, the initial layout uses
@@ -856,6 +856,12 @@ assumptions. Extra destination paths add storage. `--update` and `--extend`
 remain explicit alternatives. An expanded filesystem can be used without
 adding another directory. `fill -r` retains the saved policy.
 
+For an unused ordinary preview, choose a new filename with `--save-plan`.
+You can discard the old exported preview after reviewing its replacement.
+Once plotting has started, plan against a **destination directory** to include
+completed and started work in the revision. Applying the new preview revises
+the job. Replacing an exported file on its own has no effect on a running fill.
+
 ```bash
 xchplot2 plan /disk/plots --capacity-bytes 8T --save-plan resize.plan
 xchplot2 fill resize.plan
@@ -958,6 +964,15 @@ not run another binary automatically or discard unfinished construction.
 controls remain in force until an explicit control changes them. A refused request can be
 replaced by another `fill`; committed revisions cannot be cancelled.
 Use `plan` to review proposed changes without submitting them.
+
+There is no whole-job cleanup command. A destination's `.xchplot2` can be a
+private directory or a locator for records in the owner's account. These
+records contain the seed, assignments and recovery information. Keep them
+when retiring a job. For a separate job, use a new empty directory and your
+plotting keys. An active PoS1 migration also needs its retirement receipts,
+source claims and controller record. Use its
+[revalidation procedure](#replacing-an-existing-farm) to change the reviewed
+resources or verification policy.
 
 Control either the whole job or a destination with these commands:
 
@@ -1421,9 +1436,24 @@ GPU deliveries, owner processing and disk writes.
 
 ### Farming layout
 
-The directory planner chooses how many members to put in each file and assigns
-collections within each shared-ID family. The plotting machine's RAM, GPU speed
-and temporary disks determine how to construct that layout. The planner models
+For a new k28 farm, `plan` and `fill` aim for **72 members per file** on an
+uncalibrated HDD or an unidentified drive. They can use 71 or 73 to fit the
+drive. On a detected SSD, including NVMe, automatic sizing compares group
+sizes using the storage and harvester estimates. A short final group, a tight
+replot opening, or a storage or farming limit can call for fewer members.
+The preview tells you when the file count or eligible-group limit leaves space
+unused. To choose a different maximum yourself, use `--group-members N`.
+
+To tune the size for your harvester, measure plots at two or more different
+group sizes. HDDs and unidentified drives use the sampled range in place of
+the 71–73 preference. Solid-state drives compare widths against the modeled
+farming limits and objective, including widths outside the sample. The preview
+shows when it extrapolates. Even a sample at a single size can inform lookup
+costs. A saved job keeps its recorded layout when you resume it.
+Use the same or a newer xchplot2 build to run a newly saved plan.
+
+The planner assigns collections within each shared-ID family. The plotting
+machine's RAM, GPU speed and temporary disks determine how to construct that layout. It models
 the harvester using the destination's physical-resource topology and the CPU
 and cache capacities in the declared farming profile. The default preview
 reports the profile's source, CPU and memory allowances and initial file counts.
@@ -1502,11 +1532,12 @@ refresh completion or the cost of unmanaged plots. The assessment covers this
 job only, even when other plots were detected. Reserve an allowance for outside
 work and qualify the intended reader before relying on the estimate.
 
-To sample the pinned group reader on explicit ordinary plots, run calibration on
-the intended reader machine and save its observations with an editable profile:
+To tune group sizes, run calibration on the intended reader machine with two
+ordinary plots that have different member counts. Both must have the same k and
+strength. Save the reader measurements with the profile.
 
 ```bash
-xchplot2 plan --calibrate /plots/example.gplot --calibration-samples 16 \
+xchplot2 plan --calibrate /plots/smaller.gplot /plots/larger.gplot --calibration-samples 16 \
   --save-profile reader-profile.json --json
 xchplot2 plan /new/plots --harvester reader-profile.json --save-plan farm.plan
 ```
@@ -1518,10 +1549,21 @@ wall time for opening a reader and looking up its first challenge, and for a
 different challenge on the retained reader. Percentiles use nearest rank across
 the requested samples. The repeated-challenge timing remains available under
 `retained_lookup`. The report also gives the smallest and largest sampled
-membership. The planner uses the configured bandwidth, seek and concurrency
-assumptions for storage. The operating system controls which file pages stay
-in cache between samples.
+membership. The operating system controls which file pages stay in cache between
+reader lookups.
 Calibration does not solve full proofs or measure spare harvester capacity.
+
+To measure storage, supply existing plots on the filesystems you intend to
+farm. With at least eight samples and a sufficiently large file, calibration
+also tries read-only, unbuffered 4 KiB and 1 MiB reads with one, two and four
+concurrent readers. A higher concurrency must improve both read sizes in both
+passes. The profile applies its safety margin to access time and bandwidth.
+The planner uses these measurements when the host, filesystem and underlying
+storage match. Other destinations and filesystems without direct reads keep
+their storage model. Linux can reuse measurements after a reboot when it can
+identify the filesystem and its backing devices persistently. Otherwise,
+recalibrate after a reboot to use measured costs in new plans. A saved plan
+retains the rates used to create it.
 
 The per-member CPU estimate uses the higher measured CPU time from the repeated
 and distinct challenges on the retained reader. Calibration can raise the
@@ -1547,6 +1589,7 @@ Defaults are deliberately independent of the plotting host:
 
 | Farming input | Default | Override |
 | --- | --- | --- |
+| Members per file on a new k28 farm | HDDs and unidentified drives target 72 or use the reader's measured size range. SSDs and NVMe drives use their respective storage models. | `--group-members auto\|N` |
 | Objective | Minimize recurring dynamic work within the hard response deadline; latency breaks ties | `--farming-objective energy\|latency` |
 | Eligible groups per physical storage resource | At most 1 per filter check | `--farming-max-eligible-groups N` |
 | Relative CPU and I/O work weights | 1 and 1 | `--farming-cpu-work-weight N`, `--farming-io-work-weight N` |
@@ -1571,8 +1614,10 @@ the valid format's maximum codeword size. Capacity forecasting uses an expected
 index size separately. This avoids treating the average compressed index as a
 worst-case read bound.
 
-Detected HDDs use a 10 ms access cost, 250 MB/s transfers and one active read;
-detected SSDs use 0.2 ms, 500 MB/s and up to four active reads. Unknown devices
+The initial HDD model uses a 10 ms access cost, 250 MB/s transfers and one
+active read. The NVMe model assumes 1 ms, 1,000 MB/s and up to four active
+reads when every underlying drive is identified as NVMe. Other detected SSDs
+start at 0.2 ms, 500 MB/s and up to four active reads. Unknown devices
 use 20 ms, 125 MB/s and one active read, with shared resources serialized
 conservatively. These are model inputs, not storage benchmarks. Shared transfer
 bandwidth, synchronous lookup workers and harvester CPU capacity constrain the
@@ -1581,7 +1626,15 @@ modeled job. Per-file member processing remains serial.
 Larger files reduce repeated index work and disk accesses, but processing more
 members serially makes each lookup longer. Smaller files shorten individual
 lookups while increasing the repeated work. The planner compares balanced
-integer layouts within the declared storage, CPU, worker and memory limits.
+layouts and layouts with a fixed group size and a final remainder within the
+declared storage, CPU, worker and memory limits. On a fresh automatic plan,
+`group_sizing.layout_search` in the JSON report tells you whether it checked
+or ruled out every combination of its candidate layouts. A bounded search
+can leave a better combination unexplored. When available,
+`additional_members_upper_bound` gives the most extra members those candidates
+could fit. Zero means another layout could improve lookup performance but
+cannot increase the predicted member count. Both outcomes depend on the
+accuracy of the harvester and storage inputs.
 An efficient average workload alone does not establish a response deadline.
 
 Collections change eligibility correlations, so choose them together with file
@@ -1644,12 +1697,10 @@ produces a report and an error exit, without publishing a new plan or starting
 plot production. Adding destinations must pass a joint assessment of the new
 and existing assignments using the saved identities and profile.
 
-The search includes every balanced file count within its bounds. It compares
-joint file counts and refines individual directories until no such move
-improves the result. Mixed farms do not receive an exhaustive comparison of all
-possible assignments. Work and memory limits are enforced explicitly. Selection
-is conditional on the declared service envelopes and search coverage; it does
-not establish measured energy use or physical farming performance. Exact
+The search compares layouts across drives and refines individual directories
+within the sizing, work and memory limits. A mixed farm can have more
+combinations than the planner can compare. Its prediction depends on how
+closely the measured reader and assumed storage costs match the live farm. Exact
 file-format and construction admission still apply when plotting.
 [Chia's farming estimates](https://docs.chia.net/chia-blockchain/consensus/proof-of-space-2.0/new-proof-farming-requirements/)
 provide context for the tradeoff; qualify the intended storage and reader before
@@ -1958,8 +2009,9 @@ group membership when known. The Farm view shows when a requested group
 size lies outside that range. Older profiles without a known sample range
 show unknown coverage. Worst-case queues and the full-proof solver reserve
 require separate inputs.
-Profiles exported with a measured membership range use schema 3. Use a
-build that supports that schema to read them or their saved plans.
+Profiles with a measured membership range use schema 3. Profiles that also
+carry filesystem-specific storage measurements use schema 4. Use a build
+that supports the profile schema to read it or its saved plans.
 
 For a local setup, start with the controller, selected Chia services and source
 files on the same physical host. Inventory all source and existing destination
@@ -2649,6 +2701,18 @@ private location. Read-only plans, completed jobs with no work ready and
 
 ### Generation and delivery
 
+The scheduler aims to minimize the time until the last file is ready for
+farming. A worker is useful if it can deliver a member in time to bring
+that publication forward. Its generation speed, the transfer to the plotting
+host and the work already waiting for the destination all affect that choice.
+
+When an individual member is queued and the plotting host can generate it locally,
+the owner compares recent delivery times for the available local grant and the
+pooled route. The remote estimate includes work ahead of the member. The owner
+can leave its local CPU or GPU free if the pooled worker should finish sooner.
+If that route disappears or misses the allowed wait, the owner checks the local
+grant again. A new local device can still take work so its speed can be measured.
+
 On a timed generation connection the worker reports its time sending results
 and the remaining time spent generating and encoding. After first output,
 the owner measures time reading frames, time waiting for the next frame,
@@ -2679,13 +2743,17 @@ For the final group in automatic mode, the owner uses comparable
 single-writer publication timings when available. If it has a measured
 packed route and no such comparison, it switches to a whole-group stream
 only when it has a faster delivery estimate for that group size.
-When one HDD has a bounded number of members left and only one output
-format has been timed through publication, the owner also compares the
-remaining job time with the cost of trying the other format. If a group
-would be split among workers, that cost includes the slowest member the
-group must wait for. An unmeasured transfer is budgeted at the task
-timeout. Jobs with enough work left can still sample it. A changed worker
-roster or a different physical HDD requires a new comparison.
+When one drive has a bounded number of members left and the owner has timed
+only one output format through publication, it compares the remaining job
+time with the cost of trying the other format. A split group must wait for
+its slowest member. For a short series with at least two complete groups
+left, the owner can give a first whole-group stream up to the time it took
+to publish a group from individual members. If the stream runs over, the
+owner resumes ordinary generation. For a first whole-group trial, the
+broker favors a ready worker that has already delivered members to this
+plotting host when it has a comparable measurement. Other unmeasured
+transfers use the task timeout. A changed worker roster or a different
+physical drive requires a new comparison.
 
 For a final group built in RAM, the owner can also reuse measurements from
 jobs completed in the previous 24 hours. It compares packed delivery and
@@ -2739,7 +2807,11 @@ over separate interfaces also need space to receive each one.
 The host can split or reassign unfinished work under its original deadline.
 Validated members keep their positions in the group. The host can move a
 member when the start of a transfer shows that an established worker can
-finish sooner. When assembling individual members in RAM, it keeps checking
+finish sooner. For a packed member arriving over a new link, two full frames
+can give it enough information to move the work. It uses the faster sample
+and checks that the other worker is still eligible. The first assignment
+on a new link can add time to a short job while the worker produces that
+first data. When assembling individual members in RAM, the host keeps checking
 as data arrives or a link stalls. If another worker can regenerate and
 deliver the member sooner after accounting for queued work, the host
 discards the partial copy and retries. For a transfer already in progress,
@@ -2747,7 +2819,16 @@ it estimates how long the remaining bytes will take. A new member must
 send its entire output. If the worker gets the same resources, the broker
 also includes the time it took to produce the first output. The link
 estimate still applies if the CPU allocation changes. A successful
-delivery on that path clears it.
+delivery on that path clears the estimate from the declined transfer.
+After a packed member arrives, its measured transfer time can help the
+broker keep a batch together even if the other GPU's resource grant has
+changed. The broker uses the recent observation from the same path when
+it lacks a full delivery time for the new grant.
+If a busy GPU runs slightly past its estimate, a new member can wait briefly
+for it when that still gives the earliest delivery. The wait is bounded by
+recent timings for the same batch size and resource grant, broker response
+time, and the original task deadline. Other ready work can use an eligible
+worker while that GPU finishes.
 When a faster worker has delivered individual members but has yet to
 deliver a batch of that size, the broker can estimate an independent
 batch from those individual timings.
@@ -2768,9 +2849,9 @@ deliveries on that route. For example, timings for a pair and a single
 member can help it decide whether to wait for a busy GPU to handle three.
 Each timing must match the resources the worker would receive for that size.
 Two matching deliveries in the past 24 hours can also guide the choice
-between available workers on a finite job. Reuse requires the same plotting
-host, worker instance, data path and resource grant. Restarting the broker
-clears its delivery history.
+between available workers on a finite job. Reusing full delivery times
+requires the same plotting host, worker instance, data path and resource
+grant. Restarting the broker clears its delivery history.
 
 For a specific scheduling decision, use `--phase-timing on` on the
 plotting host. The `packed_route_decline` and `packed_route_reprice`
@@ -2782,6 +2863,11 @@ when busy workers are expected to be free. When the plotting host has no
 other work to overlap with a request, the log lists the workers considered.
 It includes their resource offers, any delivery-time estimates, and the
 reason a worker could not take the request.
+
+If a worker cannot deliver a group that it was preparing ahead of time,
+`future_fresh_receive_failure` or `future_packed_receive_failure` records the
+worker, the reason, and whether the receive deadline had passed. For an
+encoded group, the event also reports how much data the owner validated.
 
 Observed member sizes help the plotting host serve destinations with room before probing
 nearly full ones. A repeatedly deferred destination still gets a turn.
@@ -3490,6 +3576,14 @@ time, the owner can assemble the group from those members. Near the
 destination's space limit the owner can probe with a single
 compressed member. Recovery follows the saved construction transaction.
 
+When the last file is a new one-member group, automatic mode can give the work
+to an idle GPU on the plotting machine immediately. A measured faster worker
+can still deliver that member. The worker estimates the space for an encoded
+group before transmission. Upgrading the sending worker gives tighter space
+estimates on nearly full destinations. If the owner declines the proposal,
+`--phase-timing on` reports the limiting resource and the required and
+available bytes under `fresh_manifest_declined`.
+
 With I/O and generation overlap enabled, an owner with multiple CPU workers
 can validate a packed tile while receiving the next frame. This uses the
 configured CPU pool and reuses the existing network buffer. When staging
@@ -3531,6 +3625,44 @@ measured width. As drives finish or become available, it can reuse the
 fastest measured combination that still fits. When
 the worker slots for whole-group streams are occupied, another destination
 can receive packed members and assemble them on the storage host.
+
+When assembling groups in RAM on an SSD or a filesystem of unknown disk
+type, the owner can split the first group among available workers. If more
+groups remain, it can try receiving a whole group from one worker and compare
+how long each approach takes to publish on that drive. Directories on the
+same drive can receive work concurrently, but overlapping writes share the
+drive's bandwidth. While one group writes, the owner can receive members
+for the next group in spare RAM. It first checks the remaining work, worker
+capacity and space for both files. To estimate when it will need those
+members, it times completed windows of packing and writing and accounts for
+the final checkpoint. If the plotting host also offers compute, it can use
+an idle remote worker for the part expected to fit in that window. Normal
+generation takes over when the next file is ready.
+
+With one destination and remote generation, an additional GPU can also
+generate the first member of a later file in spare RAM. The owner uses
+files already admitted by the farm plan and keeps room for the current
+file and its successor. It considers the GPU's delivery time and whether
+its network traffic can fit alongside the current workers. When that file
+comes due, the owner uses the validated member if it has arrived. Otherwise
+it starts ordinary generation immediately. This also lets a fill continue
+when a worker leaves while producing a later member.
+
+When one GPU streams complete groups to the writer, another GPU can prepare
+a later group in spare RAM. With separate network interfaces, the second
+worker can prepare later files while the writer finishes a slow disk flush.
+When several workers can prepare a group, the owner favors the one measured
+to deliver it first. It keeps a faster worker and its network link available
+if they will be needed sooner for the next file.
+On a shared interface the owner needs timings from both workers before
+trying an overlap. It watches the current transfer and stops
+the trial if the writer falls behind. It compares the time saved publishing
+the buffered group with the time the trial cost the current file. Once the
+owner has verified a group in RAM, its worker can start another group or
+disconnect. The owner keeps enough memory for the next file even if it
+has to request the members again. Files become ready for farming in their
+planned order.
+
 When several HDDs can write independently, the owner can compare how long
 workers take to deliver packed members and complete encoded groups. It can
 also use timings from comparable completed fills. When the timings favor

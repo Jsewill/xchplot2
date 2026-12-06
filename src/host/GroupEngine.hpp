@@ -22,6 +22,7 @@
 #include <optional>
 #include <syncstream>
 #include <system_error>
+#include <type_traits>
 #ifdef __linux__
 #include <sys/ioctl.h>
 #include <linux/falloc.h>
@@ -386,6 +387,8 @@ inline int create_group_target(std::string const& path, Config const& config, Id
     return fd;
 }
 
+class BufferedFreshInput;
+
 class Engine
 {
 public:
@@ -416,6 +419,7 @@ public:
     AppendResult append(Members members, MemberBatchHash const* hash = nullptr, bool reject_window = false);
     template <typename Receive>
     std::optional<AppendResult> append_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
+    std::optional<AppendResult> append_buffered_fresh(BufferedFreshInput const&);
     Result resume(Members members, MemberBatchHash const* hash = nullptr);
     int& publication_handle() { return fd_; }
     void confirm_identity();
@@ -424,7 +428,7 @@ public:
     // consumed chunk after its codec readers have stopped borrowing that tail.
     void consumed(std::function<void(uint64_t)> callback) { consumed_ = std::move(callback); }
     // Called by the writer after a fresh file has an accepted durable plan and
-    // its first payload has been written. The remaining service is a forecast.
+    // completed payload windows. The remaining service is a wall-time forecast.
     void fresh_write(std::function<void(uint64_t, long double)> observe) { fresh_write_ = std::move(observe); }
     // The farm accounts allocated blocks as well as the logical end of the checkpoint.
     uint64_t fresh_storage_bytes(uint64_t final_bytes, bool allocated = false) const;
@@ -613,7 +617,10 @@ private:
     Result finish(Plan const& plan);
     Result create(Plan& plan, Members members, Record& record);
     Result apply_prepared(Plan& plan, Members members);
-    bool admit_fresh_space(Plan& plan, uint64_t payload_end);
+    template <typename Receive>
+    std::optional<AppendResult> write_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
+    struct FreshSpaceLimit { char const* reason = nullptr; uint64_t required = 0, available = 0; };
+    bool admit_fresh_space(Plan& plan, uint64_t payload_end, FreshSpaceLimit* limit = nullptr);
     void initialize_prepared(Plan& plan);
     Result finish_fresh(Plan& plan, Record const& record);
     std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin, Members members);
@@ -1730,8 +1737,13 @@ inline uint64_t Engine::single_member_workspace_bytes(uint64_t final_bound, uint
     return grow_add(file - final_bound, cow);
 }
 
-inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset)
+inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset, FreshSpaceLimit* limit)
 {
+    auto decline = [&](char const* reason, uint64_t required, uint64_t available)
+    {
+        if (limit) *limit = {reason, required, available};
+        return false;
+    };
     uint64_t const chunks = old_sizes_.size();
     result.header.chunk_index_offset = offset;
     // Every canonical size code is at most a machine word (check_gsz_size).
@@ -1739,20 +1751,22 @@ inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset)
     result.peak_file_bytes = fresh_storage_bytes(result.final_bytes);
     result.minimum_peak_file_bytes = result.peak_file_bytes;
     result.workspace_bytes = result.peak_file_bytes - result.final_bytes;
-    if (result.peak_file_bytes > config_.capacity_bytes) return false;
+    if (result.peak_file_bytes > config_.capacity_bytes)
+        return decline("file_capacity", result.peak_file_bytes, config_.capacity_bytes);
     file_io::Space space{};
     require(file_io::space_fd(fd_, &space) == 0 && space.f_frsize, "cannot inspect fresh allocation headroom");
     uint64_t const reserve = cow_filesystem_ ? 2 * record_alignment_ : 0;
     uint64_t const available = std::min<uint64_t>(space.f_bavail, UINT64_MAX / space.f_frsize) * space.f_frsize;
     if (cow_filesystem_ && config_.automatic_checkpoints)
     {
-        if (available <= grow_add(result.peak_file_bytes, reserve)) return false;
-        config_.checkpoint_bytes = std::min(config_.checkpoint_bytes, available - result.peak_file_bytes - reserve);
+        auto const reserved_peak = grow_add(result.peak_file_bytes, reserve);
+        if (available <= reserved_peak) return decline("checkpoint_reserve", reserved_peak, available);
+        config_.checkpoint_bytes = std::min(config_.checkpoint_bytes, available - reserved_peak);
     }
     uint64_t const needed = grow_add(result.peak_file_bytes,
         cow_filesystem_ ? grow_add(config_.checkpoint_bytes, reserve) : 0);
     uint64_t const blocks = needed / space.f_frsize + (needed % space.f_frsize != 0);
-    if (blocks > space.f_bavail) return false;
+    if (blocks > space.f_bavail) return decline("filesystem_space", needed, available);
     result.accepted = true;
     return true;
 }
@@ -2037,15 +2051,13 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
     PackingCheckpointHistory checkpoint_history;
     auto interval = std::chrono::steady_clock::now();
     uint64_t buffered = 0, writeback = record.new_frontier;
-    bool observed_write = false, observed_checkpoint = false;
-    auto const initial_write_ns = stats_.write_ns;
-    auto report_write = [&](uint64_t remaining, uint64_t checkpoint_sync_ns)
+    bool observed_payload = false, observed_checkpoint = false;
+    uint64_t timed_chunks = 0, timed_ns = 0, checkpoint_sync_ns = 0;
+    auto report_write = [&](long double remaining_ns)
     {
         file_io::Stat file{};
         if (file_io::inspect_fd(fd_, &file) || file.st_blocks < 0 || uint64_t(file.st_blocks) > UINT64_MAX / 512) return;
-        auto const measured_write = stats_.write_ns - initial_write_ns;
-        auto const remaining_write = static_cast<long double>(measured_write) * remaining / (writes.chunks - remaining);
-        fresh_write_(std::max(record.storage_bytes, uint64_t(file.st_blocks) * 512), remaining_write + checkpoint_sync_ns);
+        fresh_write_(std::max(record.storage_bytes, uint64_t(file.st_blocks) * 512), remaining_ns);
     };
 #ifdef _WIN32
     std::unique_ptr<uint8_t[]> output;
@@ -2054,17 +2066,25 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
     {
         config_.check_running();
         uint64_t const first = chunks - next.remaining;
+        bool const first_payload = first == writes.first_chunk;
+        bool const observe = fresh_write_ && !observed_checkpoint;
+        bool const measure = observe && !first_payload;
+        auto const window_start = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto window = pending.valid() ? pending.get() :
             encode_owned(first, window_count(first, false, members), 0, members);
         uint64_t const count = window->count;
         auto const sizes = std::span(plan.sizes).subspan(size_t(first), size_t(count));
         std::copy(window->sizes.begin(), window->sizes.end(), sizes.begin());
-        if (overlap_ && first + count < chunks)
+        uint64_t following_count = 0;
+        if ((overlap_ || (observe && first_payload)) && first + count < chunks)
         {
             uint64_t const following = first + count;
-            uint64_t const following_count = window_count(following, false, members);
-            pending = worker->encode(following, following_count, 0);
-            ++stats_.overlap_windows;
+            following_count = window_count(following, false, members);
+            if (overlap_)
+            {
+                pending = worker->encode(following, following_count, 0);
+                ++stats_.overlap_windows;
+            }
         }
         uint64_t offset = next.new_frontier;
         for (uint64_t size : sizes)
@@ -2087,32 +2107,38 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
         }
 #endif
         auto const before_write = stats_.write_ns;
-        if (first == writes.first_chunk) writes.first_write = ConstructionTiming::now();
+        if (first_payload) writes.first_write = ConstructionTiming::now();
         write_blocks(next.new_frontier, window->blocks, 0, partial);
         grow_failpoint("direct-target-partial");
         write_blocks(next.new_frontier + partial, window->blocks, partial, length - partial);
-        if (fresh_write_ && !observed_write && length && next.remaining > count && stats_.write_ns > before_write)
+        // A two-window file has no steady window to measure before the last
+        // write. Keep its conservative first-write signal. Longer files can
+        // wait for one sample after the encoder and pipeline have warmed.
+        long double short_write_ns = 0;
+        if (observe && first_payload && following_count && following_count == next.remaining - count &&
+            length && stats_.write_ns > before_write)
         {
-            observed_write = true;
-            report_write(next.remaining - count, 0);
+            short_write_ns = static_cast<long double>(stats_.write_ns - before_write) * following_count / count;
+            report_write(short_write_ns);
         }
         if (next.remaining == count) writes.last_write = ConstructionTiming::now();
         buffered = grow_add(buffered, offset - next.new_frontier);
         next.new_frontier = offset;
         next.remaining -= count;
-        if (buffered >= config_.checkpoint_bytes || !next.remaining)
+        bool const flush = buffered >= config_.checkpoint_bytes || !next.remaining;
+        uint64_t window_ns = 0;
+        if (flush)
         {
             auto const flushing = std::chrono::steady_clock::now();
+            if (measure) window_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(flushing - window_start).count());
             auto const before_sync = stats_.sync_ns;
             sync();
             grow_failpoint("direct-target");
             checkpoint(next);
-            if (fresh_write_ && !observed_checkpoint && next.remaining && stats_.sync_ns > before_sync)
+            if (observe && next.remaining && stats_.sync_ns > before_sync)
             {
-                // Buffered writes can complete well before their durable checkpoint. At
-                // least one further payload and record sync remains, even after tuning.
-                observed_checkpoint = true;
-                report_write(next.remaining, stats_.sync_ns - before_sync);
+                checkpoint_sync_ns = stats_.sync_ns - before_sync;
+                if (short_write_ns) report_write(short_write_ns + checkpoint_sync_ns);
             }
             release_clean(record.new_frontier, next.new_frontier);
             auto const cost = elapsed_ns(flushing);
@@ -2128,6 +2154,20 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
             // Only the data sync and checkpoint above advance the durable frontier.
             start_fresh_writeback(writeback, next.new_frontier, &writes);
             writeback = next.new_frontier;
+        }
+        if (measure && next.remaining)
+        {
+            timed_chunks += count;
+            timed_ns += flush ? window_ns : elapsed_ns(window_start);
+            if (timed_ns && (!observed_payload || checkpoint_sync_ns))
+            {
+                // Elapsed payload work already includes overlapping encode
+                // and I/O waits. Only the final checkpoint is priced separately:
+                // it cannot overlap another window and tuning may change the rest.
+                report_write(static_cast<long double>(timed_ns) * next.remaining / timed_chunks + checkpoint_sync_ns);
+                observed_payload = true;
+                observed_checkpoint = checkpoint_sync_ns != 0;
+            }
         }
     }
     writes.end_offset = next.new_frontier;
@@ -2145,12 +2185,140 @@ inline Result Engine::finish_fresh(Plan& plan, Record const& record)
     return finish(plan);
 }
 
-// A full worker batch has the same canonical member digest and ordinary
-// forward checkpoint as local creation. Recovery can regenerate it with any
-// compatible producer, including after a partial transfer.
+// A future stream owns only private RAM. The destination's ordinary writer
+// still admits its manifest and uses the same durable stream transaction.
+class BufferedFreshInput
+{
+public:
+    BufferedFreshInput(uint8_t k, uint16_t members, uint64_t fragment_bound, uint64_t payload_limit,
+        uint64_t window, uint64_t codec_limit, std::shared_ptr<CodecScheduler> scheduler = {})
+        : k_(k), members_(members), fragment_bound_(fragment_bound),
+          payload_limit_(payload_limit), window_(window), codec_limit_(codec_limit), scheduler_(std::move(scheduler)),
+          sizes_(PlotGroupFile::getChunkCountForK(k))
+    {
+        require(members && fragment_bound && fragment_bound <= UINT64_MAX / members && !sizes_.empty(),
+            "invalid buffered fresh shape");
+    }
+    BufferedFreshInput(BufferedFreshInput const&) = delete;
+    BufferedFreshInput& operator=(BufferedFreshInput const&) = delete;
+
+    static uint64_t memory_bytes(uint8_t k, uint64_t payload, uint64_t window, uint64_t codec)
+    {
+        // Before the manifest, allow one decoder for the largest chunk that
+        // can fit the buffer. The decoder is released before writer adoption.
+        auto const largest = std::min({payload, window, uint64_t(UINT32_MAX)});
+        auto const scratch = std::min(codec, ChunkCodec::estimate_work(k, largest, 0));
+        return grow_add(sizeof(BufferedFreshInput) + sizeof(ChunkCodec),
+            grow_add(grow_add(payload, scratch), PlotGroupFile::getChunkCountForK(k) * sizeof(uint32_t)));
+    }
+    uint64_t resident_bytes() const
+    {
+        require(sealed_, "buffered fresh group has not finished validation");
+        return grow_add(sizeof(*this) + sizes_.capacity() * sizeof(uint32_t), capacity_);
+    }
+
+    bool begin(uint64_t payload, uint64_t largest, std::array<uint8_t, 32> const& digest)
+    {
+        require(!data_ && !sealed_ && payload && largest && largest <= payload && payload <=
+            sizes_.size() * std::min<uint64_t>(largest, UINT64_MAX / sizes_.size()), "invalid buffered fresh manifest");
+        if (payload > std::min<uint64_t>(payload_limit_, SIZE_MAX) || largest > std::min<uint64_t>(window_, UINT32_MAX)) return false;
+        auto const scratch = ChunkCodec::estimate_work(k_, largest, 0);
+        if (scratch > codec_limit_) return false;
+        validator_ = std::make_unique<ChunkCodec>(k_, scratch);
+        data_.reset(new uint8_t[size_t(payload)]);
+        capacity_ = payload; largest_ = largest; digest_ = digest;
+        return true;
+    }
+
+    bool append(uint64_t ordinal, std::span<std::span<uint8_t const> const> chunks, uint16_t members,
+                std::function<void()> const& wait_check = {}, uint64_t* validation_ns = nullptr)
+    {
+        require(validator_ && !sealed_ && members == members_ && ordinal == next_ && !chunks.empty() &&
+            chunks.size() <= std::min(sizes_.size() - next_, fresh_group_window_chunks), "invalid buffered fresh window");
+        std::optional<CodecScheduler::Lease> cpu;
+        if (scheduler_)
+        {
+            cpu.emplace(*scheduler_, std::try_to_lock, wait_check);
+            if (!*cpu) return false;
+        }
+        auto const started = validation_ns ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto const limit = fragment_bound_ * members_;
+        for (auto bytes : chunks)
+        {
+            if (wait_check) wait_check();
+            require(bytes.size() > 1 && bytes.size() <= std::min(largest_, capacity_ - used_), "invalid buffered fresh chunk");
+            auto* const stored = data_.get() + used_;
+            std::copy(bytes.begin(), bytes.end(), stored);
+            auto const count = validator_->validate(next_, {stored, bytes.size()}, members);
+            require(count <= limit - symbols_, "buffered fresh group exceeds admitted fragment count");
+            symbols_ += count;
+            largest_validated_ = std::max<uint64_t>(largest_validated_, bytes.size());
+            used_ += bytes.size(); sizes_[next_++] = uint32_t(bytes.size());
+        }
+        if (validation_ns) *validation_ns += elapsed_ns(started);
+        return true;
+    }
+
+    void seal()
+    {
+        require(validator_ && next_ == sizes_.size(), "buffered fresh group is incomplete");
+        validator_.reset(); scheduler_.reset(); sealed_ = true;
+    }
+
+private:
+    friend class Engine;
+    template <typename Begin, typename Append> void receive(Begin const& begin, Append const& append) const
+    {
+        if (!begin(used_, largest_validated_, digest_)) return;
+        std::array<std::span<uint8_t const>, fresh_group_window_chunks> chunks;
+        uint64_t offset = 0;
+        for (size_t first = 0; first < sizes_.size();)
+        {
+            auto const count = std::min(chunks.size(), sizes_.size() - first);
+            for (size_t i = 0; i < count; ++i)
+            {
+                auto const bytes = sizes_[first + i];
+                chunks[i] = {data_.get() + offset, bytes}; offset += bytes;
+            }
+            append(first, std::span(chunks).first(count)); first += count;
+        }
+    }
+
+    uint8_t k_;
+    uint16_t members_;
+    uint64_t fragment_bound_, payload_limit_, window_, codec_limit_;
+    uint64_t symbols_ = 0;
+    std::shared_ptr<CodecScheduler> scheduler_;
+    std::vector<uint32_t> sizes_;
+    std::unique_ptr<ChunkCodec> validator_;
+    std::unique_ptr<uint8_t[]> data_;
+    std::array<uint8_t, 32> digest_{};
+    uint64_t capacity_ = 0, largest_ = 0, used_ = 0, largest_validated_ = 0;
+    size_t next_ = 0;
+    bool sealed_ = false;
+};
+
 template <typename Receive>
 inline std::optional<AppendResult> Engine::append_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive)
 {
+    return write_fresh_stream(members, fragment_bound, [&](auto& begin, auto& append) { receive(begin, append); });
+}
+
+inline std::optional<AppendResult> Engine::append_buffered_fresh(BufferedFreshInput const& input)
+{
+    require(input.sealed_ && input.data_ && input.used_ && input.used_ <= input.capacity_,
+        "cannot publish an unvalidated fresh input");
+    require(input.k_ == identity_.header.k && input.sizes_.size() == old_sizes_.size(),
+        "buffered fresh group does not match the writer's shape");
+    return write_fresh_stream(input.members_, input.fragment_bound_, input);
+}
+
+// Both sources use the ordinary forward checkpoint and canonical member
+// digest. Recovery can regenerate the group with any compatible producer.
+template <typename Receive>
+inline std::optional<AppendResult> Engine::write_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive)
+{
+    constexpr bool validated_input = std::is_same_v<std::remove_cvref_t<Receive>, BufferedFreshInput>;
     require(confirmed_ && !identity_.pending && !identity_.old_members && members && fragment_bound,
         "streamed fresh construction requires a confirmed empty group");
     config_.check_running(); check_path();
@@ -2161,12 +2329,14 @@ inline std::optional<AppendResult> Engine::append_fresh_stream(uint16_t members,
     require(fragment_bound <= (UINT64_MAX - chunks * 1024) / members / sizeof(uint64_t),
         "fresh group fragment bound exceeds byte accounting");
     uint64_t const max_symbols = fragment_bound * members;
+    if constexpr (validated_input)
+        require(receive.symbols_ <= max_symbols, "fresh group exceeds admitted fragment count");
     auto const start = sizeof(Header) + identity_.memo.size();
     uint64_t ordinal = 0, symbols = 0, offset = start;
     std::vector<uint8_t> output;
     std::unique_ptr<ParallelEncoder> validator;
     std::vector<ChunkInput> tasks;
-    std::vector<ChunkSummary> summaries;
+    std::vector<uint64_t> counts;
     size_t const page = size_t(std::max(1L, file_io::page_size()));
     size_t const write_window = std::max<size_t>(1, config_.window_bytes / page) * page;
     auto const window_limit = std::min<size_t>(write_window, config_.window_bytes);
@@ -2189,15 +2359,37 @@ inline std::optional<AppendResult> Engine::append_fresh_stream(uint16_t members,
         config_.check_running();
         require(!record_ && payload && largest && largest <= payload && payload <= chunks * std::min<uint64_t>(largest, UINT64_MAX / chunks),
             "invalid fresh group manifest");
+        auto decline = [&](char const* reason, uint64_t required, uint64_t available) noexcept
+        {
+            if (ConstructionTiming::enabled()) try
+            {
+                std::osyncstream(std::cerr) << "[grow-construction-timing] phase=fresh_manifest_declined"
+                    << " at_ns=" << ConstructionTiming::now() << " group_id=" << group_tools::hex(identity_.header.group_id.span())
+                    << " collection=" << unsigned(identity_.header.meta_group) << " k=" << unsigned(plan.header.k)
+                    << " members=" << members << " reason=" << reason << " required_bytes=" << required
+                    << " allowed_bytes=" << available << " payload_bytes=" << payload << " largest_chunk_bytes=" << largest
+                    << " capacity_bytes=" << config_.capacity_bytes << " window_bytes=" << config_.window_bytes
+                    << " codec_bytes=" << config_.codec_bytes << '\n';
+            }
+            catch (...) {} // Timing cannot alter admission.
+            return false;
+        };
         // The public fragment bound and per-chunk coding overhead cap even a
         // peer's provisional allocation before any destination file is extended.
-        if (largest > config_.window_bytes || payload > max_symbols * sizeof(uint64_t) + chunks * 1024 ||
-            !admit_fresh_space(plan, grow_add(start, payload))) return false;
+        if (largest > config_.window_bytes) return decline("chunk_window", largest, config_.window_bytes);
+        auto const max_payload = max_symbols * sizeof(uint64_t) + chunks * 1024;
+        if (payload > max_payload) return decline("fragment_bound", payload, max_payload);
+        FreshSpaceLimit space;
+        if (!admit_fresh_space(plan, grow_add(start, payload), &space))
+            return decline(space.reason, space.required, space.available);
         plan.members_digest = digest; plan.largest_chunk_bytes = largest;
-        auto const work = ChunkCodec::estimate_work(plan.header.k, largest, 0);
-        if (work > config_.codec_bytes) return false;
-        unsigned const lanes = unsigned(std::min<uint64_t>(config_.workers, config_.codec_bytes / work));
-        validator = std::make_unique<ParallelEncoder>(plan.header.k, lanes, config_.codec_bytes, config_.cpu_scheduler);
+        if constexpr (!validated_input)
+        {
+            auto const work = ChunkCodec::estimate_work(plan.header.k, largest, 0);
+            if (work > config_.codec_bytes) return decline("codec_budget", work, config_.codec_bytes);
+            unsigned const lanes = unsigned(std::min<uint64_t>(config_.workers, config_.codec_bytes / work));
+            validator = std::make_unique<ParallelEncoder>(plan.header.k, lanes, config_.codec_bytes, config_.cpu_scheduler);
+        }
         output.reserve(size_t(config_.window_bytes));
         timing.emplace(stats_, WorkPhase::encode, config_.progress);
         payload_timing.emplace(&stats_);
@@ -2211,21 +2403,28 @@ inline std::optional<AppendResult> Engine::append_fresh_stream(uint16_t members,
         require(record_ && first == ordinal && !batch.empty() && batch.size() <= chunks - ordinal,
             "fresh group chunks must arrive once in order");
         require(batch.size() <= fresh_group_window_chunks, "fresh group receive window exceeds admission");
-        tasks.resize(batch.size()); summaries.resize(batch.size());
+        if constexpr (!validated_input) { tasks.resize(batch.size()); counts.resize(batch.size()); }
         uint64_t available = plan.header.chunk_index_offset - offset - output.size();
         for (size_t i = 0; i < batch.size(); ++i)
         {
             auto bytes = batch[i];
             require(bytes.size() > 1 && bytes.size() <= plan.largest_chunk_bytes && bytes.size() <= available,
                     "fresh group chunk exceeds manifest");
-            available -= bytes.size(); tasks[i] = {first + i, bytes, members, {}};
+            available -= bytes.size();
+            if constexpr (!validated_input) tasks[i] = {first + i, bytes, members, {}};
         }
-        auto const validating = std::chrono::steady_clock::now();
-        validator->summarize(tasks, summaries); stats_.decode_ns += elapsed_ns(validating);
+        if constexpr (!validated_input)
+        {
+            auto const validating = std::chrono::steady_clock::now();
+            validator->validate(tasks, counts); stats_.decode_ns += elapsed_ns(validating);
+        }
         for (size_t i = 0; i < batch.size(); ++i)
         {
-            symbols = grow_add(symbols, summaries[i].symbols);
-            require(symbols <= max_symbols, "fresh group exceeds admitted fragment count");
+            if constexpr (!validated_input)
+            {
+                symbols = grow_add(symbols, counts[i]);
+                require(symbols <= max_symbols, "fresh group exceeds admitted fragment count");
+            }
             auto bytes = batch[i]; plan.sizes[ordinal++] = bytes.size();
             while (!bytes.empty())
             {
@@ -2253,7 +2452,8 @@ inline std::optional<AppendResult> Engine::append_fresh_stream(uint16_t members,
             interval = std::chrono::steady_clock::now();
         }
     };
-    receive(begin, window);
+    if constexpr (validated_input) receive.receive(begin, window);
+    else receive(begin, window);
     if (!record_) return std::nullopt;
     require(ordinal == chunks && output.empty(), "fresh group stream is incomplete");
     auto next = *record_; next.remaining = 0; next.new_frontier = offset;

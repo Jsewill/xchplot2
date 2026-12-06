@@ -168,6 +168,8 @@ void synthetic()
             }
             require(copy(std::span(encoded).subspan(prefix + size_t(ans))) == copy(expected_low.asBytes()),
                     "word-sized insertion differs from upstream BitWriter");
+            require(encoded.size() <= ChunkCodec::fresh_bound(k, ordinal, {&fields, 1}),
+                    "maximum-width low field exceeded the fresh reservation");
             require(codec.scan(ordinal, encoded, 1) == encoded.size() &&
                     codec.encoded_size(ordinal, encoded, 1, {}) == encoded.size(),
                     "wide field decoding or sizing differs");
@@ -284,6 +286,46 @@ void synthetic()
     malformed.assign(10, 0x80);
     rejects([&] { small.scan(0, malformed, 1); });
     require(small.scratch_bytes() <= (1ull << 16), "malformed input exceeded scratch");
+}
+
+void fresh_reservation_bounds()
+{
+    for (uint8_t k : {18, 28})
+    {
+        ChunkCodec codec(k, 1ull << 24);
+        uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
+        uint64_t const ordinal = PlotGroupFile::getChunkCountForK(k) - 1, start = ordinal * range;
+        uint64_t const threshold = 178ull << (k - 8);
+        auto verify = [&](std::span<uint64_t const> fragments, bool generic_limit)
+        {
+            auto const count = fragments.size();
+            uint64_t const fixed = (11 * (count - 2) + 23 + 7) / 8, generic = POS2_FSE_compressBound(count);
+            auto const ans = std::min(fixed, generic);
+            require((generic < fixed) == generic_limit && ans < 16384, "fresh FSE bound fixture missed its intended limit");
+            auto const prefix = ans < 128 ? 1 : 2;
+            auto const low = (count * (k - 7) + (fragments.back() - start) / threshold + 7) / 8;
+            auto const reserved = ChunkCodec::fresh_bound(k, ordinal, {&fragments, 1});
+            require(reserved == ans + prefix + low, "fresh reservation used the wrong FSE, low-bit or LEB length");
+            auto const encoded = copy(codec.encode(ordinal, {}, 0, {&fragments, 1}));
+            require(encoded.size() <= reserved && codec.scan(ordinal, encoded, 1) == encoded.size(),
+                    "canonical encoding exceeded its fresh reservation");
+        };
+        // 92 and 93 symbols put the fixed ceiling on opposite sides of
+        // the one-byte LEB length. Short inputs also exercise the FSE states.
+        for (uint64_t count : {3, 4, 92, 93, 94})
+        {
+            uint64_t const step = count < 64 ? 1 : range / count;
+            std::vector<uint64_t> values;
+            for (uint64_t i = 0; i < count; ++i) values.push_back(start + i * step);
+            verify(values, false);
+        }
+        // Counting duplicate fragments crosses to the generic bound while
+        // the actual encoder still receives a normal-sized chunk.
+        std::vector<uint64_t> repeated;
+        for (uint64_t i = 0; i < 64; ++i)
+            repeated.insert(repeated.end(), 32, start + i * (range / 64));
+        verify(repeated, true);
+    }
 }
 
 void summaries()
@@ -498,9 +540,19 @@ void joined_chunks()
             summaries.summarize(fresh, details);
             for (auto const& detail : details) require(detail == summary, "parallel fresh summary differs");
             summaries.summarize(std::span(fresh).first(1), std::span(details).first(1));
+            std::array<ChunkInput, 2> encoded{{{chunk, prefix, 3, {}}, {chunk, expected, uint16_t(members.size()), {}}}};
+            std::array<uint64_t, 2> symbols{};
+            summaries.validate(encoded, symbols);
+            require(symbols[0] == codec.inspect(chunk, prefix, 3).summary.symbols && symbols[1] == summary.symbols,
+                "count-only validation changed the full summary's symbol count");
+            auto trailing = expected; trailing.push_back(0);
+            encoded[1].old_chunk = trailing;
+            rejects([&] { summaries.validate(encoded, symbols); });
+            encoded[1].old_chunk = expected;
+            summaries.validate(encoded, symbols);
             for (size_t i = 0; i < borrowed.size(); ++i)
                 require(blocks[i].begin == borrowed[i].begin && blocks[i].end == borrowed[i].end &&
-                    copy(blocks[i].bytes) == stable[i], "fresh summary replaced encoded output");
+                    copy(blocks[i].bytes) == stable[i], "summary or validation replaced encoded output");
             fresh[0].old_chunk = prefix;
             rejects([&] { summaries.summarize(fresh, details); });
             fresh[0].old_chunk = {};
@@ -1239,9 +1291,95 @@ void indexed_members()
         }
         uint64_t bound = 0; for (auto const& member : members) bound = std::max<uint64_t>(bound, member.size());
         auto cfg = config; cfg.checkpoint_bytes = 8192;
-        for (bool interrupt : {false, true})
+        auto const payload_bytes = header.chunk_index_offset - start;
+        auto const digest = framed_digest(members);
+        auto const staged_path = name + "/stream-buffered.gplot";
+        auto const reserved_payload = payload_bytes + cfg.window_bytes;
+        auto const reserved_largest = std::max<uint64_t>(largest + 1, cfg.checkpoint_bytes);
+        BufferedFreshInput short_buffer(k, header.group_size, bound, payload_bytes - 1, cfg.window_bytes, cfg.codec_bytes);
+        require(!short_buffer.begin(payload_bytes, largest, digest), "future stream exceeded its RAM admission");
         {
-            auto const path = name + (interrupt ? "/stream-resumed.gplot" : "/stream.gplot");
+            BufferedFreshInput limited(k, header.group_size, 1, payload_bytes, cfg.window_bytes, cfg.codec_bytes);
+            require(limited.begin(payload_bytes, largest, digest), "fragment-limit fixture did not admit the manifest");
+            rejects([&] { limited.append(0, std::span(encoded).first(1), header.group_size); });
+            rejects([&] { limited.seal(); });
+        }
+        auto scheduler = std::make_shared<CodecScheduler>(2);
+        BufferedFreshInput staged(k, header.group_size, bound, reserved_payload, cfg.window_bytes, cfg.codec_bytes, scheduler);
+        require(staged.begin(reserved_payload, reserved_largest, digest), "future stream did not admit a bounded payload");
+        rejects([&] { staged.seal(); });
+        rejects([&] { staged.append(1, std::span(encoded).first(1), header.group_size); });
+        auto const truncated = encoded.front().first(encoded.front().size() - 1);
+        rejects([&] { staged.append(0, {&truncated, 1}, header.group_size); });
+        {
+            auto const unsealed_path = name + "/stream-unsealed.gplot";
+            Engine engine(unsealed_path, cfg, false, identity); engine.confirm_identity();
+            rejects([&] { (void)engine.append_buffered_fresh(staged); });
+            require(!engine.identity().pending && std::filesystem::file_size(unsealed_path) == 0,
+                "the buffered writer modified a destination with unvalidated input");
+        }
+        std::future<bool> background;
+        std::promise<void> checked; auto waiting = checked.get_future();
+        {
+            CodecScheduler::Lease foreground(scheduler.get(), 2);
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            background = std::async(std::launch::async, [&staged, &checked, &encoded, &header, deadline]
+            {
+                bool first = true;
+                return staged.append(0, std::span(encoded).first(1), header.group_size, [&]
+                {
+                    if (std::exchange(first, false)) checked.set_value();
+                    require(std::chrono::steady_clock::now() < deadline, "staged codec wait did not preserve its deadline");
+                });
+            });
+            require(waiting.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+                background.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+                "staged validation overtook an active foreground lease");
+        }
+        require(background.get(), "a temporary foreground lease discarded a valid stage");
+        for (size_t i = 1; i < encoded.size(); ++i)
+            require(staged.append(i, std::span(encoded).subspan(i, 1), header.group_size), "could not validate the future stream");
+        staged.seal();
+        require(!std::filesystem::exists(staged_path), "buffering a future group created its destination");
+        auto const receive_scratch = std::min(cfg.codec_bytes, ChunkCodec::estimate_work(k, reserved_largest, 0));
+        require(BufferedFreshInput::memory_bytes(k, reserved_payload, reserved_largest, cfg.codec_bytes) ==
+            staged.resident_bytes() + sizeof(ChunkCodec) + receive_scratch,
+            "buffered fresh admission released its decoder or its reserved payload accounting incorrectly");
+        {
+            auto const wrong_path = name + "/stream-wrong-shape.gplot";
+            auto different = identity; different.header.k = k + 2;
+            Engine engine(wrong_path, cfg, false, different); engine.confirm_identity();
+            rejects([&] { (void)engine.append_buffered_fresh(staged); });
+            require(!engine.identity().pending && std::filesystem::file_size(wrong_path) == 0,
+                "a buffer for another shape modified the destination");
+        }
+        {
+            auto const limited_path = name + "/stream-insufficient-space.gplot";
+            auto limited = cfg; limited.capacity_bytes = payload_bytes;
+            Engine engine(limited_path, limited, false, identity); engine.confirm_identity();
+            require(!engine.append_buffered_fresh(staged) && !engine.identity().pending &&
+                std::filesystem::file_size(limited_path) == 0, "the buffered writer exceeded admitted destination capacity");
+        }
+        {
+            auto writer = cfg; writer.codec_bytes = ChunkCodec::estimate_base();
+            writer.window_bytes = reserved_largest - 1;
+            {
+                Engine geometry(name + "/stream-buffered-geometry.gplot", cfg, false, identity); geometry.confirm_identity();
+                uint64_t const verified_file_bound = start + payload_bytes + chunks * sizeof(uint64_t);
+                writer.capacity_bytes = geometry.fresh_storage_bytes(verified_file_bound);
+                require(geometry.fresh_storage_bytes(verified_file_bound + cfg.window_bytes) > writer.capacity_bytes,
+                        "buffered publication fixture did not exclude the original payload reservation");
+            }
+            Engine engine(staged_path, writer, false, identity); engine.confirm_identity();
+            auto const before = engine.stats().decode_ns;
+            auto const receipt = engine.append_buffered_fresh(staged);
+            require(receipt && receipt->accepted && engine.stats().decode_ns == before,
+                "the ordinary writer did not publish the verified payload within its tighter window and space");
+        }
+        for (std::string_view failure : {"", "resumed", "truncated"})
+        {
+            bool const interrupt = !failure.empty();
+            auto const path = name + (interrupt ? "/stream-" + std::string(failure) + ".gplot" : "/stream.gplot");
             {
                 Engine engine(path, cfg, false, identity); engine.confirm_identity();
                 auto refused = engine.append_fresh_stream(header.group_size, bound, [&](auto const& begin, auto const&)
@@ -1251,6 +1389,7 @@ void indexed_members()
                 });
                 require(!refused && !engine.identity().pending && std::filesystem::file_size(path) == 0,
                     "declined fresh manifest changed the destination");
+                bool accepted_invalid_chunk = false;
                 auto receive = [&](auto const& begin, auto const& append)
                 {
                     require(begin(header.chunk_index_offset - start, largest, framed_digest(members)), "stream admission failed");
@@ -1258,10 +1397,15 @@ void indexed_members()
                     {
                         if (interrupt && i == encoded.size() / 2)
                         {
-                            // A frame containing a valid chunk at a wrong ordinal must
-                            // leave the previous ordinary checkpoint recoverable.
-                            append(i + 1, std::span(encoded).subspan(i, 1));
-                            throw std::logic_error("unordered stream was accepted");
+                            // Leave the previous ordinary checkpoint recoverable.
+                            if (failure == "resumed") append(i + 1, std::span(encoded).subspan(i, 1));
+                            else
+                            {
+                                auto const packet = encoded[i].first(encoded[i].size() - 1);
+                                append(i, {&packet, 1});
+                            }
+                            accepted_invalid_chunk = true;
+                            return;
                         }
                         append(i, std::span(encoded).subspan(i, 1));
                     }
@@ -1269,9 +1413,16 @@ void indexed_members()
                 if (interrupt)
                 {
                     rejects([&] { (void)engine.append_fresh_stream(header.group_size, bound, receive); });
-                    require(engine.identity().pending && engine.stats().checkpoints > 1, "partial stream lost its durable prefix");
+                    require(!accepted_invalid_chunk && engine.identity().pending && engine.stats().checkpoints > 1,
+                        "malformed live stream advanced its writer or lost its durable prefix");
                 }
-                else require(engine.append_fresh_stream(header.group_size, bound, receive)->accepted, "fresh stream did not finish");
+                else
+                {
+                    auto const before = engine.stats().decode_ns;
+                    auto const result = engine.append_fresh_stream(header.group_size, bound, receive);
+                    require(result && result->accepted && engine.stats().decode_ns > before,
+                        "live fresh stream skipped payload validation or did not finish");
+                }
             }
             if (interrupt)
             {
@@ -1282,7 +1433,7 @@ void indexed_members()
             }
         }
     }
-    for (auto const* path : {"/serial.gplot", "/staged.gplot", "/stream.gplot", "/stream-resumed.gplot"})
+    for (auto const* path : {"/serial.gplot", "/staged.gplot", "/stream.gplot", "/stream-resumed.gplot", "/stream-truncated.gplot", "/stream-buffered.gplot"})
     {
         std::ifstream fresh(name + "/fresh.gplot", std::ios::binary);
         std::ifstream staged(name + path, std::ios::binary);
@@ -1858,6 +2009,7 @@ int main(int argc, char** argv) try
     shared_consumers();
     remote_codec_handoff();
     synthetic();
+    fresh_reservation_bounds();
     summaries();
     joined_chunks();
     segmented_sha();
