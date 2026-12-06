@@ -51,6 +51,32 @@ inline std::optional<uint64_t> number(std::string_view text)
     if (ec != std::errc{} || at != text.data() + text.size()) return {};
     return value;
 }
+// Earlier plans named the Btrfs filesystem and recorded the subvolume in the
+// directory's native identity (filesystem magic, UUID, tree ID and inode).
+inline std::optional<std::string> saved_btrfs_subvolume(std::string_view volume, std::string_view directory)
+{
+    if (volume.size() != 42 || !volume.starts_with("btrfs:") || !directory.starts_with("9123683e:")) return {};
+    directory.remove_prefix(9);
+    for (char c : volume.substr(6))
+    {
+        if (c == '-') continue;
+        if (directory.empty() || c != directory.front()) return {};
+        directory.remove_prefix(1);
+    }
+    if (!directory.starts_with(':')) return {};
+    directory.remove_prefix(1);
+    auto const end = directory.find(':');
+    if (end == directory.npos) return {};
+    uint64_t tree{};
+    auto const [last, error] = std::from_chars(directory.data(), directory.data() + end, tree, 16);
+    if (error != std::errc{} || last != directory.data() + end || !tree) return {};
+    return std::string(volume) + ":subvol:" + std::to_string(tree);
+}
+inline bool same_saved_volume(std::string const& saved, std::string const& directory, std::string const& current)
+{
+    return saved == current || saved_btrfs_subvolume(saved, directory) == current ||
+        saved_btrfs_subvolume(current, directory) == saved;
+}
 inline std::optional<uint64_t> remaining(std::string_view use)
 {
     auto const slash = use.find('/');
@@ -107,7 +133,7 @@ inline std::optional<uint64_t> qgroup_room(std::filesystem::path const& group)
 }
 // The quota tree can have several parents. Access to its relationships is
 // privileged on some kernels; the leaf's sysfs limits are still readable.
-inline void qgroup_parents(int fd, uint64_t group, std::vector<uint64_t>& pending)
+inline bool qgroup_parents(int fd, uint64_t group, std::vector<uint64_t>& pending)
 {
     btrfs_ioctl_search_args search{};
     auto& key = search.key;
@@ -118,18 +144,19 @@ inline void qgroup_parents(int fd, uint64_t group, std::vector<uint64_t>& pendin
     for (;;)
     {
         key.nr_items = sizeof(search.buf) / sizeof(btrfs_ioctl_search_header);
-        if (::ioctl(fd, BTRFS_IOC_TREE_SEARCH, &search) || !key.nr_items) return;
+        if (::ioctl(fd, BTRFS_IOC_TREE_SEARCH, &search)) return false;
+        if (!key.nr_items) return true;
         size_t offset = 0;
         for (unsigned i = 0; i < key.nr_items; ++i)
         {
             btrfs_ioctl_search_header item{};
-            if (sizeof(search.buf) - offset < sizeof(item)) return;
+            if (sizeof(search.buf) - offset < sizeof(item)) return false;
             std::memcpy(&item, search.buf + offset, sizeof(item)); offset += sizeof(item);
             if (item.objectid != group || item.type != key.min_type || item.offset < key.min_offset ||
-                item.len > sizeof(search.buf) - offset) return;
+                item.len > sizeof(search.buf) - offset) return false;
             offset += item.len;
             if ((item.offset >> 48) > (group >> 48)) pending.push_back(item.offset);
-            if (item.offset == UINT64_MAX) return;
+            if (item.offset == UINT64_MAX) return true;
             key.min_offset = item.offset + 1;
         }
     }
@@ -142,14 +169,27 @@ inline void btrfs_quotas(int fd, std::string const& id, std::filesystem::path co
     if (::ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO, &info)) return;
     std::vector<uint64_t> pending{info.treeid};
     std::set<uint64_t> seen;
+    bool complete = true;
     while (!pending.empty())
     {
         auto const group = pending.back(); pending.pop_back();
         if (!seen.insert(group).second) continue;
         auto const name = std::to_string(group >> 48) + "_" + std::to_string(group & ((uint64_t(1) << 48) - 1));
         if (auto free = qgroup_room(sysfs / name)) result.push_back({"btrfs:" + id + ":qgroup:" + name, free, false});
-        qgroup_parents(fd, group, pending);
+        if (!qgroup_parents(fd, group, pending)) complete = false;
     }
+    if (complete) return;
+    // Without access to the quota tree, any visible parent limit could cover
+    // this subvolume. Share the tightest such allowance across the filesystem.
+    std::optional<uint64_t> room;
+    for (std::filesystem::directory_iterator it(sysfs, ec), end; it != end && !ec; it.increment(ec))
+    {
+        auto const name = it->path().filename().string();
+        auto const split = name.find('_');
+        if (split == name.npos || !number(std::string_view(name).substr(0, split)).value_or(0)) continue;
+        if (auto free = qgroup_room(it->path())) room = std::min(room.value_or(UINT64_MAX), *free);
+    }
+    if (room) result.push_back({"btrfs:" + id + ":parent-quotas", room, false});
 }
 struct DmTarget { std::string type, parameters; };
 inline std::optional<DmTarget> dm_target(int control, dev_t dev, bool table)

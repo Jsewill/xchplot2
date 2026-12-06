@@ -60,6 +60,14 @@ void shared_capacity(fs::path const& directory)
 }
 void backing_capacity(fs::path const& directory)
 {
+    std::string const volume = "btrfs:00112233-4455-6677-8899-aabbccddeeff";
+    std::string const identity = "9123683e:00112233445566778899aabbccddeeff:101:100";
+    auto const subvolume = volume + ":subvol:257";
+    require(capacity_detail::same_saved_volume(volume, identity, subvolume) &&
+        capacity_detail::same_saved_volume(subvolume, identity, volume) &&
+        !capacity_detail::same_saved_volume(volume, identity, volume + ":subvol:256") &&
+        !capacity_detail::same_saved_volume(volume, "9123683e:00112233445566778899aabbccddeef0:101:100", subvolume),
+        "changing Btrfs quota accounting lost a native directory or accepted a different subvolume");
     std::map<std::string, uint64_t> free{{"small", 20}, {"large", 100}, {"other", 75}};
     std::map<std::string, std::vector<BackingCapacity>> limits{
         {"small", {{"pool", 80}}}, {"large", {{"pool", 80}}}};

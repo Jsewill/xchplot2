@@ -11700,7 +11700,9 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         }
         d.policy_files = first[i]; d.extents.resize(size_t(first[i])); d.fill_stop.clear();
         d.directory = file_io::path_text(job.directories[i]); d.directory_identity = identities[i];
-        d.filesystem = devices[i].filesystem; d.resource = resources[i];
+        if (!group_grow::capacity_detail::same_saved_volume(d.filesystem, d.directory_identity, devices[i].filesystem))
+            d.filesystem = devices[i].filesystem;
+        d.resource = resources[i];
         d.storage.resource = d.resource;
         d.storage = farming_destination_profile(devices[i], d.storage, job.directories[i], state.profile_metadata, read_ceilings[i]);
         d.storage.max_file_bytes = farming_new_file_bound(job.directories[i], state.config);
@@ -11718,8 +11720,10 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
             if (!farming_member(state.directories[i]))
             {
                 auto const& directory = state.directories[i];
-                if (space_available.contains(directory.filesystem))
-                    minimum[directory.filesystem] = sum(minimum[directory.filesystem], directory.capacity_bytes);
+                auto const volume = space_available.contains(directory.filesystem) ? directory.filesystem :
+                    group_grow::capacity_detail::saved_btrfs_subvolume(directory.filesystem, directory.directory_identity).value_or(directory.filesystem);
+                if (space_available.contains(volume))
+                    minimum[volume] = sum(minimum[volume], directory.capacity_bytes);
                 continue;
             }
             minimum[devices[i].filesystem] = sum(minimum[devices[i].filesystem], sum(owned[i], state.manifest_reserved_bytes));
@@ -12569,7 +12573,8 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                     "saved preview changed an unavailable detached destination");
                 continue;
             }
-            require(directory.directory_identity == identities[i] && directory.filesystem == devices[i].filesystem &&
+            require(directory.directory_identity == identities[i] &&
+                group_grow::capacity_detail::same_saved_volume(directory.filesystem, directory.directory_identity, devices[i].filesystem) &&
                 (directory.resource == resources[i] || (!group_grow::farming_member(directory) &&
                     run->state.conservative_storage_topology)), "saved farming preview storage identity or topology changed");
             auto const current = farming_destination_profile(devices[i], directory.storage);
@@ -12605,7 +12610,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                             "saved farming preview changed its initial member forecast");
                 }
             }
-            quotas[directory.filesystem] = sum(quotas[directory.filesystem], directory.capacity_bytes);
+            quotas[devices[i].filesystem] = sum(quotas[devices[i].filesystem], directory.capacity_bytes);
         }
         for (auto const& [filesystem, quota] : quotas)
         {
@@ -12677,7 +12682,9 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             }
             auto& d = run->state.directories[i];
             d.directory = file_io::path_text(directories[i]); d.directory_identity = identities[i];
-            d.filesystem = devices[i].filesystem; d.resource = resources[i];
+            if (!group_grow::capacity_detail::same_saved_volume(d.filesystem, d.directory_identity, devices[i].filesystem))
+                d.filesystem = devices[i].filesystem;
+            d.resource = resources[i];
             d.storage.resource = d.resource;
             if (i >= previous)
                 d.storage = farming_destination_profile(devices[i], d.storage, directories[i], run->state.profile_metadata, read_ceilings[i]);
@@ -14094,6 +14101,7 @@ struct ReplotInputs
     };
     std::vector<StorageBinding> storage_bindings;
     std::map<std::string, std::string> current_filesystems;
+    std::map<std::string, std::string> saved_subvolumes;
     std::string digest;
     std::string policy_digest;
     std::string origin_review_body;
@@ -14186,6 +14194,15 @@ std::string const& replot_filesystem(ReplotInputs const& inputs, std::string con
     auto const at = inputs.current_filesystems.find(reviewed);
     return at == inputs.current_filesystems.end() ? reviewed : at->second;
 }
+std::string const& replot_filesystem(ReplotInputs const& inputs, std::string const& path, std::string const& filesystem)
+{
+    auto const at = inputs.saved_subvolumes.find(path);
+    return replot_filesystem(inputs, at == inputs.saved_subvolumes.end() ? filesystem : at->second);
+}
+std::string const& replot_filesystem(ReplotInputs const& inputs, group_grow::FarmingDirectory const& directory)
+{ return replot_filesystem(inputs, directory.directory, directory.filesystem); }
+std::string const& replot_filesystem(ReplotInputs const& inputs, group_grow::farm::InventoryRoot const& root)
+{ return replot_filesystem(inputs, root.path, root.storage.filesystem); }
 uint64_t replot_receipt_native_memory(group_grow::ReplotReview const& review)
 { return review.owned_roots.empty() ? 0 : product(review.batches.size(), 2048); }
 using group_grow::replot_root_available;
@@ -14193,16 +14210,31 @@ using group_grow::replot_destination_available;
 void bind_replot_execution_resources(Arguments const& args, ReplotInputs& inputs)
 {
     using namespace group_grow; using namespace group_grow::farm;
-    inputs.execution_resources.reset(); inputs.storage_bindings.clear(); inputs.current_filesystems.clear();
+    inputs.execution_resources.reset(); inputs.storage_bindings.clear(); inputs.current_filesystems.clear(); inputs.saved_subvolumes.clear();
     resource_detail::Graph original(inputs.resources);
     uint64_t alias_bytes = 0;
+    auto saved_volume = [&](std::string const& path, std::string const& filesystem, std::string const& identity) -> std::string const&
+    {
+        auto volume = capacity_detail::saved_btrfs_subvolume(filesystem, identity);
+        if (!volume) return filesystem;
+        auto [at, fresh] = inputs.saved_subvolumes.try_emplace(path, std::move(*volume));
+        if (fresh)
+        {
+            alias_bytes = sum(alias_bytes, sum(256, product(at->first.capacity() + at->second.capacity(), 4)));
+            require(alias_bytes < args.max_ram, "saved Btrfs subvolume bindings exceed --max-host-ram");
+        }
+        return at->second;
+    };
     auto bind = [&](InventoryRoot const& saved, size_t owner, bool owned)
     {
         check_cancel(args);
-        if (inputs.allow_missing_roots && !replot_root_available(saved)) return;
+        if (inputs.allow_missing_roots && !replot_root_available(saved))
+        { saved_volume(saved.path, saved.storage.filesystem, saved.directory_identity); return; }
         inventory_detail::RootHandle pin(file_io::native_path(saved.path)); pin.matches(saved);
         auto const current = inventory_detail::stat(pin.handle); auto storage = storage_device(pin.path); pin.matches(saved);
-        auto [pool, fresh] = inputs.current_filesystems.emplace(saved.storage.filesystem, storage.filesystem);
+        auto const& scope = saved.storage.filesystem == storage.filesystem ? saved.storage.filesystem :
+            saved_volume(saved.path, saved.storage.filesystem, saved.directory_identity);
+        auto [pool, fresh] = inputs.current_filesystems.emplace(scope, storage.filesystem);
         require(fresh || pool->second == storage.filesystem, "one reviewed filesystem resolved to different current physical pools");
         auto const found = std::find_if(inputs.storage_bindings.begin(), inputs.storage_bindings.end(), [&](auto const& item) { return item.path == saved.path; });
         if (found != inputs.storage_bindings.end())
@@ -14243,11 +14275,17 @@ void bind_replot_execution_resources(Arguments const& args, ReplotInputs& inputs
     {
         auto const& directory = inputs.review.farm.directories[lane];
         if (inputs.allow_missing_roots && (!fs::is_directory(file_io::native_path(directory.directory)) ||
-            farming_directory_identity(file_io::native_path(directory.directory)) != directory.directory_identity)) continue;
+            farming_directory_identity(file_io::native_path(directory.directory)) != directory.directory_identity))
+        { saved_volume(directory.directory, directory.filesystem, directory.directory_identity); continue; }
         require(farming_directory_identity(file_io::native_path(directory.directory)) == directory.directory_identity,
             "reviewed destination directory changed");
-        if (inputs.review.owned_roots.empty()) require(storage_device(file_io::native_path(directory.directory)).filesystem == directory.filesystem,
-            "legacy destination has no prospective native owner for changed storage; restore its original mount before recovery");
+        if (inputs.review.owned_roots.empty())
+        {
+            auto const current = storage_device(file_io::native_path(directory.directory)).filesystem;
+            if (current != directory.filesystem) saved_volume(directory.directory, directory.filesystem, directory.directory_identity);
+            require(capacity_detail::same_saved_volume(directory.filesystem, directory.directory_identity, current),
+                "legacy destination has no prospective native owner for changed storage; restore its original mount before recovery");
+        }
     }
     if (inputs.execution_resources) resource_detail::validate(*inputs.execution_resources);
 }
@@ -14355,6 +14393,8 @@ void replot_input_memory(ReplotInputs& inputs, Arguments const& args)
     }
     for (auto const& [reviewed, current] : inputs.current_filesystems)
         inputs.memory_bytes = sum(inputs.memory_bytes, sum(256, product(reviewed.capacity() + current.capacity(), 4)));
+    for (auto const& [path, volume] : inputs.saved_subvolumes)
+        inputs.memory_bytes = sum(inputs.memory_bytes, sum(256, product(path.capacity() + volume.capacity(), 4)));
     inputs.memory_bytes = sum(inputs.memory_bytes, product(inputs.review.inventory_json.capacity() + inputs.review.resources_json.capacity(), 4));
     inputs.memory_bytes = sum(inputs.memory_bytes, sum(product(inputs.review.sources.capacity(), 16), product(inputs.review.batches.capacity(), sizeof(group_grow::ReplotBatch) * 4)));
     inputs.memory_bytes = sum(inputs.memory_bytes, product(inputs.review.farm.directories.size(), mib));
@@ -14934,7 +14974,7 @@ ReplotFileCapacity inspect_replot_file_capacity(ReplotInputs const& inputs, bool
     for (auto const& lane : inputs.review.farm.directories)
     {
         auto const path = file_io::native_path(lane.directory);
-        auto const& fs = replot_filesystem(inputs, lane.filesystem);
+        auto const& fs = replot_filesystem(inputs, lane);
         auto [at, first] = thin.try_emplace(fs);
         if (first)
         {
@@ -14967,7 +15007,7 @@ ReplotFileCapacity inspect_replot_file_capacity(ReplotInputs const& inputs, bool
         if (!stream_state::same_output(farm::inventory_detail::stamp(farm::inventory_detail::stat(source.handle)), plot.identity.stamp))
         { result.reclaim.observe(index, plot.identity.allocated_bytes, 0); continue; }
         result.reclaim.observe(index, plot.identity.allocated_bytes, farm::replot_reclaimable_bytes(source.handle.fd, plot.identity.allocated_bytes));
-        if (pooled.contains(replot_filesystem(inputs, root.storage.filesystem)))
+        if (pooled.contains(replot_filesystem(inputs, root)))
         {
             auto [at, first] = roots.try_emplace(plot.root);
             if (first) at->second = file_placement(path);
@@ -15486,7 +15526,7 @@ std::map<std::string, ReplotRecordReservation> replot_record_reservations(Replot
     std::map<std::string, ReplotRecordReservation> reservations;
     for (size_t lane = 0; lane < review.farm.directories.size(); ++lane)
     {
-        auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane].filesystem);
+        auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane]);
         auto& record = reservations.try_emplace(filesystem, ReplotRecordReservation{lane}).first->second;
         record.journals = sum(record.journals, review.space[lane].metadata_allowance_bytes);
         if (!inputs.private_job_allocations.empty()) record.private_jobs = sum(record.private_jobs, inputs.private_job_allocations.at(lane));
@@ -15505,17 +15545,17 @@ std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
     if (early_retirements) early_retirements->assign(review.batches.size(), {});
     for (size_t lane = 0; lane < state.directories.size(); ++lane)
     {
-        auto const& filesystem = replot_filesystem(inputs, state.directories[lane].filesystem);
+        auto const& filesystem = replot_filesystem(inputs, state.directories[lane]);
         auto [at, fresh] = available.emplace(filesystem, review.space[lane].free_bytes);
         if (!fresh) at->second = std::min(at->second, review.space[lane].free_bytes);
     }
     if (extra_capacity) for (auto const& root : inputs.inventory.roots)
     {
-        if (!construction_filesystems.contains(replot_filesystem(inputs, root.storage.filesystem)) || std::any_of(state.directories.begin(), state.directories.end(),
-            [&](auto const& directory) { return replot_filesystem(inputs, directory.filesystem) == replot_filesystem(inputs, root.storage.filesystem); })) continue;
+        if (!construction_filesystems.contains(replot_filesystem(inputs, root)) || std::any_of(state.directories.begin(), state.directories.end(),
+            [&](auto const& directory) { return replot_filesystem(inputs, directory) == replot_filesystem(inputs, root); })) continue;
         file_io::Space space{}; require(!file_io::space_path(file_io::native_path(root.path), &space), "cannot inspect projected source filesystem space");
         auto const bytes = product(space.f_bavail, space.f_frsize);
-        auto [at, fresh] = available.emplace(replot_filesystem(inputs, root.storage.filesystem), bytes);
+        auto [at, fresh] = available.emplace(replot_filesystem(inputs, root), bytes);
         if (!fresh) at->second = std::min(at->second, bytes);
     }
     for (auto const& [filesystem, reservation] : replot_record_reservations(inputs))
@@ -15529,7 +15569,7 @@ std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
     if (!reasons.empty()) return reasons;
     for (size_t index = 0; index < review.batches.size(); ++index)
     {
-        auto const& batch = review.batches[index]; auto const& filesystem = replot_filesystem(inputs, state.directories[size_t(batch.lane)].filesystem);
+        auto const& batch = review.batches[index]; auto const& filesystem = replot_filesystem(inputs, state.directories[size_t(batch.lane)]);
         uint64_t const needed = sum(state.headroom, sum(sum(batch.final_bound_bytes, batch.workspace_bound_bytes), sum(batch.receipt_allowance_bytes, batch.receipt_staging_bytes)));
         std::vector<bool> predeleted(size_t(batch.sources), false); std::vector<uint64_t> early; early.reserve(size_t(batch.sources));
         auto const& destination = storage.destinations.empty() ? ordinary : storage.destinations.at(size_t(batch.lane));
@@ -15545,7 +15585,7 @@ std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
             auto const& plot = inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source) + source)));
             auto const& root = inputs.inventory.roots.at(plot.root);
             return group_grow::ReplotPredeleteCandidate{plot.identity.allocated_bytes,
-                replot_filesystem(inputs, root.storage.filesystem) == filesystem || (extra_capacity && construction_filesystems.contains(replot_filesystem(inputs, root.storage.filesystem)))};
+                replot_filesystem(inputs, root) == filesystem || (extra_capacity && construction_filesystems.contains(replot_filesystem(inputs, root)))};
         };
         auto fits = [&](std::span<size_t const> selected)
         {
@@ -15556,7 +15596,7 @@ std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
             {
                 auto const source_index = review.sources.at(size_t(batch.first_source) + source);
                 auto const& plot = inputs.inventory.plots.at(size_t(source_index));
-                auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root).storage.filesystem);
+                auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root));
                 auto const released = storage.reclaim.bytes(source_index, plot.identity.allocated_bytes);
                 projected[source_fs] = sum(projected[source_fs], released);
                 add_branch_credit(branch_credit, source, released);
@@ -15602,7 +15642,7 @@ std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
             {
                 auto const& plot = inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source + n))));
                 auto const& source = inputs.inventory.roots.at(plot.root);
-                if (replot_filesystem(inputs, source.storage.filesystem) == filesystem && plot.identity.allocated_bytes <= review.reclaim_before_bytes)
+                if (replot_filesystem(inputs, source) == filesystem && plot.identity.allocated_bytes <= review.reclaim_before_bytes)
                     local_credit += std::min(storage.reclaim.bytes(review.sources.at(size_t(batch.first_source + n)), plot.identity.allocated_bytes),
                         review.reclaim_before_bytes - local_credit);
             }
@@ -15624,7 +15664,7 @@ std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
         {
             auto const source_index = review.sources.at(size_t(batch.first_source) + source);
             auto const& plot = inputs.inventory.plots.at(size_t(source_index));
-            auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root).storage.filesystem);
+            auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root));
             auto const released = storage.reclaim.bytes(source_index, plot.identity.allocated_bytes);
             available[source_fs] = sum(available[source_fs], released); predeleted[source] = true;
             add_branch_credit(reclaimed, source, released);
@@ -15638,7 +15678,7 @@ std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
         for (size_t source = 0; source < batch.sources; ++source) if (!predeleted[source])
         {
             auto const& plot = inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source) + source)));
-            auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root).storage.filesystem);
+            auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root));
             auto const released = storage.reclaim.bytes(review.sources.at(size_t(batch.first_source) + source), plot.identity.allocated_bytes);
             available[source_fs] = sum(available[source_fs], released);
             add_branch_credit(reclaimed, source, released);
@@ -15654,13 +15694,13 @@ bool replot_private_layout_shortfall(ReplotInputs const& inputs, std::map<std::s
     std::map<std::string, Publication> volumes;
     for (auto const& directory : review.farm.directories)
     {
-        auto& volume = volumes[directory.filesystem];
+        auto& volume = volumes[replot_filesystem(inputs, directory)];
         volume.quota = sum(volume.quota, directory.storage.capacity_bytes);
         volume.journals = sum(volume.journals, review.farm.manifest_reserved_bytes);
     }
     for (auto const& batch : review.batches)
     {
-        auto& volume = volumes.at(review.farm.directories.at(size_t(batch.lane)).filesystem);
+        auto& volume = volumes.at(replot_filesystem(inputs, review.farm.directories.at(size_t(batch.lane))));
         volume.durable = sum(volume.durable, sum(batch.final_bound_bytes, batch.receipt_allowance_bytes));
         auto const extra = batch.workspace_bound_bytes - std::min(batch.workspace_bound_bytes, review.memory_limit_bytes);
         volume.staging = std::max(volume.staging, sum(batch.receipt_staging_bytes, extra));
@@ -16066,7 +16106,7 @@ ReplotStorageCapacity replot_storage_capacity(Arguments const& args, ReplotInput
         auto project = [&](ScratchRoot root)
         {
             if (auto at = available.find(root.device.filesystem); at != available.end()) root.available_bytes = at->second;
-            if (root.device.filesystem == replot_filesystem(inputs, directory.filesystem))
+            if (root.device.filesystem == replot_filesystem(inputs, directory))
             {
                 auto const receipt = sum(batch.receipt_allowance_bytes, batch.receipt_staging_bytes);
                 root.available_bytes -= std::min(root.available_bytes, receipt);
@@ -16159,7 +16199,7 @@ ReplotAssessment assess_replot_review(Arguments const& args, ReplotInputs& input
                 require_fresh_replot_metadata(file_io::native_path(directory.directory), inputs);
             auto const bounded = replot_execution_options(args, result.request);
             for (auto const& directory : inputs.review.farm.directories)
-                construction_filesystems.insert(replot_filesystem(inputs, directory.filesystem));
+                construction_filesystems.insert(replot_filesystem(inputs, directory));
             auto const paths = replot_temporary(bounded, inputs.review);
             for (auto const& path : paths) construction_filesystems.insert(storage_device(path).filesystem);
             external_capacity = replot_storage_capacity(args, inputs, result.request);
@@ -16190,8 +16230,8 @@ ReplotAssessment assess_replot_review(Arguments const& args, ReplotInputs& input
         };
         // Resource-only early retirement can matter even with ample disk room.
         // Keep it inside the same immutable source map and physical debt cap.
-        for (auto const& directory : inputs.review.farm.directories) construction_filesystems.insert(replot_filesystem(inputs, directory.filesystem));
-        for (auto const& root : inputs.inventory.roots) construction_filesystems.insert(replot_filesystem(inputs, root.storage.filesystem));
+        for (auto const& directory : inputs.review.farm.directories) construction_filesystems.insert(replot_filesystem(inputs, directory));
+        for (auto const& root : inputs.inventory.roots) construction_filesystems.insert(replot_filesystem(inputs, root));
         std::vector<std::vector<uint64_t>> early_retirements;
         auto const file_capacity = inspect_replot_file_capacity(inputs, recovering);
         auto capacity_reasons = replot_prefix_capacity(inputs, phase_capacity, construction_filesystems, &early_retirements, file_capacity);
@@ -26934,14 +26974,14 @@ void admit_replot_retained_construction(Arguments const& args, ReplotInputs cons
         if (replica.published) credit(replica.path(), *replica.published);
         if (replica.pending) credit(replica.path(true), *replica.pending);
         if (!index && local && local->path.parent_path() == private_directory.path) credit(local->path, local->stamp);
-        auto const& filesystem = replot_filesystem(inputs, destination.filesystem);
+        auto const& filesystem = replot_filesystem(inputs, destination);
         metadata[filesystem] = sum(metadata[filesystem],
             replot_metadata_remaining(review.space[index].metadata_allowance_bytes, replica.metadata->destination_allocation(allocated)));
     }
     auto project = [&](ScratchRoot root)
     {
         auto reserve = metadata[root.device.filesystem];
-        if (root.device.filesystem == replot_filesystem(inputs, lane.filesystem)) reserve = sum(reserve, sum(batch.receipt_allowance_bytes, batch.receipt_staging_bytes));
+        if (root.device.filesystem == replot_filesystem(inputs, lane)) reserve = sum(reserve, sum(batch.receipt_allowance_bytes, batch.receipt_staging_bytes));
         root.available_bytes -= std::min(root.available_bytes, reserve); return root;
     };
     std::vector<ScratchRoot> roots;
@@ -28005,7 +28045,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         uint64_t remaining = 0;
         for (size_t lane = 0; lane < destinations.size(); ++lane)
         {
-            if (replot_filesystem(inputs, review.farm.directories[lane].filesystem) != filesystem) continue;
+            if (replot_filesystem(inputs, review.farm.directories[lane]) != filesystem) continue;
             if (!journal.replicas[lane].available) { remaining = sum(remaining, review.space[lane].metadata_allowance_bytes); continue; }
             uint64_t allocated = 0;
             auto credit = [&](fs::path const& path, stream_state::Stamp const& authorized)
@@ -28096,7 +28136,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 require(file_io::inspect_link(journal.replicas[lane].metadata->path / name, &info) && errno == ENOENT,
                     "an ordinary farming job appeared after migration review");
             }
-            auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane].filesystem);
+            auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane]);
             if (checked_space.insert(filesystem).second)
             {
                 file_io::Space space{}; require(!file_io::space_path(destinations[lane], &space), "cannot reserve initial private migration metadata");
@@ -28671,12 +28711,12 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 // incremental construction. An available alias of its exact
                 // filesystem can retain that whole peak without guessing any
                 // credit for an unobservable native object.
-                auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane].filesystem);
+                auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane]);
                 if (auto at = present.find(filesystem); at != present.end())
                     pool.reserve_metadata(at->second, sum(plan.final_bound_bytes, plan.workspace_bound_bytes), 0);
                 if (request.engine == "external") for (auto const& saved : review.owned_roots)
                     if (std::find(review.scratch_directories.begin(), review.scratch_directories.end(), saved.path) != review.scratch_directories.end())
-                        unknown.insert(replot_filesystem(inputs, saved.storage.filesystem));
+                        unknown.insert(replot_filesystem(inputs, saved));
                 return;
             }
             auto const stage = stage_path(batch);
@@ -28705,10 +28745,10 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             catch (std::runtime_error const&)
             {
                 if (std::all_of(review.owned_roots.begin(), review.owned_roots.end(), replot_root_available)) throw;
-                unknown.insert(replot_filesystem(inputs, review.farm.directories[lane].filesystem));
+                unknown.insert(replot_filesystem(inputs, review.farm.directories[lane]));
                 for (auto const& saved : review.owned_roots)
                     if (std::find(review.scratch_directories.begin(), review.scratch_directories.end(), saved.path) != review.scratch_directories.end())
-                        unknown.insert(replot_filesystem(inputs, saved.storage.filesystem));
+                        unknown.insert(replot_filesystem(inputs, saved));
             }
         };
         if (journal.state.batch < review.batches.size() && !replot_cursor_queued(journal.state))
@@ -29498,7 +29538,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         {
             if (auto at = credit.find(root.device.filesystem); at != credit.end()) root.available_bytes = sum(root.available_bytes, at->second);
             auto reserve = metadata_remaining(root.device.filesystem);
-            if (root.device.filesystem == replot_filesystem(inputs, review.farm.directories[lane].filesystem))
+            if (root.device.filesystem == replot_filesystem(inputs, review.farm.directories[lane]))
                 reserve = sum(reserve, sum(plan.receipt_allowance_bytes, plan.receipt_staging_bytes));
             root.available_bytes -= std::min(root.available_bytes, reserve); return root;
         };
@@ -29546,7 +29586,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     {
         auto const& plan = review.batches.at(size_t(batch)); auto const lane = size_t(plan.lane);
         auto const identity = identity_run.identity(keys, lane, plan.ordinal);
-        auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane].filesystem);
+        auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane]);
         auto const scratch = replot_temporary(effective, review, destinations[lane], inputs.allow_missing_roots);
         uint64_t const needed = sum(args.headroom, sum(sum(plan.final_bound_bytes, plan.workspace_bound_bytes), sum(plan.receipt_allowance_bytes, plan.receipt_staging_bytes)));
         auto const thin_room = group_grow::thin_allocation_room(ScratchRoot::inspect(destinations[lane]).backing);
@@ -29570,7 +29610,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 InventorySourcePin pin(root, plot, replot_inventory_limits(args), relative);
                 auto const released = replot_reclaimable_bytes(pin.source_fd(), plot.identity.allocated_bytes);
                 placement.credit_source(branches, pin.source_fd(), released);
-                auto& free = credit[replot_filesystem(inputs, root.storage.filesystem)];
+                auto& free = credit[replot_filesystem(inputs, root)];
                 free = sum(free, released);
             }
             if (!placement.accepts_file(stage_path(batch), plan.final_bound_bytes, branches, !sources.empty(),
@@ -29901,7 +29941,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 // The free-space probe already excludes current metadata blocks.
                 // Retain the unallocated remainder for future replicated revisions
                 // and the final ordinary handoff while construction is at peak.
-                auto const reserved = metadata_remaining(replot_filesystem(inputs, review.farm.directories[size_t(plan.lane)].filesystem));
+                auto const reserved = metadata_remaining(replot_filesystem(inputs, review.farm.directories[size_t(plan.lane)]));
                 return bytes - std::min(bytes, reserved);
             };
             uint64_t const needed = sum(args.headroom, sum(sum(plan.final_bound_bytes, plan.workspace_bound_bytes), sum(plan.receipt_allowance_bytes, plan.receipt_staging_bytes)));
@@ -29909,9 +29949,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             std::vector<ScratchRoot> scratch_identities;
             if (request.engine == "external") for (auto const& path : scratch_paths)
             { require_farming_write_access(path); require_disk_scratch(path); scratch_identities.push_back(ScratchRoot::inspect(path)); }
-            std::set<std::string> construction_filesystems{replot_filesystem(inputs, review.farm.directories[size_t(plan.lane)].filesystem)};
+            std::set<std::string> construction_filesystems{replot_filesystem(inputs, review.farm.directories[size_t(plan.lane)])};
             for (auto const& root : scratch_identities) construction_filesystems.insert(root.device.filesystem);
-            for (auto const& root : inventory.roots) construction_filesystems.insert(replot_filesystem(inputs, root.storage.filesystem));
+            for (auto const& root : inventory.roots) construction_filesystems.insert(replot_filesystem(inputs, root));
             auto resource_capacity = [&](std::vector<Remaining> const& counts)
             {
                 for (bool future : {false, true})
@@ -29967,10 +30007,10 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     InventorySourcePin pinned(root, plot, replot_inventory_limits(args), current);
                     auto const released = replot_reclaimable_bytes(pinned.source_fd(), plot.identity.allocated_bytes);
                     placement.credit_source(branches, pinned.source_fd(), released);
-                    auto const& pool = replot_filesystem(inputs, root.storage.filesystem);
+                    auto const& pool = replot_filesystem(inputs, root);
                     credit[pool] = sum(credit[pool], released);
                 }
-                auto const& filesystem = replot_filesystem(inputs, review.farm.directories[size_t(plan.lane)].filesystem);
+                auto const& filesystem = replot_filesystem(inputs, review.farm.directories[size_t(plan.lane)]);
                 uint64_t allocated = 0;
                 auto const free = available(allocated);
                 if (!prospective.empty() && free < needed)
@@ -30033,7 +30073,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     auto const& progress = journal.state.retirements[source];
                     auto const& plot = inventory.plots.at(size_t(review.sources.at(size_t(plan.first_source) + source)));
                     return ReplotPredeleteCandidate{plot.identity.allocated_bytes, progress.state == ReplotRetirement::active &&
-                        construction_filesystems.contains(replot_filesystem(inputs, inventory.roots[plot.root].storage.filesystem))};
+                        construction_filesystems.contains(replot_filesystem(inputs, inventory.roots[plot.root]))};
                 }, [&](std::span<size_t const> sources) { return construction_fits(sources, until); });
                 if (!selection.feasible && reservation_unknown) throw ReplotWorkParked{"waiting-reservation-authority"};
                 if (!selection.feasible)
@@ -31544,7 +31584,7 @@ int start_replot(Arguments args, ReplotInputs inputs, uint64_t initial_bytes)
     {
         auto& space = inputs.review.space[lane];
         auto const& directory = inputs.review.farm.directories[lane];
-        space.free_bytes -= records.at(directory.filesystem).private_jobs;
+        space.free_bytes -= records.at(replot_filesystem(inputs, directory)).private_jobs;
     }
     auto& job = *inputs.job;
     job.seed = *args.seed; job.farmer = group_tools::hex(keys.farmer);
