@@ -121,6 +121,9 @@ A new fill uses eligible mounted drives beneath the supplied
 directory. If there are no mounts beneath it, the directory itself is the
 destination. Use `--directory-only` to target the parent itself, or pass
 specific directories to write into a subdirectory on each drive.
+For a large farm, `xchplot2 plan --paths-from drives.txt` reads one directory
+per line. You can use the same list with `fill`. The planner accounts for
+shared capacity when several directories use the same storage.
 
 `fill` chooses the group size for each destination. On HDDs and unidentified
 drives, a new k28 job targets 72 members per file until it has reader

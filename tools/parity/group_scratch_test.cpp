@@ -1,4 +1,5 @@
 #include "host/GroupScratch.hpp"
+#include "host/GroupPolicy.hpp"
 #include <iostream>
 #include <random>
 
@@ -17,6 +18,7 @@ ScratchRoot root(fs::path const& path, std::string filesystem, std::vector<std::
 {
     auto value = ScratchRoot::inspect(path);
     value.device = {std::move(filesystem), std::move(drives), nonrotating};
+    value.backing.clear(); // These fixtures supply synthetic filesystem identities.
     value.available_bytes = available; value.alignment = unit; value.file_limit = 1024 * unit;
     return value;
 }
@@ -55,6 +57,98 @@ void shared_capacity(fs::path const& directory)
     require(capped && quota(*capped) == 40 * unit && preserved.available_for_output(0, a) == 50 * unit,
         "retired occupancy was ignored by the scratch cap or credited as reclaimable space");
     preserved.cancel(0);
+}
+void backing_capacity(fs::path const& directory)
+{
+    std::map<std::string, uint64_t> free{{"small", 20}, {"large", 100}, {"other", 75}};
+    std::map<std::string, std::vector<BackingCapacity>> limits{
+        {"small", {{"pool", 80}}}, {"large", {{"pool", 80}}}};
+    share_backing_capacity(free, limits);
+    require(free.at("small") == 20 && free.at("large") == 60 && free.at("other") == 75,
+        "a small dataset quota stranded shared space or reduced an independent destination");
+    free = {{"small", 100}, {"large", 100}};
+    limits = {{"small", {{"pool", 60, true, 10, 1, 2}}}, {"large", {{"pool", 60, true, 5, 1, 1}}}};
+    share_backing_capacity(free, limits);
+    require(free.at("small") == 25 && free.at("large") == 35, "two thin volumes spent the same mirror or stripe capacity");
+    require(thin_allocation_room(limits.at("small")) == 40 &&
+        !thin_allocation_room(std::array<BackingCapacity, 1>{{{"thin", {}, true}}}), "thin credit assumed discard or lost committed space");
+    free = {{"first", 100}, {"second", 100}};
+    limits = {{"first", {{"volume", {}}, {"quota", 12}}}, {"second", {{"volume", {}}}}};
+    share_backing_capacity(free, limits);
+    require(free.at("first") == 12 && free.at("second") == 88, "a nested quota stranded space on a sibling volume");
+    free = {{"a", 90}, {"b", 90}, {"c", 90}};
+    limits = {{"a", {{"volume", {}}, {"subgroup", 30}}}, {"b", {{"volume", {}}, {"subgroup", 30}}},
+        {"c", {{"volume", {}}}}};
+    share_backing_capacity(free, limits);
+    require(free.at("a") == 15 && free.at("b") == 15 && free.at("c") == 60,
+        "a shared parent quota stranded space outside its group");
+#ifdef __linux__
+    auto const group = directory / "quota";
+    fs::create_directory(group);
+    for (auto const& [name, value] : std::map<std::string, int>{{"limit_flags", 3}, {"max_referenced", 900},
+        {"referenced", 700}, {"max_exclusive", 750}, {"exclusive", 500}, {"rsv_data", 30},
+        {"rsv_meta_pertrans", 10}, {"rsv_meta_prealloc", 5}}) std::ofstream(group / name) << value;
+    require(capacity_detail::qgroup_room(group) == 155, "Btrfs quota omitted a reservation or used the larger limit");
+    std::ofstream(group / "referenced") << 905;
+    require(capacity_detail::qgroup_room(group) == 0, "exhausted Btrfs quota underflowed");
+    std::ofstream(group / "limit_flags") << 0;
+    require(!capacity_detail::qgroup_room(group), "unlimited Btrfs quota suppressed usable space");
+#endif
+    require(capacity_detail::thin_available("7 2/10 4/10 - rw discard_passdown queue_if_no_space -", "8:1 8:2 128 0") == 6 * 65536 &&
+        capacity_detail::thin_available("7 10/10 4/10 - rw", "8:1 8:2 128 0") == 0 &&
+        capacity_detail::thin_available("7 2/10 4/10 - rw discard queue needs_check", "8:1 8:2 128 0") == 0 &&
+        !capacity_detail::thin_available("invalid", ""), "thin-pool status accepted exhausted metadata, invalid units or an unhealthy pool");
+
+    auto a = root(directory / "a", "volume-a", {"drive-a"});
+    auto b = root(directory / "b", "volume-b", {"drive-b"});
+    a.backing = b.backing = {{"shared allocation", 90 * unit, true}};
+    ScratchPool pool({a, b}, 0);
+    require(pool.try_reserve_output(0, a, 65 * unit) && !pool.try_reserve_output(1, b, 26 * unit) &&
+        pool.try_reserve_output(1, b, 25 * unit), "scratch and output reservations exceeded shared physical capacity");
+    pool.seal_recovery();
+    pool.cancel(1); pool.cancel(0);
+    require(pool.available_for_output(2, b) == 90 * unit, "released storage failed to return to the shared pool");
+}
+
+void whole_file_placement(fs::path const& directory)
+{
+    FilePlacement p; p.pool = FilePlacement::Pool::mergerfs; p.identified = true;
+    p.branches = {{"a", 10, 30, 20, 100}, {"b", 20, 40, 35, 55}};
+    p.policy = FilePlacement::Policy::most;
+    require(p.file_room() == 40 && p.file_room({{20, 30}}) == 55 &&
+        p.file_room({{10, 16}}) == 46 && p.file_room({{99, 100}}) == 40,
+        "planning combined backing branches, exceeded a format limit or credited the wrong disk");
+    std::optional<uint64_t> disk;
+    require(p.file_room({}, {}, {{20, 20}}, &disk) == 30 && disk == 10, "previous outputs failed to affect the branch choice");
+    require(p.file_room({}, {}, {}, &disk, 0, {{20, 20}}) == 20 && disk == 20,
+        "an outstanding write incorrectly changed which drive the share would choose");
+    require(p.file_room({{20, 30}}, {}, {}, &disk, 10) == 55 && disk == 20,
+        "space for companion files was deducted from the filesystem file-size limit");
+    p.policy = FilePlacement::Policy::first;
+    require(p.file_room() == 30 && p.file_room({}, 20) == 40, "first-found policy moved an already placed plot");
+    p.policy = FilePlacement::Policy::least;
+    require(p.file_room({{20, 100}}) == 30 && !p.accepts_file(directory / "absent", 41, {{10, 10}}, true),
+        "an uncertain policy authorized deletion using another branch's space");
+    p.identified = false;
+    require(!p.accepts_file(directory / "absent", 41, {}, true) && p.accepts_file(directory / "absent", 41, {}, false),
+        "hidden placement approved early deletion or prevented ordinary construction");
+#ifdef __linux__
+    std::istringstream shares("[other]\nuseCache=\"no\"\n[\"plots\"]\nuseCache=\"only\"\ncachePool=\"nvme\"\n");
+    auto const share = placement_detail::unraid_share(shares, "plots");
+    require(share.accepts("nvme", false) && !share.accepts("cache", false) && !share.accepts("disk1", true),
+        "Unraid selected an unrelated pool or included the array in a pool-only share");
+    std::istringstream secondary("[plots]\nuseCache=\"no\"\ncachePool2=\"nvme\"\n");
+    auto const only_pool = placement_detail::unraid_share(secondary, "plots");
+    require(only_pool.accepts("nvme", false, true) && !only_pool.accepts("cache", false, true) &&
+        !only_pool.accepts("disk1", true, true), "Unraid lost the only configured pool on an array-free server");
+    std::istringstream array("[plots]\nuseCache=\"no\"\ninclude=\"disk1,disk3\"\nexclude=\"disk3\"\n");
+    auto const disks = placement_detail::unraid_share(array, "plots");
+    require(disks.accepts("disk1", true) && !disks.accepts("disk2", true) && !disks.accepts("disk3", true),
+        "Unraid ignored the native share allocation restrictions");
+    std::istringstream mounts("42 1 0:24 / /mnt/tank rw shared:2 - zfs main/plots rw\n43 1 0:25 / /mnt/a\\040b rw - fuse.mergerfs mergerfs rw\n");
+    auto const mount = farming_mount_info(mounts, 43);
+    require(mount && mount->point == "/mnt/a b" && mount->type == "fuse.mergerfs", "pooled mount identity or escaped path lost");
+#endif
 }
 void output_adjustment(fs::path const& directory)
 {
@@ -412,6 +506,82 @@ void guards(fs::path const& directory)
     fs::rename(directory / "a", directory / "old-a"); fs::create_directory(directory / "a");
     rejected([&] { pool.seal_recovery(); }, "replaced scratch root was accepted before modification");
     fs::remove(directory / "a"); fs::rename(directory / "old-a", directory / "a");
+}
+void sustained_writes(fs::path const& directory)
+{
+    auto a = root(directory / "a", "cached", {"ssd-a"}, true);
+    auto b = root(directory / "b", "steady", {"ssd-b"}, true);
+    auto target = root(directory / "c", "target", {"target"});
+    ScratchPool pool({a, b}, 0); pool.set_io_governor({});
+    require(pool.try_reserve_output(0, target, unit), "cannot reserve sustained-write fixture output");
+    pool.seal_recovery();
+    auto const writes = pool.bandwidth_feedback();
+    auto grant = [&](uint64_t amount)
+    { return pool.grant(0, amount, amount, unit, 2, true, 0, 0, 1, SIZE_MAX, {}, true); };
+    auto first = [&](ScratchRoot const& disk)
+    {
+        auto choice = grant(20 * unit);
+        return choice && choice->scratch.front().directory == disk.directory && !choice->io_governor;
+    };
+    constexpr uint64_t mib = 1024 * 1024;
+    auto const earlier = DiskIoGovernor::Clock::now() - std::chrono::seconds(30);
+    for (auto gap : {0u, 5u, 10u})
+        writes->observe_durable_write(a.device, 8 * mib, 350'000'000, 1'000'000, earlier + std::chrono::seconds(gap));
+    writes->observe_durable_write(a.device, 8 * mib, 1'000'000, 1'000'000);
+    require(!writes->write_ns_per_byte(a.device) && first(a), "separate short cache bursts changed cold scratch routing");
+    writes->observe_durable_write(b.device, 128 * mib, 999'000'000, 1'000'000);
+    require(first(a), "an unmeasured SSD lost its ordinary production trial");
+    writes->observe_durable_write(a.device, 128 * mib, 20'000'000, 5'000'000'000);
+    auto const slow = writes->write_ns_per_byte(a.device), steady = writes->write_ns_per_byte(b.device);
+    writes->observe_durable_write(a.device, 8 * mib, 1'000'000, 1'000'000);
+    require(slow > steady && first(b), "a slow flush behind cached writes did not move scratch to the faster writer");
+    auto alias = a.device; alias.filesystem = "other-partition";
+    require(writes->write_ns_per_byte(alias) == slow && !writes->status().farming_known && !writes->status().pressured,
+        "sustained write service lost its physical writer or manufactured reader pressure");
+    auto full = grant(150 * unit);
+    require(full && full->scratch.size() == 2 && quota(*full) == 150 * unit,
+        "a slow writer's capacity was excluded from a larger grant");
+    ExecutionWork mixed; mixed.destination = 10; mixed.destination_bytes = 1024 * mib;
+    mixed.price_destination_writes(slow);
+    require(mixed.destination == 10, "write service priced a read-only workload");
+    mixed.destination_write_bytes = 128 * mib;
+    mixed.price_destination_writes(slow);
+    require(mixed.destination == mixed.destination_write_bytes * slow, "writer scheduling omitted the sustained write floor");
+    std::array<ExecutionReady, 2> ready{{{0}, {1}}};
+    ready[0].write_ns_per_byte = slow; ready[1].write_ns_per_byte = steady;
+    require(execution_generation_order(ready) == 1, "new work did not prefer an otherwise equal faster destination");
+    ready[0].deferrals = ready.size();
+    require(execution_generation_order(ready) == 0, "a slow destination lost its turn");
+
+    a.device.nonrotating = b.device.nonrotating = false;
+    a.device.rotating = b.device.rotating = true; a.device.zoned = true;
+    auto cached_output = target; cached_output.device.nonrotating = true;
+    ScratchPool mixed_media({b}, 0); mixed_media.set_io_governor({});
+    require(mixed_media.try_reserve_output(0, cached_output, unit), "cannot reserve cached output fixture");
+    mixed_media.seal_recovery();
+    auto mixed_feedback = mixed_media.bandwidth_feedback();
+    mixed_feedback->observe_durable_write(cached_output.device, 128 * mib, 20'000'000, 5'000'000'000);
+    mixed_feedback->observe_durable_write(b.device, 128 * mib, 999'000'000, 1'000'000);
+    auto measured_choice = mixed_media.grant(0, 20 * unit, 20 * unit, unit, 2, true);
+    require(measured_choice && measured_choice->scratch.front().directory == b.directory,
+        "a cached SSD output excluded a measured faster scratch disk");
+    for (bool alone : {false, true})
+    {
+        ScratchPool spindles(alone ? std::vector{a} : std::vector{a, b}, 0);
+        spindles.set_io_governor({});
+        require(spindles.try_reserve_output(0, target, unit), "cannot reserve zoned fixture output");
+        spindles.seal_recovery();
+        for (unsigned width : {1u, 2u})
+        {
+            auto choice = spindles.grant(0, 20 * unit, 20 * unit, unit, 2, true, 0, 0, width, 1, {}, true);
+            require(choice && quota(*choice) == 20 * unit && choice->scratch.size() == 1 &&
+                choice->scratch.front().directory == (alone ? a.directory : b.directory),
+                "cold zoned scratch displaced a conventional disk or stranded the sole writer");
+        }
+        auto observed = spindles.bandwidth_feedback();
+        observed->observe_transfer(a.device, 128 * mib, 300'000'000, DiskIoGovernor::Transfer::read);
+        require(!observed->write_ns_per_byte(a.device), "a read-only transfer established a durable write price");
+    }
 }
 void headroom(fs::path const& directory)
 {
@@ -985,6 +1155,143 @@ void disk_feedback(fs::path const& directory)
     slow.complete(unit, 0); same_disk.get(); other_disk.get();
     require(progressed, "a queued slow-drive request stalled a ready independent HDD");
 }
+void storage_paths()
+{
+    StorageDevice a{"first", {"disk-a"}, false, true}, b{"second", {"disk-b"}, false, true};
+    a.links = b.links = {{"usb:1-2", 1000000000}};
+    StorageDevice nas{"nfs-export", {}}, alias{"smb-export", {}};
+    nas.remote_endpoint = "192.0.2.1"; alias.remote_endpoint = "2001:db8::1";
+    nas.links = alias.links = {{"net:7", 1000000000, true}};
+    std::vector<StorageDevice> disks{a, b, nas, alias, a};
+    auto groups = writer_groups(disks);
+    require(groups == std::vector<size_t>{0, 1, 2, 2, 0} && !storage_may_overlap(a, nas) &&
+        storage_may_overlap(nas, alias), "an off-host mount disabled local parallelism or assumed independent NAS spindles");
+    auto ram = StorageDevice{"tmpfs", {}}; ram.ram_backed = true;
+    auto other_ram = ram; other_ram.filesystem = "ramfs";
+    require(writer_groups(std::array{a, nas, ram, other_ram}) == std::vector<size_t>{0, 1, 2, 2} &&
+        !storage_may_overlap(ram, a) && !storage_may_overlap(ram, nas) && storage_may_overlap(ram, other_ram),
+        "verified memory filesystems disabled independent physical writers");
+    require(!construction_storage_scope(nas).empty() && construction_storage_scope(nas) != construction_storage_scope(alias) &&
+        construction_storage_scope(StorageDevice{"unknown", {}}).empty(), "live NAS measurement escaped its confirmed mount scope");
+    auto ceilings = storage_read_ceilings(disks, groups);
+    require(ceilings[0] == a.links.front().bytes_per_second / 2 && ceilings[4] == ceilings[0] &&
+        ceilings[2] == nas.links.front().bytes_per_second, "transport shares counted mount aliases as independent writers");
+    auto forecasts_on_link = storage_read_ceilings(disks, groups, std::array<size_t, 5>{0, 0, 1, 2, 0});
+    require(std::all_of(forecasts_on_link.begin(), forecasts_on_link.end(), [](uint64_t rate) { return rate == UINT64_MAX; }),
+        "joint assessment changed a saved rate in the absence of newly competing writers");
+    forecasts_on_link = storage_read_ceilings(disks, groups, std::array<size_t, 5>{0, 1, 1, 2, 0});
+    require(forecasts_on_link[0] == ceilings[0] && forecasts_on_link[1] == ceilings[1] && forecasts_on_link[2] == UINT64_MAX,
+        "joint assessment missed transport competition between separate saved jobs");
+    auto alternate = a; alternate.filesystem = "alternate"; alternate.drives = {"disk-path-b"};
+    alternate.aliases = a.aliases = {"scsi:naa.50014"}; auto joined = writer_groups(std::array{a, alternate});
+    require(joined.front() == joined.back() && storage_may_overlap(a, alternate), "two paths to the same SCSI LUN had independent service");
+    disks.push_back({"opaque", {}});
+    groups = writer_groups(disks);
+    require(groups == std::vector<size_t>{0, 1, 2, 2, 0, 3} && storage_may_overlap(a, disks.back()) && storage_may_overlap(b, disks.back()),
+        "unresolved backing did not conflict independently with each known writer");
+    auto forecasts = farming_forecast_groups(std::array{a, b, StorageDevice{a.filesystem, {}},
+        StorageDevice{b.filesystem, {}}, disks.back()});
+    require(forecasts[0] != forecasts[1] && forecasts[2] == forecasts[0] && forecasts[3] == forecasts[1] &&
+        forecasts[4] != forecasts[0] && forecasts[4] != forecasts[1],
+        "offline forecasts merged independent disks or lost their matching filesystem");
+    auto ambiguous = b; ambiguous.filesystem = a.filesystem;
+    forecasts = farming_forecast_groups(std::array{a, ambiguous, StorageDevice{a.filesystem, {}}});
+    require(forecasts[0] != forecasts[1] && forecasts[2] != forecasts[0] && forecasts[2] != forecasts[1],
+        "an ambiguous saved filesystem was assigned to an observed writer");
+
+    auto mirror = storage_detail::array_layout("raid1", 2), stripe = storage_detail::array_layout("raid0", 2);
+    require(mirror.columns == 1 && mirror.read_queues == 2 && stripe.columns == 2 &&
+        storage_detail::array_layout("raid6", 6).columns == 4 && storage_detail::array_layout("raid10", 6, 2).columns == 3 &&
+        storage_detail::array_layout("linear", 2).layout.empty(), "stripe, mirror or parity data width was inferred from leaf count alone");
+    a.array = mirror; b.array = stripe;
+    auto ra = farming_device_profile(a, {}), rb = farming_device_profile(b, {});
+    require(ra.read_bytes_per_second * 2 == rb.read_bytes_per_second && ra.read_concurrency == 2,
+        "healthy mirror and stripe randomized and bulk read profiles were conflated");
+    FarmingDestination sample; sample.read_bytes_per_second = 37; sample.read_latency_seconds = 0.032L; sample.read_concurrency = 2;
+    a.rotating = false;
+    auto mixed = farming_device_profile(a, sample, 31);
+    require(!mixed.nonrotating && mixed.read_bytes_per_second == 31 && mixed.read_latency_seconds == sample.read_latency_seconds &&
+        mixed.read_concurrency == sample.read_concurrency, "mixed-media direct-read evidence was lost or multiplied by the array width");
+
+    std::istringstream spaces("pool-A 1000 250 100 1 Mirror 2 2 1 4 disk-a SSD disk-b HDD disk-c HDD disk-d HDD");
+    StorageDevice virtual_disk{"v", {}};
+    require(storage_detail::spaces_layout(spaces, virtual_disk) && !virtual_disk.rotating && !virtual_disk.nonrotating &&
+        virtual_disk.drives.size() == 4 && virtual_disk.array.columns == 2 && virtual_disk.array.physical_columns == 4 &&
+        virtual_disk.pool_free_bytes == 1000 - 250 && virtual_disk.thin, "Storage Spaces columns, backing pool and media identities were lost");
+    std::istringstream incomplete("pool-A 1000 250 100 1 Parity 4 1 1 4 disk-a HDD disk-b HDD");
+    require(!storage_detail::spaces_layout(incomplete, virtual_disk), "truncated Spaces report granted extra service");
+#ifdef __linux__
+    std::istringstream status("config:\n\n\tNAME STATE READ WRITE CKSUM\n\ttank ONLINE 0 0 0\n"
+        "\t  mirror-0 ONLINE 0 0 0\n\t    /dev/sda ONLINE 0 0 0\n\t    /dev/sdb ONLINE 0 0 0\n"
+        "\t  mirror-1 ONLINE 0 0 0\n\t    /dev/sdc ONLINE 0 0 0\n\t    /dev/sdd ONLINE 0 0 0\n\nerrors: none\n");
+    auto pool = storage_detail::zpool_layout(status, "tank");
+    std::istringstream properties("guid 1234\navailable 0\n");
+    storage_detail::zfs_available(properties, pool);
+    require(pool.pool_id == "zfs:1234" && pool.available == 0, "a full ZFS pool lost its root dataset GUID or reported unknown headroom");
+    require(pool.disks.size() == 4 && pool.array.columns == 2 && pool.array.physical_columns == 4,
+        "separate mirrored ZFS vdevs were treated as a four-data-column stripe");
+    std::istringstream degraded("NAME STATE READ WRITE CKSUM\ntank ONLINE 0 0 0\n  raidz1-0 DEGRADED 0 0 0\n");
+    require(storage_detail::zpool_layout(degraded, "tank").disks.empty(), "unresolved ZFS pool was granted independent media");
+    std::istringstream sockets("0: 010200C0:ABCD 090200C0:0801 01\n1: 020200C0:ABCD 090200C0:0801 02\n");
+    std::set<std::string> sources;
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        storage_detail::mount_socket_sources(sockets, "192.0.2.9", 2049, AF_INET, sources);
+        require(sources == std::set<std::string>{"192.0.2.1"}, "mount route included a different peer or an unestablished socket");
+    }
+    StorageDevice local; storage_detail::network_mount(local, "rw,addr=127.0.0.1", 2049);
+    require(local.remote_endpoint.empty() && storage_detail::link_rate("5.0 GT/s PCIe", "GT/s", 1000000000, 4) ==
+        5000000000ULL * 4 / 8 && !storage_detail::link_rate("Unknown", "GT/s", 1000000000, 4),
+        "loopback or unavailable negotiated transport speed established independent service");
+#endif
+    auto forecast = [&](std::vector<ExecutionLane> lanes, std::span<StorageDevice const> paths)
+    {
+        auto const [links, missing] = execution_links(lanes, paths);
+        require(!missing, "negotiated fixture link unexpectedly unmeasured");
+        return pipeline_execution_estimate(lanes, lanes.size(), 4, 1, paths.size(), true, 0, SIZE_MAX, 0, links);
+    };
+    ExecutionWork work; work.batches = 1; work.known = work.io_overlap = true;
+    work.destination = 1; work.destination_write_bytes = work.destination_bytes = 100;
+    std::vector<ExecutionLane> lanes{{work, 0}, {work, 1}};
+    StorageDevice one{"one", {"one"}}, two{"two", {"two"}}, hidden{"hidden", {}};
+    auto mixed_paths = std::array{one, two, hidden};
+    auto tested = forecast({{work, 0}, {work, 2}, {work, 1}}, mixed_paths);
+    require(tested.known && tested.completion == 2 * work.destination,
+        "hidden writer overlapped a known writer or serialized the two independent peers");
+    std::vector<farming_detail::Resource> readers(3);
+    for (auto& reader : readers) { reader.families = 1; reader.storage = farming_storage_profile({}); }
+    readers.back().storage.opaque_backing = true;
+    require(farming_detail::reader_contention(readers) == 2 && readers.front().reads.families == 2 && readers.back().reads.families == 3,
+        "unknown lookup work was omitted from a possible backing disk or duplicated across independent known families");
+    disks = {a, b};
+    auto const shared = forecast(lanes, disks);
+    disks[1].links.front().id = "usb:2-1"; auto const separate = forecast(lanes, disks);
+    require(shared.known && separate.known && shared.completion == work.destination_bytes * 3 &&
+        separate.completion == work.destination_bytes * 2 && shared.limit == ExecutionLimit::shared_storage,
+        "independent disk writers ignored shared transport or mirror write traffic");
+    disks = {nas, b};
+    lanes.front().work.destination_write_bytes = 0;
+    lanes.back().work.destination_bytes = lanes.back().work.destination_write_bytes = 0;
+    lanes.back().work.generation = 1; lanes.back().work.ingress_interface = 7; lanes.back().work.ingress_bytes = 100;
+    auto const inbound = forecast(lanes, disks);
+    lanes.front().work.destination_write_bytes = work.destination_bytes;
+    auto const duplex = forecast(lanes, disks);
+    lanes.front().work.destination_write_bytes = 0; lanes.back().work.ingress_interface = 9;
+    auto const unrelated = forecast(lanes, disks);
+    require(inbound.lower_bound == lanes.back().work.ingress_bytes + work.destination_bytes &&
+        duplex.lower_bound == work.destination_bytes && unrelated.lower_bound == work.destination_bytes,
+        "worker ingress was charged to an independent link or the opposite side of full-duplex NAS traffic");
+    alias.links.front().id = "net:9"; alias.links.front().bytes_per_second /= 2;
+    disks = {nas, alias}; groups = writer_groups(disks); ceilings = storage_read_ceilings(disks, groups);
+    require(groups[0] == groups[1] && ceilings[0] == nas.links.front().bytes_per_second &&
+        ceilings[1] == alias.links.front().bytes_per_second, "two NAS interfaces shared one negotiated budget");
+    lanes.back().work.ingress_interface = 7; lanes.back().work.destination_bytes = work.destination_bytes;
+    auto const [paths, missing] = execution_links(lanes, disks);
+    require(paths == 4 && !missing && lanes[0].links.size() == 1 && lanes[1].links.size() == 2 &&
+        std::any_of(lanes[1].links.begin(), lanes[1].links.end(), [&](auto const& link)
+        { return link.id == lanes[0].links.front().id && link.generation > 0 && !link.destination; }),
+        "NAS on a second interface consumed the worker's first-interface budget");
+}
 void nvme_topology()
 {
     auto field = [](std::string_view name)
@@ -1024,8 +1331,8 @@ void nvme_topology()
     require(groups[0] == groups[1] && groups[0] == groups[3] && groups[0] != groups[2],
         "NVMe namespace/partition aliases or distinct subsystems received incorrect writer groups");
     devices.push_back({"unresolved", {}}); groups = writer_groups(devices);
-    require(std::all_of(groups.begin(), groups.end(), [&](size_t group) { return group == groups.front(); }),
-        "unresolved NVMe topology bypassed conservative whole-job serialization");
+    require(groups[0] == groups[1] && groups[0] != groups[2] && storage_may_overlap(devices.front(), devices.back()) &&
+        storage_may_overlap(devices[2], devices.back()), "unresolved NVMe topology masked disjoint controllers or escaped conflict admission");
 #ifdef _WIN32
     constexpr size_t offset = sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR);
     std::vector<uint8_t> reply(offset + sizeof(NVME_IDENTIFY_CONTROLLER_DATA));
@@ -1086,7 +1393,7 @@ void windows_disk_identity()
 #endif
 int main() try
 {
-    nvme_topology();
+    nvme_topology(); storage_paths();
 #ifdef _WIN32
     windows_disk_identity();
     fs::path directory;
@@ -1105,12 +1412,13 @@ int main() try
 #endif
     for (std::string const name : {"a", "b", "c", "d", "e", "f"}) fs::create_directory(directory / name);
     fs::create_directory_symlink(directory / "a", directory / "alias-a");
+    backing_capacity(directory); whole_file_placement(directory);
     shared_capacity(directory); output_adjustment(directory); saved_capacity(directory); saved_only_roots(directory); saved_aliases(directory);
     topology(directory, true, false); topology(directory, false, false); topology(directory, true, true);
     staged_topology(directory, true, false); staged_topology(directory, false, false); staged_topology(directory, true, true);
     staged_aliases(directory); saved_staging(directory); staged_distributed(directory);
     distributed(directory); automatic_storage(directory); guards(directory); headroom(directory); many_owners(directory); ssd_backlog(directory);
-    rotating_bandwidth(directory); disk_feedback(directory);
+    rotating_bandwidth(directory); disk_feedback(directory); sustained_writes(directory);
     for (std::string const name : {"a", "b", "c", "d", "e", "f"})
         require(fs::is_empty(directory / name), "capacity discovery or admission wrote to a supplied directory");
     fs::remove_all(directory);

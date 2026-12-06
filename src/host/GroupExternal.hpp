@@ -327,7 +327,11 @@ private:
     static_assert(std::is_trivially_copyable_v<LegacySegment>);
     static_assert(offsetof(LegacySegment, stamp) == 2 * sizeof(uint32_t) + 2 * sizeof(uint64_t));
     static_assert(sizeof(LegacySegment) == offsetof(LegacySegment, stamp) + sizeof(Stamp));
-    struct Segment : LegacySegment { file_io::DurableIdentity identity; };
+    struct Segment : LegacySegment
+    {
+        file_io::DurableIdentity identity;
+        uint64_t write_ns = 0; // This writer's service before the extent is synced.
+    };
     struct Run
     {
         uint64_t id = 0, bytes = 0, consumed = 0;
@@ -340,7 +344,6 @@ private:
     static uint64_t contribution_run_bound(uint8_t k, uint16_t members, uint64_t fragment_bound);
     struct Summary { ChunkSummary codec; uint64_t bytes = 0; };
     static constexpr uint64_t segment_header_bytes = 64;
-    static constexpr size_t max_roots = 1024;
     std::string path_, work_, token_;
     std::string producer_build_ = GROW_IDENTITY;
     bool legacy_checkpoint_ = false;
@@ -546,14 +549,8 @@ namespace external_detail
 {
 inline bool independent_packing_io(StorageDevice const& target, std::span<StorageDevice const> sources)
 {
-    if (target.drives.empty()) return false;
-    for (auto const& source : sources)
-    {
-        if (source.drives.empty()) return false;
-        for (auto const& drive : target.drives)
-            if (std::find(source.drives.begin(), source.drives.end(), drive) != source.drives.end()) return false;
-    }
-    return true;
+    if (target.drives.empty() && target.remote_endpoint.empty()) return false;
+    return std::none_of(sources.begin(), sources.end(), [&](auto const& source) { return storage_may_overlap(source, target); });
 }
 struct Descriptor
 {
@@ -1009,7 +1006,7 @@ inline void ExternalEngine::sync_directory(std::string const& path, external_det
 }
 inline uint64_t ExternalEngine::descriptor_limit(ExternalConfig const& external)
 {
-    require(external.segment_bytes > segment_header_bytes && external.scratch.size() <= max_roots, "invalid external scratch layout");
+    require(external.segment_bytes > segment_header_bytes && external.scratch.size() <= UINT32_MAX, "invalid external scratch layout");
     uint64_t segments = multiply(max_runs, grow_add(external.scratch.size(), 2));
     for (auto const& grant : external.scratch) segments = grow_add(segments, grant.capacity_bytes / external.segment_bytes + 1);
     require(segments <= UINT32_MAX, "external segment metadata exceeds addressable limits"); return segments;
@@ -1111,7 +1108,7 @@ inline uint64_t ExternalEngine::phase_base_memory_bytes(uint8_t k, Config const&
     // the old allocation alive beside its doubled replacement.
     uint64_t const index_memory = multiply(3, grow_add(packing_index_bytes(config), sizeof(uint64_t)));
     uint64_t const packing_tasks = grow_add(multiply(lanes, packing_window),
-        grow_add(index_memory, PackingCheckpointHistory::memory_bytes() + max_roots * sizeof(bool)));
+        grow_add(index_memory, grow_add(PackingCheckpointHistory::memory_bytes(), multiply(external.scratch.size(), sizeof(uint8_t)))));
     uint64_t const tasks = staging ? std::max({planning_window, multiply(lanes, contribution_window), packing_tasks}) : packing_tasks;
     return grow_add(grow_add(config.codec_bytes, ParallelEncoder::memory_bytes(config.workers, !config.cpu_scheduler)), grow_add(grow_add(grow_add(multiply(config.window_bytes, 2 * lanes), tasks), std::max(config.window_bytes, uint64_t(max_runs * sizeof(Packet)))),
         grow_add(grow_add(metadata, digest_memory),
@@ -1655,7 +1652,7 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
       config_(config), external_(std::move(external))
 {
     require(config_.window_bytes >= sizeof(Header) && config_.codec_bytes && config_.checkpoint_bytes && config_.workers &&
-        config_.capacity_bytes <= uint64_t(INT64_MAX) && !external_.scratch.empty() && external_.scratch.size() <= max_roots &&
+        config_.capacity_bytes <= uint64_t(INT64_MAX) && !external_.scratch.empty() && external_.scratch.size() <= UINT32_MAX &&
         external_.segment_bytes > segment_header_bytes && external_.segment_bytes <= uint64_t(INT64_MAX) &&
         external_.fan_in >= 2 && external_.fan_in <= max_runs && (!external_.packing_inputs ||
         (external_.packing_inputs >= external_.fan_in && external_.packing_inputs <= max_runs)),
@@ -1808,7 +1805,7 @@ template<class Operation> inline void ExternalEngine::scratch_segments(Run& run,
 {
     if (disk_workers_.empty())
     {
-        std::array<bool, max_roots> touched{};
+        std::vector<uint8_t> touched(roots_.size());
         for (auto& segment : run.segments)
         {
             if (operation(segment, &stats_, &execution_scratch_)) touched[segment.root] = true;
@@ -1857,7 +1854,7 @@ inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
         rates.resize(disk_workers_.size());
         if (external_.bandwidth) for (size_t i = 0; i < scratch_devices_.size(); ++i)
         {
-            auto const rate = external_.bandwidth->bandwidth(scratch_devices_[i]);
+            auto const rate = external_.bandwidth->write_bandwidth(scratch_devices_[i]);
             auto& lane = rates[disk_lanes_[i]];
             if (rate > 0 && (!lane || rate < lane)) lane = rate;
         }
@@ -1954,7 +1951,7 @@ inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
 inline void ExternalEngine::discard(Run const& run)
 {
     check_paths(); uint64_t end = 0;
-    std::array<bool, max_roots> changed{};
+    std::vector<uint8_t> changed(roots_.size());
     for (auto const& segment : run.segments)
     {
         end += segment.bytes;
@@ -2012,7 +2009,7 @@ public:
         while (!bytes.empty())
         {
             require(segment_ < run_.segments.size(), "external run exceeded its admitted reservation");
-            auto const& segment = run_.segments[segment_];
+            auto& segment = run_.segments[segment_];
             auto const n = size_t(std::min<uint64_t>(bytes.size(), segment.bytes - position_));
             if (opened_ != segment_)
             {
@@ -2022,7 +2019,9 @@ public:
                     file_io::matches_durable_identity(file_->fd, segment.identity)), "external output segment was replaced"); opened_ = segment_;
             }
             auto const io = engine_.io_context(role_, &engine_.execution_scratch_);
+            auto const before = engine_.execution_scratch_.write_ns;
             external_detail::write(file_->fd, segment_header_bytes + position_, bytes.first(n), &engine_.stats_, io);
+            segment.write_ns += engine_.execution_scratch_.write_ns - before;
             if (!engine_.disk_workers_.empty() && engine_.external_.bandwidth && !io.governor)
                 engine_.external_.bandwidth->observe_transfer(engine_.scratch_devices_[segment.root], n, 0, DiskIoGovernor::Transfer::write);
             position_ += n; run_.bytes += n; bytes = bytes.subspan(n);
@@ -2070,6 +2069,9 @@ public:
             uint64_t const before = service->sync_ns;
             auto const io = engine_.io_context(role_, service);
             external_detail::sync(file.fd, stats, io);
+            if (engine_.external_.bandwidth)
+                engine_.external_.bandwidth->observe_durable_write(segment.stamp.file.device, segment.bytes,
+                    segment.write_ns, service->sync_ns - before);
             if (!engine_.disk_workers_.empty() && engine_.external_.bandwidth && !io.governor)
                 engine_.external_.bandwidth->observe_transfer(engine_.scratch_devices_[segment.root], segment.bytes,
                     service->sync_ns - before, DiskIoGovernor::Transfer::flush);
@@ -3873,7 +3875,7 @@ inline void ExternalEngine::pack(Members members)
         // both prereads and later chunks retained in this packing window.
         // Packing allocates no new scratch, so longer intervals retain only
         // segments already covered by the original grants.
-        std::array<bool, max_roots> changed{};
+        std::vector<uint8_t> changed(roots_.size());
         for (size_t i = 0; i < runs_.size(); ++i)
         {
             auto const& run = runs_[i];
@@ -4226,8 +4228,11 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
         external.fan_in >= 2 && external.fan_in <= max_runs && (!external.packing_inputs ||
         (external.packing_inputs >= external.fan_in && external.packing_inputs <= max_runs)),
         "invalid external checkpoint reader settings");
-    auto const roots = get<uint64_t>(in); require(roots && roots <= max_roots, "invalid external scratch root count");
-    std::vector<Root> saved_roots; saved_roots.reserve(size_t(roots));
+    auto const roots = get<uint64_t>(in);
+    // Each root has a length-prefixed path, two native inode pairs and three counters.
+    require(roots && roots <= UINT32_MAX && roots <= uint64_t(in.rdbuf()->in_avail()) / (4 * sizeof(uint64_t) + 2 * sizeof(FileIdentity)) &&
+        roots <= memory_limit_bytes / (sizeof(Root) + 2 * sizeof(ScratchGrant)), "invalid external scratch root count");
+    std::vector<Root> saved_roots;
     Inspection result; result.identity.header = header; result.identity.memo.assign(memo.begin(), memo.end());
     bool const inspect_target = !ordinary_owner || !ordinary_owner(target, result.identity);
     if (ordinary_owner && inspect_target)

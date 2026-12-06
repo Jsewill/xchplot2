@@ -2,6 +2,7 @@
 // retain their original location; discovery never creates or moves anything.
 #pragma once
 #include "host/GroupMounts.hpp"
+#include "host/GroupMergerfsFile.hpp"
 #include "host/PlotOutputTemp.hpp"
 #include "host/Random.hpp"
 #include "host/WindowsFile.hpp"
@@ -425,7 +426,7 @@ inline std::string read_location_record(fs::path const& path, size_t limit, file
 #endif
     farm::inventory_detail::Handle file(file_io::open_file(path, flags, 0600, use));
     file_io::Stat held{}, named{};
-    require(!file_io::inspect_fd(file.fd, &held, use) && file_io::is_regular(held.st_mode) &&
+    require(!file_io::inspect_publication_fd(file.fd, &held, use) && file_io::is_regular(held.st_mode) &&
         (held.st_nlink == 1 || (locator && held.st_nlink == 2)) && held.st_size >= 0 &&
         uint64_t(held.st_size) <= limit, "invalid farming account-state record");
     std::string content(size_t(held.st_size), '\0');
@@ -436,7 +437,7 @@ inline std::string read_location_record(fs::path const& path, size_t limit, file
         require(count > 0, "cannot read farming account-state record");
         offset += size_t(count);
     }
-    require(!file_io::inspect_link(path, &named, use) && file_io::same_file(held, named) &&
+    require(!file_io::inspect_publication_link(path, &named, use) && file_io::same_file(held, named) &&
         (named.st_nlink == 1 || (locator && named.st_nlink == 2)) &&
         held.st_size == named.st_size && file_io::modified_time(held).tv_sec == file_io::modified_time(named).tv_sec &&
         file_io::modified_time(held).tv_nsec == file_io::modified_time(named).tv_nsec,
@@ -642,13 +643,93 @@ inline std::string read_bound_identity(farm::inventory_detail::RootHandle const&
 }
 inline constexpr char directory_binding_name[] = "grow-farm.directory";
 inline constexpr char locator_receipt_name[] = "locator-publication";
+// mergerfs can derive a virtual inode from the pathname. Hold the native
+// object across a rename and verify each actual alias before authorizing it.
+struct PublicationFile
+{
+    file_io::Stat observed;
+#ifdef __linux__
+    std::optional<farm::inventory_detail::Handle> backing;
+    fs::path branch;
+#endif
+    PublicationFile(int fd, file_io::Stat const& initial) : observed(initial)
+    {
+#ifdef __linux__
+        struct statfs filesystem{};
+        require(!::fstatfs(fd, &filesystem), "cannot identify the publication filesystem");
+        if (uint32_t(filesystem.f_type) != FUSE_SUPER_MAGIC) return;
+        auto const mount = farming_mount_info(fd);
+        if (mount && is_mergerfs_mount(*mount)) {
+            backing = pin_mergerfs_file(fd, &branch);
+            require(bool(backing), "cannot identify a unique mergerfs backing file for publication; preserve all entries");
+        }
+#else
+        (void)fd;
+#endif
+    }
+    static PublicationFile writer(FILE* stream)
+    {
+#ifdef _WIN32
+        auto const fd = ::_fileno(stream);
+#else
+        auto const fd = ::fileno(stream);
+#endif
+        file_io::Stat held{};
+        require(!file_io::inspect_fd(fd, &held, file_io::FileUse::ordinary), "cannot identify the open publication writer");
+        return {fd, held};
+    }
+    bool matches_fd(int fd, file_io::Stat const& named) const
+    {
+#ifdef __linux__
+        if (!backing) return file_io::same_file(observed, named);
+        auto other = pin_mergerfs_file(fd);
+        return other && file_io::same_file(farm::inventory_detail::stat(*backing), farm::inventory_detail::stat(*other));
+#else
+        (void)fd; return file_io::same_file(observed, named);
+#endif
+    }
 #ifndef _WIN32
-inline std::string locator_receipt(fs::path const& name, file_io::Stat const& file)
+    bool matches_name(int directory, char const* name, file_io::Stat const& named) const
+    {
+#ifdef __linux__
+        if (!backing) return file_io::same_file(observed, named);
+        farm::inventory_detail::Handle candidate(::openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        file_io::Stat held{};
+        return candidate.fd >= 0 && !file_io::inspect_publication_fd(candidate.fd, &held) &&
+            file_io::same_file(held, named) && matches_fd(candidate.fd, held);
+#else
+        (void)directory; (void)name; return file_io::same_file(observed, named);
+#endif
+    }
+#endif
+    std::string backing_id() const
+    {
+#ifdef __linux__
+        if (!backing) return {};
+        struct statfs volume{};
+        require(!::fstatfs(backing->fd, &volume), "cannot identify the backing publication filesystem");
+        auto const held = farm::inventory_detail::stat(*backing);
+        std::ostringstream value;
+        value << "mergerfs " << std::hex << uint64_t(volume.f_type) << ':';
+        auto const fsid = std::as_bytes(std::span(&volume.f_fsid, 1));
+        for (auto byte : fsid) value << std::setw(2) << std::setfill('0') << std::to_integer<unsigned>(byte);
+        if (std::all_of(fsid.begin(), fsid.end(), [](std::byte b) { return b == std::byte{}; }))
+            value << ':' << uint64_t(held.st_dev);
+        value << ':' << uint64_t(held.st_ino);
+        return value.str();
+#else
+        return {};
+#endif
+    }
+};
+#ifndef _WIN32
+inline std::string locator_receipt(fs::path const& name, file_io::Stat const& file, std::string identity = {})
 {
     // The private destination binding identifies the volume across remounts.
     // Its current kernel device number does not identify a persistent inode.
     auto const modified = file_io::modified_time(file);
-    return name.string() + '\n' + std::to_string(file.st_ino) + ' ' +
+    if (identity.empty()) identity = std::to_string(file.st_ino);
+    return name.string() + '\n' + identity + ' ' +
         std::to_string(file.st_size) + ' ' + std::to_string(modified.tv_sec) + ' ' + std::to_string(modified.tv_nsec);
 }
 inline void require_locator_owner(file_io::Stat const& root, file_io::Stat const& file)
@@ -684,19 +765,27 @@ inline std::string location_key(fs::path const& locator, bool finish = false)
         "cannot lock the private farming locator receipt");
     auto const saved = read_location_record(receipt, 256);
     file_io::Stat current{}, sibling{};
-    require(!::fstatat(root.handle.fd, locator.filename().c_str(), &current, AT_SYMLINK_NOFOLLOW) &&
+    require(!file_io::inspect_publication_at(root.handle.fd, locator.filename().c_str(), &current) &&
         file_io::same_file(current, observed), "farming locator changed during recovery");
     if (current.st_nlink == 1 && (!finish || saved.empty())) return key;
     auto const split = saved.find('\n');
     auto const name = saved.substr(0, split);
     constexpr std::string_view prefix = "plot.partial.";
+    farm::inventory_detail::Handle marker(::openat(root.handle.fd, locator.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    file_io::Stat held{};
+    require(marker.fd >= 0 && !file_io::inspect_publication_fd(marker.fd, &held) && file_io::same_file(held, current),
+        "farming locator changed before opening its publication receipt");
+    PublicationFile const publication(marker.fd, held);
+    auto const identity = saved.substr(split == saved.npos ? saved.size() : split + 1).starts_with("mergerfs ") ?
+        publication.backing_id() : std::string{};
     require(name.size() == prefix.size() + 6 && name.starts_with(prefix) &&
         name.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", prefix.size()) == name.npos &&
-        saved == locator_receipt(name, observed), "the private publication receipt does not match this farming locator; preserve both names");
+        saved == locator_receipt(name, observed, identity), "the private publication receipt does not match this farming locator; preserve both names");
     if (current.st_nlink != 1) {
         require_locator_owner(farm::inventory_detail::stat(root.handle), current);
-        require(current.st_nlink == 2 && !::fstatat(root.handle.fd, name.c_str(), &sibling, AT_SYMLINK_NOFOLLOW) &&
-            file_io::same_file(sibling, current) && sibling.st_nlink == 2, "unexpected hard link to the farming locator; preserve all entries");
+        require(current.st_nlink == 2 && !file_io::inspect_publication_at(root.handle.fd, name.c_str(), &sibling) &&
+            publication.matches_name(root.handle.fd, name.c_str(), sibling) && sibling.st_nlink == 2,
+            "unexpected hard link to the farming locator; preserve all entries");
         if (!finish) return key;
         require(!file_io::flush(root.handle.fd), "cannot sync the published farming locator");
         require(!::unlinkat(root.handle.fd, name.c_str(), 0), "cannot remove the previous farming locator name; resume the farm");
@@ -705,6 +794,10 @@ inline std::string location_key(fs::path const& locator, bool finish = false)
         require(!file_io::flush(root.handle.fd), "cannot sync the recovered farming locator");
         // Consume the authorization after the single surviving name is durable.
         // Recreating the same two links later cannot replay the publication.
+        file_io::Stat survivor{};
+        require(!file_io::inspect_publication_at(root.handle.fd, locator.filename().c_str(), &survivor) &&
+            survivor.st_nlink == 1 && publication.matches_name(root.handle.fd, locator.filename().c_str(), survivor),
+            "the recovered farming locator changed before consuming its publication receipt; preserve all entries");
         require(!file_io::resize_file(guard.fd, 0) && !file_io::flush(guard.fd), "cannot consume the farming locator receipt");
     }
 #else
@@ -714,7 +807,7 @@ inline std::string location_key(fs::path const& locator, bool finish = false)
     return key;
 }
 inline bool publish_locator(pos2gpu::PlotOutputTemp& temporary, fs::path const& marker, fs::path const& account,
-    farm::inventory_detail::RootHandle const& root, file_io::Stat const& original, bool& receipt_created)
+    farm::inventory_detail::RootHandle const& root, file_io::Stat const& original, PublicationFile const& writer, std::string& created_receipt)
 {
     auto const named = file_io::native_path(temporary.path);
     if (file_io::rename_file(named, marker, false)) {
@@ -723,12 +816,14 @@ inline bool publish_locator(pos2gpu::PlotOutputTemp& temporary, fs::path const& 
 #ifndef _WIN32
         if (error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP) {
             require_locator_owner(farm::inventory_detail::stat(root.handle), original);
-            require(publish_new_record(account / locator_receipt_name, locator_receipt(named.filename(), original),
+            auto const record = locator_receipt(named.filename(), original, writer.backing_id());
+            require(publish_new_record(account / locator_receipt_name, record,
                 pos2gpu::OutputAccess::private_record), "private farming locator publication receipt already exists");
-            receipt_created = true;
+            created_receipt = record;
             file_io::Stat source{};
-            require(!::fstatat(root.handle.fd, named.filename().c_str(), &source, AT_SYMLINK_NOFOLLOW) &&
-                file_io::same_file(original, source) && source.st_nlink == 1, "farming locator source changed before publication");
+            require(!file_io::inspect_publication_at(root.handle.fd, named.filename().c_str(), &source) &&
+                writer.matches_name(root.handle.fd, named.filename().c_str(), source) && source.st_nlink == 1,
+                "farming locator source changed before publication");
             if (::linkat(root.handle.fd, named.filename().c_str(), root.handle.fd, marker.filename().c_str(), 0)) {
                 if (errno == EEXIST) return false;
                 throw fs::filesystem_error("publish farming locator; select a destination with exclusive rename or regular-file hard links",
@@ -739,7 +834,7 @@ inline bool publish_locator(pos2gpu::PlotOutputTemp& temporary, fs::path const& 
             return true;
         }
 #else
-        (void)account; (void)root; (void)original; (void)receipt_created;
+        (void)account; (void)root; (void)original; (void)writer; (void)created_receipt;
 #endif
         throw fs::filesystem_error("publish farming locator", marker, {error, std::generic_category()});
     }
@@ -956,12 +1051,13 @@ struct FarmingMetadataDirectory
             std::string const content = std::string(location_header) + key;
             require(std::fwrite(content.data(), 1, content.size(), temporary.file) == content.size(), "cannot write farming locator");
             file_io::Stat original{};
+            auto const writer = PublicationFile::writer(temporary.file);
             temporary.sync_and_close(&original);
             auto const named = file_io::native_path(temporary.path);
             auto const record = destination_binding(*root_pin, named) + '\n' + native_directory_identity(root);
             require(publish_new_record(binding, record, pos2gpu::OutputAccess::private_record),
                 "private farming account-state key already exists");
-            bool receipt_created = false;
+            std::string created_receipt;
             auto discard_unpublished = [&] {
                 auto matches = [](fs::path const& path, file_io::Stat const& expected) {
                     file_io::Stat observed{};
@@ -970,9 +1066,9 @@ struct FarmingMetadataDirectory
                 require(matches(account, account_id) && matches(records, records_id) && read_location_record(binding, 256 * 1024) == record,
                     "unpublished farming account state changed before cleanup");
 #ifndef _WIN32
-                if (receipt_created) {
+                if (!created_receipt.empty()) {
                     auto const receipt = account / locator_receipt_name;
-                    require(read_location_record(receipt, 256) == locator_receipt(named.filename(), original),
+                    require(read_location_record(receipt, 256) == created_receipt,
                         "unpublished farming locator receipt changed before cleanup");
                     fs::remove(receipt);
                 }
@@ -986,7 +1082,7 @@ struct FarmingMetadataDirectory
                     throw fs::filesystem_error("sync private farming account directory", farms.path, {errno, std::generic_category()});
             };
             bool published;
-            try { published = publish_locator(temporary, marker, records.parent_path(), *root_pin, original, receipt_created); }
+            try { published = publish_locator(temporary, marker, records.parent_path(), *root_pin, original, writer, created_receipt); }
             catch (...) {
                 if (!temporary.renamed) try { discard_unpublished(); } catch (...) { /* Preserve the publication error. */ }
                 throw;

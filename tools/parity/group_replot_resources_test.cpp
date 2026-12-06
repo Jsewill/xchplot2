@@ -610,7 +610,7 @@ int main() try
             auto const authority_root = replot_authority_directory(initial.review_digest);
             fs::create_directories(authority_root);
             ReplotJournalReplica authority; authority.metadata = std::make_shared<FarmingMetadataDirectory>(authority_root, false);
-            authority.metadata->create(); authority.path = authority.metadata->path / "grow-replot.plan";
+            authority.metadata->create();
             replicas.authority = std::move(authority);
             save([&](auto& state) { state.queued_publications = true; state.authority_directory = file_io::path_text(authority_root);
                 state.authority_identity = farming_directory_identity(authority_root); state.authority_host = host;
@@ -653,14 +653,14 @@ int main() try
             { stream_state::Stamp stamp; stamp.bytes = 1; state.verified_stage = stamp; });
             auto const fork_body = replot_journal_text(fork);
             auto const body = replot_journal_text(returning.state);
-            stream_state::atomic_save(returning.authority->path, fork_body + stream_state::digest(fork_body) + '\n');
+            stream_state::atomic_save(returning.authority->path(), fork_body + stream_state::digest(fork_body) + '\n');
             require(!replot_authority_matches(returning, load_replot_journals(scope, initial.review_digest, 64 * mib)),
                 "returning drive accepted a controller revision outside its owned publication");
             auto wrong_controller = returning.state;
             auto controller_error = [&]
             {
                 auto const text = replot_journal_text(wrong_controller);
-                stream_state::atomic_save(returning.authority->path, text + stream_state::digest(text) + '\n');
+                stream_state::atomic_save(returning.authority->path(), text + stream_state::digest(text) + '\n');
                 try { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); }
                 catch (std::runtime_error const& error) { return std::string(error.what()); }
                 return std::string{};
@@ -677,11 +677,11 @@ int main() try
             wrong_controller = initial;
             require(controller_error().find("no saved controller binding") != std::string::npos,
                 "an unbound destination journal was treated as a controller with known recovery details");
-            stream_state::atomic_save(returning.authority->path, body + stream_state::digest(body) + '\n');
-            stream_state::atomic_save(returning.replicas.back().path, fork_body + stream_state::digest(fork_body) + '\n');
+            stream_state::atomic_save(returning.authority->path(), body + stream_state::digest(body) + '\n');
+            stream_state::atomic_save(returning.replicas.back().path(), fork_body + stream_state::digest(fork_body) + '\n');
             rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },
                 "destination newer than controller authority was silently overwritten");
-            stream_state::atomic_save(returning.replicas.back().path, body + stream_state::digest(body) + '\n');
+            stream_state::atomic_save(returning.replicas.back().path(), body + stream_state::digest(body) + '\n');
             fs::rename(authority_root, directory / "lost-controller");
             rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },
                 "missing controller authority fell back to destination-only progress");

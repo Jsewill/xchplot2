@@ -55,6 +55,79 @@ inline bool exists(int root, std::string const& relative)
     if (!::fstatat(root, relative.c_str(), &info, AT_SYMLINK_NOFOLLOW)) return true;
     inventory_detail::require(errno == ENOENT, "cannot inspect retirement source or claim"); return false;
 }
+inline std::string reservation_text(std::string const& leaf)
+{ return "xchplot2 private retirement slot 1\n" + leaf + '\n'; }
+
+inline bool reserved_slot(int directory, std::string const& leaf, file_io::Stat const& named)
+{
+    auto const text = reservation_text(leaf);
+    if (!file_io::is_regular(named.st_mode) || named.st_size != int64_t(text.size()) || named.st_nlink != 2) return false;
+    file_io::Stat parent{};
+    if (file_io::inspect_fd(directory, &parent) || parent.st_uid != ::geteuid() || (parent.st_mode & 0777) != 0700) return false;
+    auto const name = "reserve-" + leaf;
+    int const opened = ::openat(directory, name.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (opened < 0 && errno == ENOENT) return false;
+    inventory_detail::Handle token(opened);
+    file_io::Stat pin{};
+    if (file_io::inspect_publication_fd(token.fd, &pin) || pin.st_uid != ::geteuid() || (pin.st_mode & 0777) != 0600 ||
+        pin.st_size != int64_t(text.size()) || pin.st_nlink != 2 || !file_io::is_regular(pin.st_mode)) return false;
+    std::string bytes(text.size(), '\0');
+    return file_io::read_at(token.fd, bytes.data(), bytes.size(), 0) == int64_t(bytes.size()) && bytes == text &&
+        farm_metadata_detail::PublicationFile(token.fd, pin).matches_name(directory, leaf.c_str(), named);
+}
+inline bool claim_exists(int root, std::string const& relative)
+{
+    file_io::Stat value{};
+    if (file_io::inspect_publication_at(root, relative.c_str(), &value))
+    { inventory_detail::require(errno == ENOENT, "cannot inspect private retirement claim"); return false; }
+    auto const path = file_io::native_path(relative);
+    if (!file_io::is_regular(value.st_mode) || value.st_nlink != 2 || value.st_size != int64_t(reservation_text(path.filename().native()).size())) return true;
+    if (!path.has_parent_path()) return !reserved_slot(root, relative, value);
+    inventory_detail::Handle parent(::openat(root, path.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    inventory_detail::require(parent.fd >= 0, "cannot open the private retirement claim directory");
+    return !reserved_slot(parent.fd, path.filename().native(), value);
+}
+
+// Both directory pins and the farm writer lock are held. On a filesystem
+// without exclusive rename, first claim the destination with an exclusive
+// hard link. The only replaceable entry is our own reservation inside the
+// owner-only retirement directory. The public source is always moved intact.
+inline void rename_into_private_slot(int source, std::string const& from, int destination, std::string const& to)
+{
+    if (!file_io::rename_no_replace_at(source, from.c_str(), destination, to.c_str())) return;
+    auto const error = errno;
+    if (error != ENOSYS && error != ENOTSUP && error != EINVAL && (error != EEXIST || claim_exists(destination, to)))
+        throw std::system_error(error, std::generic_category(), "cannot claim the private retirement slot " + to);
+    file_io::Stat directory{};
+    inventory_detail::require(!file_io::inspect_fd(destination, &directory) && file_io::is_directory(directory.st_mode) &&
+        directory.st_uid == ::geteuid() && (directory.st_mode & 0777) == 0700 && file_io::native_path(to).filename() == to,
+        "retirement without exclusive rename requires an owner-only private destination directory");
+    auto const anchor = "reserve-" + to, text = reservation_text(to);
+    auto const base = std::filesystem::path("/proc/self/fd") / std::to_string(destination) / ".";
+    if (!exists(destination, anchor)) (void)farm_metadata_detail::publish_new_record(base / anchor, text, pos2gpu::OutputAccess::private_record);
+    inventory_detail::Handle anchor_pin(::openat(destination, anchor.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    file_io::Stat anchor_entry{};
+    inventory_detail::require(farm_metadata_detail::read_location_record(base / anchor, text.size(), &anchor_entry) == text &&
+        anchor_pin.fd >= 0 && file_io::same_file(anchor_entry, inventory_detail::stat(anchor_pin)) &&
+        anchor_entry.st_uid == ::geteuid() && (anchor_entry.st_mode & 0777) == 0600,
+        "unexpected private retirement reservation; preserve the job and inspect the slot");
+    if (::linkat(destination, anchor.c_str(), destination, to.c_str(), 0) && errno != EEXIST)
+        throw std::system_error(errno, std::generic_category(), "cannot reserve the private retirement slot " + to);
+    inventory_detail::require(!file_io::flush(destination), "cannot sync the reserved private retirement slot");
+    file_io::Stat before{};
+    inventory_detail::require(!file_io::inspect_publication_at(destination, to.c_str(), &before) && reserved_slot(destination, to, before),
+        "the private retirement slot contains another file; preserve both files and inspect the saved job");
+    grow_failpoint("replot-private-slot-reserved");
+    if (::renameat(source, from.c_str(), destination, to.c_str()))
+        throw std::system_error(errno, std::generic_category(), "cannot move the reviewed file into its private retirement slot");
+    // Keep the reservation until the move is durable, including on a restart.
+    inventory_detail::require(!file_io::flush(destination) && !file_io::flush(source), "cannot sync the occupied private retirement slot");
+    file_io::Stat remaining{};
+    inventory_detail::require(!file_io::inspect_publication_at(destination, anchor.c_str(), &remaining) && remaining.st_nlink == 1 &&
+        file_io::same_file(remaining, inventory_detail::stat(anchor_pin)) &&
+        farm_metadata_detail::read_location_record(base / anchor, text.size()) == text && !::unlinkat(destination, anchor.c_str(), 0),
+        "cannot clear the completed private retirement reservation");
+}
 } // namespace retirement_detail
 #elif defined(_WIN32)
 namespace retirement_detail
@@ -91,6 +164,7 @@ inline bool exists(int root, std::string const& relative)
     if (error == ENOENT) return false;
     throw std::system_error(error, std::generic_category(), "cannot inspect retirement source or claim: " + relative);
 }
+inline bool claim_exists(int root, std::string const& relative) { return exists(root, relative); }
 inline void rename_claim(int fd, int directory, std::string const& name, bool replace = false)
 {
     auto const filename = file_io::native_path(name).native();
@@ -152,7 +226,20 @@ inline std::string marker_object(file_io::Stat const& value)
 #endif
     return out.str() + '\n';
 }
-inline void install_directory_marker(int claims, std::filesystem::path const& record)
+inline std::string marker_file_object(inventory_detail::Handle const& file, file_io::Stat const& observed, bool allow_backing)
+{
+#ifdef __linux__
+    if (allow_backing)
+    {
+        auto const native = farm_metadata_detail::PublicationFile(file.fd, observed).backing_id();
+        if (!native.empty()) return "mergerfs " + stream_state::digest(native) + '\n';
+    }
+#else
+    (void)file; (void)allow_backing;
+#endif
+    return marker_object(observed);
+}
+inline void install_directory_marker(int claims, std::filesystem::path const& record, bool allow_backing)
 {
     std::array<uint8_t, 32> random{};
     pos2gpu::read_random_bytes(random.data(), random.size());
@@ -164,7 +251,7 @@ inline void install_directory_marker(int claims, std::filesystem::path const& re
     {
         // Record the ID before the move. A provider that changes it on
         // rename cannot recover a reviewed file by its saved native identity.
-        auto const text = marker_object(inventory_detail::stat(temporary)) + nonce;
+        auto const text = marker_file_object(temporary, inventory_detail::stat(temporary), allow_backing) + nonce;
         size_t offset = 0;
         while (offset < text.size())
         {
@@ -173,7 +260,7 @@ inline void install_directory_marker(int claims, std::filesystem::path const& re
             inventory_detail::require(count > 0, "cannot write private retirement directory marker"); offset += size_t(count);
         }
         file_io::sync_and_close(std::exchange(temporary.fd, -1), staging, "private retirement directory marker");
-        if (!file_io::rename_file(staging, record, false)) return;
+        if (!file_io::publish_temporary_file(staging, record)) return;
         if (errno != EEXIST) throw std::filesystem::filesystem_error("publish private retirement directory marker", record, {errno, std::generic_category()});
         if (file_io::unlink_file(staging)) throw std::filesystem::filesystem_error("remove prepared directory marker", staging, {errno, std::generic_category()});
     }
@@ -188,7 +275,7 @@ inline void install_directory_marker(int claims, std::filesystem::path const& re
 // The child's own change time also binds it to its parent: moving the child
 // itself changes that stamp. Moving the whole plot directory leaves it intact.
 inline void write_directory_marker(std::ostream& out, inventory_detail::Handle const& owner,
-    std::filesystem::path const& path, std::string const& name, int claims, bool install)
+    std::filesystem::path const& path, std::string const& name, int claims, bool install, bool allow_backing)
 {
     if (!install) inventory_detail::require(exists(owner.fd, name),
         "retirement directory marker is missing from " + file_io::path_text(path) + ". Restore the original directory with its marker and resume");
@@ -196,14 +283,16 @@ inline void write_directory_marker(std::ostream& out, inventory_detail::Handle c
     auto const record = pinned_directory(marker.fd) / "identity";
     // Prepare outside the marker. Only the winning rename changes its
     // directory stamp, including during concurrent initial installation.
-    if (install && !exists(marker.fd, "identity")) install_directory_marker(claims, record);
+    if (install && !exists(marker.fd, "identity")) install_directory_marker(claims, record, allow_backing);
 #ifdef _WIN32
     inventory_detail::Handle token(file_io::open_file(record, file_io::read_only | file_io::close_on_exec | file_io::no_follow));
 #else
     inventory_detail::Handle token(::openat(marker.fd, "identity", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
 #endif
     auto const file = inventory_detail::stat(token);
-    auto const identity = marker_object(file);
+    auto identity = marker_object(file);
+    if (allow_backing && file.st_size != int64_t(identity.size() + 64))
+        identity = marker_file_object(token, file, true);
     inventory_detail::require(file_io::is_regular(file.st_mode) && file.st_size == int64_t(identity.size() + 64),
         "retirement directory marker changed. Restore its original private directory and resume");
 #ifdef _WIN32
@@ -241,13 +330,13 @@ struct Directories
     InventoryRoot const& reviewed;
     std::string claim_directory, basename;
     std::string marker_name, selected;
-    bool marked = false;
+    bool marked = false, backing_bound = false;
     inventory_detail::RootHandle root, parent;
     inventory_detail::Handle claims;
 
     Directories(InventoryRoot const& saved, InventoryPlot const& plot, std::string const& job, bool create)
         : reviewed(saved), claim_directory(replot_claim_directory(job)), basename(file_io::path_text(inventory_detail::relative(plot.relative_path).filename())),
-          root(file_io::native_path(saved.path)), parent(root.path / inventory_detail::relative(plot.relative_path).parent_path())
+          backing_bound(!plot.identity.backing_object.empty()), root(file_io::native_path(saved.path)), parent(root.path / inventory_detail::relative(plot.relative_path).parent_path())
     {
         root.matches(reviewed);
         inventory_detail::require(!inventory_detail::PrivateWorkPaths().source(parent.path / inventory_detail::relative(plot.relative_path).filename()),
@@ -282,9 +371,9 @@ struct Directories
         auto removal = private_directory(claims.fd, name, install);
         auto const path = root.path / claim_directory;
         std::ostringstream out; out << "retirement directory markers v1\n";
-        write_directory_marker(out, parent.handle, parent.path, marker_name, claims.fd, install);
-        write_directory_marker(out, claims, path, marker_name, claims.fd, install);
-        write_directory_marker(out, removal, path / name, marker_name, claims.fd, install);
+        write_directory_marker(out, parent.handle, parent.path, marker_name, claims.fd, install, backing_bound);
+        write_directory_marker(out, claims, path, marker_name, claims.fd, install, backing_bound);
+        write_directory_marker(out, removal, path / name, marker_name, claims.fd, install, backing_bound);
         return stream_state::digest(out.str());
     }
     void select(bool install)
@@ -389,15 +478,26 @@ struct Removal
 #ifdef _WIN32
         if (!file_io::inspect_link(path / name, &value)) return value;
 #else
-        if (!::fstatat(directory.fd, name.c_str(), &value, AT_SYMLINK_NOFOLLOW)) return value;
+        if (!file_io::inspect_publication_at(directory.fd, name.c_str(), &value)) {
+            if (reserved_slot(directory.fd, name, value)) return {};
+            return value;
+        }
 #endif
         inventory_detail::require(errno == ENOENT, "cannot inspect private removal entry"); return {};
     }
     bool matches_marker(std::string const& name, std::string const& marker) const
     {
         auto const entry = inspect(name), token = inspect(marker);
-        return entry && token && file_io::is_regular(token->st_mode) && !token->st_size &&
-            token->st_nlink == 2 && file_io::same_file(*entry, *token);
+        if (!entry || !token || !file_io::is_regular(token->st_mode) || token->st_size || token->st_nlink != 2 ||
+            entry->st_nlink != 2 || !file_io::is_regular(entry->st_mode) || entry->st_size) return false;
+        if (file_io::same_file(*entry, *token)) return true;
+#ifdef __linux__
+        inventory_detail::Handle pin(::openat(directory.fd, marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        return pin.fd >= 0 && file_io::same_file(*token, inventory_detail::stat(pin)) &&
+            farm_metadata_detail::PublicationFile(pin.fd, *token).matches_name(directory.fd, name.c_str(), *entry);
+#else
+        return false;
+#endif
     }
     bool replaced() const { return matches_marker(slot, anchor) && !inspect(staged) && !inspect(observed); }
     bool receipt() const { return matches_marker(slot, observed) && !inspect(staged) && !inspect(anchor); }
@@ -410,9 +510,8 @@ struct Removal
         inventory_detail::Handle token(fd);
         rename_claim(token.fd, directory.fd, to, replace);
 #else
-        int const rc = replace ? ::renameat(directory.fd, from.c_str(), directory.fd, to.c_str()) :
-            ::renameat2(directory.fd, from.c_str(), directory.fd, to.c_str(), RENAME_NOREPLACE);
-        inventory_detail::require(!rc, "cannot rename the private removal marker");
+        if (replace) inventory_detail::require(!::renameat(directory.fd, from.c_str(), directory.fd, to.c_str()), "cannot replace the sealed retirement source");
+        else rename_into_private_slot(directory.fd, from, directory.fd, to);
 #endif
     }
     void prepare(Directories const& held)
@@ -461,7 +560,7 @@ inline void confirm_unlinked(Directories const& directories, std::string const& 
 {
     sync_directory(directories.claims.fd, directories.root.path / directories.claim_directory, "retired source directory");
     directories.recheck();
-    inventory_detail::require(!exists(directories.claims.fd, claim), "retirement claim reappeared before confirming deletion");
+    inventory_detail::require(!claim_exists(directories.claims.fd, claim), "retirement claim reappeared before confirming deletion");
 }
 [[noreturn]] inline void unconfirmed_last_link(Directories const& directories, std::string const& claim)
 {
@@ -474,7 +573,7 @@ inline void require_unmoved_source(InventoryRoot const& root, InventoryPlot cons
 {
     inventory_detail::RootHandle origin(file_io::native_path(root.path)); origin.matches(root);
     auto const claim = replot_claim_path(job, source);
-    inventory_detail::require(!exists(origin.handle.fd, claim),
+    inventory_detail::require(!claim_exists(origin.handle.fd, claim),
         "A retirement claim exists at " + file_io::path_text(origin.path / file_io::native_path(claim)) +
         " but the saved job has no directory identity for it. Preserve the claim and journal and inspect the saved job with status");
     if (!exists(origin.handle.fd, plot.relative_path)) replot_source_conflict(root, plot, claim, false);
@@ -536,7 +635,7 @@ inline std::string bind_replot_retirement(InventoryRoot const& root, InventoryPl
     }
     retirement_detail::sync_directory(directories.root.handle.fd, directories.root.path, "private retirement directory entry");
     directories.recheck(); pin.recheck_parent(plot.relative_path);
-    inventory_detail::require(!retirement_detail::exists(directories.claims.fd, replot_claim_name(source)), "retirement claim already exists");
+    inventory_detail::require(!retirement_detail::claim_exists(directories.claims.fd, replot_claim_name(source)), "retirement claim already exists");
     return directories.selected;
 #else
     (void)root; (void)plot; (void)job; (void)source; (void)limits;
@@ -554,7 +653,7 @@ inline ReplotClaimLocation check_replot_retirement_directories(InventoryRoot con
     if (progress.state != ReplotRetirement::claimed) return result;
     retirement_detail::Removal removal(directories, plot, source, false);
     bool const named = retirement_detail::exists(directories.parent.handle.fd, directories.basename) ||
-        retirement_detail::exists(directories.claims.fd, removal.slot);
+        retirement_detail::claim_exists(directories.claims.fd, removal.slot);
     if (removal.inspect(removal.slot))
     {
         if (removal.replaced())
@@ -587,7 +686,7 @@ inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, Inve
     retirement_detail::Directories directories(root, plot, job, false); directories.matches(binding);
     auto const name = replot_claim_name(source);
     bool const original = retirement_detail::exists(directories.parent.handle.fd, directories.basename);
-    bool const claimed = retirement_detail::exists(directories.claims.fd, name);
+    bool const claimed = retirement_detail::claim_exists(directories.claims.fd, name);
     if (original == claimed) replot_source_conflict(root, plot, relative, original);
     InventorySourcePin pin(root, plot, limits, claimed ? relative : recovering ? plot.relative_path : "", true);
     directories.matches_source_parent(pin.source_parent_fd(), claimed);
@@ -598,8 +697,7 @@ inline InventoryFileIdentity claim_replot_source(InventoryRoot const& root, Inve
 #ifdef _WIN32
         retirement_detail::rename_claim(pin.source_fd(), directories.claims.fd, name);
 #else
-        inventory_detail::require(!::renameat2(pin.source_parent_fd(), pin.source_basename().c_str(), directories.claims.fd,
-            name.c_str(), RENAME_NOREPLACE), "cannot claim retirement source without replacing another file");
+        retirement_detail::rename_into_private_slot(pin.source_parent_fd(), pin.source_basename(), directories.claims.fd, name);
 #endif
     }
     // Even a claimed revision can outlive a rolled-back rename and an
@@ -629,9 +727,9 @@ inline bool replot_claim_missing(InventoryRoot const& root, InventoryPlot const&
 #if defined(__linux__) || defined(_WIN32)
     inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
     if (retirement_detail::exists(pin.handle.fd, plot.relative_path) ||
-        retirement_detail::exists(pin.handle.fd, replot_claim_path(job, source))) return false;
+        retirement_detail::claim_exists(pin.handle.fd, replot_claim_path(job, source))) return false;
     auto const sealed = replot_claim_directory(job) + '/' + farm_metadata_detail::group_work_directory + '/' + replot_claim_name(source);
-    if (!retirement_detail::exists(pin.handle.fd, sealed)) return true;
+    if (!retirement_detail::claim_exists(pin.handle.fd, sealed)) return true;
     retirement_detail::Directories held(root, plot, job, false);
     return retirement_detail::Removal(held, plot, source, false).receipt();
 #else
@@ -690,7 +788,7 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
     retirement_detail::Removal removal(directories, plot, source, true);
     bool const restored = removal.replaced();
     bool const moved = !restored && removal.inspect(name).has_value();
-    inventory_detail::require(!moved || !retirement_detail::exists(directories.claims.fd, name), "source occupies both private removal names");
+    inventory_detail::require(!moved || !retirement_detail::claim_exists(directories.claims.fd, name), "source occupies both private removal names");
     {
         auto const& current = moved ? sealed : claim;
         InventorySourcePin pin(root, plot, limits, current, true);
@@ -708,8 +806,7 @@ inline void unlink_replot_claim(InventoryRoot const& root, InventoryPlot const& 
 #ifdef _WIN32
             retirement_detail::rename_claim(pin.source_fd(), removal.directory.fd, name);
 #else
-            inventory_detail::require(!::renameat2(directories.claims.fd, name.c_str(), removal.directory.fd, name.c_str(), RENAME_NOREPLACE),
-                "cannot seal retirement source without replacing another file");
+            retirement_detail::rename_into_private_slot(directories.claims.fd, name, removal.directory.fd, name);
 #endif
         }
     }

@@ -247,21 +247,23 @@ inline void run(fs::path const& parent)
     auto admitted = save_farming_progress(headroom_metadata, with_space, memory);
     check(admitted.progress.headroom_bytes == 0, "local journal ignored its captured headroom policy");
     auto large_state = state; large_state.revision = large_state.policy_revision = 2048;
-    auto& large_directory = large_state.directories[0]; large_directory.extents.assign(4096, 2);
-    for (uint64_t cohort = 0; cohort < 1023; ++cohort)
+    auto& large_directory = large_state.directories[0]; large_directory.extents.assign(4104, 2);
+    for (uint64_t cohort = 0; cohort < 1025; ++cohort)
     {
         auto row = farming_cohort(state, state.directories[0], 0);
         row.first_file = cohort * 4; row.identity_epoch = cohort; row.layout.schedule = cohort;
         large_directory.cohorts.push_back(row);
     }
-    large_directory.layout_first = 4092; large_directory.identity_epoch = 1023; large_directory.layout.schedule = 1023;
+    large_directory.layout_first = 4100; large_directory.identity_epoch = 1025; large_directory.layout.schedule = 1025;
     auto large = capture_farming_progress(large_state, 0);
     auto const large_body = farming_progress_text(large);
     check(large_body.size() + 65 <= farming_progress_size_bound(large_state, 0) &&
         farming_progress_text(parse_farming_progress(large_body, farming_progress_memory_bound(large_state, 0))) == large_body,
         "large cohort progress exceeded its declared serialization or memory bound");
-    large.granted_extents.resize(farming_detail::maximum_files + 1, 2);
-    rejects([&] { farming_progress_text(large); }, "local progress exceeded its permanent file work bound");
+    large.granted_extents.resize(farming_detail::maximum_files + 1, 2); large.extents = large.granted_extents;
+    auto const wide_body = farming_progress_text(large);
+    check(parse_farming_progress(wide_body, memory).granted_extents == large.granted_extents,
+        "local progress lost a granted file outside the automatic search bound");
     auto former = state; former.config.max_eligible_families_per_resource = 1000000;
     former.config.deadline_seconds = former.config.challenge_seconds = 1000000;
     former.capacity = uint64_t(1) << 51;

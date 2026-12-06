@@ -66,7 +66,6 @@ inline FarmingState farming_control_source_shape(FarmingState const& target, std
 }
 inline uint64_t farming_control_size_bound(FarmingState const& state)
 {
-    require(state.directories.size() <= 1024, "farming control membership exceeds its bound");
     auto quoted = [](std::string const& text)
     {
         return text.size() + 2 + size_t(std::count_if(text.begin(), text.end(), [](char c) { return c == '"' || c == '\\'; }));
@@ -75,19 +74,20 @@ inline uint64_t farming_control_size_bound(FarmingState const& state)
     for (auto const& directory : state.directories)
     {
         require(directory.directory_identity.size() <= 256, "farming control native identity exceeds its bound");
-        actors += quoted(directory.directory_identity); fields += quoted("control:" + directory.directory_identity);
+        actors = grow_add(actors, quoted(directory.directory_identity)); fields = grow_add(fields, quoted("control:" + directory.directory_identity));
     }
     uint64_t const count = state.directories.size(), digits = std::numeric_limits<uint64_t>::digits10 + 1;
-    auto const dots = actors + count * (digits + quoted("draining") + 3);
+    auto const dots = grow_add(actors, farming_detail::product(count, digits + quoted("draining") + 3));
     // The fixed envelope covers identities, source policy, magic and counts;
     // all repeated rows use the actual escaped native-identity lengths.
-    return 4096 + actors * 2 + count * (digits + 3) + fields + (count + 1) * (digits + 2 + dots);
+    uint64_t const header = grow_add(grow_add(4096, farming_detail::product(actors, 2)), grow_add(farming_detail::product(count, digits + 3), fields));
+    return grow_add(header, farming_detail::product(grow_add(count, 1), grow_add(digits + 2, dots)));
 }
 inline uint64_t farming_control_memory_bound(FarmingState const& state)
 {
     // Parsing, causal merge and canonical serialization can retain separate
     // maps, expanded string rows and geometrically grown dot vectors.
-    return 64 * 1024 + farming_control_size_bound(state) * 16;
+    return grow_add(64 * 1024, farming_detail::product(farming_control_size_bound(state), 16));
 }
 inline void validate_farming_controls(FarmingState const& state, FarmingControlState const& value)
 {
@@ -207,7 +207,8 @@ inline uint64_t farming_control_handoff_memory_bound(FarmingState const& target,
 {
     if (bindings.empty()) return farming_control_memory_bound(target);
     auto const bytes = farming_control_handoff_size_bound(target, bindings);
-    return grow_add(64 * 1024 + bytes * 16, target.directories.size() * (2 * sizeof(FarmingDirectory) + 1024));
+    return grow_add(grow_add(64 * 1024, farming_detail::product(bytes, 16)),
+        farming_detail::product(target.directories.size(), 2 * sizeof(FarmingDirectory) + 1024));
 }
 inline FarmingControlState parse_farming_controls(FarmingState const& target, std::string const& body, uint64_t memory_limit,
     std::span<FarmingControlNativeBinding const> bindings)

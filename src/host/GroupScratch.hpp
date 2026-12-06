@@ -15,6 +15,7 @@ struct ScratchRoot
     StorageDevice device;
     uint64_t available_bytes = 0, alignment = 0, file_limit = 0;
     uint64_t directory_device = 0, directory_inode = 0;
+    std::vector<BackingCapacity> backing;
 
     static ScratchRoot inspect(std::filesystem::path const& path)
     {
@@ -26,9 +27,11 @@ struct ScratchRoot
             "cannot inspect scratch/destination directory: " + file_io::path_text(directory) +
             ". Check that the original drive is mounted and accessible");
         require(uint64_t(space.f_bavail) <= UINT64_MAX / uint64_t(space.f_frsize), "scratch capacity overflow");
-        return {file_io::path_text(directory), storage_device(directory), uint64_t(space.f_bavail) * uint64_t(space.f_frsize),
+        auto device = storage_device(directory);
+        auto backing = storage_backing(directory, device, space);
+        return {file_io::path_text(directory), std::move(device), uint64_t(space.f_bavail) * uint64_t(space.f_frsize),
             std::max({uint64_t(space.f_frsize), uint64_t(space.f_bsize), uint64_t(value.st_blksize), uint64_t(page)}),
-            maximum_file_bytes(file_io::path_text(directory)), uint64_t(value.st_dev), uint64_t(value.st_ino)};
+            new_file_bytes(directory), uint64_t(value.st_dev), uint64_t(value.st_ino), std::move(backing)};
     }
     void check() const
     {
@@ -48,14 +51,14 @@ public:
     ScratchPool(std::vector<ScratchRoot> roots, uint64_t headroom, uint64_t capacity = 0)
         : headroom_(headroom), capacity_(capacity)
     {
-        require(!roots.empty() && roots.size() <= 1024, "scratch root count must be in 1..1024");
+        require(!roots.empty(), "scratch pool needs at least one root");
         roots_.reserve(roots.size()); filesystems_.reserve(roots.size());
         for (auto& root : roots) add_root(std::move(root), true);
     }
     ScratchPool(std::span<std::filesystem::path const> directories, uint64_t headroom, uint64_t capacity = 0)
         : headroom_(headroom), capacity_(capacity)
     {
-        require(!directories.empty() && directories.size() <= 1024, "scratch root count must be in 1..1024");
+        require(!directories.empty(), "scratch pool needs at least one root");
         roots_.reserve(directories.size()); filesystems_.reserve(directories.size());
         for (auto const& directory : directories)
         {
@@ -66,20 +69,21 @@ public:
     ScratchPool(ScratchPool const&) = delete;
     ScratchPool& operator=(ScratchPool const&) = delete;
 
-    void set_io_governor(std::shared_ptr<DiskIoGovernor> governor)
+    void set_io_governor(std::shared_ptr<DiskIoGovernor> governor, std::shared_ptr<DiskIoGovernor> previous_bandwidth = {})
     {
         std::lock_guard lock(mutex_);
         require(!sealed_, "bind disk feedback before resource admission");
         io_governor_ = std::move(governor);
-        if (io_governor_) for (auto const& root : roots_)
-            io_governor_->register_device(root.value.device, root.value.directory_device);
-        bandwidth_ = io_governor_;
-        if (!bandwidth_ && std::count_if(roots_.begin(), roots_.end(), [](Root const& root)
-            { return root.value.device.rotating && !root.value.device.drives.empty(); }) > 1)
+        bandwidth_ = io_governor_ ? io_governor_ : std::move(previous_bandwidth);
+        if (!bandwidth_)
         {
-            bandwidth_ = std::make_shared<DiskIoGovernor>(DiskIoGovernor::sample_device, 0);
-            for (auto const& root : roots_) bandwidth_->register_device(root.value.device);
+            bool const stripes = std::count_if(roots_.begin(), roots_.end(), [](Root const& root)
+                { return root.value.device.rotating && !root.value.device.drives.empty(); }) > 1;
+            bandwidth_ = std::make_shared<DiskIoGovernor>(stripes ? DiskIoGovernor::Sampler{DiskIoGovernor::sample_device} :
+                DiskIoGovernor::Sampler{}, 0);
         }
+        for (auto const& root : roots_)
+            bandwidth_->register_device(root.value.device, root.value.directory_device);
     }
     std::shared_ptr<DiskIoGovernor> bandwidth_feedback() const { return bandwidth_; }
     uint64_t storage_snapshot_bytes() const
@@ -212,7 +216,8 @@ public:
         for (auto const& entry : owners_) require(entry.external.scratch.empty() || entry.output.has_value(),
             "saved scratch requires a destination peak reservation");
         for (auto const& filesystem : filesystems_)
-            require(filesystem.reserved <= filesystem.budget && (!filesystem.scratch || filesystem.headroom_available) &&
+            require(filesystem.reserved <= filesystem.budget && backing_room(filesystem) >= filesystem.reserved &&
+                (!filesystem.scratch || filesystem.headroom_available) &&
                 (!capacity_ || filesystem.scratch <= capacity_),
                 "saved scratch and destination reservations exceed available space or --temp-capacity-bytes");
         for (auto const& root : roots_) root.value.check();
@@ -296,6 +301,33 @@ public:
         size_t next_ssd = 0;
         for (auto& index : order) if (roots_[index].value.device.nonrotating && !roots_[index].value.device.drives.empty())
             index = ssds[next_ssd++];
+        // Before a complete write is timed, leave conventional disks first.
+        // Once measured, compare the time to drain each writer's outstanding
+        // reservations and this grant. An unmeasured peer gets an ordinary
+        // production trial at the average measured service cost.
+        std::vector<long double> write_cost(roots_.size());
+        long double sum_cost = 0; size_t measured = 0;
+        if (bandwidth_) for (size_t i : order)
+        {
+            auto const& root = roots_[i];
+            if (root.grantable && segment_bytes <= root.value.file_limit)
+                if (auto cost = bandwidth_->write_ns_per_byte(root.value.device); cost && grant_room(i))
+                { write_cost[i] = cost; sum_cost += cost; ++measured; }
+        }
+        if (measured)
+        {
+            std::vector<WriteQueue> queues(roots_.size());
+            for (size_t i : order) if (roots_[i].grantable && segment_bytes <= roots_[i].value.file_limit)
+            {
+                auto const [same_disk, active, reserved] = pressure(i);
+                auto const service = write_cost[i] ? write_cost[i] : sum_cost / measured;
+                queues[i] = {same_disk, (static_cast<long double>(desired) + reserved) * service,
+                    active, bool(write_cost[i]), roots_[i].value.device.zoned};
+            }
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return queues[a] < queues[b]; });
+        }
+        else if (std::any_of(roots_.begin(), roots_.end(), [](Root const& root) { return root.value.device.zoned; }))
+            std::stable_partition(order.begin(), order.end(), [&](size_t i) { return !roots_[i].value.device.zoned; });
         if (io_governor_ && io_governor_->limits_io())
         {
             // Keep SSD positions and their established backlog ranking. HDD
@@ -353,6 +385,8 @@ public:
             external.striped = selected.size() > 1;
         }
         // Prefer unused rotating drives before sharing a partial grant.
+        auto const destination_cost = automatic && destination.nonrotating && bandwidth_ ?
+            bandwidth_->write_ns_per_byte(destination) : 0;
         for (unsigned speed : {0u, 1u}) for (bool sharing : {false, true})
             for (size_t const i : order)
         {
@@ -360,9 +394,10 @@ public:
             auto const& root = roots_[i];
             if (probe_slots && !root.value.device.nonrotating && !selected.empty()) continue;
             if (!root.grantable || std::find(seen.begin(), seen.end(), root.filesystem) != seen.end()) continue;
-            if (automatic ? unsigned(!root.value.device.nonrotating) != speed : speed != 0) continue;
+            bool const cold_rotating = automatic && !measured && !root.value.device.nonrotating;
+            if (speed != unsigned(cold_rotating)) continue;
             if (automatic && destination.nonrotating && !root.value.device.drives.empty() &&
-                !root.value.device.nonrotating) continue;
+                !root.value.device.nonrotating && (!write_cost[i] || write_cost[i] >= destination_cost)) continue;
             if (shared_rotating(i, owner) != sharing) continue;
             seen.push_back(root.filesystem); root.value.check();
             if (segment_bytes > root.value.file_limit) continue;
@@ -511,14 +546,17 @@ public:
         if (bandwidth_ && bandwidth_ != io_governor_) bytes = grow_add(bytes, bandwidth_->memory_bytes());
         for (auto const& root : roots_)
         {
-            bytes = grow_add(bytes, root.value.directory.capacity() + 1 + root.value.device.filesystem.capacity() + 1 +
-                root.value.device.drives.capacity() * sizeof(std::string));
-            for (auto const& drive : root.value.device.drives) bytes = grow_add(bytes, drive.capacity() + 1);
+            bytes = grow_add(bytes, root.value.directory.capacity() + 1 + group_grow::storage_snapshot_bytes(root.value.device) - sizeof(StorageDevice));
             // One in-progress grant can own selected/seen tables and both
             // candidate/result grant arrays before their storage is moved.
-            bytes = grow_add(bytes, 8 * sizeof(size_t) + 2 * sizeof(long double) + 2 * sizeof(ScratchGrant) + 2 * (root.value.directory.capacity() + 1));
+            bytes = grow_add(bytes, 8 * sizeof(size_t) + 3 * sizeof(long double) + sizeof(WriteQueue) +
+                2 * sizeof(ScratchGrant) + 2 * (root.value.directory.capacity() + 1));
         }
-        for (auto const& filesystem : filesystems_) bytes = grow_add(bytes, filesystem.name.capacity() + 1);
+        for (auto const& filesystem : filesystems_)
+        {
+            bytes = grow_add(bytes, filesystem.name.capacity() + 1 + filesystem.backing.capacity() * sizeof(BackingCapacity));
+            for (auto const& backing : filesystem.backing) bytes = grow_add(bytes, backing.pool.capacity() + 1);
+        }
         for (auto const& entry : owners_)
         {
             bytes = grow_add(bytes, entry.external.scratch.capacity() * sizeof(ScratchGrant) +
@@ -529,8 +567,15 @@ public:
     }
 
 private:
+    using WriteQueue = std::tuple<bool, long double, size_t, bool, bool>;
     struct Root { ScratchRoot value; size_t filesystem; bool supplied, grantable; };
-    struct Filesystem { std::string name; uint64_t budget = 0, reserved = 0, scratch = 0; bool headroom_available = true; };
+    struct Filesystem
+    {
+        std::string name;
+        uint64_t budget = 0, reserved = 0, scratch = 0;
+        bool headroom_available = true;
+        std::vector<BackingCapacity> backing;
+    };
     struct Output { size_t root; uint64_t peak, allocated; bool saved; };
     struct Owner
     {
@@ -549,8 +594,35 @@ private:
     std::shared_ptr<DiskIoGovernor> io_governor_;
     std::shared_ptr<DiskIoGovernor> bandwidth_;
     mutable std::mutex mutex_;
-    static uint64_t free_bytes(Filesystem const& filesystem)
-    { return filesystem.headroom_available && filesystem.budget > filesystem.reserved ? filesystem.budget - filesystem.reserved : 0; }
+    uint64_t backing_room(Filesystem const& filesystem) const
+    {
+        uint64_t room = filesystem.budget;
+        for (auto const& backing : filesystem.backing)
+        {
+            auto reported = backing.available;
+            uint64_t used = 0, visible = 0;
+            for (auto const& other : filesystems_)
+                for (auto const& share : other.backing) if (share.pool == backing.pool)
+                {
+                    if (share.available) reported = std::min(reported.value_or(UINT64_MAX), *share.available);
+                    visible = std::max(visible, share.physical(other.budget - std::min(other.budget, share.committed)));
+                    if (&other != &filesystem)
+                    {
+                        auto const allocated = share.physical(other.reserved - std::min(other.reserved, share.committed));
+                        used += std::min(allocated, UINT64_MAX - used);
+                    }
+                }
+            auto const total = reported ? *reported - std::min(*reported, backing.physical(headroom_)) : visible;
+            auto const spare = backing.logical(total - std::min(total, used));
+            room = std::min(room, backing.committed + std::min(spare, UINT64_MAX - backing.committed));
+        }
+        return room;
+    }
+    uint64_t free_bytes(Filesystem const& filesystem) const
+    {
+        auto const room = backing_room(filesystem);
+        return filesystem.headroom_available ? room - std::min(room, filesystem.reserved) : 0;
+    }
     Filesystem& fs_for(size_t root) { return filesystems_[roots_[root].filesystem]; }
     Owner* find(uint64_t id)
     { for (auto& owner : owners_) if (owner.id == id) return &owner; return nullptr; }
@@ -559,7 +631,7 @@ private:
     Owner& find_or_add(uint64_t id)
     {
         if (auto* found = find(id)) return *found;
-        require(owners_.size() < 1024, "too many active scratch owners"); owners_.push_back(Owner{id}); return owners_.back();
+        owners_.push_back(Owner{id}); return owners_.back();
     }
     size_t add_root(ScratchRoot root, bool supplied)
     {
@@ -582,13 +654,14 @@ private:
         size_t filesystem = 0;
         while (filesystem < filesystems_.size() && filesystems_[filesystem].name != root.device.filesystem) ++filesystem;
         uint64_t const budget = root.available_bytes > headroom_ ? root.available_bytes - headroom_ : 0;
-        if (filesystem == filesystems_.size()) filesystems_.push_back({root.device.filesystem, budget, 0, 0, root.available_bytes >= headroom_});
+        if (filesystem == filesystems_.size()) filesystems_.push_back({root.device.filesystem, budget, 0, 0,
+            root.available_bytes >= headroom_, std::move(root.backing)});
         else if (!sealed_)
         {
             filesystems_[filesystem].budget = std::min(filesystems_[filesystem].budget, budget);
             filesystems_[filesystem].headroom_available = filesystems_[filesystem].headroom_available && root.available_bytes >= headroom_;
         }
-        if (io_governor_) io_governor_->register_device(root.device, root.directory_device);
+        if (bandwidth_) bandwidth_->register_device(root.device, root.directory_device);
         roots_.push_back({std::move(root), filesystem, supplied, supplied}); return roots_.size() - 1;
     }
     size_t supplied_root(std::string const& directory) const
@@ -601,12 +674,7 @@ private:
             ". Reconnect the original drive and resume with its recorded --temp-dir");
     }
     static bool overlap(StorageDevice const& left, StorageDevice const& right)
-    {
-        if (left.drives.empty() || right.drives.empty()) return true;
-        for (auto const& drive : left.drives)
-            if (std::find(right.drives.begin(), right.drives.end(), drive) != right.drives.end()) return true;
-        return false;
-    }
+    { return storage_may_overlap(left, right); }
     uint64_t grant_room(size_t i) const
     {
         auto const& fs = filesystems_[roots_[i].filesystem]; auto const alignment = roots_[i].value.alignment;
@@ -619,7 +687,7 @@ private:
     std::vector<std::pair<size_t, uint64_t>> rotating_shares(uint64_t owner, StorageDevice const& destination,
         std::span<size_t const> order, uint64_t desired, uint64_t segment_bytes, bool automatic, size_t width, size_t open_slots, long double successor_rate) const
     {
-        struct Candidate { size_t root; uint64_t room; long double rate; bool lookup_pressure, spare; };
+        struct Candidate { size_t root; uint64_t room; long double rate; bool lookup_pressure, spare, cold_zoned; };
         std::vector<Candidate> disks;
         size_t waiting = 1;
         std::vector<size_t> outputs;
@@ -653,8 +721,9 @@ private:
                 { return roots_[other.root].filesystem == root.filesystem || overlap(roots_[other.root].value.device, root.value.device); })) continue;
             bool const spare = room >= desired && std::none_of(owners_.begin(), owners_.end(), [&](Owner const& other)
             { return other.output && overlap(root.value.device, roots_[other.output->root].value.device); });
-            disks.push_back({i, room, bandwidth_ ? bandwidth_->bandwidth(root.value.device) : 0,
-                io_governor_ && io_governor_->scoped() && io_governor_->pressured(&root.value.device), spare});
+            disks.push_back({i, room, bandwidth_ ? bandwidth_->write_bandwidth(root.value.device) : 0,
+                io_governor_ && io_governor_->scoped() && io_governor_->pressured(&root.value.device), spare,
+                root.value.device.zoned && (!bandwidth_ || !bandwidth_->write_ns_per_byte(root.value.device))});
         }
         // The output already has sequential writes of its own. Use it for
         // scratch only when the dedicated disks cannot supply the grant.
@@ -666,6 +735,9 @@ private:
         uint64_t timely_room = 0;
         for (auto const& disk : disks) if (!disk.lookup_pressure) timely_room += std::min(desired - timely_room, disk.room);
         if (timely_room == desired) std::erase_if(disks, [](auto const& disk) { return disk.lookup_pressure; });
+        uint64_t ordinary_room = 0;
+        for (auto const& disk : disks) if (!disk.cold_zoned) ordinary_room += std::min(desired - ordinary_room, disk.room);
+        if (ordinary_room == desired) std::erase_if(disks, [](auto const& disk) { return disk.cold_zoned; });
         // Give unmeasured roots an equal first trial. A slow/busy root
         // with a measured rate gets correspondingly less work.
         long double total_rate = 0; size_t measured = 0;
@@ -693,7 +765,7 @@ private:
             ++sharing;
             for (auto i : other.roots)
             {
-                auto const rate = bandwidth_ ? bandwidth_->bandwidth(roots_[i].value.device) : 0;
+                auto const rate = bandwidth_ ? bandwidth_->write_bandwidth(roots_[i].value.device) : 0;
                 fleet_rate += rate > 0 ? rate : typical;
             }
         }
@@ -724,7 +796,7 @@ private:
         // the stripe still has the requested space and can feed the output.
         if (open_slots == 1 && !outputs.empty())
         {
-            auto const output_rate = bandwidth_ ? bandwidth_->bandwidth(destination) : 0;
+            auto const output_rate = bandwidth_ ? bandwidth_->write_bandwidth(destination) : 0;
             auto const required_rate = output_rate > 0 ? output_rate : typical;
             StorageDevice const* successor = nullptr;
             long double least = 0;
@@ -780,7 +852,7 @@ private:
             for (auto const& disk : stripe)
             {
                 if (overlap(destination, roots_[disk.root].value.device) ||
-                    !bandwidth_->bandwidth(roots_[disk.root].value.device)) { total = 0; break; }
+                    !bandwidth_->write_bandwidth(roots_[disk.root].value.device)) { total = 0; break; }
                 total += disk.rate;
             }
             long double rate = 0;

@@ -318,7 +318,7 @@ int main()
             write_assessment_json(expected, assess_stage(stages_profile, stage));
             write_assessment_json(actual, checks.assess(stage));
             check(expected.str() == actual.str(), "prepared/cache assessment changed exact resource result or stage provenance");
-            check(checks.retained_memory_bytes() <= AssessmentCache::memory_bytes / 2,
+            check(checks.retained_memory_bytes() <= AssessmentCache::memory_bytes(stages_profile) / 2,
                   "prepared/cache retention exceeded its declared memory allowance");
         };
         for (unsigned pass = 0; pass < 2; ++pass)
@@ -357,6 +357,19 @@ int main()
             write_assessment_json(actual, checks.assess(prepared));
             check(expected.str() == actual.str(), "prepared native binding changed its exact assessment");
         }
+        auto many_cohorts = stages_profile;
+        auto tier = many_cohorts.native.cohorts.front(); many_cohorts.native.cohorts.clear();
+        for (size_t members = 1; members <= 257; ++members)
+        { tier.max_members = members; many_cohorts.native.cohorts.push_back(tier); }
+        std::ostringstream cohort_text; write_profile_json(cohort_text, many_cohorts); std::istringstream cohort_input(cohort_text.str());
+        auto loaded_cohorts = read_profile(cohort_input);
+        auto cohort_stage = initial(); bind_native_stage(loaded_cohorts, request(), 257, cohort_stage, true, true);
+        check(loaded_cohorts.native.cohorts.size() == 257 && !cohort_stage.new_farming.empty(),
+            "native binding or profile recovery lost the final reviewed farming cohort");
+        auto extended = apply_resource_settings(std::move(loaded_cohorts),
+            std::vector<std::string>{"native.cohorts[258].new_farming[cpu].required_units=1"});
+        check(extended.native.cohorts.size() == 258 && extended.native.cohorts.back().max_members == 258,
+            "explicit resource setting lost an additional native cohort");
         auto external_cache_profile = stages_profile;
         auto& outside = external_cache_profile.workloads.front(); outside.external_service_node_id = std::string(64, 'a');
         outside.external_service_host = "harvester"; outside.external_service_members = outside.plot_count;
@@ -365,7 +378,7 @@ int main()
         cached = initial(); cached.remaining = {{outside.id, 1}};
         rejects([&] { external_checks.assess(cached); }, "cached stage reduced an unscanned external service reservation");
         auto maximum_profile = stages_profile; maximum_profile.resources.clear(); maximum_profile.workloads.clear(); maximum_profile.native = {};
-        for (size_t index = 0; index < max_resources; ++index)
+        for (size_t index = 0; index < 129; ++index)
         {
             auto r = resource(std::to_string(index) + std::string(1000, 'r'), ResourceKind::storage, 1);
             r.host = std::string(1024, 'h');
@@ -374,8 +387,8 @@ int main()
             maximum_profile.resources.push_back(std::move(r));
         }
         AssessmentCache maximum_checks(maximum_profile);
-        check(maximum_checks.assess(initial()).feasible && maximum_checks.retained_memory_bytes() <= AssessmentCache::memory_bytes / 2,
-              "maximum-schema resource graph exceeded the existing assessment cache allowance");
+        check(maximum_checks.assess(initial()).feasible && maximum_checks.retained_memory_bytes() <= AssessmentCache::memory_bytes(maximum_profile) / 2,
+              "large resource graph exceeded the assessment cache allowance");
         check(reason(assess_transition(stages_profile, {start}), "missing-final-future-filter"), "final future filter omitted");
         modeled_gpu(stages_profile); stages_profile.workloads[0].future_proof_burst = 1000;
         check(reason(assess_transition(stages_profile, {start, end}), "deadline"), "future proof burst not checked");
@@ -574,8 +587,8 @@ int main()
         auto complete_preparation = prepare_resource_declarations(fixture());
         check(complete_preparation.missing.empty() && complete_preparation.resource_settings.empty(), "complete declared fixture needs invented preparation inputs");
         Profile broad; broad.source = broad.producer = "declared-stress-fixture";
-        for (size_t i = 0; i < max_resources; ++i) broad.resources.push_back(resource("storage-" + std::to_string(i), ResourceKind::storage, 1));
-        for (size_t i = 0; i < max_workloads; ++i)
+        for (size_t i = 0; i < 129; ++i) broad.resources.push_back(resource("storage-" + std::to_string(i), ResourceKind::storage, 1));
+        for (size_t i = 0; i < 257; ++i)
         {
             Workload workload; workload.id = "workload-" + std::to_string(i); workload.cost = CostKind::serialized; workload.plot_count = 1;
             for (auto const& resource : broad.resources) { Use use; use.resource = resource.id; workload.uses.push_back(std::move(use)); }

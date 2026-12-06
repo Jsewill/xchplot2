@@ -152,14 +152,13 @@ inline void detach_farming_member(FarmingState& state, size_t lane)
 inline FarmingAssessment expand_farming_grants(FarmingState& state, uint64_t memory_limit)
 {
     require(state.version >= 9 && state.capacity_fill, "independent farming grants require a current capacity-fill job");
-    uint64_t files = 0, retained = state.directories.size() * sizeof(std::vector<uint16_t>);
+    uint64_t retained = farming_detail::product(state.directories.size(), sizeof(std::vector<uint16_t>));
+    require(retained < memory_limit, "farming allocation grants exceed their planning memory budget");
     std::vector<std::vector<uint16_t>> members; members.reserve(state.directories.size());
     for (auto const& directory : state.directories)
     {
-        require(directory.grant_config.has_value() && directory.grant_extents.size() <= farming_detail::maximum_files - files,
-            "farming allocation grants exceed their file work bound");
-        files += directory.grant_extents.size();
-        retained = grow_add(retained, (directory.grant_extents.size() + 1) * sizeof(uint16_t) * 2);
+        require(directory.grant_config.has_value(), "farming allocation lacks its reader configuration");
+        retained = grow_add(retained, farming_detail::product(grow_add(directory.grant_extents.size(), 1), sizeof(uint16_t) * 2));
         require(retained < memory_limit, "farming allocation grants exceed their planning memory budget");
         members.push_back(directory.grant_extents);
     }
@@ -217,12 +216,12 @@ inline FarmingAssessment expand_farming_grants(FarmingState& state, uint64_t mem
         if (!eligible(lane)) continue;
         auto const& directory = state.directories[lane]; auto& grant = members[lane];
         uint64_t total = 0; for (auto value : grant) total = grow_add(total, value);
-        if (files < farming_detail::maximum_files && grant.size() <= directory.extents.size() && grant.size() < state.max_groups &&
+        if (grant.size() <= directory.extents.size() && grant.size() < state.max_groups &&
             total < state.max_total_members)
         {
             grant.push_back(1); auto result = assess();
             if (!result.feasible) grant.pop_back();
-            else { ++files; accepted = std::move(result); }
+            else accepted = std::move(result);
         }
     }
     for (size_t lane = 0; lane < state.directories.size(); ++lane)

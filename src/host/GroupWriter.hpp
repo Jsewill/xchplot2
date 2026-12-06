@@ -8,6 +8,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -99,7 +100,8 @@ private:
 class OrderedWriter
 {
 public:
-    explicit OrderedWriter(std::function<void()> notify) : notify_(std::move(notify)), thread_([this] { run(); }) {}
+    explicit OrderedWriter(std::function<void()> notify, std::shared_mutex* shared = nullptr, bool exclusive = false)
+        : notify_(std::move(notify)), shared_(shared), exclusive_(exclusive), thread_([this] { run(); }) {}
     ~OrderedWriter()
     {
         { std::lock_guard lock(mutex_); stopping_ = true; }
@@ -131,12 +133,17 @@ private:
                 if (stopping_ && !task_.valid()) return;
                 task = std::move(task_); active_ = true;
             }
-            room_.notify_one(); notify_(); task();
+            room_.notify_one(); notify_();
+            if (!shared_) task();
+            else if (exclusive_) { std::unique_lock lock(*shared_); task(); }
+            else { std::shared_lock lock(*shared_); task(); }
             { std::lock_guard lock(mutex_); active_ = false; }
             notify_();
         }
     }
     std::function<void()> notify_;
+    std::shared_mutex* shared_;
+    bool exclusive_;
     mutable std::mutex mutex_;
     std::condition_variable ready_, room_;
     std::packaged_task<void()> task_;

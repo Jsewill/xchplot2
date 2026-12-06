@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,28 @@
 namespace group_grow
 {
 inline long double construction_margin(size_t observations) { return observations >= 4 ? 0.10L : 0.15L; }
+
+struct DurableWriteHistory
+{
+    using Clock = std::chrono::steady_clock;
+    static constexpr uint64_t minimum_bytes = 1024 * 1024, interval_ns = 1'000'000'000;
+    long double bytes = 0, ns = 0, service = 0;
+    Clock::time_point last{};
+    bool add(uint64_t written, uint64_t write_ns, uint64_t sync_ns, Clock::time_point now)
+    {
+        if (!written || (!write_ns && !sync_ns)) return false;
+        long double const elapsed = static_cast<long double>(write_ns) + sync_ns;
+        // The cache can refill between separate short bursts.
+        if (last != Clock::time_point{} && std::chrono::duration<long double, std::nano>(now - last).count() > elapsed + interval_ns)
+            bytes = ns = 0;
+        last = std::max(last, now);
+        bytes += written; ns += elapsed;
+        if (bytes < minimum_bytes || ns < interval_ns) return false;
+        auto const sample = ns / bytes;
+        service = service ? (service + sample) / 2 : sample;
+        bytes = ns = 0; return true;
+    }
+};
 
 struct PackingCheckpointHistory
 {

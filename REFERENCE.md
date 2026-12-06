@@ -657,11 +657,43 @@ directory when its mounted children would otherwise be selected.
 The planner sizes each group to its destination’s file-size limit, including
 when you supply a higher `--group-members` limit. On FAT32 an individual file
 can hold up to 4 GiB minus one byte. Other destinations keep their own limits.
-Ordinary `plan` and `fill` accept up to 1,024 destination directories in one
-job. Positional paths and nonempty entries from all path lists share that
-limit. Drive and configuration discovery also limit the combined selection
-to 1,024 distinct directories. Aliases of the same mounted directory are
-deduplicated. Directories on one filesystem share the available capacity.
+Positional paths, path lists, mounted drive discovery and harvester discovery
+can select as many destinations as the job's memory and recovery storage can
+hold. Aliases of the same mounted directory count once. Directories on one
+filesystem share its available capacity. For a large farm, use
+`--paths-from FILE` or `--paths-from -` to avoid the shell's argument-length
+limit. The preview reports the memory and recovery storage needed.
+
+On a local mergerfs or Unraid share, an individual plot file must fit on one
+eligible backing drive. The planner checks the space available to a new file
+under the share's placement policy. During replotting, it checks the relevant
+backing drive before retiring a source for space. If the share hides placement,
+automatic group sizing starts with a single member. If early deletion cannot
+be verified, free enough room to write the replacement first, or select a
+directory on an individual drive. Keep each job on its chosen view of the
+storage throughout the replot. Discovery skips pooled views that overlap
+selected backing directories. On Unraid, give the share's directory, for
+example `/mnt/user/plots`, when you want Unraid to choose the drive.
+On mergerfs, `fill` verifies the underlying file across renames. Replacement
+plots and retirement operations stay on the share even when the job records
+live in your account. If the share cannot provide a unique file identity,
+use the individual drive for a new replot plan.
+
+ZFS datasets, Btrfs subvolumes and recognized thin volumes can share a
+physical allocation pool. The planner also respects the volume quotas it can
+read. On Btrfs it checks the subvolume's quota and, when the kernel exposes
+their relationships, its parent quota groups. When the provider
+exposes pool space, the planner also budgets that space across the selected
+volumes. If it can identify a shared pool but cannot read its free space, it
+uses the largest visible volume allowance as a conservative estimate. Check
+the storage provider if that estimate is lower than expected.
+
+An old plot's allocated size and the space its deletion would free can differ.
+On Btrfs and XFS, replotting credits only the data extents the filesystem
+identifies as exclusive to that plot. If snapshots, clones or a remote
+filesystem hide the allocation, allow room for the replacement or choose a
+different destination. The full old plot still counts toward your
+`--replot-delete-ahead` limit.
 Use `--discover-farm` to include plot directories from the harvester
 configuration in an ordinary fill. A fresh
 [replot scan](#replacing-an-existing-farm) includes configured directories
@@ -1623,6 +1655,15 @@ conservatively. These are model inputs, not storage benchmarks. Shared transfer
 bandwidth, synchronous lookup workers and harvester CPU capacity constrain the
 modeled job. Per-file member processing remains serial.
 
+Where the host exposes the topology, the planner recognizes stripes, mirrors
+and parity arrays, and accounts for shared PCIe, SAS, USB and network links.
+Separate mounts can compete for the same link. A compute worker sending data
+over the same network interface as a NAS also consumes that interface's
+bandwidth in the corresponding direction. `xchplot2 plan --json`
+shows the detected paths and any reported link ceilings. A mixed array can
+use reader measurements taken on that volume. If part of a storage stack is
+hidden, the planner keeps a conservative estimate for the unresolved part.
+
 Larger files reduce repeated index work and disk accesses, but processing more
 members serially makes each lookup longer. Smaller files shorten individual
 lookups while increasing the repeated work. The planner compares balanced
@@ -1630,7 +1671,9 @@ layouts and layouts with a fixed group size and a final remainder within the
 declared storage, CPU, worker and memory limits. On a fresh automatic plan,
 `group_sizing.layout_search` in the JSON report tells you whether it checked
 or ruled out every combination of its candidate layouts. A bounded search
-can leave a better combination unexplored. When available,
+can leave a better combination unexplored. For very large selections the
+planner samples file counts and group sizes around the drive's capacity and
+the reader's sizing range. It still assesses the full proposed farm. When available,
 `additional_members_upper_bound` gives the most extra members those candidates
 could fit. Zero means another layout could improve lookup performance but
 cannot increase the predicted member count. Both outcomes depend on the
@@ -1799,11 +1842,11 @@ reject them. Existing schema 1 profiles retain their reviewed-envelope behavior.
 
 A fresh replot scan includes directories from the selected reader configurations
 and adds explicit destinations, path-list files and `--discover-drives` results.
-Recursive inventory and fresh replot scans accept up to 1,024 plot directories.
-The migration resource profile separately supports 128 declared resources.
-On one host its automatic profile uses one entry for CPU, one for memory and
-one per distinct storage filesystem. Directories on the same filesystem share
-its entry.
+Inventory, replotting and saved plans support farms with thousands of
+directories when the inventory, resource profile and recovery records fit
+their budgets. On one host the automatic resource profile uses one entry for
+CPU, one for memory and one per distinct storage filesystem. Directories on
+the same filesystem share its entry.
 Inventory scans traverse subdirectories on the root's filesystem. Supply mounted child
 filesystems as separate roots. Each mounted child is scanned under its own
 root regardless of the order supplied. An unlisted child mount stops the scan.
@@ -3639,6 +3682,12 @@ the final checkpoint. If the plotting host also offers compute, it can use
 an idle remote worker for the part expected to fit in that window. Normal
 generation takes over when the next file is ready.
 
+The controller also times real scratch writes and completed publications,
+including the wait to flush them. If a drive slows after its write cache
+fills, these timings change where subsequent work is assigned. Farming reads
+have their own measurements. An otherwise idle slow drive remains eligible
+when it can help, and these measurements add no benchmark writes.
+
 With one destination and remote generation, an additional GPU can also
 generate the first member of a later file in spare RAM. The owner uses
 files already admitted by the farm plan and keeps room for the current
@@ -3857,7 +3906,7 @@ group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || collection
 Use `--collection N` or `-g N` to choose a number from 0 through 255.
 In planner JSON, each destination's `collection_slots` counts the collections
 available per identity family. For PoS2 plots, the `collection` field in
-inventory JSON (schema 3) gives the number read from the plot header.
+inventory JSON (schema 3 and later) gives the number read from the plot header.
 
 The official version 2 format from
 [pos2-chip PR #118](https://github.com/Chia-Network/pos2-chip/pull/118)

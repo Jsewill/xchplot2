@@ -21,8 +21,6 @@ using Clock = std::chrono::steady_clock;
 inline constexpr uint64_t resource_schema = 1;
 inline constexpr uint64_t adaptive_resource_schema = 2;
 inline constexpr uint64_t farming_health_memory_bytes = 512 * 1024 * 1024;
-inline constexpr size_t max_resources = 128, max_workloads = 256, max_stages = 4096;
-inline constexpr uint64_t profile_byte_limit = 4 * 1024 * 1024;
 inline constexpr uint64_t compute_generate_cpu = uint64_t(1) << 1, compute_generate_gpu = uint64_t(1) << 2,
     compute_encode = uint64_t(1) << 3;
 enum class ResourceKind { cpu, host_memory, gpu_compute, gpu_memory, storage, controller, network, solver };
@@ -207,6 +205,8 @@ struct Assessment
     std::vector<std::string> reasons;
     std::vector<Margin> margins;
 };
+inline constexpr std::string_view margin_fields[] = {"resident_units", "transient_units", "reserved_units", "required_units", "request_units",
+    "occupied_units", "remaining_units", "serialized_work_us", "blocking_us", "drain_us", "period_us", "deadline_us"};
 namespace resource_detail
 {
 inline void require(bool value, char const* message)
@@ -256,10 +256,14 @@ struct Graph
     std::map<std::string, size_t> names;
     explicit Graph(Profile const& profile)
     {
-        require(!profile.resources.empty() && profile.resources.size() <= max_resources, "invalid mixed farm resource count");
+        require(!profile.resources.empty(), "empty mixed farm resource profile");
         std::vector<size_t> parents(profile.resources.size());
         for (size_t i = 0; i < parents.size(); ++i) parents[i] = i;
-        auto root = [&](size_t i) { while (parents[i] != i) i = parents[i]; return i; };
+        auto root = [&](size_t i)
+        {
+            while (parents[i] != i) { parents[i] = parents[parents[i]]; i = parents[i]; }
+            return i;
+        };
         std::map<std::string, size_t> seen;
         std::map<std::pair<ResourceKind, std::string>, size_t> hosts;
         std::set<std::string> ids;
@@ -267,7 +271,7 @@ struct Graph
         {
             auto const& r = profile.resources[i]; text(r.id, true); text(r.host, true);
             (void)name(r.kind);
-            require(ids.insert(r.id).second && r.aliases.size() <= 32, "duplicate mixed farm resource ID or too many aliases");
+            require(ids.insert(r.id).second, "duplicate mixed farm resource ID");
             require(r.capacity || !r.capacity_known, "known mixed farm resource has zero capacity");
             // The public schema does not describe disjoint CPU sets or NUMA
             // memory partitions. Different labels on one host cannot multiply
@@ -312,7 +316,6 @@ inline void validate(Profile const& profile)
 {
     text(profile.source, true); text(profile.captured_at); text(profile.producer, true);
     Graph graph(profile);
-    require(profile.workloads.size() <= max_workloads, "too many mixed farm workloads");
     require(profile.gate.max_age_ms && profile.gate.max_age_ms <= 3600000 &&
             profile.gate.recovery_hold_ms <= 3600000 && profile.gate.recovery_samples &&
             profile.gate.recovery_samples <= 64 && profile.gate.max_cpu_busy_permille <= 1000,
@@ -322,7 +325,7 @@ inline void validate(Profile const& profile)
     {
         text(w.id, true); require(ids.insert(w.id).second, "duplicate mixed farm workload ID");
         for (auto const* s : {&w.format, &w.decoder, &w.decoder_version, &w.backend, &w.pool_difficulty, &w.source, &w.captured_at}) text(*s);
-        require(w.filter_bits <= 255 && w.future_filter_bits <= 255 && w.uses.size() <= max_resources,
+        require(w.filter_bits <= 255 && w.future_filter_bits <= 255 && w.uses.size() <= graph.resources.size(),
                 "invalid mixed farm workload filter or resource count");
         require(w.cost == CostKind::unknown || w.cost == CostKind::reservation || w.cost == CostKind::serialized,
                 "unsupported mixed farm cost kind");
@@ -366,9 +369,6 @@ inline void validate(Profile const& profile)
         text(host, true);
     }
     require(n.max_group_members <= UINT16_MAX, "native whole-file membership bound exceeds the plot format");
-    require(n.cohorts.size() <= 256 && n.output_resources.size() <= max_resources && n.scratch_resources.size() <= max_resources && n.source_resources.size() <= max_resources &&
-            n.construction.size() <= max_resources * 4 && n.verification.size() <= max_resources * 4 &&
-            n.supervision.size() <= max_resources * 4, "native resource envelope is too large");
     uint64_t prior = 0;
     auto demands = [&](std::vector<Demand> const& values)
     {
@@ -383,8 +383,6 @@ inline void validate(Profile const& profile)
     for (auto const* mappings : {&n.output_resources, &n.scratch_resources, &n.source_resources}) for (auto const& id : *mappings) { text(id, true); (void)graph.find(id); }
     demands(n.construction); demands(n.verification); demands(n.supervision);
     demands(n.compute_services);
-    require(n.compute_workers.size() <= max_workloads && n.compute_services.size() <= max_resources * 4,
-        "native compute scope exceeds its bounded declaration size");
     text(n.compute_owner_identity); text(n.compute_broker_identity); text(n.compute_broker_host);
     std::set<std::string> compute_ids;
     for (auto const& worker : n.compute_workers)
@@ -396,7 +394,7 @@ inline void validate(Profile const& profile)
         require(worker.cpu_threads && worker.cpu_threads <= 1024 && worker.slots && worker.slots <= 1024 && worker.host_bytes &&
             worker.standing_host_bytes && worker.standing_host_bytes < worker.host_bytes && worker.allowed_kinds &&
             !(worker.allowed_kinds & ~(compute_generate_cpu | compute_generate_gpu | compute_encode)) &&
-            !worker.reservation.empty() && worker.reservation.size() <= max_resources * 4,
+            !worker.reservation.empty(),
             "reviewed compute worker omits bounded whole-service capacity or task capabilities");
         require((worker.gpu_bytes && worker.standing_gpu_bytes && !worker.gpu_identity.empty()) ||
             (!worker.gpu_bytes && !worker.standing_gpu_bytes && worker.gpu_identity.empty()), "reviewed compute GPU requires allocation and standing physical residency");
@@ -407,7 +405,7 @@ inline void validate(Profile const& profile)
     }
     for (auto const& c : n.cohorts)
     {
-        require(c.max_members > prior && c.new_farming.size() <= max_resources * 4 && c.proof_reserve.size() <= max_resources * 4,
+        require(c.max_members > prior,
                 "native resource cohorts must be bounded and increasing");
         prior = c.max_members;
         demands(c.new_farming); demands(c.proof_reserve);
@@ -452,7 +450,7 @@ inline void validate_inventory_coverage(Profile const& profile, std::vector<Rema
         resource_detail::text(item.workload, true);
         actual[item.workload] = resource_detail::add(actual[item.workload], item.count);
     }
-    resource_detail::require(actual.size() <= max_workloads, "too many inventory workload assignments");
+    resource_detail::require(actual.size() <= profile.workloads.size(), "inventory names an unreviewed workload");
     for (auto const& w : profile.workloads)
     {
         auto at = actual.find(w.id);
@@ -493,7 +491,6 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
             "GPU migration requires a reviewed standing native GPU residency bound");
     auto mappings = [&](std::vector<std::string> const& actual, std::vector<std::string> const& saved, char const* mismatch)
     {
-        require(actual.size() <= max_resources && saved.size() <= max_resources, "too many native physical mappings");
         std::set<size_t> expected, observed;
         for (auto const& id : saved) expected.insert(graph.find(id));
         for (auto const& id : actual) observed.insert(graph.find(id));
@@ -557,11 +554,11 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
         stage.background.erase(std::remove_if(stage.background.begin() + first, stage.background.end(),
             [](auto const& demand) { return demand.resource.empty(); }), stage.background.end());
     }
-    require(stage.background.size() <= max_resources * 4, "native compute background demands exceed their bounded stage size");
     // Target farming/solver services must already be live before replacement.
     // Reserve the first complete cohort even with no ready members, covering
     // standing residency and queues without guessing a smaller idle footprint.
-    auto const at = std::find_if(n.cohorts.begin(), n.cohorts.end(), [&](NativeCohort const& c) { return c.max_members >= ready_members; });
+    auto const at = std::lower_bound(n.cohorts.begin(), n.cohorts.end(), ready_members,
+        [](NativeCohort const& c, uint64_t members) { return c.max_members < members; });
     require(at != n.cohorts.end(), "native farming count exceeds reviewed cohort envelope");
     require(!at->new_farming.empty() && (profile.adaptive || !at->proof_reserve.empty()), "native cohort omits qualities or full-proof solver reserve");
     stage.new_farming = at->new_farming; stage.proof_reserve = at->proof_reserve;
@@ -802,7 +799,7 @@ inline Assessment assess_stage(AssessmentPreparation const& preparation, Stage c
 {
     using namespace resource_detail;
     auto const& profile = preparation.profile(); auto const& graph = preparation.graph(); text(stage.name, true);
-    require(stage.remaining.size() <= max_workloads, "too many stage workload partitions");
+    require(stage.remaining.size() <= profile.workloads.size(), "stage names an unreviewed workload");
     Assessment result; result.adaptive = profile.adaptive;
     if (!stage.scope_complete) fail(result, "incomplete-stage-resource-scope:" + stage.name);
     std::vector<bool> external_gpu(graph.resources.size()), own_gpu(graph.resources.size());
@@ -882,7 +879,6 @@ inline Assessment assess_stage(AssessmentPreparation const& preparation, Stage c
     if (!profile.adaptive && !stage.new_farming.empty() && !proof_service) fail(result, "missing-native-full-proof-reserve");
     auto demands = [&](std::vector<Demand> const& values, char const* label, bool own)
     {
-        require(values.size() <= max_resources * 4, "too many native stage resource demands");
         std::vector<size_t> path; uint64_t deadline = 0;
         std::vector<uint64_t> phase_cpu(graph.resources.size());
         for (auto const& d : values)
@@ -950,8 +946,7 @@ inline Assessment assess_stage(AssessmentPreparation const& preparation, Stage c
             if (!r.conditional_shared) fail(result, "shared-gpu-not-qualified:" + m.resource);
             else result.conditional_shared_gpu = true;
         }
-        for (auto const* field : {"resident_units", "transient_units", "reserved_units", "required_units", "request_units",
-                                 "occupied_units", "remaining_units", "serialized_work_us", "blocking_us", "drain_us", "period_us", "deadline_us"})
+        for (auto field : margin_fields)
             m.worst_stages.emplace(field, stage.name);
     }
     for (size_t i = 0; i < paths.size(); ++i)
@@ -1002,7 +997,7 @@ inline void merge_stage_assessment(Assessment& result, Assessment next, std::str
 }
 inline Assessment assess_transition(Profile const& profile, std::vector<Stage> const& stages)
 {
-    resource_detail::require(!stages.empty() && stages.size() <= max_stages, "invalid migration stage count");
+    resource_detail::require(!stages.empty(), "migration assessment requires at least one stage");
     Assessment result;
     for (auto const& stage : stages) merge_stage_assessment(result, assess_stage(profile, stage), stage.name);
     if (!stages.back().future_filter) resource_detail::fail(result, "missing-final-future-filter-assessment");
@@ -1063,9 +1058,7 @@ inline uint64_t resource_preparation_memory(ResourcePreparation const& value)
 inline void validate_resource_preparation(ResourcePreparation const& value)
 {
     using namespace resource_detail;
-    require(value.facts.size() <= max_preparation_entries && value.missing.size() <= max_preparation_entries &&
-        value.resource_settings.size() <= max_preparation_entries,
-        "resource preparation report exceeds its entry bound");
+    require(value.resource_settings.size() <= max_preparation_entries, "too many resource setting suggestions");
     auto field_text = [&](std::string const& value)
     { require(!value.empty() && value.size() <= 4096, "invalid resource preparation text"); };
     for (auto const& fact : value.facts)
@@ -1194,8 +1187,7 @@ inline ResourcePreparation prepare_resource_declarations(Profile const& profile)
     validate(profile); Graph graph(profile); ResourcePreparation result;
     if (profile.adaptive) return result;
     auto need = [&](bool absent, std::string group, std::string path, std::string action)
-    { if (absent) { require(result.missing.size() < max_preparation_entries, "too many missing resource declarations");
-        result.missing.push_back({std::move(group), std::move(path), std::move(action)}); } };
+    { if (absent) result.missing.push_back({std::move(group), std::move(path), std::move(action)}); };
     for (size_t i = 0; i < profile.resources.size(); ++i)
     {
         auto const& resource = profile.resources[i];
@@ -1319,9 +1311,7 @@ inline ResourcePreparation parse_resource_preparation(profile_detail::Json const
     { auto const* at = field(value, key); resource_detail::require(at, "missing resource preparation field"); return *at; };
     resource_detail::require(boolean(required(object, "assessment_required")), "resource preparation cannot grant admission");
     auto const& facts = required(object, "facts"); auto const& missing = required(object, "missing");
-    resource_detail::require(facts.kind == Json::array && missing.kind == Json::array &&
-        facts.items.size() <= max_preparation_entries && missing.items.size() <= max_preparation_entries,
-        "resource preparation report exceeds its entry bound");
+    resource_detail::require(facts.kind == Json::array && missing.kind == Json::array, "invalid resource preparation report");
     ResourcePreparation result;
     for (auto const& fact : facts.items) result.facts.push_back({text(required(fact, "path")), text(required(fact, "value")),
         text(required(fact, "basis")), text(required(fact, "source")), text(required(fact, "scope"))});
@@ -1339,7 +1329,7 @@ namespace resource_detail
 inline std::vector<Demand> parse_demands(profile_detail::Json const& array)
 {
     using namespace profile_detail;
-    require(array.kind == Json::array && array.items.size() <= max_resources * 4, "invalid native demand array");
+    require(array.kind == Json::array, "invalid native demand array");
     std::vector<Demand> result;
     for (auto const& item : array.items)
     {
@@ -1395,7 +1385,7 @@ inline NativeEnvelope parse_native(profile_detail::Json const& object)
     for (auto const& [name, target] : {std::pair{"output_resources", &n.output_resources}, {"scratch_resources", &n.scratch_resources}, {"source_resources", &n.source_resources}})
         if (auto const* values = field(object, name))
         {
-            require(values->kind == Json::array && values->items.size() <= max_resources, "invalid native physical mapping array");
+            require(values->kind == Json::array, "invalid native physical mapping array");
             for (auto const& value : values->items) target->push_back(profile_detail::text(value));
         }
     if (auto const* values = field(object, "construction")) n.construction = parse_demands(*values);
@@ -1406,7 +1396,7 @@ inline NativeEnvelope parse_native(profile_detail::Json const& object)
     if (auto const* values = field(object, "compute_services")) n.compute_services = parse_demands(*values);
     if (auto const* workers = field(object, "compute_workers"))
     {
-        require(workers->kind == Json::array && workers->items.size() <= max_workloads, "invalid reviewed compute worker array");
+        require(workers->kind == Json::array, "invalid reviewed compute worker array");
         for (auto const& object : workers->items)
         {
             require(object.kind == Json::object, "invalid reviewed compute worker declaration");
@@ -1434,7 +1424,7 @@ inline NativeEnvelope parse_native(profile_detail::Json const& object)
     }
     if (auto const* cohorts = field(object, "cohorts"))
     {
-        require(cohorts->kind == Json::array && cohorts->items.size() <= 256, "invalid native resource cohort array");
+        require(cohorts->kind == Json::array, "invalid native resource cohort array");
         for (auto const& object : cohorts->items)
         {
             NativeCohort c;
@@ -1517,10 +1507,10 @@ inline Profile parse_profile(profile_detail::Json const& supplied)
     auto string = [&](Json const& value, char const* name) { auto const* item = field(value, name); return item ? text(*item) : std::string{}; };
     auto number = [&](Json const& value, char const* name) { auto const* item = field(value, name); return item ? integer(*item) : uint64_t(0); };
     auto flag = [&](Json const& value, char const* name) { auto const* item = field(value, name); return item && boolean(*item); };
-    auto array = [&](Json const& value, char const* name, size_t bound) -> std::vector<Json> const&
+    auto array = [&](Json const& value, char const* name) -> std::vector<Json> const&
     {
         auto const& result = required(value, name);
-        resource_detail::require(result.kind == Json::array && result.items.size() <= bound, "invalid mixed farm profile array");
+        resource_detail::require(result.kind == Json::array, "invalid mixed farm profile array");
         return result.items;
     };
     Profile profile; profile.adaptive = schema == adaptive_resource_schema;
@@ -1533,15 +1523,16 @@ inline Profile parse_profile(profile_detail::Json const& supplied)
         if (auto const* item = field(*policy, "max_cpu_busy_permille")) profile.gate.max_cpu_busy_permille = integer(*item);
     }
     if (auto const* native = field(object, "native")) profile.native = resource_detail::parse_native(*native);
-    for (auto const& item : array(object, "resources", max_resources))
+    for (auto const& item : array(object, "resources"))
     {
         Resource r; r.id = string(item, "id"); r.host = string(item, "host"); r.kind = resource_detail::kind(string(item, "kind"));
         r.capacity = number(item, "capacity"); r.capacity_known = flag(item, "capacity_known");
         r.conditional_shared = flag(item, "conditional_shared"); r.telemetry_required = flag(item, "telemetry_required");
-        for (auto const& alias : array(item, "aliases", 32)) r.aliases.push_back(text(alias));
+        for (auto const& alias : array(item, "aliases")) r.aliases.push_back(text(alias));
         profile.resources.push_back(std::move(r));
     }
-    for (auto const& item : array(object, "workloads", max_workloads))
+    auto const& workloads = array(object, "workloads");
+    for (auto const& item : workloads)
     {
         Workload w;
         w.id = string(item, "id"); w.format = string(item, "format"); w.decoder = string(item, "decoder");
@@ -1557,7 +1548,7 @@ inline Profile parse_profile(profile_detail::Json const& supplied)
         w.future_quality_burst = number(item, "future_quality_burst"); w.future_proof_burst = number(item, "future_proof_burst");
         w.filter_bits = number(item, "filter_bits"); w.future_filter_bits = number(item, "future_filter_bits");
         w.period_us = number(item, "period_us"); w.deadline_us = number(item, "deadline_us"); w.response_tail_us = number(item, "response_tail_us");
-        for (auto const& entry : array(item, "uses", max_resources))
+        for (auto const& entry : array(item, "uses"))
         {
             Use u; u.resource = string(entry, "resource");
             u.resident_units = number(entry, "resident_units"); u.transient_units = number(entry, "transient_units"); u.reserved_units = number(entry, "reserved_units");
@@ -1571,8 +1562,8 @@ inline Profile parse_profile(profile_detail::Json const& supplied)
 inline Profile read_profile(std::istream& input, uint64_t max_memory_bytes = profile_detail::parsing_memory_bytes)
 {
     resource_detail::require(max_memory_bytes >= 4096, "mixed farm profile parsing grant is too small");
-    auto const text = profile_detail::read_text(input, std::min(profile_byte_limit, max_memory_bytes / 8));
-    auto const object = profile_detail::JsonReader(text, max_memory_bytes / 2).read_native();
+    auto const text = profile_detail::read_text(input, max_memory_bytes / 8);
+    auto const object = profile_detail::JsonReader(text, max_memory_bytes / 2, max_memory_bytes / 1024).read_native();
     auto result = parse_profile(object);
     resource_detail::require(profile_memory(result) <= max_memory_bytes / 4, "mixed farm profile exceeds its retained memory grant");
     return result;
@@ -1601,7 +1592,6 @@ inline void setting_value(std::string_view text, CostKind& value)
 inline Profile apply_resource_settings(Profile profile, std::span<std::string const> settings)
 {
     using namespace resource_detail;
-    require(settings.size() <= max_preparation_entries, "too many resource settings");
     Graph graph(profile);
     for (auto const& setting : settings)
     {
@@ -1622,7 +1612,7 @@ inline Profile apply_resource_settings(Profile profile, std::span<std::string co
             auto const index = physical(id);
             auto found = std::find_if(values.begin(), values.end(), [&](auto const& value) { return physical(value.resource) == index; });
             if (found == values.end())
-            { require(values.size() < max_resources * 4, "too many native resource setting demands"); Demand value; value.resource = graph.resources[index].id;
+            { Demand value; value.resource = graph.resources[index].id;
               values.push_back(std::move(value)); found = std::prev(values.end()); }
             return &*found;
         };
@@ -1652,7 +1642,7 @@ inline Profile apply_resource_settings(Profile profile, std::span<std::string co
                 auto const index = physical(*id);
                 auto entry = std::find_if(found->uses.begin(), found->uses.end(), [&](auto const& value) { return physical(value.resource) == index; });
                 if (entry == found->uses.end())
-                { require(found->uses.size() < max_resources, "too many workload resource setting uses"); Use value; value.resource = graph.resources[index].id;
+                { Use value; value.resource = graph.resources[index].id;
                   found->uses.push_back(std::move(value)); entry = std::prev(found->uses.end()); }
                 use = &*entry;
             }
@@ -1666,7 +1656,7 @@ inline Profile apply_resource_settings(Profile profile, std::span<std::string co
                 auto& cohorts = profile.native.cohorts;
                 auto cohort = std::lower_bound(cohorts.begin(), cohorts.end(), members, [](auto const& value, uint64_t bound) { return value.max_members < bound; });
                 if (cohort == cohorts.end() || cohort->max_members != members)
-                { require(cohorts.size() < 256, "too many native resource setting cohorts"); NativeCohort value; value.max_members = members; cohort = cohorts.insert(cohort, std::move(value)); }
+                { NativeCohort value; value.max_members = members; cohort = cohorts.insert(cohort, std::move(value)); }
                 require(path.starts_with('.'), "cohort resource setting requires new_farming[RESOURCE_ID] or proof_reserve[RESOURCE_ID]"); path.remove_prefix(1);
                 if (auto resource = selector(path, "new_farming")) demand = demand_for(cohort->new_farming, *resource);
                 else if (auto resource = selector(path, "proof_reserve")) demand = demand_for(cohort->proof_reserve, *resource);
@@ -1754,7 +1744,7 @@ inline Profile apply_resource_settings(Profile profile, std::span<std::string co
 // A scan can emit this editable skeleton beside its inventory. Discovery fills
 // identities/counts, never grants capacity or invents a decoder/proof cost.
 inline Profile make_profile_template(std::vector<Resource> resources, std::vector<Remaining> const& counts,
-                                     std::string const& captured_at, std::string const& producer)
+                                     std::string const& captured_at, std::string const& producer, bool bind_all = true)
 {
     Profile result; result.source = "inventory-template"; result.captured_at = captured_at; result.producer = producer;
     result.resources = std::move(resources);
@@ -1766,12 +1756,11 @@ inline Profile make_profile_template(std::vector<Resource> resources, std::vecto
         resource_detail::text(item.workload, true);
         grouped[item.workload] = resource_detail::add(grouped[item.workload], item.count);
     }
-    resource_detail::require(grouped.size() <= max_workloads, "too many generated workload classes");
     for (auto const& [id, count] : grouped)
     {
         Workload w; w.id = id; w.plot_count = count; w.source = "inventory-template"; w.captured_at = captured_at;
         w.format = w.decoder = w.decoder_version = w.backend = w.pool_difficulty = "unknown";
-        for (auto const& r : graph.resources) { Use use; use.resource = r.id; w.uses.push_back(std::move(use)); }
+        if (bind_all) for (auto const& r : graph.resources) { Use use; use.resource = r.id; w.uses.push_back(std::move(use)); }
         result.workloads.push_back(std::move(w));
     }
     resource_detail::validate(result); return result;
@@ -1797,7 +1786,6 @@ inline std::vector<RankedVictim> rank_victims(Profile const& profile, Stage cons
                                              std::vector<Victim> const& victims, std::string const& bottleneck = {})
 {
     using namespace resource_detail;
-    require(victims.size() <= 100000, "too many migration ranking candidates");
     Graph graph(profile); auto const baseline = assess_stage(profile, stage);
     std::optional<size_t> selected;
     if (!bottleneck.empty()) selected = graph.find(bottleneck);
@@ -1949,6 +1937,7 @@ inline void write_assessment_json(std::ostream& out, Assessment const& result)
 class AssessmentCache
 {
     AssessmentPreparation preparation_;
+    uint64_t memory_limit_;
     std::vector<std::pair<std::string, Assessment>> cache_;
     static uint64_t assessment_memory(Assessment const& value)
     {
@@ -1967,7 +1956,7 @@ class AssessmentCache
     std::string key(Stage const& stage) const
     {
         using namespace resource_detail;
-        text(stage.name, true); require(stage.remaining.size() <= max_workloads, "too many streaming workload partitions");
+        text(stage.name, true); require(stage.remaining.size() <= preparation_.profile().workloads.size(), "streaming stage names an unreviewed workload");
         std::map<std::string, uint64_t> remaining;
         for (auto const& r : stage.remaining) require(remaining.emplace(r.workload, r.count).second, "duplicate streaming workload partition");
         std::ostringstream out; out << stage.future_filter << stage.scope_complete << ':';
@@ -1983,21 +1972,27 @@ class AssessmentCache
         uint64_t bytes = 0;
         for (auto const* values : {&stage.new_farming, &stage.proof_reserve, &stage.construction, &stage.verification, &stage.supervision, &stage.background})
         {
-            require(values->size() <= max_resources * 4, "too many streaming native demands");
             for (auto const& d : *values) { bytes = resource_detail::add(bytes, resource_detail::add(d.resource.size(), 256)); if (bytes > 65536) return {}; }
             resource_detail::write_demands(out, *values);
         }
         auto result = out.str(); return result.size() <= 65536 ? result : std::string{};
     }
 public:
-    // One allowance covers preparation, retained keys/results, normalized
-    // stage copies, current assessment and provenance rewriting. Retention
-    // uses at most half, leaving the other half for the bounded working set.
-    static constexpr uint64_t memory_bytes = 16 * 1024 * 1024;
-    explicit AssessmentCache(Profile const& profile) : preparation_(profile)
+    static uint64_t memory_bytes(Profile const& profile)
+    {
+        using namespace resource_detail;
+        // Preparation, stage copies and one margin per physical resource.
+        // Each margin retains one bounded stage name and map node per field.
+        uint64_t margin = sizeof(Margin) + 1024;
+        for (auto field : margin_fields)
+            margin = add(margin, sizeof(decltype(Margin::worst_stages)::value_type) + 64 + field.size() + 1 + 1024 + 1);
+        return std::max<uint64_t>(16 * 1024 * 1024, add(multiply(profile_memory(profile), 4),
+            multiply(profile.resources.size(), multiply(4, margin))));
+    }
+    explicit AssessmentCache(Profile const& profile) : preparation_(profile), memory_limit_(memory_bytes(profile))
     {
         cache_.reserve(8);
-        resource_detail::require(retained_memory_bytes() <= memory_bytes / 2, "mixed farm assessment preparation exceeds its memory allowance");
+        resource_detail::require(retained_memory_bytes() <= memory_limit_ / 2, "mixed farm assessment preparation exceeds its memory allowance");
     }
     AssessmentPreparation const& preparation() const { return preparation_; }
     uint64_t retained_memory_bytes() const
@@ -2019,10 +2014,10 @@ public:
             {
                 if (cache_.size() == 8) cache_.erase(cache_.begin());
                 uint64_t const bytes = resource_detail::add(resource_detail::add(identity.size(), 1), assessment_memory(current));
-                if (bytes <= memory_bytes / 2 - retained_memory_bytes())
+                if (bytes <= memory_limit_ / 2 - retained_memory_bytes())
                 {
                     cache_.emplace_back(identity, current);
-                    if (retained_memory_bytes() > memory_bytes / 2) cache_.pop_back();
+                    if (retained_memory_bytes() > memory_limit_ / 2) cache_.pop_back();
                 }
             }
         }
@@ -2042,7 +2037,6 @@ class AssessmentAccumulator
     Assessment result_;
     bool present_ = false, final_future_ = false;
 public:
-    static constexpr uint64_t memory_bytes = AssessmentCache::memory_bytes;
     explicit AssessmentAccumulator(Profile const& profile) : cache_(profile) {}
     AssessmentCache& cache() { return cache_; }
     void add(Stage const& stage)
@@ -2116,7 +2110,7 @@ public:
         using namespace resource_detail;
         if (sample.schema != 1 || !sample.epoch || !sample.sequence || sample.producer.empty() || sample.producer.size() > 1024 ||
             !sample.bounded_source_age_ms || *sample.bounded_source_age_ms > profile_.gate.max_age_ms ||
-            sample.resources.empty() || sample.resources.size() > max_resources) return false;
+            sample.resources.empty() || sample.resources.size() > graph_.resources.size()) return false;
         std::set<size_t> seen;
         for (auto const& item : sample.resources)
         {

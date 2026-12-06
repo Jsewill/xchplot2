@@ -160,9 +160,9 @@ def progress_record(path):
         assert len(values) == 12 and all(value.isdigit() for value in values), path
         first, resources, resource, epoch, k, strength, schedule, slots, bits, meta, rank, lanes = map(int, values)
         assert first < len(granted) and (first == 0 if previous is None else first > previous), path
-        assert 0 < resources <= 1024 and resource < resources and epoch < revision, path
+        assert 0 < resources and resource < resources and epoch < revision, path
         assert 18 <= k <= 28 and k % 2 == 0 and 2 <= strength <= min(17, k - 3), path
-        assert bits <= 8 and 0 < slots <= 1 << bits and meta <= 255 and 0 < lanes <= 1024 and rank < lanes, path
+        assert bits <= 8 and 0 < slots <= 1 << bits and meta <= 255 and 0 < lanes and rank < lanes, path
         previous = first
     summary = shlex.split(lines[-1].decode())
     assert len(summary) == 7 and summary[1] and (not summary[0] or summary[0].isdigit()), path
@@ -178,7 +178,7 @@ def progress_record(path):
 def observation_binding(metadata, binding, source_revision=None):
     manifest = metadata / "grow-farm.plan"
     rows = farming_fixtures()["farming_plan_rows"](farming_copy(manifest)[:-65])
-    assert rows[0] in (b"ordinary-group-farming-v8\n", b"ordinary-group-farming-v9\n", b"ordinary-group-farming-v10\n"), manifest
+    assert re.fullmatch(rb"ordinary-group-farming-v(?:11-policy-)?(?:8|9|10)\n", rows[0]), manifest
     job = shlex.split(rows[5].decode())
     assert binding[:2] == (job[0], shlex.split(rows[4].decode())[0]), manifest
     if source_revision is not None:
@@ -468,8 +468,7 @@ def compatible_builds(original, replacement, root, maximum_ram):
     records = [farming_copy(path) for path in manifests]
     producers = [json.loads(record.splitlines()[1]) for record in records]
     assert producers[0] != producers[1], "compatibility fixture requires different source build identities"
-    schemas = tuple(f"ordinary-group-farming-v{version}\n".encode() for version in (6, 7, 8, 9, 10))
-    assert all(record.startswith(schemas) for record in records)
+    assert all(re.match(rb"ordinary-group-farming-v(?:11-policy-)?(?:[6-9]|10)\n", record) for record in records)
 
     def stable_snapshot():
         return snapshot([original_job, replacement_job], observations=False)
@@ -1040,7 +1039,7 @@ def check(args, root):
         run(recovery_command, 86, "farm-plan-published:2")
         published = [farming_record(directory, "grow-farm.plan") for directory in interrupted]
         originals = [farming_copy(path) for path in published]
-        assert all(record.startswith(b"ordinary-group-farming-v10\n") and record == originals[0] for record in originals)
+        assert all(re.match(rb"ordinary-group-farming-v(?:11-policy-)?10\n", record) and record == originals[0] for record in originals)
         continuation = [*recovery_command, "--resume"]
         committed = {}
         if point in ("farm-progress-renamed", "farm-progress-published"):
