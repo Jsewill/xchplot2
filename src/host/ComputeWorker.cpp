@@ -6716,7 +6716,7 @@ struct WorkerClient::Impl
         auto const feedback_path = measure_first && packed_sink ? connection->generation_path() : std::string{};
         using Phase = worker_detail::GenerationPlanning::TransferPhase;
         auto reconsider = [&](Clock::duration sample, uint64_t units, long double remaining,
-                              Phase phase = Phase::Initial, bool early_boundary = false)
+                              Phase phase = worker_detail::GenerationPlanning::TransferPhase::Initial, bool early_boundary = false)
         {
             bool const partial = phase == Phase::InProgress;
             if (!partial && !early_boundary) measure_first = false;

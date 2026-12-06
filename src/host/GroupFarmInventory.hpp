@@ -66,7 +66,7 @@ inline uint64_t replot_reclaimable_bytes(int fd, uint64_t allocation)
     struct statfs fs{};
     if (::fstatfs(fd, &fs)) return 0;
     std::optional<inventory_detail::Handle> native;
-    if (uint32_t(fs.f_type) == FUSE_SUPER_MAGIC)
+    if (uint32_t(fs.f_type) == file_io::fuse_magic)
     {
         native = pin_mergerfs_file(fd);
         if (!native) native = pin_unraid_source(fd);

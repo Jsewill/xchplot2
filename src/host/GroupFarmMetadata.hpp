@@ -657,7 +657,7 @@ struct PublicationFile
 #ifdef __linux__
         struct statfs filesystem{};
         require(!::fstatfs(fd, &filesystem), "cannot identify the publication filesystem");
-        if (uint32_t(filesystem.f_type) != FUSE_SUPER_MAGIC) return;
+        if (uint32_t(filesystem.f_type) != file_io::fuse_magic) return;
         auto const mount = farming_mount_info(fd);
         if (mount && is_mergerfs_mount(*mount)) {
             backing = pin_mergerfs_file(fd, &branch);

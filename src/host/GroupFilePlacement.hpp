@@ -166,7 +166,7 @@ inline std::optional<FilePlacement::Branch> branch(fs::path const& root, std::st
     // A branch can itself be a userspace pool or a remote share hiding its
     // backing drives. Its aggregate free space cannot justify early deletion.
     auto const kind = uint32_t(format.f_type);
-    if (kind == FUSE_SUPER_MAGIC || kind == NFS_SUPER_MAGIC || kind == 0xff534d42u || kind == 0xfe534d42u) return {};
+    if (kind == file_io::fuse_magic || kind == NFS_SUPER_MAGIC || kind == 0xff534d42u || kind == 0xfe534d42u) return {};
     auto const backing = capacity_detail::backing(root);
     auto available = uint64_t(space.f_bavail) * space.f_frsize;
     for (auto const& limit : backing) if (limit.available) available = std::min(available, *limit.available);
@@ -332,7 +332,7 @@ inline FilePlacement file_placement(std::filesystem::path const& directory)
     FilePlacement result;
 #ifdef __linux__
     struct statfs format{};
-    if (::statfs(directory.c_str(), &format) || uint32_t(format.f_type) != FUSE_SUPER_MAGIC) return result;
+    if (::statfs(directory.c_str(), &format) || uint32_t(format.f_type) != file_io::fuse_magic) return result;
     int const fd = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return result;
     struct stat st{}; auto mount = farming_mount_info(fd);

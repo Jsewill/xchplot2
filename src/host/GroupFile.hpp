@@ -37,8 +37,9 @@ namespace group_grow::file_io
 {
 namespace fs = std::filesystem;
 #ifdef __linux__
-// The kernel recognizes exFAT even when the build host has older UAPI headers.
+// Older Linux headers omit names for some stable statfs type values.
 inline constexpr uint32_t exfat_magic = 0x2011bab0;
+inline constexpr uint32_t fuse_magic = 0x65735546;
 #endif
 // Ordinary plots retain full Windows file IDs. Existing group checkpoints
 // also require identities representable by their persisted 64-bit fields.
