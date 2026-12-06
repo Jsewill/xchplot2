@@ -1093,7 +1093,7 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
         // Btrfs can report an anonymous device, and mounted shares need no
         // local block device. Include shares when their scope was requested.
         auto const type = uint32_t(filesystem.f_type);
-        auto const pool = type == FUSE_SUPER_MAGIC ? file_placement(*canonical).pool : FilePlacement::Pool::ordinary;
+        auto const pool = type == file_io::fuse_magic ? file_placement(*canonical).pool : FilePlacement::Pool::ordinary;
         if (pool == FilePlacement::Pool::unraid && (*canonical == "/mnt/user" || *canonical == "/mnt/user0"))
         { skip("Unraid share root. Select a share directory such as /mnt/user/plots to plot through it"); continue; }
         file_io::Stat info{};

@@ -48,7 +48,7 @@ inline std::optional<farm::inventory_detail::Handle> pin_mergerfs_object(int fd,
     struct statfs format{};
     struct stat visible{};
     auto matches_type = [directory](mode_t mode) { return directory ? S_ISDIR(mode) : S_ISREG(mode); };
-    if (::fstatfs(fd, &format) || uint32_t(format.f_type) != FUSE_SUPER_MAGIC ||
+    if (::fstatfs(fd, &format) || uint32_t(format.f_type) != file_io::fuse_magic ||
         ::fstat(fd, &visible) || !matches_type(visible.st_mode)) return {};
     auto const mount = farming_mount_info(fd);
     if (!mount || !is_mergerfs_mount(*mount)) return {};

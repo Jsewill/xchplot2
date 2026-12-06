@@ -84,7 +84,7 @@ jobs:
               cd /work
               rm -rf target/ keygen-rs/target/
               CARGO_TARGET_DIR=/tmp/cargo-target \
-                cargo install --path . --force --locked 2>&1 | tail -20
+                cargo install --path . --force --locked
               /root/.cargo/bin/xchplot2 --help
               echo "OK: xchplot2 installed for ${{ matrix.distro }}"
             '

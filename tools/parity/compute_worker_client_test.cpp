@@ -1133,10 +1133,10 @@ void live_generation_routes()
         auto extra = first; extra.identity = "other"; extra.instance = "instance-c"; extra.endpoint.port += 2;
         auto roster = std::make_shared<pool::GenerationRoster>(); roster->routes = {first, second, extra};
         lanes->capacity(18, 2, roster, lanes->selections(), now);
-        auto deliver = [&](pool::GenerationRoute const& route, uint32_t interface)
+        auto deliver = [&](pool::GenerationRoute const& route, uint32_t ingress_interface)
         {
             auto sample = value; sample.worker_identity = route.identity; sample.worker_instance = route.instance;
-            sample.ingress_interface = interface;
+            sample.ingress_interface = ingress_interface;
             auto const token = lanes->selected(sample, route.endpoint, now);
             lanes->observed(sample, route.endpoint, token, now); lanes->released(route.identity, token);
         };
@@ -1279,7 +1279,7 @@ void reconsider_packed_transfer()
     window.covered = std::make_shared<std::vector<WorkerGenerationWindow::Covered>>(
         std::initializer_list<WorkerGenerationWindow::Covered>{{other, 0, 39}});
     auto reconsider = [&](long double remaining, Clock::time_point at, Clock::time_point latest,
-                          Phase phase = Phase::InProgress, bool remember = true)
+                          Phase phase = worker_detail::GenerationPlanning::TransferPhase::InProgress, bool remember = true)
     { return planning.reoffer_transfer(slow, remaining, window, at, 120s, latest, phase, selection, remember); };
     require(!reconsider(124899000000.L, now, deadline, Phase::Initial),
         "the first packed transfer displaced the measured GPU's original queue");
