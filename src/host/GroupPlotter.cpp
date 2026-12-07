@@ -12224,7 +12224,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         require(!file_io::space_path(path, &space), "cannot inspect farming storage capacity: " + file_io::path_text(path));
         auto const bytes = product(space.f_bavail, space.f_frsize);
         auto [where, inserted] = volume_free.emplace(device.filesystem, bytes);
-        if (inserted) backings.emplace(device.filesystem, group_grow::storage_backing(path, device, space));
+        if (inserted) backings.emplace(device.filesystem, group_grow::storage_backing(path, device, space, &probes));
         if (!inserted) where->second = std::min(where->second, bytes);
         alignment = std::max({alignment, uint64_t(space.f_bsize), uint64_t(space.f_frsize)});
     };
@@ -14981,7 +14981,7 @@ ReplotFileCapacity inspect_replot_file_capacity(ReplotInputs const& inputs, bool
             file_io::Space space{};
             require(!file_io::space_path(path, &space), "Cannot read free space for the replacement on " + lane.directory +
                 ". Check that the drive is mounted and accessible");
-            at->second = thin_allocation_room(storage_backing(path, storage_device(path, nullptr, &probes), space));
+            at->second = thin_allocation_room(storage_backing(path, storage_device(path, nullptr, &probes), space, &probes));
         }
         result.thin_room.push_back(at->second);
         result.destinations.push_back(file_placement(path));
@@ -15110,7 +15110,7 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
         require(unit, "cannot establish migration allocation alignment"); alignment.push_back(unit);
         auto const bytes = product(space.f_bavail, space.f_frsize); auto const& filesystem = devices.back().filesystem;
         if (!free.contains(filesystem)) free[filesystem] = bytes; else free[filesystem] = std::min(free.at(filesystem), bytes);
-        if (!backings.contains(filesystem)) backings.emplace(filesystem, storage_backing(path, devices.back(), space));
+        if (!backings.contains(filesystem)) backings.emplace(filesystem, storage_backing(path, devices.back(), space, &probes));
         file_capacity.thin_room.push_back(thin_allocation_room(backings.at(filesystem)));
         placements.push_back(file_placement(path));
         if (placements.back().pool != FilePlacement::Pool::ordinary) pooled_lane.emplace(filesystem, placements.size() - 1);
@@ -19733,7 +19733,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         file_io::Space allocation{};
         require(!file_io::space_path(path.parent_path().c_str(), &allocation), "cannot inspect destination capacity");
         if (space.outputs == 1)
-            output_backings.emplace(devices.back().filesystem, group_grow::storage_backing(path.parent_path(), devices.back(), allocation));
+            output_backings.emplace(devices.back().filesystem, group_grow::storage_backing(path.parent_path(), devices.back(), allocation, &probes));
         space.available = std::min(space.available, product(allocation.f_bavail, allocation.f_frsize));
         if (exists)
         {

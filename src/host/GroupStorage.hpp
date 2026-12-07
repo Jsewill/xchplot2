@@ -102,10 +102,78 @@ inline uint64_t new_file_bytes(std::filesystem::path const& directory, uint64_t 
     return std::min(maximum_file_bytes(file_io::path_text(directory)), room);
 }
 
+#ifdef __linux__
+inline std::vector<BackingCapacity> zfs_dataset_backing(StorageDevice const& device, storage_detail::ZfsDatasetSpaces& cache)
+{
+    auto const& name = device.zfs_dataset;
+    std::vector<std::string> ancestors;
+    std::vector<std::filesystem::path> query{"list", "-Hp", "-t", "filesystem", "-o",
+        "name,quota,used,available,refquota,reservation,usedbyrefreservation"};
+    auto const options = query.size();
+    for (size_t end = 0; end != name.npos; )
+    {
+        end = name.find('/', end);
+        ancestors.push_back(name.substr(0, end));
+        if (cache.try_emplace(ancestors.back()).second) query.emplace_back(ancestors.back());
+        if (end != name.npos) ++end;
+    }
+    if (query.size() != options)
+    {
+        std::istringstream reply(storage_detail::zfs_query("zfs", query));
+        for (std::string line; std::getline(reply, line); )
+        {
+            size_t const tab = line.find('\t');
+            if (tab == line.npos) continue;
+            auto const dataset = line.substr(0, tab);
+            if (std::find(ancestors.begin(), ancestors.end(), dataset) == ancestors.end()) continue;
+            std::string_view values(line);
+            values.remove_prefix(tab + 1);
+            storage_detail::ZfsDatasetSpace space{};
+            bool valid = true;
+            for (auto* field : {&space.quota, &space.used, &space.available, &space.refquota, &space.reservation, &space.usedbyrefreservation})
+            {
+                auto const next = values.find('\t');
+                auto const value = capacity_detail::number(values.substr(0, next));
+                if (!value || (next == values.npos) != (field == &space.usedbyrefreservation)) { valid = false; break; }
+                *field = *value;
+                if (next != values.npos) values.remove_prefix(next + 1);
+            }
+            if (valid) cache.at(dataset) = space;
+        }
+    }
+
+    auto const& root = cache.at(ancestors.front());
+    std::optional<uint64_t> available;
+    if (root && !root->refquota) available = root->available - std::min(root->available, root->usedbyrefreservation);
+    else if (!root && device.pool_free_bytes != UINT64_MAX) available = device.pool_free_bytes;
+    std::vector<BackingCapacity> limits{{device.pool_id.empty() ? "zfs:" + ancestors.front() : device.pool_id, available}};
+    auto const& leaf = cache.at(name);
+    for (size_t i = 0; i < ancestors.size(); ++i)
+    {
+        auto const& dataset = ancestors[i];
+        auto const& space = cache.at(dataset);
+        // An ordinary reservation's unused portion was charged to its
+        // ancestors. Every selected descendant draws on that one guarantee.
+        if (i && space && space->reservation > space->used)
+            for (auto& limit : limits) limit.reservations.push_back({dataset, space->reservation - space->used});
+        if (space && space->quota)
+            limits.push_back({"zfs-dataset:" + dataset, space->quota - std::min(space->quota, space->used)});
+        else if (!space && i)
+            limits.push_back({"zfs-dataset:" + dataset, {}});
+    }
+    // A refreservation belongs exclusively to files in the leaf dataset,
+    // including when the same dataset also has a subtree quota.
+    if (leaf && leaf->usedbyrefreservation)
+        for (auto& limit : limits) limit.reservations.push_back({"ref:" + name, leaf->usedbyrefreservation});
+    return limits;
+}
+#endif
+
 inline std::vector<BackingCapacity> storage_backing(std::filesystem::path const& directory, StorageDevice const& device,
-    file_io::Space const& space)
+    file_io::Space const& space, StorageProbeCache* probes = nullptr)
 {
 #ifdef _WIN32
+    (void)probes;
     if (device.thin && !device.pool_id.empty())
     {
         unsigned const data = device.array.layout.empty() ? 1 : device.array.columns;
@@ -115,14 +183,16 @@ inline std::vector<BackingCapacity> storage_backing(std::filesystem::path const&
     return {};
 #else
     (void)space;
-    auto backing = capacity_detail::backing(directory);
-    if (device.pool_id.starts_with("zfs:"))
-        for (auto& limit : backing) if (limit.pool.starts_with("zfs:"))
-        {
-            limit.pool = device.pool_id;
-            if (device.pool_free_bytes != UINT64_MAX) limit.available = device.pool_free_bytes;
-        }
-    return backing;
+#ifdef __linux__
+    if (!device.zfs_dataset.empty())
+    {
+        storage_detail::ZfsDatasetSpaces local;
+        return zfs_dataset_backing(device, probes ? probes->datasets : local);
+    }
+#else
+    (void)device; (void)probes;
+#endif
+    return capacity_detail::backing(directory);
 #endif
 }
 
@@ -137,7 +207,7 @@ inline void add_destination_temporary(std::vector<std::filesystem::path>& roots,
 inline uint64_t storage_snapshot_bytes(StorageDevice const& device)
 {
     uint64_t bytes = sizeof(device) + device.filesystem.capacity() + device.remote_endpoint.capacity() +
-        device.pool_id.capacity() + device.array.layout.capacity() + 4;
+        device.pool_id.capacity() + device.array.layout.capacity() + device.zfs_dataset.capacity() + 5;
     bytes = grow_add(bytes, (device.drives.capacity() + device.aliases.capacity()) * sizeof(std::string) + device.links.capacity() * sizeof(StorageLink));
     for (auto const& drive : device.drives) bytes = grow_add(bytes, drive.capacity() + 1);
     for (auto const& alias : device.aliases) bytes = grow_add(bytes, alias.capacity() + 1);
@@ -1374,6 +1444,7 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
             return result;
         }
         if (mount->type != "zfs") return result;
+        result.zfs_dataset = mount->source;
         auto const name = mount->source.substr(0, mount->source.find('/'));
         storage_detail::ZpoolLayout local;
         auto* pool = &local;

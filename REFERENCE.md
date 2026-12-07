@@ -680,8 +680,10 @@ live in your account. If the share cannot provide a unique file identity,
 use the individual drive for a new replot plan.
 
 ZFS datasets, Btrfs subvolumes and recognized thin volumes can share a
-physical allocation pool. The planner also respects the volume quotas it can
-read. On Btrfs, two directories in the same subvolume share its allowance.
+physical allocation pool. On Linux with the ZFS tools installed, the planner
+shares a parent dataset's quota across its selected children. A `refquota` limits files in that
+dataset itself. Reserved space stays available to the datasets that own it.
+On Btrfs, two directories in the same subvolume share its allowance.
 Sibling subvolumes can have different allowances under a shared parent
 quota. If your account can read parent limits but the kernel hides which
 subvolumes they cover, the planner shares the smallest visible parent

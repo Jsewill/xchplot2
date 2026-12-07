@@ -1391,6 +1391,7 @@ void future_packed_routes()
 {
     using Planning = worker_detail::GenerationPlanning;
     using namespace std::chrono_literals;
+    std::deque<Planning> planners;
     auto const now = Clock::now();
     constexpr uint64_t second = 1'000'000'000, control = 50'000'000;
     pool::Resources const grant{6, 1, 2ull << 30, 4ull << 30}, free{0, 0, 0, 0};
@@ -1423,7 +1424,7 @@ void future_packed_routes()
     };
     auto plan = [&](Planning& planning, Clock::time_point at, Clock::time_point until, unsigned active = 0, unsigned receivers = 2)
     { return planning.future_route(18, 2, offers, 6, control, active, receivers, at, until, at + 1s); };
-    Planning measured(240000);
+    auto& measured = planners.emplace_back(240000);
     measured.capacity(18, 2, roster, measured.selections(), now);
     observe(measured, 0, 4 * second, second, now); observe(measured, 1, 10 * second, 2 * second, now);
     require(!plan(measured, now, now + 14s) && !plan(measured, now, now + 20s, 0, 1),
@@ -1461,14 +1462,14 @@ void future_packed_routes()
     require(!measured.future_current(*route, 18, 2, now + 600ms), "a changed endpoint retained its optional placement");
     route.reset(); measured.released(fast.worker_identity, selected); offers[0].reserved = free;
 
-    Planning saturated(240000);
+    auto& saturated = planners.emplace_back(240000);
     saturated.capacity(18, 2, roster, saturated.selections(), now);
     observe(saturated, 0, 4 * second, 3 * second, now); observe(saturated, 1, 10 * second, 8 * second, now);
     require(!plan(saturated, now, now + 20s), "a busy ingress was lent to optional work that would slow the foreground");
     observe(saturated, 0, 4 * second, second, now + 241s);
     require(!plan(saturated, now + 241s, now + 261s), "expired delivery evidence was mistaken for a new worker");
 
-    Planning newcomer(240000);
+    auto& newcomer = planners.emplace_back(240000);
     newcomer.capacity(18, 2, roster, newcomer.selections(), now);
     observe(newcomer, 0, 4 * second, second, now);
     offers[1].ingress = 0;
@@ -1483,7 +1484,7 @@ void future_packed_routes()
 
     // A known foreground is already streaming its ordinary full group. An
     // independent spare can charge a later file and learn that distinct cost.
-    Planning fresh(240000);
+    auto& fresh = planners.emplace_back(240000);
     auto wide = std::make_shared<pool::GenerationRoster>(*roster);
     for (unsigned i = 0; i != offers.size(); ++i)
     {
@@ -2957,6 +2958,14 @@ void automatic_pool_growth(bool separate_pool = false)
         while (session.owner_brokers().empty() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     auto empty = client.generation_capacity(18, 2);
+    // Each advisory poll has a short deadline. Cold TLS and a second address
+    // for the same broker can need another poll before the inventory is complete.
+    auto const survey_deadline = Clock::now() + std::chrono::seconds(5);
+    while ((!empty.roster || !empty.roster->complete) && Clock::now() < survey_deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        empty = client.generation_capacity(18, 2);
+    }
     require(empty.roster && empty.roster->complete && empty.roster->routes.empty() && !empty.slots,
         "cold automatic owner did not expose its empty broker before the first worker arrived");
     std::promise<void> receiving, release; auto resume = release.get_future().share();

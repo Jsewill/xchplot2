@@ -2702,6 +2702,22 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
     // one worker incarnation and the time that waiting would still save.
     fast.register_worker(a);
     slow.register_worker(b);
+    // Real workers refresh registration independently of plotting. Preserve
+    // that behavior while the fixture deliberately ages delivery estimates.
+    std::exception_ptr heartbeat_error;
+    std::jthread heartbeats([&](std::stop_token stop) {
+        try
+        {
+            BrokerClient fast_control(endpoint, fast_tls), slow_control(endpoint, slow_tls);
+            while (!stop.stop_requested())
+            {
+                fast_control.heartbeat(a.instance, a.capacity_revision);
+                slow_control.heartbeat(b.instance, b.capacity_revision);
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        }
+        catch (...) { heartbeat_error = std::current_exception(); }
+    });
     {
         auto retry = owner.open_owner("first-transfer-retry");
         auto background = owner.open_owner("overlapping-job");
@@ -2996,6 +3012,8 @@ void dated_finite_generation(BrokerOptions options, TlsOptions const& owner_tls,
     learn(slow, GenerationOutput::Packed, 1, 30000000, slow_path);
     fast.worker_admission(a.instance, WorkerAdmission::Accepting);
     require(!packed_batch(2, fast_path), "a slower dated batch displaced a measured idle singleton");
+    heartbeats.request_stop(); heartbeats.join();
+    if (heartbeat_error) std::rethrow_exception(heartbeat_error);
 }
 void generation_output_selection(BrokerOptions options, TlsOptions const& owner_tls,
                                  TlsOptions const& first_tls, TlsOptions const& second_tls)

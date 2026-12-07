@@ -1617,7 +1617,7 @@ void farming_log(fs::path const& directory)
         return out.str();
     };
     auto write = [&](std::string const& text, bool append = true)
-    { std::ofstream out(log, append ? std::ios::app : std::ios::trunc); out << text; require(bool(out), "farming log fixture write failed"); };
+    { std::ofstream out(log, std::ios::binary | (append ? std::ios::app : std::ios::trunc)); out << text; require(bool(out), "farming log fixture write failed"); };
     write(record("9.00000", wall));
     HarvesterAdapterOptions options; options.root = directory; options.host = profile_detail::host_name();
     FarmingLogSampler sampler(options);
@@ -1773,8 +1773,12 @@ void farming_log(fs::path const& directory)
         write(slow + fast);
         require(sample() == 125000000, "a discarded line's suffix became a farming lookup");
     }
-    write("noise\n" + slow + std::string(65536 - slow.size() - 1, 'x') + '\n');
-    require(sample() == 8000000000, "the first complete lookup at the bounded tail's start was lost");
+    for (std::string const newline : {"\n", "\r\n"})
+    {
+        auto const lookup = slow.substr(0, slow.size() - 1) + newline;
+        write("noise" + newline + lookup + std::string(65536 - lookup.size() - newline.size(), 'x') + newline);
+        require(sample() == 8000000000, "the first complete lookup at the bounded tail's start was lost");
+    }
     fs::remove_all(directory);
 }
 int main(int argc, char** argv)
