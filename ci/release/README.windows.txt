@@ -1,76 +1,60 @@
-xchplot2 — native Windows CUDA binary
+xchplot2 for Windows — native CUDA
 
-Run .\bin\xchplot2.exe --help or .\bin\xchplot2.exe devices.
-Add the extracted bin directory to PATH to run the CLI elsewhere.
+Open a PowerShell window in the extracted directory containing bin. Run
+.\bin\xchplot2.exe devices -v to see the supported adapters and available memory.
+Keep the extracted tree together. Use --version to identify the build.
 
 Replot a full PoS1 farm
 
-Run this in PowerShell on the harvester to replace eligible PoS1 plots in
-its configured plot directories. On a full drive the default can delete old
-plots to make room.
+On the harvester, replace FARMER_KEY with the public key from chia keys show
+and POOL_ADDRESS with the Plot NFT contract address from chia plotnft show.
+An OG pool uses -p POOL_KEY in place of -c POOL_ADDRESS.
 
   .\bin\xchplot2.exe fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
-Use the farmer public key from chia keys show and the Plot NFT contract
-address from chia plotnft show. xchplot2 looks for chia.exe on PATH, then
-in the usual per-user and system-wide install locations. The data directory
-defaults to CHIA_ROOT if set, otherwise .chia\mainnet in your user profile.
-You can override either with --chia-executable FILE or --chia-root DIR.
+On a full drive the default can delete old plots before replacements are
+ready. Add --replot-delete-ahead off to wait for replacements if space
+permits. For an optional key-free preview, run .\bin\xchplot2.exe plan --replot.
+Chia's configured directories are the default. Execution needs a synced
+full node with active PoS2, a connected farmer, harvester and running solver.
 
-fill plans automatically. For an optional preview, run this without keys.
+Fill free space with one remote worker
 
-  .\bin\xchplot2.exe plan --replot
+On the machine with the drives, give the directory containing your mounted
+plot drives. This keeps existing plots and starts a LAN pool when RAM permits.
 
-To keep each old plot until its replacement is ready, add
---replot-delete-ahead off to fill and to any preview.
-Resume with .\bin\xchplot2.exe fill DIR on a member drive.
-The farmer, harvester, solver and synced full node must support active PoS2.
+  .\bin\xchplot2.exe fill D:\Plots -f FARMER_KEY -c POOL_ADDRESS --tui
 
-Fill drives with one remote worker
+On the worker, leave this running. The worker needs no plotting keys.
 
-To use free space and keep existing plots, run each command from the extracted
-xchplot2 directory on the machine named below.
+  .\bin\xchplot2.exe compute join
 
-  Machine with the plot drives
-    .\bin\xchplot2.exe fill D:\Plots -f FARMER_KEY -c POOL_ADDRESS --tui
+Press 3 on the plotting machine for worker deliveries. Press q to hide the
+dashboard or Enter on an empty line to reopen it. A new pool admits machines
+that can reach its enrollment listener. See the guide for approval policies.
 
-  Remote worker
-    .\bin\xchplot2.exe compute join
+Resume a saved job with .\bin\xchplot2.exe fill DIR on an available member drive.
+Check a finished plot with .\bin\xchplot2.exe verify FILE --full --trials 100.
 
-Replace D:\Plots with your plot directory or the parent of your mounted
-plot drives. Use the same kinds of plotting keys as above. The worker
-needs no keys or drive paths. The optional --tui opens the dashboard immediately.
-On first use, fill starts a compute pool when RAM permits. Leave the worker
-running. Press 3 for Workers on the plotting machine to see its deliveries.
-If you started fill without --tui, press Enter on an empty line to open the
-dashboard. Press q to hide it while plotting continues.
+System requirements
 
-x86_64 requirements:
-  Windows 10 22H2, Windows 11, or Windows Server 2022/2025, x86_64.
-  CPU with AES, SSSE3, and SSE4.1 instructions.
-  NVIDIA Maxwell or newer GPU; driver 576.57+ recommended for CUDA 12.9.1.
+Windows x86-64 needs Windows 10 22H2, Windows 11 or Server 2022/2025 and
+a CPU with AES, SSSE3 and SSE4.1. Windows ARM64 needs Windows 11 and crypto
+extensions. Native Windows GPU plotting is experimental.
 
-The ARM64 archive requires Windows 11 ARM64 with crypto extensions and a
-compatible ARM64 NVIDIA driver for CUDA 13.4.2. Its CUDA targets cover
-Turing and newer GPUs.
+NVIDIA x86-64 supports Maxwell and newer with CUDA 12.9.1 (driver 576.57+
+recommended). ARM64 CUDA requires Turing or newer and a compatible ARM64
+driver for CUDA 13.4.2. The CUDA and Microsoft C/C++ runtimes are linked statically.
 
-CUDA and the Microsoft C/C++ runtime are linked statically. The archive
-needs no development toolkit. Use xchplot2 --version to identify the
-installed build. Dependency notices are in licenses/.
+When a destination cannot protect private job records, back up the account's
+%LOCALAPPDATA%\xchplot2 state alongside the plot drive. Use --temp-dir to
+select scratch. See the install guide for filesystem and driver requirements.
 
-First Ctrl-C or Ctrl-Break finishes the current plot; a second aborts.
-Use --resume with the saved manifest to continue an interrupted job.
-The default config is %APPDATA%\xchplot2\config.toml.
-Use --temp-dir to select a disk with enough free space for spill files.
-Plot files can use a writable destination such as exFAT. If the destination
-cannot protect private job records, xchplot2 keeps them under %LOCALAPPDATA%.
-Grouped construction requires reliable file identity, locking and write-through
-publication. See the installation guide for filesystem and spill requirements.
+Dependency notices are in licenses/.
 
-After restarting a drained background worker, run xchplot2 compute resume to
-accept new tasks. Windows plotting and background services are experimental.
-
-Usage: https://github.com/Jsewill/xchplot2/tree/cuda-only
-Installation: https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md
-Commands and shared compute: https://github.com/Jsewill/xchplot2/blob/cuda-only/REFERENCE.md
-Report issues: https://github.com/Jsewill/xchplot2/issues
+Installation and driver requirements
+  https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md
+Plotting, compute policies and recovery
+  https://github.com/Jsewill/xchplot2/blob/cuda-only/REFERENCE.md
+Report an issue
+  https://github.com/Jsewill/xchplot2/issues

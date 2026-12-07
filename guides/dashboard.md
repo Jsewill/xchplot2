@@ -1,0 +1,214 @@
+# Monitor a live job
+
+Open the dashboard to see the latest durable member, the active worker, and the reason a drive or group is waiting.
+
+| Action | Key or command |
+|---|---|
+| Open the dashboard during an interactive foreground fill or worker session | Press **Enter** on an empty input line. `--tui` opens it at startup. |
+| Return to normal output while plotting continues | Press **q**. Press **Enter** in the same terminal to reopen it. |
+| Inspect the same fill from another terminal | `xchplot2 status DIR --tui` |
+| Follow work from generation to disk | Press **4** for **Plot activity** on the plotting host. |
+| Check deliveries from a worker or pool | Press **3** for **Workers**. |
+| Inspect a drive or a long harvester lookup | Press **5** for **Farm**, then **o** for **Farm observations**. |
+| Read the selected row or return | Press **Enter** for details and **Esc** to go back. |
+
+## Open and navigate the dashboard
+
+`--tui` opens a terminal dashboard for `plot`, `batch`, `grow` and `fill`.
+For a directory fill, run `xchplot2 status DIR --tui` in another terminal
+to attach to an active local owner, even if the fill started with
+`--no-progress`. The attached header shows when the plotting process last
+updated the view. When that process is remote or offline, status shows saved
+drive observations. A finished fill shows which target or limit it reached.
+Add `--live` to request bounded service and compute
+checks from status. `plan DIR --tui` lets you inspect the proposed layout.
+
+### Choose a layout and theme
+
+The **Instrument panel** opens by default and arranges readings across the
+terminal. **Farm explorer** provides a directory of views alongside the
+selected view when space permits. Both layouts support the plotting and worker
+dashboards and the interactive pool picker.
+
+Press `t` to open Appearance. Use Up and Down to choose Layout or Theme, then
+Left and Right to preview a choice. Enter applies it to the current session.
+Press `s` to save it as your user default, or Escape to discard unsaved changes.
+The same choices are available as `--tui-layout instrument|explorer` and
+`--tui-theme auto|mint|amber|light|terminal|mono`. The automatic theme uses
+mint for Instrument panel and amber for Farm explorer. Choose `light` for a
+light background, `terminal` to keep your terminal's colors, or `mono` for
+monochrome.
+
+```bash
+xchplot2 status /mnt/plots --tui --tui-layout explorer --tui-theme light
+xchplot2 compute join --tui --tui-theme terminal
+```
+
+You can set `tui-layout` and `tui-theme` in `[defaults]` or a command section
+such as `[fill]` or `[compute.join]` in your TOML config. Command-line values
+override the config, which overrides the preference saved with `s`. Add `--tui`
+to open the dashboard immediately. During an interactive foreground `fill`,
+`grow`, `plot`, `batch` or `compute join`, you can also start with ordinary
+output and press Enter on an empty line to open it. `--no-tui` keeps ordinary
+output for the entire command.
+
+### Read the Operations view
+
+Operations opens first. It shows elapsed seconds per newly published member,
+members on disk, groups published, and recent deliveries. Its progress bar
+says **complete** for a fixed target or **of member limit** for a capacity fill
+with a known ceiling. A fill with no known total shows the observed counts.
+Press Enter on a fill to see its forecast, observations, and full output path.
+On a worker, Operations shows current work, the resources offered, and recent
+activity. Press `2` there for the complete activity list. On a plotting host,
+the header names the current plotting stage, the number of stages running
+together, or the resource the plotter is waiting for. Press `1` for
+Operations, `2` for Resources, `3` for Workers, `4` for
+Plot activity or `5` for Farm. Tab cycles through these views. Resources
+shows hardware readings and configured limits. Workers shows eligibility
+and deliveries. Plot activity groups current stages under **In progress**,
+explains blocked work under **Waiting** and lists assignments and publications
+under **Recent activity**. Select an entry to see its reported timings,
+destination or published path. Use the arrow keys to browse. Wide terminals
+show the selected entry's details alongside the list. Press Enter at any
+width to open a snapshot of the selected row. It stays still while the job
+updates. Use Up/Down or Page Up/Page Down for long details. Esc or Enter
+returns you to the same item when it is still present.
+
+### Inspect destinations and lookup observations
+
+In Farm, press `d` for **Destinations**. Select a drive to see its observed,
+missing and planned groups and members. The ledger labels counts from disk
+inspection or saved progress. Press `o` for **Farm observations**. With a
+harvester log connected, each source has its own 30-second window. **95%
+within** shows the time by which 95% of its recorded lookups finished.
+**Late** counts completions over their deadline. A dash means the reading
+is unavailable. A quiet log with no completions and a log with no recent
+data have distinct statuses. Enter shows the full source and storage scope,
+sample counts, timing and any gaps in log coverage. The plotting terminal can
+show 256 log sources. If an attached view runs out of room in its snapshot,
+it reports how many sources are outside the lookup table. Other sections show
+plotting I/O, reader readiness or calibration, and plan settings when available.
+A saved job shows its recorded status and settings. On a worker, Activity
+shows session totals and its event history.
+Press `/` to filter the current view by name or detail, then Enter
+to apply the filter. An empty filter shows all rows. Press `a` for the
+commands to add a worker during a fill, `b` to find plotting pools and
+`?` for keyboard help. In a foreground fill or worker, `q` hides the dashboard.
+Press Enter on an empty line in the same terminal to reopen it on the same view.
+On Linux, the on-demand and detach messages show the exact `kill -USR1 PID`
+command you can run from another terminal to open the original dashboard. For
+a separate observer, run the printed `status --tui` command. Ctrl-C in the
+plotting terminal requests a cooperative stop. In an attached view either `q` or Ctrl-C
+closes the observer. Esc backs out of details, help, or a menu and keeps
+the dashboard open at the top level.
+When stdout shares the dashboard terminal, the dashboard shows the latest
+published path. Redirect stdout to a file or pipe to collect each path as soon
+as it is published. JSON goes to stdout, and a shared terminal uses plain
+output for JSON. Redirected stderr and terminals
+with `TERM=dumb` use ordinary output. Use `--no-tui` to select it explicitly.
+Set `NO_COLOR` to a nonempty value for a monochrome dashboard.
+
+### Compare published and inherited members
+
+For grouped jobs, Operations shows seconds per newly published member from
+command start through the latest durable publication. The rate includes waits
+leading up to that publication. Members already visible at a final output
+name when the job opens are inherited. Work recovered from a private
+construction file counts when its output becomes visible. The recent rate
+and remaining-time estimates use observed publication intervals. For an open
+fill, Operations shows the remaining destination allowance. The final construction
+JSON includes `new_durable_members`, `inherited_members`,
+`first_new_publication_seconds`, `last_new_publication_seconds`
+and `seconds_per_new_durable_member`. Those publication times are null until
+new work reaches publication. Each construction summary also reports
+`elapsed_seconds` from command start to that report and
+`elapsed_seconds_per_new_durable_member`, which is null for an inherited-only
+run. The final text summary reports the rate through the last new publication.
+The construction reason and the RAM and scratch forecasts describe the last
+construction choice.
+
+### Find a resource bottleneck
+
+Resources shows owner CPU and resident memory. On Linux it also samples
+physical disks and interfaces and reads GPU activity where the driver
+exposes it. Disk details include the controller's measured bulk service and
+estimated available bandwidth when sampled. Identified PCI storage controllers
+show the combined traffic through the selected disks and their negotiated
+PCIe link. Disk and network rates include other traffic on the same devices.
+[Linux block I/O counters](https://docs.kernel.org/admin-guide/iostats.html)
+
+### Check worker eligibility
+
+Workers shows registrations, free and eligible slots, admission waits and
+deliveries validated by the owner. Select a delivery to see its size, worker
+time, send time and owner receive time. These intervals can overlap. Farm
+shows the selected harvester's recent completed lookup times when its log
+is available, including eligible and zero-eligible challenges. A quiet
+window leaves lookup latency unknown.
+
+### Monitor the farm while plotting
+
+With `--harvester local`, an ordinary fill can use fresh completions from
+the selected local reader to reduce new HDD work when lookups approach the
+configured deadline. This operates with the dashboard open or closed.
+The Farm view shows when normal disk concurrency is available and when the
+controller is limiting I/O.
+
+When another host farms a disk shared with the fill owner, forward that
+reader's Chia log to a regular file readable on the owner. Bind it to the
+affected fill destination with `--harvester-log DIR FILE`. Repeat the option
+for each destination and reader. Each file must contain one reader's
+messages with timestamps in the owner's local time. The Farm view shows a
+separate 30-second lookup window for each file. A slow reader can defer
+new work on its bound destinations and pace external-construction HDD I/O
+on those filesystems and their known physical aliases.
+Independent readers can continue work on separate drives. Known SSD
+transfers keep their ordinary concurrency.
+
+Combine these bindings with `--harvester local` when the owner also farms.
+The local reader covers fill storage that shares a filesystem or physical
+drive with an accessible plot directory in its Chia configuration. An
+explicit binding can also name its configured log. The owner skips records
+already present at startup or rotation. A quiet or missing log leaves lookup
+pressure unknown. `--harvester PROFILE` supplies planning inputs.
+Use the same bindings for `plan`, `fill --plan-only` and execution, including
+when resuming a job. The fill command printed after saving a plan includes
+the forwarded log bindings. A preview checks the destination declarations
+without opening the logs. If a bound HDD goes offline, other available
+destinations can continue.
+
+### Control terminal output
+
+Quiet mode suppresses automatic progress and plotting summaries. Explicit
+`--progress` still enables progress; `--no-progress` does not disable verbose
+details. `plot` writes each absolute output path to stdout after that
+file is published or validated by resume, in completion order. Failed or
+unstarted plots are never listed, and completed paths remain available if
+a later plot fails. Exit status is 0 for completion, 1 for argument errors,
+2 for an exception, 3 for per-plot failures, or 4 for unfinished work.
+`-q` and `-v` are mutually exclusive.
+
+## Read progress without a dashboard
+
+Commands show concise results by default. `-v`/`--verbose` adds diagnostics,
+assumptions and worker details; `-q`/`--quiet` suppresses informational messages.
+Quiet mode retains command results, output paths, warnings and errors. JSON
+reports retain their fields regardless of verbosity. Use `COMMAND --help`
+for common options and `COMMAND --help-all` for the extended plotting options.
+`xchplot2 --version` (or `-V`) prints the version and source revision without
+loading configuration or initializing plotting devices.
+
+An aggregate progress line updates after each plot completes:
+
+```text
+[batch] progress: plot 3/10 done (30.0%, 2.41 s/plot avg, 0.000373 TiB/s, fully plotted in ~17s)
+```
+
+On a terminal it rewrites itself in place and is on by default; when
+stderr is redirected it prints one line per plot and defaults to off.
+`--progress` / `--no-progress` force it either way. The ETA is
+plots-based (average s/plot × remaining), formatted as
+hours/minutes/seconds when the estimate exceeds one hour.
+
+[Manage a saved fill](manage-a-fill.md) · [Join a compute pool](compute.md)

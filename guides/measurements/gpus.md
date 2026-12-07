@@ -1,0 +1,59 @@
+# GPU plotting measurements
+
+These experiments measure current-format generation and publication. Each section identifies the device, tier, number of members and conditions for its comparison.
+
+[Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
+
+## Native CUDA matching
+
+On December 1, 2026, a shared Linux RTX 4090 built fixed-identity k26
+groups before and after the GPU buffer and matching changes. Every run
+used incremental construction, compact members, four CPU workers, a 6 GiB
+host RAM budget and the same local destination. Times include process
+startup and publication of the complete file.
+
+| Strength | Members per group | Paired runs | Earlier seconds per member, median (range) | Updated seconds per member, median (range) |
+|---:|---:|---:|---:|---:|
+| 2 | 2 | 4 | 1.32 (1.22–1.64) | 1.30 (1.17–1.40) |
+| 6 | 1 | 3 | 9.55 (9.34–11.79) | 7.79 (6.94–8.08) |
+
+The two builds ran in interleaved order with phase timing disabled. Other
+applications shared the GPU, and the strength-2 timing ranges overlapped.
+Each build produced the same bytes for each group and passed full proof
+verification. k26 is a test size.
+
+Experiments in akamaya’s fork inspired us to reuse GPU memory between stages
+and share matching work across threads. Our native CUDA kernels distribute
+candidate pairs within a thread block. At farming size k28, our GPU pool
+reuses the inactive radix-sort key column, saving 1,040 MiB. The SYCL backend
+also reuses this storage.
+[akamaya’s GPU matching and memory experiments](https://github.com/akamaya/xchplot2/blob/b1160084a7767c9484acf3c05f1f427bb539f8c9/README.md#measured-progress) · [Linux Radeon k28 measurements](https://github.com/Jsewill/xchplot2/blob/v0.15.0/BENCHMARKS.md#gpu-matching-with-limited-vram)
+
+A further change reuses table buffers after their final GPU reader. On the
+RTX 4090 it reduced the modeled native k28 persistent pool by another
+3,096 MiB before the configured VRAM margin. At k26, the measured peak
+process VRAM fell by 772 MiB for both the two-member strength-2 group and
+the one-member strength-6 group. The shared card had 6,347 MiB available
+at k28. Both builds automatically selected Minimal, produced the independent
+CPU reference bytes and passed full proof verification at both strengths.
+
+## Writing a single-member plot
+
+The CPU and GPU plotters use the same writer for ordinary single-member
+`.gplot` files. Measurements by akamaya of time spent writing and syncing
+plots prompted us to profile this writer. We changed its existing compressor
+to pack the low bits of fragment deltas a word at a time and divide the
+upper bits by a constant. The table gives our k28, strength-2 timings from
+sorted fragments to a durable file.
+[akamaya’s CUDA writer measurements](https://github.com/akamaya/xchplot2/blob/594331585f75bf8d9b7212a43f097d9ad178eea2/docs/NATIVE_CUDA_PLOT_EXPERIMENT_RESULTS_2026-11-23.md)
+
+| Linux build | Compression before → after | Complete writer before → after |
+|---|---:|---:|
+| Clang | 585.2 → 534.9 ms | 836.9 → 792.0 ms |
+| GCC | 586.7 → 524.5 ms | 862.9 → 785.4 ms |
+
+Each figure is the median of four runs on the same four cores of an Intel
+Core Ultra 7 270K Plus, alternating builds. All runs consumed the same
+already-generated fragments and published the same 1,002,771,036-byte file.
+When generation and writing overlap, the slower stage determines how much
+of the writer time saved reaches the completed-member interval.

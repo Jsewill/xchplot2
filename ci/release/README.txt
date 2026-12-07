@@ -1,67 +1,53 @@
-xchplot2 — native CUDA binary
+xchplot2 for Linux — native CUDA
 
-Extract the archive, then run:
-  ./bin/xchplot2 --help
-  ./bin/xchplot2 devices
+Open a terminal in the extracted directory containing bin. Run
+./bin/xchplot2 devices -v to see the supported adapters and available memory.
+Keep the extracted tree together. Use --version to identify the build.
 
 Replot a full PoS1 farm
 
-Run this on the harvester to replace eligible PoS1 plots in its configured
-plot directories. On a full drive the default can delete old plots to make room.
+On the harvester, replace FARMER_KEY with the public key from chia keys show
+and POOL_ADDRESS with the Plot NFT contract address from chia plotnft show.
+An OG pool uses -p POOL_KEY in place of -c POOL_ADDRESS.
 
   ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
-Use the farmer public key from chia keys show and the Plot NFT contract
-address from chia plotnft show. xchplot2 looks for chia on PATH, then in
-the usual install locations. The data directory defaults to CHIA_ROOT if
-set, otherwise ~/.chia/mainnet. You can override either with
---chia-executable FILE or --chia-root DIR.
+On a full drive the default can delete old plots before replacements are
+ready. Add --replot-delete-ahead off to wait for replacements if space
+permits. For an optional key-free preview, run ./bin/xchplot2 plan --replot.
+Chia's configured directories are the default. Execution needs a synced
+full node with active PoS2, a connected farmer, harvester and running solver.
 
-fill plans automatically. For an optional preview, run this without keys.
+Fill free space with one remote worker
 
-  ./bin/xchplot2 plan --replot
+On the machine with the drives, give the directory containing your mounted
+plot drives. This keeps existing plots and starts a LAN pool when RAM permits.
 
-To keep each old plot until its replacement is ready, add
---replot-delete-ahead off to fill and to any preview.
-Resume with ./bin/xchplot2 fill DIR on a member drive.
-The farmer, harvester, solver and synced full node must support active PoS2.
+  ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
 
-Fill drives with one remote worker
+On the worker, leave this running. The worker needs no plotting keys.
 
-To use free space and keep existing plots, run each command from the extracted
-xchplot2 directory on the machine named below.
+  ./bin/xchplot2 compute join
 
-  Machine with the plot drives
-    ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
+Press 3 on the plotting machine for worker deliveries. Press q to hide the
+dashboard or Enter on an empty line to reopen it. A new pool admits machines
+that can reach its enrollment listener. See the guide for approval policies.
 
-  Remote worker
-    ./bin/xchplot2 compute join
+Resume a saved job with ./bin/xchplot2 fill DIR on an available member drive.
+Check a finished plot with ./bin/xchplot2 verify FILE --full --trials 100.
 
-Replace /mnt/farm with your plot directory or the parent of your mounted
-plot drives. Use the same kinds of plotting keys as above. The worker
-needs no keys or drive paths. The optional --tui opens the dashboard immediately.
-On first use, fill starts a compute pool when RAM permits. Leave the worker
-running. Press 3 for Workers on the plotting machine to see its deliveries.
-If you started fill without --tui, press Enter on an empty line to open the
-dashboard. Press q to hide it while plotting continues.
+System requirements
 
-Requirements:
-  Linux x86_64 or ARM64 with glibc 2.35+ and libstdc++.so.6 with GLIBCXX_3.4.30.
-  Updated Ubuntu 22.04 or newer provides these runtime libraries.
-  x86_64 CPU with AES, SSSE3, and SSE4.1, or ARMv8-A CPU with crypto extensions.
-  NVIDIA Maxwell or newer GPU with a compatible driver.
-  NVIDIA driver 575.57.08 or newer is recommended for CUDA 12.9.1.
-  The ARM64 archive targets CUDA's Linux SBSA platform.
+Linux needs glibc 2.35+, GLIBCXX_3.4.30, and either x86-64 with AES,
+SSSE3 and SSE4.1 or ARMv8-A with crypto extensions. ARM64 CUDA targets
+Linux SBSA. The CUDA 12.9.1 archive supports NVIDIA Maxwell and newer with
+a compatible driver (575.57.08+ recommended). The CUDA runtime is included.
 
-The CUDA runtime is linked into the executable. No CUDA toolkit is needed.
-Use xchplot2 --version to identify the installed build.
-Use xchplot2 plan to preview drive layouts, xchplot2 fill to populate them,
-and xchplot2 compute to enroll workers or manage shared plotting.
+Dependency notices are in licenses/.
 
-Usage and installation: https://github.com/Jsewill/xchplot2/tree/cuda-only
-Commands and shared compute: https://github.com/Jsewill/xchplot2/blob/cuda-only/REFERENCE.md
-Benchmarks: https://github.com/Jsewill/xchplot2/blob/cuda-only/BENCHMARKS.md
-Report issues: https://github.com/Jsewill/xchplot2/issues
-
-Dependency licenses are in licenses/. The bundled CPU solver includes the
-growing-buffer correction in contrib/pos2-solver-candidates.patch.
+Installation and driver requirements
+  https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md
+Plotting, compute policies and recovery
+  https://github.com/Jsewill/xchplot2/blob/cuda-only/REFERENCE.md
+Report an issue
+  https://github.com/Jsewill/xchplot2/issues

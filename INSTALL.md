@@ -1,52 +1,65 @@
-# Installing xchplot2 (`cuda-only`)
+# Install xchplot2
 
-[README](README.md) · [Reference](REFERENCE.md)
+<a name="installing-xchplot2-cuda-only"></a>
 
-Run checkout-based commands from the repository directory:
+Use the **native CUDA** archive to start plotting on Linux or experimental native Windows. Install the GPU driver on each machine that will use a GPU. A binary installation includes the application runtime and needs no development toolkit.
+
+## Binary archives
+
+Download the `-cuda` archive for your operating system and CPU architecture, together with its matching `.sha256` file. Keep them in the same directory. [Download a release](https://github.com/Jsewill/xchplot2/releases)
+
+| System | Package | CPU and operating system |
+|---|---|---|
+| Linux x86-64 | `linux-x86_64-cuda.tar.gz` | glibc 2.35+, `GLIBCXX_3.4.30`, and AES, SSSE3, SSE4.1 |
+| Linux ARM64 | `linux-aarch64-cuda.tar.gz` | glibc 2.35+, `GLIBCXX_3.4.30`, ARMv8-A crypto extensions, and Linux SBSA for NVIDIA GPUs |
+| Windows x86-64 | `windows-x86_64-cuda.zip` | Windows 10 22H2, Windows 11 or Server 2022/2025 and AES, SSSE3, SSE4.1 |
+| Windows ARM64 | `windows-aarch64-cuda.zip` | Windows 11 ARM64 with crypto extensions |
+
+### Verify the download and start the CLI
+
+**Linux.** In the download directory, enter the full filename when prompted. Extraction runs only if the checksum matches.
+
+```bash
+read -r -p 'Archive filename: ' archive
+sha256sum -c "$archive.sha256" && tar -xzf "$archive"
+```
+
+Open the extracted directory containing `bin` and run `./bin/xchplot2 devices -v`. Keep the directory tree together. To run `xchplot2` by name, add the extracted `bin` directory to `PATH`.
+
+**Windows.** In PowerShell, enter the downloaded ZIP filename. This checks the published hash before extraction.
+
+```powershell
+$archive = Read-Host 'ZIP filename'
+$expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $archive -DestinationPath .
+```
+
+In the extracted directory containing `bin`, run `.\bin\xchplot2.exe devices -v`. Use `--version` to check the installed build on either platform. [Start a fill](README.md#fill-drives-with-one-remote-worker)
+
+### GPU drivers and platform details
+
+The Linux archive includes native GPU code for Maxwell through Blackwell and the CUDA runtime. Use a compatible NVIDIA driver. The pinned CUDA 12.9.1 build recommends driver 575.57.08 or newer. The Windows x86-64 CUDA 12.9.1 package recommends driver 576.57 or newer. Windows ARM64 uses CUDA 13.4.2 and requires a compatible ARM64 driver and Turing or newer GPU. [Windows requirements and source builds](#windows)
+
+Dependency notices are in `licenses/`. To compile locally or use a container, clone this branch first.
 
 ```bash
 git clone --branch cuda-only https://github.com/Jsewill/xchplot2
 cd xchplot2
 ```
 
-## Binary archives
+| Installation path | Use it when |
+|---|---|
+| [Container](#container) | You want the CUDA build toolchain inside an image. |
+| [Cargo](#cargo-install) | You have the [native CUDA build requirements](#requirements) and want the CLI on your path. |
+| [CMake](#cmake) | You want to build and run the development tests. |
+| [Windows](#windows) | You want the native Windows build instructions. |
 
-Download the Linux or Windows x86-64/ARM64 CUDA archive and its `.sha256` file from
-[GitHub Releases](https://github.com/Jsewill/xchplot2/releases).
-Each release contains SYCL and native CUDA packages with the same version;
-choose the `-cuda` package for this branch.
-The 0.15.0 Linux and experimental Windows packages include grouped plotting,
-drive filling, farm migration, and shared CPU/GPU workers. The command
-reference describes [drive layouts](REFERENCE.md#grouped-plotting-and-drive-filling)
-and [worker enrollment](REFERENCE.md#shared-compute).
-On Linux, verify it with `sha256sum -c ARCHIVE.tar.gz.sha256`, replacing `ARCHIVE`
-with the downloaded filename without `.tar.gz`. Extract it, then run
-`./bin/xchplot2 devices` from the extracted directory. Add that `bin`
-directory to `PATH` to use `xchplot2` elsewhere.
-
-The Linux archive requires glibc 2.35+, `libstdc++.so.6` with `GLIBCXX_3.4.30`
-(available on updated Ubuntu 22.04), and an x86-64 CPU with AES, SSSE3,
-and SSE4.1, or an ARMv8-A CPU with crypto extensions. The ARM64 archive
-targets CUDA's Linux SBSA platform. It includes native GPU code for
-Maxwell through Blackwell and the CUDA runtime; no development toolkit is
-needed. Use a compatible NVIDIA driver; 575.57.08+ is recommended for the
-pinned CUDA 12.9.1 build. Use `xchplot2 devices --verbose` to inspect the
-adapters and available memory on your machine.
-
-On Windows, compare `(Get-FileHash ARCHIVE.zip -Algorithm SHA256).Hash`
-with the first field in `ARCHIVE.zip.sha256`, then extract the ZIP and run
-`.\bin\xchplot2.exe devices`. See [Windows](#windows) for its requirements.
-
-Run `xchplot2 --version` to identify the installed revision. The `licenses/`
-directory contains dependency notices. Releases without an archive require
-a source build using the instructions below.
+For AMD or Intel GPUs, use the [SYCL installation guide](https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md).
 
 ## Requirements
 
-Requires CUDA Toolkit **12.0+** (12.0 is the floor — `cudaGetDeviceProperties_v2`,
-the v2 ABI we link, and CUDA C++20 dialect all need 12.0; the latest benchmark used 13.3.73), **C++20** host compiler, **CMake ≥ 3.26** (3.26+ knows
-how to drive nvcc 12.5+; lower works for older nvcc), and a Rust
-toolchain from rustup `stable`. See the [release Rust version](ci/release/rust-toolchain)
+Install CUDA Toolkit 12.0 or newer, a C++20 host compiler, CMake 3.26 or newer and the stable Rust toolchain. CUDA 12 supplies the runtime ABI and C++20 support this build uses. See the [release Rust version](ci/release/rust-toolchain)
 when installing a toolchain for the locked dependencies.
 
 Install the OpenSSL 3 development package for authenticated compute connections
@@ -175,7 +188,7 @@ when cross-building:
 ./scripts/build-container.sh           # auto-pins CUDA 12.9 base on pre-Turing rigs
 ./scripts/build-container.sh --engine docker --cuda-arch '61;86' --jobs 4
 podman compose run --rm cuda plot -k 28 -n 10 \
-    -f <farmer-pk> -c <pool-contract> -o /out
+    -f FARMER_KEY -c POOL_ADDRESS -o /out
 ```
 
 Use `--base-devel IMAGE` and `--base-runtime IMAGE` to select compatible
@@ -197,7 +210,7 @@ from the first run and mount the controller's state at `/root/.local/state/xchpl
 Keep the same user, state volume and destination mounts. To resume a job
 from a container that used a generated name, use the hostname printed in
 the recovery message as the service's `hostname` or the value of `--hostname`.
-See [replacing an existing farm](REFERENCE.md#replacing-an-existing-farm).
+See [replacing an existing farm](guides/replot.md#start-a-replot).
 
 ## Windows
 
@@ -224,7 +237,7 @@ The default configuration is `%APPDATA%\xchplot2\config.toml`. Ctrl-C or
 Ctrl-Break drains the current plots. A second signal aborts. Resume with the
 automatically saved manifest. Grouped construction needs reliable identity,
 locking and write-through publication. See the
-[grouped storage limits](REFERENCE.md#grouped-plotting-and-drive-filling).
+[grouped storage limits](guides/fill.md#group-construction-on-your-filesystem).
 A background compute worker runs through
 Task Scheduler while its user is logged in. After restarting a drained
 worker, run `xchplot2 compute resume` to accept new tasks.
@@ -261,6 +274,6 @@ The release build uses CMake 4.4 and the [release Rust version](ci/release/rust-
 Use the same CMake commands with a GPU architecture supported by that toolkit.
 
 Change `89` to your GPU architecture from the table above. The full CTest
-suite needs a GPU. Use the [release recipe](CONTRIBUTING.md#binary-releases)
+suite needs a GPU. Use the [release recipe](guides/development/releases.md)
 for the supported archive build and its host-only checks. Windows Cargo
 installation is not supported by this release path.

@@ -1,0 +1,504 @@
+# Fill drives
+
+Use `fill` to put new plots on one directory, a tree of mounted drives, or a list of destinations. It keeps existing plots and stops at the job’s available capacity and farming limits.
+
+| What you want to fill | What to pass to `fill` or the optional `plan` |
+|---|---|
+| Eligible drives mounted beneath a parent | `/mnt/farm` on a new job. If the parent contains no mounts, the parent itself is the destination. |
+| Mounted drives only, at any depth | `--discover-drives /mnt/farm` |
+| The parent directory itself | `--directory-only /mnt/farm` |
+| A long list of destinations | `--paths-from drives.txt`, one literal path per line. Use `--paths0-from` for NUL-separated paths. |
+| The harvester’s configured plot directories | `--discover-farm` |
+| Eligible old plots on a full drive | [Replot a full PoS1 farm](replot.md) |
+
+For a new job, replace `FARMER_KEY` with the farmer public key from `chia keys show` and `POOL_ADDRESS` with the Plot NFT contract address from `chia plotnft show`. For an OG pool, use `-p POOL_KEY` instead. The plotting machine can do local work and share the job with a LAN worker. [Fill with one remote worker](../README.md#fill-drives-with-one-remote-worker)
+
+## Select destinations
+
+For a fresh ordinary job, pass the parent of your mounted drives. If
+`/mnt/farm/rack/disk-a` is a mount directory, the following commands
+select it along with the other eligible child mounts below `/mnt/farm`.
+The preview names the selected directories. If the parent contains data
+mounts but none is eligible, the command reports the problem. Use
+`--directory-only` to choose the parent itself. A directory with no
+mounted drives below it is a single destination.
+
+```bash
+xchplot2 plan /mnt/farm
+xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS
+```
+
+When several destinations are supplied for an ordinary new job, `plan` and
+`fill` can start on drives with room above `--leave-free`. They name each
+skipped full drive. Supply that path alongside a saved member when space
+becomes available to preview adding it. Existing members keep their recorded
+identity and grants. A saved job or preview keeps its reviewed destination
+list when another drive appears under the same parent. Any member directory
+selects the whole saved job.
+
+### Return to a parent previously used for a fill
+
+When a plain `fill PARENT` admits mounted drives, xchplot2 records the parent
+and its job in your account's private state. The parent can be read-only.
+Use the recorded parent with `status`, `status --tui`, `pause`, `drain`,
+`resume`, or `retire`. These commands also recognize it as the current
+directory. A saved member or its recorded parent can anchor an explicit
+`--resume`, `--update`, or `--extend`. For a parent that was never recorded,
+supply a member directory or its manifest. Status can inspect a read-only original drive.
+Restore write access before changing policy or resuming a fill.
+If every original drive is offline or has been replaced, reconnect a member
+and repeat the command. You can include another parent or member of the same
+job to locate the remaining reservations. To choose replacement drives,
+review them with `xchplot2 plan --discover-drives PARENT`, then use
+`xchplot2 fill --discover-drives PARENT` with your intended plotting settings.
+To plot at the parent itself, preview it with `xchplot2 plan --directory-only PARENT`.
+When the account cannot save the first selection, supply the individual mount
+directories with `--directory-only`. An interrupted first fill can resume from
+a member's saved policy. If no member policy was published, reconnect the
+complete original set and retry with the same settings, or review a new set
+with `--discover-drives`. Previews leave the saved selection untouched.
+
+A feasible farming layout can still project zero plot members at the available
+capacity. The preview identifies that case. Actual compressed sizes determine
+how many members a capacity fill can publish.
+
+### Select mounts or explicit directories
+
+Discovery reads the operating system's mount list. To write into ordinary
+subdirectories such as `/mnt/farm/rack/disk-a/plots`, pass those exact paths
+to the command or use a path list. Entries supplied with `--paths-from` or
+`--paths0-from` always name exact directories. You can also set `discover-drives` or
+`paths-from` in the `[fill]` section of your
+[configuration file](configuration.md#choose-a-configuration-file).
+Bash can expand globs, braces and arrays before running xchplot2.
+
+```bash
+xchplot2 plan -- /disk-{a,b}/plots
+xchplot2 fill --plan-only -- /disk-a/plots /disk-b/plots
+# Quoted arrays preserve spaces in destination names:
+destinations=(/disk-a/plots "/disk-b/plot files")
+xchplot2 plan -- "${destinations[@]}"
+```
+
+The Windows executable accepts literal paths, including extended-length paths
+beginning with `\\?\`. To select directories by wildcard in PowerShell, expand
+the pattern with `Get-ChildItem -Directory` and pass the resulting `FullName` values.
+
+### Preview capacity and completion time
+
+`plan DIR...` and `fill --plan-only DIR...` perform the same read-only preview.
+They need existing destination directories but no keys. Previewing without
+`--save-plan` creates no files or locks and starts no compute services.
+The default report summarizes the destinations, planned files and members,
+storage allowance and intended harvester. `-v` adds model assumptions and
+resource details; `--json` emits the machine-readable report. An infeasible
+layout reports its reason and exits unsuccessfully. `--help` shows the common workflow;
+`--help-all` includes recovery, tuning and shared-compute options.
+
+When local selection finds only CPUs, a preview checks whether available
+host memory can hold one producer and one destination workspace. This
+also applies to automatic device selection. When a compute pool can
+supply workers, `local-insufficient` keeps that option open.
+An explicit `--max-host-ram` can lower the local budget.
+For local-only work, an insufficient budget returns an unsuccessful status
+even when the farming layout fits. A fresh `fill` checks that budget before
+saving its job plan. JSON reports the layout in
+`farming_feasible` and the RAM check in `construction_ram`. A value of
+`minimum-fits` leaves live headroom, scratch, and final admission to `fill`.
+GPU and remote execution, and recovery of started groups, report `unassessed`.
+
+The construction forecast estimates time through the last durable publication.
+It shows the expected remaining members, sealed commitments and any upper
+member limit. Open fills can finish with a different member count as encoded
+sizes and available capacity become known. When enough completed files of the
+same group size are available, the forecast also shows how many members would
+fit at their observed sizes. An unavailable destination or a pause can leave
+the completion time open.
+
+The preview reads recent completed fills for the selected host, storage
+layout, plot shape and execution settings. One comparable run supplies a point
+estimate. Repeats supply an observed range in seconds per newly durable
+member. For a different job length with the same drive and group layout, the
+projection retains the time to the first file and scales the remaining
+publications. Missing measurements are shown as unmeasured. The current pool
+and its grants are checked during execution. Use `-v` to compare observed
+construction policies or look at `completion_forecast` in JSON.
+For pooled incremental construction, the preview also compares whole fills
+that received only packed members with those that received only complete
+encoded groups on the same layout. If automatic worker output has no matching
+fill of its own, those two measurements supply an observed time range.
+
+During a fill, Operations updates the same forecast from durable publications
+and from a measured schedule covering the remaining work. Its limiting resource
+can identify generation and delivery, owner encoding, a physical disk, shared
+storage bandwidth or previously committed work. A range based on earlier fills
+describes observed variation at the displayed member count. If a predicted
+publication takes longer, Operations keeps the remaining members visible and
+waits for a fresh timing observation.
+
+To check a prediction, open **Plot activity**. Once the scheduler can price
+all remaining members, it keeps the first such forecast for that plan and worker
+roster. A completed fill compares its predicted duration with the time from that
+decision to the last new durable group. A fixed batch of named groups uses the
+same comparison when the full remaining batch is priced. The report shows how
+many members were left when the forecast was made. In `fill --json`,
+`schedule_comparison` contains both durations and their difference in seconds.
+When earlier fills supplied an initial estimate, `plan_comparison` compares
+that estimate separately, even if some stage timings are unknown. A positive
+difference means the job took longer than predicted. A partial schedule, a
+changed target or an interruption can leave the comparison unavailable.
+
+### Save a plan and run it later
+
+To execute a reviewed layout, save a plan without private plot keys:
+
+```bash
+xchplot2 plan /disk-a/plots /disk-b/plots --save-plan farm.plan
+xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS
+```
+
+`--save-plan` also works with `fill --plan-only`. It creates only the requested
+plan and refuses to overwrite an existing file. The plan contains the
+resolved harvester inputs, initial assignments, destination identities, quotas
+and fill policy, with no plot keys. `plan farm.plan` inspects it without
+plotting; `-F FILE` or `--from-plan FILE` is an explicit alternative for either command.
+Execution preserves those assignments and checks the current storage,
+available space and joint farming workload before creating the private job.
+The reviewed capacity must still be available; additional free space does not
+enlarge its quota. Execution options such as plotting RAM, workers and scratch
+may change. Different layout inputs, destination identities or source policy
+require a new review. For new ordinary jobs, construction progress alone does
+not invalidate a preview: execution checks the current committed work and
+reassesses the remaining proposal under the reviewed limits. New previews and
+job recovery require matching plan schema, farming model, key derivation and
+numeric representation. New construction checkpoints have their own format,
+algorithm and representation checks. Legacy plans and checkpoints retain their
+original-build requirement.
+
+### List candidate volumes
+
+With no directories, `plan` lists candidate mounted data volumes with available
+space and detected media type. These suggestions omit system, RAM-backed and
+read-only mounts. A new `fill` needs a destination selection. On Linux,
+`--discover-drives DIR` includes writable block-backed mounts regardless
+of format and can also select mounted network shares that report capacity.
+On Windows it enumerates fixed and removable volumes mounted within the
+requested directory. Use `--directory-only` to choose an exact writable
+directory when its mounted children would otherwise be selected.
+The planner sizes each group to its destination’s file-size limit, including
+when you supply a higher `--group-members` limit. On FAT32 an individual file
+can hold up to 4 GiB minus one byte. Other destinations keep their own limits.
+Positional paths, path lists, mounted drive discovery and harvester discovery
+can select as many destinations as the job's memory and recovery storage can
+hold. Aliases of the same mounted directory count once. Directories on one
+filesystem share its available capacity. For a large farm, use
+`--paths-from FILE` or `--paths-from -` to avoid the shell's argument-length
+limit. The preview reports the memory and recovery storage needed.
+
+### Account for shared storage and quotas
+
+On a local mergerfs or Unraid share, an individual plot file must fit on one
+eligible backing drive. The planner checks the space available to a new file
+under the share's placement policy. During replotting, it checks the relevant
+backing drive before retiring a source for space. If the share hides placement,
+automatic group sizing starts with a single member. If early deletion cannot
+be verified, free enough room to write the replacement first, or select a
+directory on an individual drive. Keep each job on its chosen view of the
+storage throughout the replot. Discovery skips pooled views that overlap
+selected backing directories. On Unraid, give the share's directory, for
+example `/mnt/user/plots`, when you want Unraid to choose the drive.
+On mergerfs, `fill` verifies the underlying file across renames. Replacement
+plots and retirement operations stay on the share even when the job records
+live in your account. If the share cannot provide a unique file identity,
+use the individual drive for a new replot plan.
+
+ZFS datasets, Btrfs subvolumes and recognized thin volumes can share a
+physical allocation pool. On Linux with the ZFS tools installed, the planner
+shares a parent dataset's quota across its selected children. A `refquota` limits files in that
+dataset itself. Reserved space stays available to the datasets that own it.
+On Btrfs, two directories in the same subvolume share its allowance.
+Sibling subvolumes can have different allowances under a shared parent
+quota. If your account can read parent limits but the kernel hides which
+subvolumes they cover, the planner shares the smallest visible parent
+allowance across the selected subvolumes. When the provider
+exposes pool space, the planner also budgets that space across the selected
+volumes. If it can identify a shared pool but cannot read its free space, it
+uses the largest visible volume allowance as a conservative estimate. Check
+the storage provider if that estimate is lower than expected.
+
+An old plot's allocated size and the space its deletion would free can differ.
+On Btrfs and XFS, replotting credits only the data extents the filesystem
+identifies as exclusive to that plot. If snapshots, clones or a remote
+filesystem hide the allocation, allow room for the replacement or choose a
+different destination. The full old plot still counts toward your
+`--replot-delete-ahead` limit.
+Use `--discover-farm` to include plot directories from the harvester
+configuration in an ordinary fill. A fresh
+[replot scan](replot.md#start-a-replot) includes configured directories
+by default.
+
+### Read many paths from a file or stdin
+
+Use `--paths-from FILE` for one literal path per line, including paths with
+spaces. Blank lines are ignored; paths resolve from the current working
+directory. Use `--paths0-from FILE` for NUL-delimited paths. Either accepts `-`
+to read standard input. Lists do not expand shell expressions or comments.
+An empty explicit list is an error. Use `--` before positional directory
+names beginning with `-` or `@`.
+
+```bash
+xchplot2 plan --paths-from destinations.txt
+printf '%s\0' /disk-*/plots | xchplot2 plan --paths0-from -
+```
+
+### Read paths in JSON output
+
+JSON reports and saved profiles represent UTF-8 paths as strings. On POSIX,
+a path containing invalid UTF-8 is represented as `{"bytes_hex":"..."}`.
+The hex covers the entire native path. For example, the UTF-8 name `ÿ`
+is a string. A name consisting of the single byte `0xff` is `{"bytes_hex":"ff"}`.
+
+### Keys, limits and resume
+
+To **start a new fill**, supply the farmer public key (`-f`) and exactly one
+pool identity. Choose a pool contract address (`-c`), a pool public key
+(`-p`), or a pool contract puzzle hash (`--pool-ph`). A preview needs no
+plotting keys. When you resume an existing job, it restores its keys. The
+plotter generates the seed automatically. Use `-S "$SEED"` for reproducible
+identities.
+
+```bash
+xchplot2 fill -f FARMER_KEY -c POOL_ADDRESS -- /disk-{a,b}/plots
+# Continue the entire job through either member, without repeating keys or paths:
+xchplot2 fill /disk-b/plots
+```
+
+`fill` always plans a farming layout, including with an explicit
+`--group-members N`. Omit that option or use `auto` for
+[automatic group sizing](farm-layout.md#size-groups-for-your-harvester). Files start at index zero; the planner assigns
+shared-ID families and collections across physical storage resources.
+`--max-groups N` limits files per directory, and `--max-total-members N`
+limits membership per directory. Without those limits, the initial layout uses
+available capacity. `--capacity-bytes SIZE` caps aggregate output capacity
+per filesystem. Some filesystems allocate more space than a finished file's
+length. `fill` counts the space actually used. If that exhausts the budget,
+it keeps the published group and reports that the destination reached capacity.
+You can resume the job with that group in place.
+`--leave-free SIZE` leaves space free (default 64 MiB).
+`--headroom-bytes` remains an alias.
+Sizes accept bytes or suffixes such as `512M` and `14G`.
+
+### Locate and back up job records
+
+New jobs keep a private, checksummed `grow-farm.plan` for every member
+directory. Each copy contains the seed, farmer and pool identity, destination
+list, limits and farming profile. On a destination that supports owner-only
+files and atomic rename without replacement, its usual path is
+`.xchplot2/grow-farm.plan`. Other destinations store a small `.xchplot2` locator next to the
+plots. Its matching protected records live under the current account’s
+`xchplot2/farms` state directory. Keep both the locator and the private
+account records when backing up a farm. On Linux, the account state directory
+can be selected with `XDG_STATE_HOME` and must support private files and
+atomic rename without replacement. A destination without exclusive rename
+uses a regular-file hard link to publish its locator. Resume with the member directory or
+the saved plan path printed by `fill` using the account that owns it. New jobs store shared
+storage settings and the resolved farming configuration once within each copy; the
+capacity allowance includes recovery files and space for their replacements.
+Keep these files with the outputs; the seed derives private plot keys
+and must not be shared. It is not a wallet seed. A temporary
+`.xchplot2/grow-farm.plan.next` may remain after interruption; keep it for recovery
+too. New farming plans record their creating build as provenance and can resume
+completed ordinary groups with a build supporting their metadata layout,
+plan schema, farming model,
+key-derivation identity and numeric representation. New in-progress checkpoints
+also require compatible construction format, algorithm and native representation;
+the creating build remains provenance. Legacy checkpoints and plans still require
+their original build. A compatible plan does not make an incompatible checkpoint
+resumable. `status --inspect` reports the checkpoint compatibility identities.
+Existing jobs with top-level `grow-farm.plan` or `grow-replot.plan` records
+retain their complete original layout, including interrupted `.next` copies.
+Keep those records where they are. Conflicting top-level and private records,
+including mixed layouts across destinations, are refused before changes.
+Read-only planning and status do not create `.xchplot2` directories.
+Save inventories, profiles, portable plans, reviews and successors outside
+`.xchplot2` and use filenames distinct from the legacy recovery records.
+New plot and farm destinations must also stay outside `.xchplot2`.
+
+`plan --metadata-only PLAN` reads a saved plan without private plot keys, and
+`plan --metadata-only --manifest FILE` reads one private job copy. This mode
+reports saved assignments and compatibility without probing destinations,
+starting services or inspecting construction checkpoints. It can inspect a
+supported legacy plan from another build without making that plan executable.
+The report does not establish current availability or farming readiness.
+Plan and metadata reports label layout counts as forecasts or fixed assignments.
+Saved target counts (`admitted_files` and `admitted_members` in JSON) can grow
+beyond an original forecast. Status reports completed observations separately.
+Metadata-only inspection reads the supplied record; refresh a preview with
+`plan` to include validated local progress before inspecting that preview.
+
+### Share a harvester budget across jobs
+
+To assess several managed jobs under one harvester budget, save an updated
+plan for each job, then assess the plans together. These plans contain no
+private plot keys:
+
+```bash
+xchplot2 plan --manifest /disk-a/plots/.xchplot2/grow-farm.plan --save-plan job-a.plan
+xchplot2 plan --manifest /disk-b/plots/.xchplot2/grow-farm.plan --save-plan job-b.plan
+xchplot2 plan --assess-jobs job-a.plan job-b.plan --json
+```
+
+Refreshing requires all of that job's destinations and a recovered revision.
+Joint assessment counts every saved file and member grant, including expansion
+that a disconnected writer can still use. Older summaries contribute their
+saved extents and forecasts according to their plan format. Current jobs retain
+the service costs of each plot cohort. Jobs saved with the older cost model
+retain their own worst-case service costs across their cohorts.
+The assessment shares the declared CPU, lookup-worker, cache and reader-memory
+budgets, keeps independent jobs' identity families independent, and combines
+known storage sharing conservatively. Duplicate jobs and destination aliases
+are rejected. Harvester service inputs, plot parameters and collection constraints
+must match; saved group-size choices and layout objectives may differ.
+
+This mode reads the supplied summaries and checks their explicit destination
+paths for topology. It does not open private source manifests, plots or
+checkpoints, and does not create an execution plan. Its result covers saved
+forecasts, not a measurement of current load. Refresh summaries after filling
+or expanding a job before drawing current-load conclusions. Unresolved offline
+topology is shared conservatively; outside plots and services remain unmodeled.
+
+Resume searches every supplied directory and loads the full job. Directory
+order and omitted arguments do not change its scope. `fill -r` from a member
+directory, or `fill -r --manifest /disk-b/plots/.xchplot2/grow-farm.plan`, also works.
+Different jobs, conflicting revisions, corrupt copies or mismatching explicit
+keys are rejected before output changes. Resume audits existing outputs,
+preserves completed files, and recovers partial construction. Plotting RAM,
+workers and compute selection can change. `fill -r` explicitly keeps the saved
+future policy. Repeating `fill DIR` also checks newly available capacity when
+the job is idle; if a coordinator is already running, it shows that job's status.
+Explicit future-policy options request a [revision](manage-a-fill.md#change-a-saved-plan).
+Use `--no-resume` when an existing job should be an error.
+
+### How a capacity fill expands
+
+The initial member count is a size forecast. As compression leaves room, new
+jobs can extend the final unsealed file or admit another file within the
+reviewed limits. Each addition must fit the combined job's farming workload,
+exact construction space, file-size limit, headroom and scratch allowance.
+Compatible changes on different destinations can share a saved revision.
+Replacement copies can be staged concurrently on independent drives; every
+destination must have a durable copy before the revision is published and
+construction relying on it proceeds.
+When an extent fits a destination's existing grant, its local progress
+journal can commit while another destination receives or packs a group.
+The controller waits if the journal shares a physical drive with that
+work's output or scratch, or if it cannot identify the drives.
+Completed files stay unchanged, and resume retains admitted additions and the
+recorded stop reason. Construction methods and configured I/O windows can
+stop filling before the output budget is exhausted, so some unused capacity
+can remain. Existing jobs retain their saved fill policy.
+`metadata-capacity` means another extent would exceed the job's reserved
+recovery metadata. That limit can also leave space unused. `fill -r` retains
+the stop; repeating `fill DIR` reassesses future capacity and metadata needs.
+
+### Add drives to an existing fill
+
+To add another destination, preview it together with any existing member,
+then explicitly extend the job:
+
+```bash
+xchplot2 plan /disk-b/plots /disk-c/plots --save-plan expansion.plan
+xchplot2 fill expansion.plan
+```
+
+The preview includes all saved destinations. Completed and started files keep
+their plot identities and membership reservations; the new layout must fit the combined farm's CPU,
+memory, storage and response limits. An expansion can be infeasible even when
+the new disk has room. The assessment covers plots belonging to this job;
+unmanaged plots consume disk space but their farming workload is not modeled.
+`fill --extend /disk-b/plots /disk-c/plots` requests an expansion directly.
+All original destinations must be available for expansion. A new revision is
+saved across the members before new plotting starts; interrupted publication
+is completed with ordinary `fill -r`.
+
+Use `--discover-drives DIR` (also called `--mounts-under`) to require
+discovery at or below a directory. You can repeat it or combine it with
+explicit destinations or `--extend`.
+Use `-v` to see why a mount was skipped. A selection with no eligible
+destinations is an error.
+
+```bash
+xchplot2 plan --discover-drives /mnt/farm --save-plan farm.plan
+xchplot2 fill /existing/plots --discover-drives /mnt/new-drives
+```
+
+## Group construction on your filesystem
+
+Group construction needs
+ordinary, uncompressed, unencrypted files, consistent file identifiers,
+shared locking, and durable publication. FAT32 limits each output file to
+4 GiB minus one byte. On ReFS, each 64-bit word of the native file identifier
+must fit 32 bits for grouped checkpoints. For a larger identifier, choose
+another directory or volume for construction. On Windows, supply either a
+mapped drive or a UNC path such as `\\nas\plots`. A grouped destination needs
+native file identity, byte-range locks and write-through renames. When the
+share uses a different account from your Windows login, automatic private
+manifests and farm records live under `%LOCALAPPDATA%\xchplot2`. Keep that
+directory when backing up the job.
+See the [Windows installation guide](../INSTALL.md#windows).
+Windows retains compact retirement records beside completed external jobs
+for recovery. Keep them with the output until recovery is no longer needed.
+Unknown disk topology is scheduled conservatively. Windows NVMe destinations
+sharing a known subsystem share a writer group; distinct known subsystems can
+run independently. Unsupported or unknown NVMe identities retain conservative
+whole-job serialization.
+
+Ordinary grouped plotting, filling and growth accept the same `--devices`
+selectors as batch plotting, including `cpu`, `cpu0`, `gpu`, `gpu0`, PCI
+addresses and `all`. Combine selectors with commas, as in `gpu0:tiny,cpu0`.
+Repeated selectors are deduplicated.
+Multiple selected devices and explicit CPU NUMA selectors share one local
+`--workers` and `--max-host-ram` budget. With shared compute enabled,
+enrolled workers can join or leave during the fill. A queued packed or
+encoded member can use a free selected device while workers are busy. The
+local devices serve this job privately. Use `--compute off` to run them
+without contacting the pool.
+
+By default, the selected devices share three quarters of the RAM remaining
+after any automatic broker/session reservation. Lower saved offer limits
+and explicit CPU, RAM, VRAM and slot caps also apply. Receiving, construction
+and optional remote encoding use the remaining budget. Local generation
+accounts for active tasks, retained buffers and GPU recovery. An enrolled
+automatic fill keeps the machine's offer limits and worker reservation when
+it falls back to local generation or has no selected plotting pool. If you
+run `compute join` on that machine, the fill finishes its active local tasks
+and releases the devices to the worker. An embedded worker started with
+`--compute-listen` also finishes accepted tasks before handing off. When
+the standalone worker serves a selected pool, it can take work from the fill.
+After `compute leave`, the fill can resume its local offer.
+Repeat an explicit device selection when resuming a saved job.
+
+Single local CPU/GPU selection and `--backend auto` retain automatic shared
+compute when enrolled; automatic local GPU selection can fall back to CPU.
+Migration uses the backend and authenticated worker reservations in its
+review. CPU generation can use the selected NUMA nodes within the same
+reviewed CPU grant. A GPU list must include the reviewed physical GPU.
+The local executor uses that card and its selected tier. Additional
+reviewed workers can supply remote compute.
+`--cpu-workers`, sharding, pipeline strategies, `--continue-on-error`,
+and `--max-host-ram min` belong to the single-member batch engine. Use
+`--compute off` to keep that engine for ordinary plotting after enrolling a
+machine in shared compute.
+
+Create three independent files, each containing four members:
+
+```bash
+xchplot2 plot -n 3 --group-members 4 \
+    -f FARMER_KEY -c POOL_ADDRESS -o /plots
+```
+
+`-n` always counts files; `--group-members` counts members within each file.
+The normal private job manifest and `plot --resume` / `batch --resume`
+interfaces retain the prepared identities. New unseeded jobs get fresh keys.
+
+[Command reference](../REFERENCE.md)
