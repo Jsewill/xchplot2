@@ -6141,6 +6141,19 @@ void replot_source_mapping()
         for (auto const& batch : farm.batches)
             require(batch.sources == 20, "an adaptive farm assigned a whole workload to the first equally sized replacement");
         require(farm.sources == same_workload, "spreading old plots across replacements changed their selected identities or order");
+        auto inventory = input.inventory;
+        ReplotReclaim reclaim;
+        for (auto source : same_workload)
+        {
+            auto& allocation = inventory.plots.at(size_t(source)).identity.allocated_bytes;
+            if (source % 2) allocation = 0;
+            else reclaim.observe(source, allocation, 0);
+        }
+        farm.space[0].free_bytes = farm.space[1].free_bytes = 4096;
+        map_replot_sources(farm, inventory, same_workload, 16 * mib, {}, nullptr, false, {}, {}, reclaim);
+        for (auto const& batch : farm.batches)
+            require(batch.sources == 20, "shared and sparse old plots accumulated on the last replacement");
+        require(farm.sources == same_workload, "zero reclamation changed the ranked retirement order");
     }
     require(input.review.sources == repeated.sources && input.review.batches[0].sources == repeated.batches[0].sources &&
         input.review.batches[1].sources == repeated.batches[1].sources && input.review.sources.size() == ranked.size(),
