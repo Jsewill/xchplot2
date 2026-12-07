@@ -26,7 +26,7 @@ void HostPinnedPool::clear()
     for (auto& [_, slot] : slots_) {
         if (auto* owned = std::exchange(slot.ptr, nullptr)) {
             checked_gpu_free(std::exchange(slot.bytes, 0), &GpuCleanupCharges::host,
-                [&] { sycl::free(owned, *slot.alloc_q); });
+                [owned, queue = slot.alloc_q] { sycl::free(owned, *queue); });
         }
     }
     slots_.clear();
