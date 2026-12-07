@@ -1,44 +1,45 @@
-# Installing xchplot2 (`main`)
+# Install xchplot2
 
-[README](README.md) · [Reference](REFERENCE.md)
+<a name="installing-xchplot2-main"></a>
 
-Run checkout-based commands from the repository directory:
-
-```bash
-git clone https://github.com/Jsewill/xchplot2
-cd xchplot2
-```
-
-This branch requires SYCL/AdaptiveCpp, including on NVIDIA. For a native
-CUDA build, use the [`cuda-only` installation guide](https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md).
-
-| Path | Use it for |
-|---|---|
-| [Binary archives](#binary-archives) | Prebuilt CLI and bundled runtime |
-| [Container](#container) | Toolchains inside the image; GPU driver and container engine on the host |
-| [Native install](#native-install) | System dependencies and AdaptiveCpp installed by the existing script |
-| [Manual dependencies](#manual-dependencies) | An existing toolchain or a development setup |
+Use the **SYCL** archive to start plotting on Linux or experimental native Windows. Install the GPU driver on each machine that will use a GPU. A binary installation includes the application runtime and needs no development toolkit.
 
 ## Binary archives
 
-Grouped plotting, `plan`, `fill` and shared compute are included in the SYCL
-archives starting with 0.15.0. Choose the archive for your operating system
-and CPU architecture. You can also build from `main` using the
-[native Linux](#native-install), [container](#container) or [Windows](#windows)
-instructions.
+Download the `-sycl` archive for your operating system and CPU architecture, together with its matching `.sha256` file. Keep them in the same directory. [Download a release](https://github.com/Jsewill/xchplot2/releases)
 
-Download the combined Linux x86-64 or ARM64 `sycl.tar.gz` archive
-and its `.sha256` file from [GitHub Releases](https://github.com/Jsewill/xchplot2/releases).
-Each release contains SYCL and native CUDA packages with the same version;
-choose the `-sycl` package for this branch.
-Check `sha256sum -c ARCHIVE.tar.gz.sha256`, then extract the archive and run
-`./bin/xchplot2 devices` from its directory. Keep `bin/` and `lib/` together;
-add that `bin` directory to `PATH` to run the CLI elsewhere.
+| System | Package | CPU and operating system |
+|---|---|---|
+| Linux x86-64 | `linux-x86_64-sycl.tar.gz` | glibc 2.39+ and AES, SSSE3, SSE4.1 |
+| Linux ARM64 | `linux-aarch64-sycl.tar.gz` | glibc 2.43+ and ARMv8-A crypto extensions |
+| Windows x86-64 | `windows-x86_64-sycl.zip` | Windows 10 22H2, Windows 11 or Server 2022/2025 and AES, SSSE3, SSE4.1 |
+| Windows ARM64 | `windows-aarch64-sycl.zip` | Windows 11 ARM64 with crypto extensions |
 
-The x86-64 archive requires glibc 2.39+ (Ubuntu 24.04 or a compatible system)
-and a CPU with AES, SSSE3, and SSE4.1. The ARM64 archive requires Ubuntu 26.04
-or a compatible system with glibc 2.43+ and ARMv8-A crypto extensions.
-GPU plotting requires a compatible driver; CPU plotting does not. On Ubuntu,
+### Verify the download and start the CLI
+
+**Linux.** In the download directory, enter the full filename when prompted. Extraction runs only if the checksum matches.
+
+```bash
+read -r -p 'Archive filename: ' archive
+sha256sum -c "$archive.sha256" && tar -xzf "$archive"
+```
+
+Open the extracted directory containing `bin` and run `./bin/xchplot2 devices -v`. Keep the directory tree together. To run `xchplot2` by name, add the extracted `bin` directory to `PATH`.
+
+**Windows.** In PowerShell, enter the downloaded ZIP filename. This checks the published hash before extraction.
+
+```powershell
+$archive = Read-Host 'ZIP filename'
+$expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Checksum mismatch' }
+Expand-Archive -LiteralPath $archive -DestinationPath .
+```
+
+In the extracted directory containing `bin`, run `.\bin\xchplot2.exe devices -v`. Use `--version` to check the installed build on either platform. [Start a fill](README.md#fill-drives-with-one-remote-worker)
+
+### GPU drivers and platform details
+
+On Ubuntu,
 install `libstdc++6`, `libnuma1`, and `libelf1t64`; AMD also needs `libdrm2`
 and `libdrm-amdgpu1`. The archive includes AdaptiveCpp, LLVM, CUDA and HIP
 runtimes, the Level Zero loader, and its SPIR-V translator. NVIDIA, AMD,
@@ -49,7 +50,7 @@ The CUDA runtime is 12.9.1; NVIDIA driver 575.57.08+ is recommended. The HIP
 runtime is ROCm 7.1.1 on x86-64; ARM64 uses Ubuntu's HIP 7.1.0 and compiler
 libraries 7.1.1. Hardware support follows those runtimes. Intel
 uses Level Zero and requires the Intel GPU compute driver. See
-[troubleshooting](REFERENCE.md#troubleshooting) for Intel driver settings
+[troubleshooting](guides/troubleshooting.md#troubleshoot-a-gpu) for Intel driver settings
 and known limitations.
 
 ARM64 includes CUDA (Linux SBSA), HIP, Level Zero, and OpenCL backends.
@@ -57,17 +58,14 @@ OpenCL devices must support SPIR-V, Intel USM or fine-grained system SVM,
 and 64-bit atomics. Plotting also needs an identifiable adapter with a
 supported free-memory counter. Each device needs a driver for the host
 architecture. GPU plotting on ARM64 remains experimental. See
-[memory requirements](REFERENCE.md#memory-requirements).
+[memory requirements](guides/hardware.md#memory-requirements).
 
-The experimental Windows x86-64 `sycl.zip` includes NVIDIA, AMD, and Intel
-backends together. Extract it and run `.\bin\xchplot2.exe devices`; keep the
-entire `bin/` tree together. The CUDA runtime, HIP compiler libraries and
+The Windows x86-64 ZIP includes NVIDIA, AMD, and Intel backends. The CUDA runtime, HIP compiler libraries and
 device bitcode, Intel Level Zero loader and SPIR-V translator, and Microsoft
 runtime DLLs are bundled. No CUDA, HIP/ROCm, or oneAPI SDK installation is needed.
 Install the normal graphics driver: NVIDIA 576.57+, AMD Adrenalin with the
 HIP 6 runtime, or Intel's graphics driver with Level Zero support.
-It requires Windows 10 22H2, Windows 11, or Server 2022/2025, an AES/SSSE3/SSE4.1
-CPU, and a writable destination. If the destination cannot protect a job
+If the destination cannot protect a job
 manifest, the application keeps it in the current account's local state.
 The Radeon compiler uses the Windows temporary directory even when a plot
 fits in RAM. If you change that directory, point both `TMP` and `TEMP` to
@@ -88,8 +86,21 @@ Apple Silicon GPU builds are not available. AdaptiveCpp's experimental
 emulates the 64-bit atomics used by the matching kernels. Plot correctness,
 performance and unified-memory budgeting still need testing on Apple Silicon.
 
-`licenses/` contains dependency notices. Releases without binary assets require
-a source build.
+Dependency notices are in `licenses/`. To compile locally or use a container, clone this branch first.
+
+```bash
+git clone https://github.com/Jsewill/xchplot2
+cd xchplot2
+```
+
+| Installation path | Use it when |
+|---|---|
+| [Container](#container) | You want the toolchain inside an image and GPU drivers on the host. |
+| [Native install](#native-install) | You want the installer to set up a Linux build environment. |
+| [Manual dependencies](#manual-dependencies) | You maintain your own compiler and GPU toolkit. |
+| [Windows](#windows) | You want to build the native Windows CLI or package it. |
+
+For the NVIDIA-only implementation, use the [native CUDA installation guide](https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md).
 
 ## Container
 
@@ -101,7 +112,7 @@ arguments. CUDA, ROCm, LLVM and AdaptiveCpp build inside the image.
 ```bash
 ./scripts/install-container-deps.sh    # one-time: engine + GPU passthrough
 ./scripts/build-container.sh           # auto: nvidia-smi → cuda, rocminfo → rocm
-podman compose run --rm cuda plot -k 28 -n 10 -f <farmer-pk> -c <pool-contract> -o /out
+podman compose run --rm cuda plot -k 28 -n 10 -f FARMER_KEY -c POOL_ADDRESS -o /out
 ```
 
 The build helper checks `nvidia-smi`, `rocminfo` and Intel display controllers
@@ -155,7 +166,7 @@ from the first run and mount the controller's state at `/root/.local/state/xchpl
 Keep the same user, state volume and destination mounts. To resume a job
 from a container that used a generated name, use the hostname printed in
 the recovery message as the service's `hostname` or the value of `--hostname`.
-See [replacing an existing farm](REFERENCE.md#replacing-an-existing-farm).
+See [replacing an existing farm](guides/replot.md#start-a-replot).
 
 Plot files land in `./plots/` on the host. The container also bundles
 the parity tests (`sycl_sort_parity`, `sycl_g_x_parity`, etc.) under
@@ -199,23 +210,23 @@ These notes describe the setup and fallback used on the tested ROCm stack:
    host→device copy, even though `rocminfo` works fine. Builds don't
    need GPU access and can stay rootless if you prefer.
 
-The recommended invocation pair, in order of how short each one is:
+Build the AMD image and check GPU access with a small test before plotting.
 
 ```bash
-# Build using host detection:
+# Detect the GPU on the host
 sudo ./scripts/build-container.sh
 
-# Run a single test plot at k=22:
+# Run a k22 test plot
 sudo podman run --rm --privileged \
     --device /dev/kfd --device /dev/dri \
     -v "$PWD/plots:/out" xchplot2:rocm \
-    test 22 <group_id_hex> 2 0 0 -G -o /out
+    test 22 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 2 0 0 -G -o /out
 
-# Run real plotting:
+# Plot for farming
 sudo podman run --rm --privileged \
     --device /dev/kfd --device /dev/dri \
     -v "$PWD/plots:/out" xchplot2:rocm \
-    plot -k 28 -n 10 -f <farmer-pk> -c <pool-contract> -o /out
+    plot -k 28 -n 10 -f FARMER_KEY -c POOL_ADDRESS -o /out
 ```
 
 If `sudo` doesn't carry `/opt/rocm/bin` on your distro and the build
@@ -240,7 +251,7 @@ exec sudo podman run --rm --privileged \
     -v "$PWD/plots:/out" xchplot2:rocm "$@"
 ```
 
-Then `xchplot2-amd plot -k 28 -n 10 -f ... -c ... -o /out` just works.
+Run `xchplot2-amd devices` to confirm that the container sees your Radeon.
 
 ## Native install
 
@@ -304,7 +315,7 @@ On rolling distros, CMake probes nvcc and selects an installed compatible
 host compiler if the default is rejected. Explicit `CUDAHOSTCXX`,
 `NVCC_CCBIN`, and `CMAKE_CUDA_HOST_COMPILER` settings take precedence.
 
-The [native install CI matrix](CONTRIBUTING.md#install-ci) exercises
+The [native install CI matrix](guides/development/ci.md#install-ci) exercises
 fresh Ubuntu, Debian, Fedora, Arch, and Ubuntu WSL2 installs through
 both Cargo and CMake. NVIDIA installs on Ubuntu/Debian and Fedora
 use NVIDIA's toolkit repository when needed; WSL uses its toolkit-only
@@ -482,7 +493,7 @@ and the [upstream Radeon driver report](https://github.com/ROCm/rocm-systems/iss
 WSL2 uses the Linux build. Install the vendor's Windows driver and follow
 its WSL GPU setup, then install the Linux toolkit and build dependencies
 inside the WSL distro. WSL's injected driver library is not the CUDA Toolkit.
-The [install matrix](CONTRIBUTING.md#install-ci) checks WSL builds; its hosted
+The [install matrix](guides/development/ci.md#install-ci) checks WSL builds; its hosted
 runners do not validate GPU execution.
 
 ### Native SYCL
@@ -491,7 +502,7 @@ The native Windows build is experimental and uses the standalone CMake
 executable. Cargo's dependency bootstrap remains Linux-specific. On Windows 11,
 the Radeon RX 6700 XT produced k=28 plot groups that matched the CPU reference
 byte for byte and passed full-proof verification. See the
-[native Windows benchmarks](BENCHMARKS.md#native-windows-grouped-plotting).
+[native Windows benchmarks](guides/measurements/gpus.md#native-windows-grouped-plotting).
 
 Install Visual Studio 2022's C++ build tools and Windows SDK, LLVM/Clang
 20.1.8, CUDA Toolkit 12.9.1, HIP SDK 6.4.2 (Core and Runtime Compiler),
@@ -536,9 +547,9 @@ It also uses that location for destinations such as exFAT, where plot files
 follow the volume's access rules. For an explicit manifest or spill directory,
 choose a location that can restrict access to your Windows account.
 Grouped files require reliable identity, locking and write-through publication. See the
-[grouped storage limits](REFERENCE.md#grouped-plotting-and-drive-filling). The
+[grouped storage limits](guides/fill.md#group-construction-on-your-filesystem). The
 Windows group and background-service ports remain experimental. See the
-[shared-compute reference](REFERENCE.md#shared-compute) for enrollment,
+[shared-compute reference](guides/compute.md#start-the-pool-and-join-a-worker) for enrollment,
 services and firewall requirements.
 The first Ctrl-C or Ctrl-Break asks active work to stop safely; a second aborts.
 Single-member plotting drains the current plot; grouped construction can stop
@@ -567,5 +578,5 @@ AMD lists the RX 6700 XT (`gfx1031`) for
 The HIP runtime and bundled compiler libraries cover xchplot2's AMD dependencies.
 
 Intel uses Level Zero; support depends on the GPU and its graphics driver.
-See [binary release checks](CONTRIBUTING.md#binary-releases) for the developer
+See [binary release checks](guides/development/releases.md) for the developer
 validation workflow.

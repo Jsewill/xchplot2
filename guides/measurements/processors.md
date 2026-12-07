@@ -1,0 +1,156 @@
+# CPU plotting measurements
+
+Compare CPU-only generation on the same k, strength, output device and worker count. The ten-plot comparison includes the plotting mode, warmup, measured intervals and peak process RAM.
+
+[Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
+
+## Native CPU plotting
+
+### Ten-plot CPU benchmark
+
+On a shared Intel Core Ultra 7 270K Plus, the main CLI ran
+`xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices cpu` on the local
+filesystem. Each version used one worker with all 24 CPU lanes. Each run
+published one warmup file, then measured ten more single-member plot files.
+
+| CPU generator | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---:|---:|
+| Before | 13.21 | 11.57–15.42 s | 7.97 GiB |
+| With per-lane block reservations and a target bitmap | 8.20 | 8.08–8.36 s | 7.69 GiB |
+
+Reserving consecutive table blocks lets each lane write to nearby pages.
+An exact bitmap lets the matcher skip storing queries whose target is absent
+from the right-hand table. The shared CPU generator also serves grouped plots
+and compute workers. These timings include compression and publication of
+ordinary plot files. A `fill` job also has to assemble and publish its groups.
+
+Four Linux systems ran the same k28, strength-2 workload with
+`--devices cpu --cpu-workers 1`. Each published one warmup and ten measured
+plots. The CPU worker used all logical CPUs available to the process.
+The Ryzen 7 5800X was also running the farm.
+
+| CPU | Logical CPUs | Output filesystem | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | Local disk | 7.97 | 7.88–8.11 s | 7.70 GiB |
+| Ryzen 5 7500X3D | 12 | Local disk | 16.40 | 16.35–16.48 s | 7.65 GiB |
+| Ryzen 7 5800X | 16 | tmpfs | 17.69 | 17.51–17.88 s | 7.67 GiB |
+| Ryzen 9 5950X | 32 | tmpfs | 22.42 | 22.32–22.61 s | 8.85 GiB |
+
+The Ryzen 9 5950X has 16 physical cores. With the same binary and RAM
+destination, allowing one thread on each physical core brought the ten-plot
+average down to **15.58 s/plot** (15.48–15.72 s). This Linux host had
+transparent huge pages set to `always`. Disabling them for the benchmark
+process alone brought the same 16-core run to **14.43 s/plot**
+(14.36–14.53 s). A shorter two-plot check with all 32 threads and small
+pages averaged 16.29 s/plot. The system recorded zero swap I/O during
+these comparisons.
+
+On the Core Ultra workstation, cpos v0.3.0 with `-d cpu -t 24 -g 1`
+averaged 16.94 s/plot (16.19–18.19 s) and reached 7.31 GiB resident.
+Both plotters used local Btrfs and wrote eleven k28, strength-2 files.
+The interval from the first completed file to the eleventh gives ten
+measured plots. xchplot2's 7.97 s/plot was about 2.1 times the throughput.
+
+On the same workstation and Btrfs destination, the RTX 4090 averaged
+2.09 s/plot with xchplot2 (main) and 7.21 s/plot with cpos v0.3.0
+(`-d cuda -g 1`). Each run wrote one warmup and ten measured single-member
+files. The GPU had 16.3 GiB free before the comparison. Full proof checks
+passed on a sample from each run.
+
+### Batched CPU matching
+
+Both versions plotted the same k=28, strength-2 members on four pinned
+E-cores of a shared Core Ultra 7 270K Plus. Timings include compression,
+writing and publication, from process launch through successful exit.
+
+| Completed job | Original native generator | Batched CPU matching | Peak RAM with batched matching |
+|---|---:|---:|---:|
+| One member | 36.93 s/member | 28.52 s/member | 7.85 GiB |
+| Two members in one group | 40.41 s/member | 33.60 s/member | 8.96 GiB |
+
+The single-member times are medians of three runs per version. Individual
+runs took 36.91–37.75 seconds before and 28.29–29.81 seconds after. Each
+two-member group used automatic construction, a 12 GiB limit and one
+destination. Whole-group times were 80.83 and 67.19 seconds. Both groups
+matched the independent pos2-chip file byte for byte.
+
+In a separate k=28 run, generation took 27.21 seconds before the writer.
+Building and probing the match indexes, evaluating candidate pairs and
+writing their output rows accounted for 19.62 seconds. Exporting and
+sorting the final fragments took 1.49 seconds.
+
+On a shared Ryzen 9 5950X running Windows, two k=28 runs per version took
+61.25–62.05 seconds before and 47.85–47.93 seconds after. These times
+include the SSH invocation. Both versions used four threads at below-normal
+priority, published the same file and used zero scratch bytes.
+
+### Initial native CPU measurements
+
+On November 24, 2026, four pinned E-cores on a shared Core Ultra 7 270K Plus
+published a k=28, strength-2 member through the ordinary batch writer.
+Timing starts at process launch and ends at successful exit. The two builds
+contain the same C++ member generator. Each row is one run.
+
+| Build | Peak process RAM | Seconds per published member |
+|---|---:|---:|
+| SYCL/AdaptiveCpp | 7.85 GiB | 38.47 |
+| CUDA-only | 7.84 GiB | 36.83 |
+
+The native and reference generators produced the same SHA-256 across all
+268,498,840 sorted fragments, including duplicates. Both 1,002,771,036-byte
+files matched the independent reference byte for byte and passed full-proof
+checks. A two-member k=28 group using automatic
+construction, four threads and a 12 GiB RAM budget took 80.95 seconds through
+process exit, or 40.48 seconds per member. Its file matched the independent
+two-member reference and passed 145 full-proof checks.
+
+The k=22 file also matched on Linux and Windows.
+The Windows grouped CPU path published the same k=28 file using four threads
+and RAM-only construction in 51.20 seconds on a different shared host.
+
+On a Ryzen 7 5800X with an RTX 3070, the harvester had 17,886 plots loaded.
+Twelve k=24, strength-2 members went to one separate test HDD with four
+host cores available to each batch. Elapsed time includes publication.
+
+| Devices | Whole job | Seconds per member | Members completed by CPU / GPU |
+|---|---:|---:|---:|
+| CPU | 38.51 s | 3.21 | 12 / 0 |
+| GPU | 11.05, 11.12 s | 0.92–0.93 | 0 / 12 |
+| CPU and GPU | 9.35, 9.31 s | 0.78 | 2 / 10 |
+
+Every job published the same twelve files. With the previous cold-start
+estimate the CPU stood down for all twelve members. On a shared RTX 4090
+workstation, the updated scheduler left a two-member k=24 job to the GPU.
+It finished in 0.63 seconds and both files matched.
+
+On the shared Core Ultra 7 270K Plus workstation, a 24-plot k26,
+strength-2 queue finished in 12.69 and 10.19 seconds with the RTX 4090
+alone. With the CPU also eligible, it finished in 8.85 and 11.00 seconds.
+Each mixed run assigned 23 plots to the GPU and one to the CPU. The runs
+alternated GPU, mixed, mixed, GPU. A sampled file from each run passed full
+proof verification.
+
+## CPU plotting memory experiment
+
+On Linux, each variant published the same k=28, strength-2 member using
+four pinned E-cores on a shared Core Ultra 7 270K Plus. The three C++
+variants used the same writer and publication path in a test harness.
+Each row is one run through process exit.
+
+| CPU generation path | Peak process RAM | Seconds per published member |
+|---|---:|---:|
+| Upstream final fragment vector copy (former standalone path) | 12.13 GiB | 43.43 |
+| Move the fragment vector (former grouped and pooled path) | 10.13 GiB | 42.93 |
+| Move the vector and release unused table pages before export (prototype) | 8.13 GiB | 42.94 |
+| cpos v0.3.0, normal CPU plot and group writer | 7.28 GiB | 58.18 |
+
+The cpos generator reused seven arrays of 32-bit words across plotting
+stages. Its separate 16 GiB scratch reservation is virtual address space.
+The RAM column measures peak resident memory for each process.
+
+All three C++ files matched byte for byte. The cpos file differed only
+in its memo. All four passed full-proof checks. At k=22, nine interleaved
+runs per variant measured two independent timing improvements. Skipping
+eager zeroing of the table arena reduced median time from 0.602 to
+0.574 s/member. Reserving matched-output space in batches took
+0.572 s/member. Their combined effect and their k=28 timings are unmeasured.

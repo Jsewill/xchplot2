@@ -1,0 +1,162 @@
+# Configure the CLI
+
+Save recurring plot, farm and compute options in a configuration file. Pass an option on the command line to override the saved value for one run.
+
+## Choose a configuration file
+
+`--config FILE` loads a configuration file. Without it, xchplot2 looks for
+`$XDG_CONFIG_HOME/xchplot2/config.toml`, falling back to
+`$HOME/.config/xchplot2/config.toml` (on Windows, `%APPDATA%\xchplot2\config.toml`).
+If that file is absent, commands use their built-in defaults. An existing
+configuration must be readable and valid. A file named with `--config`
+must also exist. Configuration errors stop the command before work starts.
+The supported syntax is a small TOML
+subset with named sections, scalar `key = value` entries, double-quoted
+strings, and `#` or `;` comments. Specify each key once per section.
+Double-quote values that contain spaces or literal delimiters. Paths and
+addresses such as `/mnt/plots` and `[::1]:18444` work unquoted.
+Inside quotes, use `\\` for a backslash and `\"` for a double quote.
+Arrays, nested tables, and multiline strings are unsupported.
+
+Use long option names without `--`. Keys before the first section apply
+to every command. Entries in `[defaults]` override those keys. A command
+section such as `[plot]`, `[fill]`, or `[bench]` overrides the defaults.
+Use `[compute]` for shared compute options, `[compute.join]` or
+`[compute.broker]` for a specific compute command, and
+`[compute.plotting.add-pool]` or `[compute.plotting.remove-pool]` for a
+plotting action. Explicit command-line options take precedence. xchplot2 checks
+section names, option names, and option values throughout the file before
+starting a job. It checks paths, available resources, and options that depend
+on one another when it runs the selected command.
+
+Farm inspection and control commands apply the defaults their mode accepts.
+For example, `plan --metadata-only` and `plan --assess-jobs` read the saved
+harvester profile even when `[plan]` sets `harvester` for new plans.
+
+Supply `--harvester-log DIR FILE` and `--relocate OLD NEW` on the command line
+or in an argument file. Each requires two paths, and each configuration entry
+holds one scalar value.
+
+```toml
+[plot]
+out = "/mnt/plots"
+num = 10
+
+[bench]
+k = 28
+num = 10
+warmup = 2
+devices = "gpu"
+keep = false
+```
+
+Save the example as `plotter.toml`. The plot command reads its destination from `[plot]`. Replace the public values with your own plotting keys.
+
+```bash
+xchplot2 plot --config plotter.toml -f FARMER_KEY -c POOL_ADDRESS
+xchplot2 bench --config plotter.toml -o /scratch --num 3
+```
+
+## Argument files
+
+`@FILE` inserts whitespace-separated arguments from a file. For example,
+save these lines in `bench.args`:
+
+```text
+# Reusable benchmark options
+--k 28
+--num 10
+--warmup 2
+--devices gpu
+```
+
+```bash
+xchplot2 bench @bench.args -o /scratch --num 3
+```
+
+Numeric arguments must consume the whole value: `28junk` is rejected rather
+than interpreted as `28`. Decimal integers retain optional signs and leading
+whitespace; size arguments retain their documented units and fractional forms.
+
+Later flags override earlier values. `@~/bench.args` expands the leading
+`~/` in the argument-file path. If the file cannot be opened or read, the
+command exits before starting work. Inside the file, `#` starts a comment;
+shell quoting, variable expansion, and nested argument files are unsupported.
+Use the configuration file or directly quoted CLI arguments for paths with
+spaces. For `plan` and `fill` destination lists, use
+[`--paths-from` or `--paths0-from`](fill.md#group-construction-on-your-filesystem).
+Pass `--config` directly on the command line, not inside an argument file.
+
+## Shell completions
+
+`xchplot2 completions bash|zsh|fish` writes a completion script to stdout.
+For Bash, load it in the current shell or add this line to `~/.bashrc`:
+
+```bash
+source <(xchplot2 completions bash)
+```
+
+For zsh, save the output as `_xchplot2` in a completion directory:
+
+```zsh
+mkdir -p ~/.zsh/completions
+xchplot2 completions zsh > ~/.zsh/completions/_xchplot2
+```
+
+Add `fpath=(~/.zsh/completions $fpath)` to `~/.zshrc` before its `compinit`
+call. If completion is not initialized there, follow it with
+`autoload -Uz compinit` and `compinit`.
+
+For fish, install the generated script in its completion directory:
+
+```fish
+mkdir -p ~/.config/fish/completions
+xchplot2 completions fish > ~/.config/fish/completions/xchplot2.fish
+```
+
+Regenerate saved scripts after upgrading. Completion suggestions cover
+common commands and options; use this reference for the complete command guide.
+
+## Plotting controls
+
+Supply these flags directly or save their long names in the matching command
+section of `config.toml`. Sizes accept bytes or binary suffixes such as `512M`
+and `4G`. When migrating an old MiB value, include the `M` suffix. For example,
+replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
+
+| Option | Effect | Former environment setting |
+|---|---|---|
+| `--max-vram SIZE` | Limit local GPU memory admission. Zero uses measured headroom. | `POS2GPU_MAX_VRAM_MB` |
+| `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
+| `--phase-timing on\|off` | Print stage times. Each completed ordinary plot reports compression, buffered writing, stdio flush, file sync, close and publication including directory durability. Group jobs report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
+| `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
+| `--check-vram on\|off` | Warn by default when sampled dedicated GPU memory use exceeds the modeled budget. Set to `on` to make the check fatal. | `POS2GPU_ASSERT_VRAM` |
+| `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
+| `--drain-slots N` | Use one to three pinned output slots in single-member streaming. The RAM budget accounts for this ring before selecting tables to spill. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
+| `--spill-io-threads N` | Use one to 32 threads per single-member spill job. Default two. | `XCHPLOT2_SPILL_IO_THREADS` |
+| `--allow-ram-temp on\|off` | Permit single-member spill to RAM-backed storage. It consumes host RAM outside the spill budget. | `XCHPLOT2_ALLOW_RAM_TEMP_DIR` |
+| `--adaptive-cpu on\|off` | Adjust automatic batch CPU concurrency alongside GPUs using measured rates. | `XCHPLOT2_CPU_ADAPTIVE` |
+| `--pipeline-peer-copy on\|off` | Use device memory for the two-GPU pipeline handoff. | `POS2GPU_PIPELINE_PEER_COPY` |
+| `--host-guard on\|off` | Add guard regions to pinned host allocations for debugging. | `XCHPLOT2_HOST_GUARD` |
+| `--sycl-cpu-test on\|off` | Run SYCL kernels on a CPU for backend qualification. Ordinary CPU plotting uses the native C++ generator. | `XCHPLOT2_SYCL_CPU_BENCH` |
+
+Grouped plotting and `compute join` accept the local GPU cap, VRAM margin,
+phase timing and GPU trace. Single-member `plot`, `batch` and `bench` also
+accept the worker, spill and pipeline controls above. Check the command's
+`--help-all` for its options.
+
+Use `--tier` for `XCHPLOT2_STREAMING_TIER`, `--temp-dir` for
+`XCHPLOT2_TEMP_DIR`, and `--cpu-workers` for a specific CPU worker count.
+Replace `--max-ram` with `--max-host-ram` (or `-M`). The system temporary
+directory is the fallback for single-member spill. CPU affinity, the memory
+admission check and the slower-worker tail guard now follow the scheduler.
+
+## Environment variables
+
+Standard environment settings still locate user directories, the Chia
+configuration and installed toolchains. Driver settings such as
+`ACPP_VISIBILITY_MASK` belong to the backend. Cargo builds accept build-time
+selectors because `cargo install` does not forward CMake options. Direct CMake
+and container builds accept explicit build arguments. See [installation](../INSTALL.md).
+
+[Command reference](../REFERENCE.md)

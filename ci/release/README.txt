@@ -1,79 +1,58 @@
-xchplot2 — SYCL/AdaptiveCpp binary
+xchplot2 for Linux — SYCL
 
-This archive includes NVIDIA, AMD, and Intel GPU backends together.
-Keep bin/ and lib/ together when moving the extracted directory.
-Run ./bin/xchplot2 --help or ./bin/xchplot2 devices from that directory.
+Open a terminal in the extracted directory containing bin. Run
+./bin/xchplot2 devices -v to see the supported adapters and available memory.
+Keep the extracted tree together. Use --version to identify the build.
 
 Replot a full PoS1 farm
 
-Run this on the harvester to replace eligible PoS1 plots in its configured
-plot directories. On a full drive the default can delete old plots to make room.
+On the harvester, replace FARMER_KEY with the public key from chia keys show
+and POOL_ADDRESS with the Plot NFT contract address from chia plotnft show.
+An OG pool uses -p POOL_KEY in place of -c POOL_ADDRESS.
 
   ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
-Use the farmer public key from chia keys show and the Plot NFT contract
-address from chia plotnft show. xchplot2 looks for chia on PATH, then in
-the usual install locations. The data directory defaults to CHIA_ROOT if
-set, otherwise ~/.chia/mainnet. You can override either with
---chia-executable FILE or --chia-root DIR.
+On a full drive the default can delete old plots before replacements are
+ready. Add --replot-delete-ahead off to wait for replacements if space
+permits. For an optional key-free preview, run ./bin/xchplot2 plan --replot.
+Chia's configured directories are the default. Execution needs a synced
+full node with active PoS2, a connected farmer, harvester and running solver.
 
-fill plans automatically. For an optional preview, run this without keys.
+Fill free space with one remote worker
 
-  ./bin/xchplot2 plan --replot
+On the machine with the drives, give the directory containing your mounted
+plot drives. This keeps existing plots and starts a LAN pool when RAM permits.
 
-To keep each old plot until its replacement is ready, add
---replot-delete-ahead off to fill and to any preview.
-Resume with ./bin/xchplot2 fill DIR on a member drive.
-The farmer, harvester, solver and synced full node must support active PoS2.
+  ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
 
-Fill drives with one remote worker
+On the worker, leave this running. The worker needs no plotting keys.
 
-To use free space and keep existing plots, run each command from the extracted
-xchplot2 directory on the machine named below.
+  ./bin/xchplot2 compute join
 
-  Machine with the plot drives
-    ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
+Press 3 on the plotting machine for worker deliveries. Press q to hide the
+dashboard or Enter on an empty line to reopen it. A new pool admits machines
+that can reach its enrollment listener. See the guide for approval policies.
 
-  Remote worker
-    ./bin/xchplot2 compute join
+Resume a saved job with ./bin/xchplot2 fill DIR on an available member drive.
+Check a finished plot with ./bin/xchplot2 verify FILE --full --trials 100.
 
-Replace /mnt/farm with your plot directory or the parent of your mounted
-plot drives. Use the same kinds of plotting keys as above. The worker
-needs no keys or drive paths. The optional --tui opens the dashboard immediately.
-On first use, fill starts a compute pool when RAM permits. Leave the worker
-running. Press 3 for Workers on the plotting machine to see its deliveries.
-If you started fill without --tui, press Enter on an empty line to open the
-dashboard. Press q to hide it while plotting continues.
+System requirements
 
-Requirements:
-  Linux x86_64 with glibc 2.39+ (Ubuntu 24.04 or a compatible system).
-  Or Linux ARM64 with glibc 2.43+ (Ubuntu 26.04 or a compatible system).
-  x86_64 with AES, SSSE3, and SSE4.1, or ARMv8-A with crypto extensions.
-  Standard OS libraries; GPU plotting also needs a compatible driver.
+Linux x86-64 needs glibc 2.39+ and AES, SSSE3 and SSE4.1. Linux ARM64
+needs glibc 2.43+ and ARMv8-A crypto extensions. On Ubuntu install
+libstdc++6, libnuma1 and libelf1t64. AMD also needs libdrm2 and libdrm-amdgpu1.
 
-On Ubuntu 24.04, install the OS libraries with:
-  sudo apt install libstdc++6 libnuma1 libelf1t64
+For GPU plotting install a matching driver. NVIDIA x86-64 supports Maxwell
+and newer with CUDA 12.9.1 (driver 575.57.08+ recommended). AMD needs a GPU
+supported by the bundled HIP runtime. Intel needs the Level Zero compute
+driver. ARM64 GPU plotting is experimental. The install guide lists driver,
+OpenCL and ARM64 requirements. Development toolkits are unnecessary.
 
-NVIDIA: Maxwell or newer; driver 575.57.08+ recommended for CUDA 12.9.1.
-AMD: hardware supported by the bundled ROCm 7.1.1 runtime (Ubuntu HIP 7.1.0
-and compiler libraries 7.1.1 on ARM64) and a compatible
-amdgpu kernel driver; libdrm2 and libdrm-amdgpu1 must be installed.
-Intel: an Intel GPU compute driver providing libze_intel_gpu.so.1.
-See the installation guide for driver requirements and known limitations.
-ARM64 includes CUDA for Linux SBSA and an OpenCL backend for devices with
-SPIR-V, Intel USM or fine-grained system SVM, and 64-bit atomics. Plotting
-also needs a supported live free-memory counter for the selected adapter.
-Every backend needs a matching ARM64 GPU driver. GPU plotting on ARM64
-remains experimental.
+Dependency notices are in licenses/.
 
-AdaptiveCpp, LLVM, CUDA and HIP runtimes, the Level Zero loader, and the
-SPIR-V translator are included under lib/.
-No CUDA, ROCm, LLVM, or AdaptiveCpp development installation is needed.
-Dependency licenses are under licenses/.
-GPU drivers and core OS libraries are not bundled.
-
-Usage: https://github.com/Jsewill/xchplot2
-Installation: https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md
-Commands and shared compute: https://github.com/Jsewill/xchplot2/blob/main/REFERENCE.md
-Intel settings: https://github.com/Jsewill/xchplot2/blob/main/REFERENCE.md#troubleshooting
-Report issues: https://github.com/Jsewill/xchplot2/issues
+Installation and driver requirements
+  https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md
+Plotting, compute policies and recovery
+  https://github.com/Jsewill/xchplot2/blob/main/REFERENCE.md
+Report an issue
+  https://github.com/Jsewill/xchplot2/issues

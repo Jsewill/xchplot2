@@ -1,0 +1,320 @@
+# Plot files and resume jobs
+
+Create a fixed number of plot files, recover an interrupted batch, or add members to a published group.
+
+| Goal | Command or option |
+|---|---|
+| Make a fixed number of independent files | `plot -n N` with your public plotting keys |
+| Put multiple members in each file | `--group-members N` |
+| Resume a saved job | `batch /path/to/job.tsv --resume` |
+| Use space across an entire drive or farm | [Fill drives](fill.md) |
+
+Protect the private manifest named at startup. It lets you resume the same plot identities.
+
+## Create and resume a plot
+
+To plot a single k28 file at the default strength of 2, supply your farmer
+public key and one pool identity. Replace `FARMER_KEY` with the farmer public key from
+`chia keys show` and `POOL_ADDRESS` with the Plot NFT contract address from
+`chia plotnft show`. Omit `-o` to write in the current directory, or add `-n 10` to make ten files.
+
+```bash
+xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots
+```
+
+| Option | Meaning |
+|---|---|
+| `-k`, `--k K` | 28 for farming (default); even sizes 18..26 for testing |
+| `-n`, `--num N` | Number of independent output files; default 1 |
+| `--group-members N` | Members per file, 1..65535; default 1 |
+| `--compute auto\|off` | Use saved compute pool membership when present; default `auto` |
+| `-s`, `--strength S` | Proof strength from 2 through `min(17, k - 3)` (default 2) |
+| `-f`, `--farmer-pk HEX` | Required for a new plot. Farmer public key, 96 hex characters. |
+| `-p`, `--pool-pk HEX` | Choose one pool identity. This form takes a 96-character hex public key. |
+| `--pool-ph HEX` | Alternative pool identity for a 64-character hex puzzle hash. |
+| `-c`, `--pool-contract-address ADDRESS` | Alternative pool identity for a contract address starting with `xch1` or `txch1`. |
+| `-o`, `--out DIR` | Output directory; default current directory |
+| `-d`, `--devices SPEC` | Select [GPUs and CPU workers](hardware.md#identify-your-device) |
+| `-M`, `--max-host-ram SIZE` | Host-memory budget, such as `8G` or `512M` |
+| `-t`, `--temp-dir DIR` | Temporary storage for spill or grouped construction |
+| `-j`, `--workers N` | Shared plotting CPU budget for grouped construction |
+| `-r`, `--resume` | Recover the saved job and skip validated completed files |
+| `-i`, `--plot-index N` | Member index; must be 0 for single-member groups |
+| `-g`, `--collection N` | Collection number (default 0). |
+| `-S`, `--seed HEX` | Optional 64 hex characters for reproducible identities |
+| `-v`, `--verbose` | Print additional worker and plotting details |
+
+Supply the farmer key and one of the pool key, puzzle hash, or contract
+address forms. See [plot indices and collections](#plot-indices-and-collections)
+for the grouping distinction. Full help: `xchplot2 --help`.
+Only k28 is valid for farming. Smaller sizes exercise construction, recovery
+and proof validation in tests; their output is not farmable.
+
+On a host that is short of RAM for the tier its GPU lands on, add
+`--temp-dir <path>` to choose where the automatic disk-offload writes
+(`--max-host-ram` to bound it explicitly, `--no-auto-spill` to turn it
+off) — see [Host RAM and disk-offload](hardware.md#use-host-ram-and-disk-spill).
+
+### Save your job identity
+
+Before plotting starts, `plot` saves the prepared identities and private keys
+in an owner-only `xchplot2-job-*.tsv` manifest. It normally lives in the
+output directory. If that filesystem cannot protect the manifest, xchplot2
+prints its path under `$XDG_STATE_HOME/xchplot2/plot-jobs` on Linux
+(default `~/.local/state/xchplot2/plot-jobs`) or
+`%LOCALAPPDATA%\xchplot2\plot-jobs` on Windows. Each job keeps its own
+manifest. Use `--manifest FILE` to choose a location that supports private
+files.
+If plotting is interrupted while preparing identities, rerun the original
+command. Once the complete manifest has been saved, use `--resume`.
+
+Repeat the same `plot` command with `-r`/`--resume` (or `--skip-existing`) to
+recover its saved job, including when no `--seed` was supplied. In a shared
+output directory, automatic resume checks the current user's saved manifests
+in that directory and in account storage.
+If several saved jobs match, select one with `--manifest FILE`. The original keys,
+plot parameters, count, and output directory must match. The saved job selects
+its plotting engine even if the machine's compute enrollment has changed.
+Devices and memory settings can change. Resuming an unseeded job requires
+its original manifest, whether selected automatically or with `--manifest`.
+A fixed `--seed` can reconstruct missing manifests when used with the
+original storage owner and plotting options. New grouped manifests identify
+whether their seed was local or owner-scoped. An older grouped manifest in a
+shared directory can leave its owner ambiguous. In that case, select the
+original manifest path with `--manifest FILE`.
+An ordinary run without `--resume` starts a new job.
+
+Paths that pass through a directory link or junction followed by `..` use
+the operating system's path rules. If an older build saved a job in a
+different directory, use the destination recorded in its manifest to resume it.
+
+### Resume from a manifest
+
+Alternatively, resume directly from the saved manifest without repeating
+the key or plot arguments:
+
+```bash
+xchplot2 batch /path/to/job.tsv --resume
+```
+
+Resume skips files after checking their header identity, memo, chunk index,
+file bounds and publication. If syncing a destination directory fails after
+a plot appears, fix the storage error and repeat the job with `--resume`.
+On Windows, local NTFS uses write-through renames. On ReFS or a network
+volume, resume needs write access to an ordinary plot to confirm a replacement
+was flushed.
+If a previous build reported a GPU error while writing
+a file, use `xchplot2 verify FILE --full` to check a sample of its proofs.
+If a saved job stops, `plot` and `batch` print a command to resume from its
+original manifest, even in quiet mode. For grouped jobs, they show how many
+requested files they confirmed complete in each collection. The resume
+command keeps the selected devices, memory limits and construction options.
+If you moved a finished group to a different drive, check that drive before
+resuming. Resume looks for completed files in the recorded destination.
+When an ordinary job loses its GPU, the suggested command selects
+`--devices cpu` and keeps the host RAM limit. With
+`--continue-on-error`, workers continue past per-plot failures. A worker
+that loses its GPU stops claiming plots. Other selected workers can finish
+the remaining queue. Manifest paths may
+be double-quoted to include spaces, quotes, or backslashes; line breaks in
+paths are unsupported.
+
+### File publication and interruptions
+
+The single-member batch engine writes to an exclusively created temporary file
+in the output directory, flushes its original file descriptor, and atomically
+renames it on completion. Concurrent writers use separate temporary
+files. A writer can report a conflict if another process is publishing or
+growing the same path. Resume checks the header identity, memo, chunk index,
+and file bounds. For a saved `plot` job it also derives each group ID from
+the private memo. If a memo has changed, restore the original job manifest
+before resuming. A damaged payload or index can be regenerated when the
+single-member header and memo still identify the requested plot. Resume can
+use a verified, uniquely assigned group at its new location even when another
+file occupies the previous path. When the requested group needs to be
+written and another file occupies its path, xchplot2 preserves that file
+and reports the conflict. Move it aside or choose an unused output name.
+On Windows, if another program has a possible match open for writing,
+let it finish and repeat the same resume command.
+If `grow` has extended a completed group, `plot --resume` and `batch --resume`
+preserve its members and can still reconstruct missing files in the same job.
+Grouped construction normally appends `.partial` to a `.gplot` or `.plot2`
+filename. For other output names, or when a working name exceeds the
+filesystem's component limit, xchplot2 keeps the checkpoint under
+`.xchplot2-work-<owner>/<requested filename>/` on the same destination.
+Directory jobs also use this workspace when extending a published group,
+so a filename chosen by the operator survives interrupted growth.
+`<owner>` is the account's numeric user ID on Linux or security
+identifier on Windows. In a shared destination, other accounts can look up
+reserved filenames. Working plot data uses the destination's permissions on
+FAT and exFAT. Job records that require private access stay in the account's
+private state directory when the destination cannot protect them.
+On a Windows share with a separate login, back up `%LOCALAPPDATA%\xchplot2`
+as well as the working files. It records which filename index belongs to
+your plotting account, so a restarted job can reopen its checkpoints.
+Linux directories with case folding enabled also use this layout so alternate
+spellings find the same checkpoint during construction. Older jobs resume in
+`.xchplot2-work/`.
+If that directory belongs to another account and a new plot could use the
+same checkpoint, have its owner check the saved job before continuing.
+An older sibling checkpoint whose name exceeds the limit under an alternate
+spelling can require the original name from the manifest. A finished group
+renamed to `archive.partial` or `archive.gplot.partial` may have the same
+bytes as an older checkpoint awaiting publication. If the only matching
+group has a checkpoint or reserved working name, the diagnostic shows its
+path. If you renamed the finished file, move it to an unused `.gplot` name
+in that destination and retry. For interrupted construction, resume the writer
+with its original output name. Once complete, xchplot2 publishes the requested
+name without copying the data or replacing an occupied file. On Linux filesystems without exclusive rename,
+group publication uses a hard link and a user extended attribute to recover
+the move after interruption. Use an owner-controlled or sticky output
+directory on such mounts. Linux NFS clients need server-managed file locks
+(`local_lock=none`). On Windows and on Linux NFS exports, keep the empty
+`.xchplot2.directory.lock` in the plotting directory and allow every plotting
+account to open it. A Windows writer on the storage machine coordinates with
+writers using the same directory over SMB. If a reader keeps a previous
+name open during growth, close that reader and resume the original command.
+If the mount lacks the required locking or publication features, run the
+writer on the storage server or choose another destination.
+`grow` also removes the final name while extending a file.
+Resume interrupted growth with `grow` on the original final path. Use the
+saved `fill` job to change its reserved outputs. Independent plot filenames
+can share an ordinary fill destination. A migration reserves its destination
+for the saved job.
+A first `Ctrl-C` asks active work to stop safely; a second aborts immediately.
+GPU batch workers finish their current plot. A CPU worker can stop during
+member generation and regenerate that member on resume. Grouped construction
+can stop at a recovery checkpoint before the file is complete.
+
+## Batch manifests
+
+`batch` consumes the manifest saved by `plot`, or one prepared with existing
+plot identities. Device, tier, memory, progress, and recovery options work
+as they do for `plot`:
+
+```bash
+xchplot2 batch /path/to/job.tsv --devices gpu --resume
+```
+
+Ordinary single-member and raw manifests have nine whitespace-separated fields in this order:
+
+```text
+k strength plot_index collection format group_id_hex memo_hex out_dir out_name
+```
+
+`format` is `gplot-v2` for a single-member group (index 0), or `raw-v2`
+for a temporary member consumed by the group assembler. `group_id_hex` is
+64 hex characters; the member ID is derived from it, the index, and collection number.
+`memo_hex` encodes up to 255 bytes (`""` represents an empty memo).
+`plot --group-members N` and automatic shared plotting save `gplot-v2-grouped`
+rows with a tenth field, the member count. This explicit format prevents older
+binaries from silently treating a grouped job as single-member output. Grouped
+rows start at index zero; `batch` selects grouped construction for that format.
+Use a separate manifest for grouped rows when also plotting ordinary
+single-member or raw rows. A manifest can use different supported k-sizes
+and strengths.
+
+On a fresh `batch`, each row writes its requested filename. With
+`--resume`, a unique farmable group can be located under another name
+on the same destination, including in a subdirectory. The reader checks the
+group ID, collection, k, strength, memo and file structure and verifies the
+group contains at least the requested number of members.
+This applies to both generated and handwritten manifests. If several rows
+request the same group identity, their distinct filenames select the intended
+copies. Raw assembly members resume at their requested paths, where the
+writer also checks the member index.
+
+The Chia PoS 2.0 network uses k=28.
+Legacy manifests with a testnet boolean and per-plot ID are rejected.
+Memo and path fields accept double quotes, with backslash escapes
+for quotes and backslashes. `out_name` must be a filename, not a path;
+relative `out_dir` paths resolve from the working directory. Blank lines
+and `#` comments are ignored. Invalid rows are rejected before plotting.
+Choose distinct paths for the manifest, plot files, and their working files.
+Alternate spellings of one filename, including a DOS 8.3 alias on a volume
+that assigns short names, conflict before any row starts plotting. When a
+short name could be assigned to another row, choose a different filename.
+Comparing ambiguous new names can briefly create a directory in their
+destination or its nearest existing parent.
+Each output reserves its `.partial` checkpoint. Grouped outputs also reserve
+their `.external` checkpoint directory and `.external.retired-*` siblings.
+Leave `.xchplot2-work` and `.xchplot2-work-<owner>` for xchplot2 when
+choosing plot and manifest paths. Linux also uses temporary index directories
+named `.xchplot2-index-` followed by six ASCII letters or digits.
+Prefer the automatically saved manifest for recovery; see
+[Security](../SECURITY.md) before sharing manifests containing private keys.
+
+An earlier GPU batch implementation could write fragments using a previous
+row's k-size or strength while recording the requested values in the header.
+If you used a mixed grouped GPU manifest with that version, run
+`xchplot2 verify FILE --full` on every completed output and check for a
+positive full-proof count. Affected files can pass the ordinary quality
+check. Resume can also accept their headers or publish an already assembled
+checkpoint. To recover a failed, interrupted, or uncertain row, copy it
+into a manifest and change only its output directory to a fresh, empty
+directory outside the harvester's plot directories. Run `xchplot2 batch`
+on the new manifest and verify the result with `--full` before replacing
+the old file.
+
+## Growing an existing group
+
+```bash
+xchplot2 grow /plots/example.gplot --max-members 8
+```
+
+`grow` requires an existing ordinary v2 group file and recovers interrupted
+construction before extending it. It reads the file's identity and parameters;
+keys are unnecessary. `--max-members N` is the desired total membership, with
+a maximum of 65535. Capacity and construction limits can stop growth earlier.
+If several additions are ready, request their final membership in one command.
+For example, growing a 72-member file to 74 lets the plotter publish both
+additions in one rewrite when they fit the RAM and capacity budgets.
+Incremental growth reads existing chunks during sizing and encoding. Separate
+requests for 73 and 74 each require a rewrite. `--batch-members` can also
+limit how many additions fit in one rewrite.
+Use `plot` to create a new named job, or `fill` to manage a directory layout.
+On Linux, use `cp --reflink=never` when making a copy to grow. Growth refuses
+extents reported as shared. A filesystem that cannot report sharing needs
+enough free space to copy the existing file and keep its recovery workspace.
+
+After growth, run `xchplot2 verify /plots/example.gplot --full` to check
+proofs in the updated file. Saved fills and `batch --resume` can locate a
+renamed group by its contents. A fresh `batch` uses the filename in each row.
+
+## Plot indices and collections
+
+Every ordinary v2 group starts at member index zero. `plot -n N` writes N
+independent `.gplot` groups with fresh keys. `--group-members M` chooses
+how many members each file contains.
+`--seed` and saved-job resume preserve those identities. The collection number (u8)
+selects a challenge-isolation boundary. Every member of a group shares its
+group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || collection`.
+For `plot`, `--collection N` (`-g N`) chooses one number from 0 through 255
+for every file in that command. It defaults to 0. For a new `plan` or `fill`,
+the same option sets the first collection on each drive. Each subsequent
+file advances the number, wrapping from 255 to 0. Omit the option to let
+the planner spread collections across the farming filter. [Farming layout](farm-layout.md#size-groups-for-your-harvester)
+In planner JSON, each destination's `collection_slots` counts the collections
+available per identity family. For PoS2 plots, the `collection` field in
+inventory JSON (schema 3 and later) gives the number read from the plot header.
+
+The official version 2 format from
+[pos2-chip PR #118](https://github.com/Chia-Network/pos2-chip/pull/118)
+stores a group size and assumes member indices start at zero. Installed
+`plot`, `fill` and `grow` commands write this ordinary format. The separate
+[experimental grouped-job runner](../contrib/pos2-reference/README.md#experimental-grouped-jobs)
+retains shared-ID files with nonzero starting indices. Those files require
+the explicitly marked 0x82 reader extension, which unmodified upstream
+readers cannot read.
+
+PoS2 1.0 changes the Feistel cipher as well as the file format. Old raw plots,
+earlier experimental groups, and saved jobs require replotting; renaming or
+rewriting their headers is insufficient. `--testnet` / `-T` are rejected:
+PoS2 no longer has a separate testnet Xs hash. Both pool modes now use the
+V2 taproot derivation in
+[chia-blockchain PR #21500](https://github.com/Chia-Network/chia-blockchain/pull/21500).
+[Farmer plot-group integration](https://github.com/Chia-Network/chia-blockchain/pull/21566)
+merged on 2026-10-28. Development integration and format/proof interoperability
+do not establish support in a released farmer or network activation.
+
+[Command reference](../REFERENCE.md)

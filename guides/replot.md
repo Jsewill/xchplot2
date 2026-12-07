@@ -1,0 +1,665 @@
+# Replot a full PoS1 farm
+
+Replace eligible PoS1 plots with k28 group files while the farm is running. Start on the harvester that sees the plot files and has access to its Chia services.
+
+[First replacement on a full drive](#free-space-for-the-first-replacement) · [Early-deletion limit](#set-a-limit-on-early-deletion) · [Restore a replacement](#restore-a-replacement-from-backup) · [Pause or resume](#monitor-or-pause-a-migration) · [Nonstandard readers](harvester-setup.md)
+
+## Start a replot
+
+On the harvester, replace `FARMER_KEY` with the farmer public key from `chia keys show` and `POOL_ADDRESS` with the Plot NFT contract address from `chia plotnft show`. This command uses Chia’s configured plot directories. On a full drive, the default can delete eligible PoS1 files to make room for their replacements.
+
+```bash
+xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
+```
+
+`fill` plans the replacement itself. For an optional preview, use `plan` or
+`fill --plan-only`. You can see the selected drives and files before starting.
+
+```bash
+xchplot2 plan --replot
+```
+
+| For a new local Chia replot | What happens if you leave it out |
+|---|---|
+| `--chia-executable FILE` | xchplot2 looks for the Chia CLI on `PATH`, then in the usual install locations. Set this to choose a particular installation. |
+| `--chia-root DIR` | Uses `CHIA_ROOT` if set, otherwise `.chia/mainnet` under your home directory. Set this if you keep Chia data elsewhere. |
+| Plot directories | Uses the directories in the harvester configuration. Extra paths add to the inventory. Use `--replot-source-root DIR` to choose which directories can supply old plots for replacement. |
+| `-f` and one pool identity | A preview needs neither. Supply both when starting a new job. An existing job restores its keys on resume. |
+| `--tui` | Starts with ordinary terminal output by default. Press Enter on an empty line during an interactive fill to open the dashboard. |
+
+When you replot, xchplot2 reads the activation height and eligible strengths
+from the full node for your selected network.
+
+xchplot2 searches the absolute directories on `PATH` first. On Linux it then
+checks `/usr/bin/chia`, `/usr/local/bin/chia` and `~/.local/bin/chia`.
+On Windows it checks the CLI in Chia’s
+per-user and system-wide installations. If you installed Chia in a virtual
+environment, activating it puts its CLI on `PATH`. [Chia installation locations](https://docs.chia.net/reference-client/install-and-setup/installation/#cli)
+
+A local harvester profile with configured readers supplies its own paths.
+For a Gigahorse or DrChia farm, select the matching `--farm-adapter` and
+provide its executable or use a profile with that reader configured.
+
+### Free space for the first replacement
+
+On a drive with too little room for the first replacement, the default can
+retire selected old plots to start. A new automatic review spreads the old
+plots across replacement groups according to their planned sizes. It can
+assign additional old plots to a group if storage or farming resources require
+them. With early deletion off or capped, automatic group sizing can start
+with a smaller replacement on a tight drive. Once that group is ready, its
+assigned old plots can retire and make room for larger groups. The preview
+lists the first group size, the largest group size and the total planned
+members per drive.
+
+Even a full drive needs some free blocks for the recovery records that
+identify the job and its old files. If the
+preview reports a shortage, free the indicated amount on the named filesystem.
+Before starting a new job on a completely full drive, you can move an old plot
+intact to another configured drive with space, allow the harvester to refresh,
+and repeat the preview. Once a job is saved, keep its selected files in place.
+
+### Resume a replot
+
+Resume an interrupted job with `xchplot2 fill /disk-a/plots`. Its private
+`.xchplot2/grow-replot.review` retains the selection, keys, profile and local
+reader and compute selections. All roots must be present when durable coordination is first
+established. Later, a missing drive waits while independent work can continue;
+resume through an available destination or the saved review.
+After migration completes, `fill DIR` uses ordinary farming recovery without
+requiring migration service checks again.
+Construction and compute overrides follow the same rules as saved reviews
+described below.
+
+New jobs without a declared `farm_resources` profile use automatic conservative
+limits. The plotter caps construction at half the local CPU/RAM ceiling, leaves
+additional farming headroom, and reduces allocations when live memory is tight.
+`--workers` and `-M` can lower those limits. The default producer is CPU; an
+explicit GPU selection retains physical-device checks and leaves VRAM headroom.
+Enrolled workers are discovered through the existing shared-compute setup.
+
+During execution, an independently capped health probe checks the synced full
+node, connected farmer/harvester and started solver. Unavailable or stale health
+observations pause work at a recoverable boundary. Local CPU/RAM pressure also
+pauses work. When the selected reader's existing log supplies fresh lookup
+times, slow responses throttle I/O and pause construction; no logging change is
+required. Healthy observations allow recovery. These controls do not establish
+a worst-case proof deadline, GPU preemption or future-filter guarantee. RPC
+health remains available when lookup timing is not exposed.
+
+`plan DIR --replot --save-profile FILE` optionally saves this automatic setup
+and prints continuation commands. It does not require service-cost or queue
+declarations. Saved local profiles and private job bindings retain explicit
+compute choices, including membership directory, broker, local participation
+and offer limits. Explicit command-line choices override saved preferences.
+Portable reviews contain the resource policy, not local credentials or
+executable authority. Automatic resource profiles use schema 2; older binaries
+reject them. Existing schema 1 profiles retain their reviewed-envelope behavior.
+
+### Choose which drives can supply old plots
+
+A fresh replot scan includes directories from the selected reader configurations
+and adds explicit destinations, path-list files and `--discover-drives` results.
+Inventory, replotting and saved plans support farms with thousands of
+directories when the inventory, resource profile and recovery records fit
+their budgets. On one host the automatic resource profile uses one entry for
+CPU, one for memory and one per distinct storage filesystem. Directories on
+the same filesystem share its entry.
+Inventory scans traverse subdirectories on the root's filesystem. Supply mounted child
+filesystems as separate roots. Each mounted child is scanned under its own
+root regardless of the order supplied. An unlisted child mount stops the scan.
+`--discover-farm` enables configuration discovery for ordinary `plan`/`fill` or
+`plan --inventory`. With `--no-discover-farm`, supply every directory that
+contains plots loaded by the selected readers. To keep farming some of those
+directories while replacing plots in others, use `--replot-source-root DIR`.
+Use `--farm-config /path/to/config.yaml /other/reader/root` to include several
+Chia-family configurations. A root names its `config/config.yaml`. The selected
+profile's adapter roots and `--chia-root` are included; otherwise discovery uses
+`CHIA_ROOT` or the normal local Chia root when present. This reads configurations;
+it does not configure services or enroll other machines.
+
+Ordinary `plan` and `fill` use the available directories in those configurations.
+They report configured paths skipped because they are unavailable or excluded.
+Reconnect the original drive and repeat discovery to include it. A directory named
+explicitly must be present for a new job. If one is missing, the diagnostic gives
+a read-only `plan --directory-only` command for the available directories. A saved
+job keeps its existing reservations when a member is offline. Inventory and replot
+need every configured root to account for its farming workload, including roots
+excluded from writing and retirement.
+
+A new job skips read-only plot directories and lists the reason in its preview.
+During a replot their old plots stay in the farming inventory and on disk. If
+every selected drive is read-only, restore write access to a drive you want to
+convert and repeat the preview. A saved migration keeps its reviewed selection.
+
+Paths are normalized and deduplicated. `--exclude-destination /keep-a /keep-b`
+accepts several exclusions at once, including descendants and filesystem
+aliases. On Linux, this includes bind mounts of the excluded directory or a
+subdirectory and mounted filesystems below the exclusion. Excluded locations
+receive no output, scratch or source deletion.
+Their inventoried plots still count toward the active farm's resource demand.
+If automatic resume discovers an ordinary job with an excluded destination
+or a saved scratch grant on an excluded path, `plan` and `fill` stop before
+writing to that job.
+Like `--temp-dirs`, these lists end at another option or `--`; prefix names
+starting with `-` with `./`.
+
+Execution needs a compatible Chia harvester, farmer,
+started PoS2 solver and synced, activated full node. Linux and native Windows use
+native file claims and bounded worker processes. A platform without the required
+telemetry or process controls refuses admission. See the
+[compatibility guide](../contrib/pos2-reference/README.md) for PoS2 reader support.
+
+Replacement routes include solo pool contracts, external pooling and OG pool
+public keys. For an external pool, the farmer must report the configured public
+route, supported pooling protocol, initialized authentication parameters and
+current difficulty. Manually reviewed resource envelopes must cover that
+protocol and a conservative minimum difficulty; automatic policies monitor the
+live services. These RPC observations do not prove pool registration, a
+current authentication token, possession of an OG signing key or acceptance of
+a future proof. By default the first replacement in each destination establishes
+its exact public-key route after publication; migration does not wait for a
+random winning proof or pool partial.
+The selected membership and contract hash must already be appropriate for the
+pool. The [current Pool2 protocol](https://github.com/Chia-Network/pool2-reference#how-it-works)
+uses a RewardPuzzle route tied to the launcher ID and versioned authentication;
+an older contract address is not evidence of that membership. Migration does
+not create or upgrade a Plot NFT or change the wallet's pool membership.
+
+### Inventory existing plots
+
+Inventory must cover every loaded plot root of each configured source and target
+reader, including existing destination data. To inspect or save it separately,
+use `plan --inventory`. The optional installed-reader arguments add authenticated
+observations from the existing services:
+
+```bash
+xchplot2 plan --inventory /disk-a/plots /disk-b/plots \
+  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  --save-plan inventory.plan --json
+```
+
+This reads native file identities, allocated and logical sizes, supported
+public headers and storage sharing. It exports no plot memos, private keys or
+seeds and starts no farming services. Without `--save-plan`, it only reports
+the inventory summary; use `--json` for the complete report. With `--save-plan`,
+the saved inventory includes resource observations and missing settings.
+When selected directories overlap, the deepest selected directory owns its
+subtree in either input order. Hard links and other aliases of the same file
+remain protected from retirement.
+Source files are unchanged in either case. Saving refuses an existing file.
+Pass `--replot-inventory inventory.plan` to reuse the saved inventory with
+`plan` or `fill --replot`; the older `--replot inventory.plan` spelling also works.
+Paths, public identifiers and
+hostnames remain in the report, so review those before sharing it.
+
+File names and extensions do not establish a format or deletion eligibility.
+Supported PoS1 headers can become retirement candidates after rechecking the
+same native files and parsed public header, including ordinary files currently
+unloaded from the reader. A present loaded record must agree with those fields.
+Proprietary PoS1 containers can also become candidates when
+an explicitly selected installed reader reports consistent public plot metadata
+for that exact native object. Filename and size alone are insufficient: native
+identity, timestamps and the observed header bytes are pinned, and the reader's
+plot public key and pool route must bind its reported plot ID. This identifies
+the reviewed object without reconstructing old proofs or claiming its contents
+are valid. Unknown files without that metadata, links, aliases and unreadable
+or changed objects stay protected. Existing PoS2 files remain part of the
+workload and are not PoS1 retirement candidates.
+
+For Gigahorse, DrChia, separate reader hosts or manually declared capacity, use the [harvester resource guide](harvester-setup.md).
+
+### Set a limit on early deletion
+
+Use `--replot-delete-ahead off` to keep each old plot until its replacement is
+ready. With `auto` (the default), the planner can delete old plots first if
+the replacement needs their space or farming resources. A size sets an
+explicit job-wide limit. This example caps early deletion at 200 GiB.
+
+```bash
+xchplot2 plan /disk-a/plots /disk-b/plots --replot-inventory inventory.plan \
+  --harvester mixed-farm.json --compute off --devices cpu \
+  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  --replot-delete-ahead 200G --destination-temp on \
+  --save-plan migration.plan --json
+xchplot2 fill migration.plan --compute off --devices cpu \
+  --harvester mixed-farm.json \
+  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  -f FARMER_KEY -c POOL_ADDRESS
+```
+
+The review fixes the selected source files, replacement batches, destination
+identities and resource assumptions. Inspect the old formats, k sizes, file
+counts and allocated bytes alongside the new k size and member counts.
+Physical bytes do not imply equivalent farming capacity, rewards or fees;
+unavailable value estimates remain unknown. A smaller compressed file need
+not use fewer farming resources.
+
+### Limit a replot by directory or file count
+
+By default the review selects every eligible old PoS1 file in the inventory.
+Use repeatable `--replot-source-root ROOT` to select only exact inventoried
+roots, or `--replot-exclude-root ROOT` to protect exact inventoried roots.
+A root cannot be both selected and excluded. The complete inventory remains
+in the review: excluded and unselected files still consume their declared
+farming resources. Output limits such as `--max-groups` bound replacement
+outputs; they do not bound old-file retirement.
+
+For a bounded initial run, add `--replot-max-source-files N` or
+`--replot-max-source-bytes SIZE`. These limits apply to ranked whole old
+files, using their observed allocated bytes; a file that exceeds the remaining
+byte allowance is skipped. The review reports selected and protected file
+counts and allocated bytes. For example, pair `--replot-max-source-files 1`
+with `--max-groups 1 --max-total-members 1` to bound both old-file retirement
+and replacement work per destination, inspect the result, and save that review
+for execution. A saved review's exact source list remains authoritative.
+
+Replacement outputs retain the destination order in the review. Source mapping
+first checks the reviewed construction and selected verification resource stages,
+placing needed early resource or scratch-space release in the current batch
+even when the source's own filesystem has a later destination. It then favors the same filesystem,
+spreads allocated bytes across replacement outputs, and keeps reader workload
+cohorts together when the active batch can hold them. Bootstrap sources are
+mapped to the output that needs their space.
+Every prefix must still pass the resource, scratch-space and early-deletion
+checks. The fixed mapping governs retirement even when an independent later
+output is constructed ahead of a delayed acknowledgement or missing drive.
+Selection tries bounded alternatives when the ranked choice cannot fit the
+early-deletion limit. A search-bound refusal does not establish that no feasible subset
+exists. It permits no additional retirement; existing pending commitments and
+used early-deletion allowance remain in the private journal.
+
+`--replot-delete-ahead auto|off|SIZE` applies to a fresh replot. The preview
+reports the allocated-byte limit and the saved plan carries it into execution.
+In `auto`, the limit covers the old plots assigned to the three largest
+replacement batches. The planner uses available resources first and selects
+only whole old files when it needs to free more. With `off`, the planner
+reports a batch as infeasible if it requires early deletion.
+
+A size limits the allocated bytes of old plots committed to deletion across
+all drives while their replacements are pending. This includes committed
+deletions still in progress. The allowance survives a restart and becomes
+available again as each mapped replacement is recorded ready. Deleting an old
+plot is irreversible. The limit measures space on disk. Changes in farming
+income require a separate estimate. Temporary space selected with `--temp-dir`
+or `--temp-dirs` is construction scratch.
+
+The 0.15.0 spelling `--reclaim-before-bytes SIZE` still works in scripts and
+configuration files. A size of `0` means `off` with either spelling. An
+existing job keeps its saved limit. If that limit exceeds the ceiling in
+your `[plan]` or `[fill]` config, or the one you supply when repeating
+`--replot` on a destination, the command stops before work resumes.
+Use `xchplot2 status DIR` or `xchplot2 plan --metadata-only PLAN` to
+inspect the saved policy.
+
+External construction with an early-deletion allowance also requires a joint output and
+scratch admission. The review and execution check the actual temporary roots,
+filesystem sharing, full output/checkpoint reservations and outstanding deletion
+commitments before claiming any source. An inadequate `--temp-capacity-bytes` or
+unavailable scratch root refuses the deletion; credit cannot stand in for a
+complete scratch grant.
+
+When none of the selected filesystems supplies a durable directory identity,
+use the `fill` command printed when saving a migration plan to carry its
+scratch selection into execution. The private job remembers a destination-only
+scratch policy. Repeat any separate `--temp-dir` paths when resuming.
+
+Each batch must fit conservative output, construction, recovery and headroom
+allowances. Execution checks actual available space again. A rename or
+quarantine frees no capacity; open handles, snapshots or filesystem behavior
+can delay its release after deletion. Extra free space does not enlarge the
+reviewed replacement schedule.
+
+### Validate replacement files
+
+Every replacement must match its expected identity, memo and parameters and
+pass bounded header, payload bounds and canonical chunk index checks before
+publication. New reviews also save a SHA-256 fingerprint of the entire
+encoded replacement. Optional full-proof verification samples the replacement
+plots. The harvester and farmer must acknowledge a replacement under the
+saved confirmation policy before it can authorize ordinary source retirement.
+
+A newly saved review uses format v7. Before construction, the plan shows
+the destination, assignment ordinal and member count. The JSON `path` is
+`null` until there is a publication name. Completed files use the CNI group
+name. You can rename a completed replacement within its reviewed destination.
+`status` and `fill` find the group by its embedded identity. Keep the
+harvester's plot directories up to date if you move it to a subdirectory.
+If the replacement moves while a source is being retired, fill preserves
+the source or its private claim. Leave the claim in place, let the harvester
+load the replacement at its current path, then resume the same fill.
+
+### Restore a replacement from backup
+
+If you restore a replacement from backup, put one intact copy in its reviewed
+destination and resume the same `fill`. The filename and modification time
+can differ. Fill checks the entire file against the saved SHA-256 and waits
+for both the harvester and the connected farmer to confirm the file at its
+current path. It then saves the restored file's identity and continues. You
+can interrupt this check and resume. `xchplot2 status --from-plan migration.plan`
+shows whether a restore is awaiting confirmation. If two copies match, the
+diagnostic names both. Keep one in the selected destinations and move the
+other to your backup location. If the bytes differ, the diagnostic identifies
+the file to replace. If the destination drive is offline, reconnect it.
+
+Older saved reviews remain readable. They retain their planned output names
+and the original file's identity and timestamps. Reconnect the original drive
+with the file untouched to resume that review. On some filesystems even a
+rename changes the recorded timestamp. A historical review has no whole-file
+fingerprint to authenticate a changed file or a backup. A filesystem
+checkpoint can recover the old job if it preserves the recorded file
+identity and timestamps. Otherwise keep the file, remaining sources and
+job records, and review the remaining sources for a different destination.
+If the installed reader cannot register a historical `.plot2`, keep it intact
+and verify a `.gplot` copy in a separate reader directory.
+
+### Sample full proofs before retirement
+
+Set `--replot-verification sampled` during review to add bounded full-proof
+checks for selected groups. It defaults to the first group only. Use
+`--replot-proof-first-groups N` to check the first N groups and
+`--replot-proof-every-groups N` to check every Nth group; a periodic value of zero
+disables that part of the schedule. Group numbers are one-based across the
+entire reviewed output order, including all destinations. A group is selected
+if it belongs to the prefix or its number is divisible by the periodic value.
+The schedule is saved and remains the same across interruptions. A sampled
+policy must select a nonzero prefix or period. `--replot-verification strict`
+requires full-proof samples for every new group. It still samples proofs;
+it does not check every payload byte.
+
+Each selected group must yield a valid complete proof within its challenge,
+solver, CPU, memory and time budgets. A failed or exhausted sample stops the
+replacement; it does not undo early deletion. Sampling does not inspect every
+chain or prove every byte correct. Isolated check workers request lower CPU
+and I/O scheduling priority when supported. These preferences do not replace
+resource admission or impose service guarantees. Proof solving remains local.
+
+### Confirm the harvester can farm replacements
+
+The default `--replot-confirmation directory` checks the first published
+replacement in each destination against the configured harvester and connected
+farmer's completed plot synchronization. The exact path, plot identity, public-key
+route, size, modification time and group membership must match. Later files in
+that directory retain structural and selected proof checks, with fresh farming
+service checks before retirement, without requiring a separate plot-list
+acknowledgement for each file. Directory confirmation does not prove that every
+later file has already reached the farmer.
+
+Construction finishes and releases its scratch before waiting for the first
+directory acknowledgement. Up to three outputs, including the active output,
+can be under construction or awaiting confirmation. Independent later outputs
+can proceed within that bound, with their complete output and scratch costs
+reserved and all outstanding early-deletion debt charged together. Queued
+outputs retain their identity, verification and publication state across a
+restart. A confirmed output releases its pending slot after its mapped source
+retirements and completion record are durable, so a healthy destination can
+continue while another drive is absent. Sources still follow their mapped
+replacement's retirement rules.
+
+Temporary RPC failures, disconnects, synchronization and solver startup delays
+retain the owned executor and its sealed outputs. They retry with bounded
+backoff until services recover or the user cancels. Directory confirmation also
+reconciles later published outputs periodically; a failed reconciliation stops
+further retirement while bounded construction can continue. Identity,
+configuration and policy mismatches require correction or revalidation and are
+not retried as transient outages.
+
+Select `--replot-confirmation file` for exact acknowledgement of every
+replacement. This mode retries transient readiness failures and audits the complete
+acknowledged prefix after construction or a synchronization-generation change.
+Older saved reviews retain their original file policy.
+
+Without an early-deletion allowance, the selected checks precede retirement of
+mapped old files. With an allowance, they complete the batch after its authorized
+early retirement. The target network must remain synced, active for PoS2 and
+compatible with the replacement parameters. Before retiring a source, the
+controller checks the replacement's strength against the active limit at the
+full node's last transaction height. If the node cannot report its filter
+schedule, the controller preserves the source. A group can register with a
+harvester before its strength becomes eligible for challenges. Ordinary
+plotting and offline plans can use strengths that become eligible later.
+
+Matched peer observations bind the selected harvester, farmer, full node and
+solver, using explicit reciprocal TLS identities for remote links. Other
+receivers must fit their reviewed service reservations. Protected retirement
+actions recheck service connections,
+completed plot synchronization, pool route/difficulty and native file identities.
+Completed synchronization can remain valid while services are idle. Imported
+JSON cannot assert readiness. Missing capabilities or changed populations block
+retirement.
+Pause messages report bounded resource causes and declared margins; source-unload
+waits identify the reviewed workload and reader route. These transient diagnostics
+do not change journal authority or make `--status` a live service-health check.
+An authorized pre-deletion still requires the live target network and the
+saved confirmation policy's checks.
+General service and configured public pool-route prerequisites apply before private
+pre-deletion; exact new plot/key acknowledgement follows publication under the
+selected confirmation policy. Missing or changed reviewed farmer/solver versions block execution
+while network-only forecasts remain available.
+
+### Keep the farm within its resource budget
+
+Resource admission includes the old farm, completed replacements, construction,
+verification and separate full-proof demand, under current and future filter
+conditions. Retiring a plot does not release a foreign decoder's resident
+memory or queued work. Telemetry restricts native admissions and interrupts
+construction or verification work if protected headroom is lost. Construction
+stops at recoverable boundaries and resumes through checkpoint recovery; already-running
+native I/O must return before cancellation can be observed, and already-admitted
+backend work may finish at its existing completion or timeout boundary. A paused
+verification attempt restarts against the sealed replacement within its remaining
+verification work allowance. Waiting and retry cooldown do not consume that
+allowance. Telemetry does not stop or
+reconfigure the farmer, harvester, remote solver or their services.
+Migration chooses RAM and CPU allocations from current availability on fresh
+execution, resume and safe construction boundaries, within the reviewed
+envelope. An explicit `--max-host-ram`, `--workers` or offered compute limit remains a
+cap. Resource pressure waits for recovery or cancellation; it has no fixed
+overall retry deadline. Retained checkpoints keep their full memory and storage
+requirements until recovery can safely proceed.
+The reviewed envelope must also allow fresh observations after a restart while
+conservatively retaining the original arrivals until their removal is confirmed.
+The first complete target farming and full-proof cohort is reserved even when
+no replacement exists, covering the services that must already be running.
+An infeasible review requested with `--save-plan --json` still reports its
+structured reasons and leaves the requested save path unwritten.
+
+### Back up the migration and its recovery records
+
+Keep the original `migration.plan` when one was exported, the private
+`grow-replot.review` for direct jobs, any active reviewed successor, every private
+`.xchplot2/grow-replot.plan` copy and any `.next` file, receipts and owned
+temporary files.
+New migrations also keep controller authority under
+`$XDG_STATE_HOME/xchplot2/migrations/` (normally
+`~/.local/state/xchplot2/migrations/`), or `%LOCALAPPDATA%\xchplot2\migrations\`
+on Windows. Preserve this directory with the destination metadata. Once
+established, it is required for recovery on the same host and user; destination
+copies alone cannot replace a missing controller record. Returning drives are
+reconciled against it, and conflicting or newer destination records require
+inspection before recovery.
+The private journal contains the seed and assignments from preparation onward.
+New jobs keep local reader bindings, `receipt-N` and `completion-N` records,
+and `stage-N.building` files with their construction sidecars under
+`.xchplot2/replot-JOB/` in each relevant destination. Existing jobs retain their original top-level journals,
+`.xchplot2-replot-JOB/` artifacts and `.xchplot2-stage-JOB-N.building` paths.
+Source claims remain under `.xchplot2-retire-JOB/` in the source root.
+Farm inventories and migration reviews exclude these private directories.
+Capture a fresh inventory if an older catalog included private records or
+unpublished stages. Only roots containing plot or opaque workloads enter
+source supervision. Empty replacement drives and scratch paths have their
+own resource mappings.
+Before claiming a source, the journal binds its parent and the private claim
+directory to their native filesystem and object identities. When persistent
+directory handles are unavailable, `fill --replot` creates private
+`.xchplot2-retire-*` markers in the source parent, the claim directory and
+its removal workspace. Keep these markers with their original directories
+when reconnecting storage or resuming a migration. The filesystem must
+support private directories, hard links, atomic moves and directory sync.
+If it cannot prepare the markers, the source remains at its original name.
+Use `fill` without `--replot` on a destination with free space to build new
+plots while retaining the originals. To retire a claimed source, the
+migration moves it into a private workspace and atomically replaces it with
+a marker bound to that source and job. It records a separate receipt after
+the pinned source reports zero remaining hard links. Resume can finish from
+the sealed source or the confirmed last-link receipt.
+If interruption leaves only a replacement marker or an older journal's
+replacement observation, retirement credit stays pending. Preserve the
+journal and markers. If a backup hard link survived, move the original inode
+back to the claim path in the error and resume. The active source also lists
+its `claim_path` in `xchplot2 status PLAN --json`. A copy has a different
+native identity. Without the original inode or confirmed last-link evidence,
+the pending retirement requires inspection.
+If either directory moved, restore the original directory to its recorded path.
+An older pending retirement can acquire this binding while the exact reviewed
+source is still at its original name. If the source has already been claimed or
+removed without a saved binding, preserve the job and any claim for inspection.
+If an older job lost both source names before recording its removal, preserve
+the journal and locate the original claimed file before resuming.
+Ordinary construction recovery files remain beside their output file, and
+directory locks retain their existing paths.
+Resume a direct job with `xchplot2 fill DIR`, or an exported review with
+`xchplot2 fill --from-plan migration.plan`, using the active successor
+in place of that filename after revalidation. Private state restores the keys.
+Accepted local reader paths, adapter kind and profile selection are also saved
+privately on the first destination when its metadata allowance has room.
+On the same host and account, the job reuses those paths even if `PATH` or
+`CHIA_ROOT` has changed. Both resume forms accept
+explicit `--harvester`, `--farm-adapter`, `--farm-adapter-timeout-ms`,
+`--chia-root` and `--chia-executable` overrides. If you start an exported
+review on a machine without saved reader settings, select its original reader
+with `--chia-executable FILE` or `--harvester FILE`. Set `--chia-root DIR`
+if its data directory differs from the default. Supply any compute connection
+options you used for the review. Work that needs a missing source, destination or retained scratch root
+waits until it returns with the same native identity. Other independent batches
+can proceed within the pending-output limit. If an unavailable drive holds a
+retained checkpoint whose scratch grants cannot be read, potentially shared
+scratch stays reserved and new construction may wait for that drive.
+A source mismatch stops retirement while
+preserving the claimed file for inspection. On Windows, a reader that holds a
+source without delete sharing must unload it before the native claim can open.
+Keep the reader's RPC service running. Recovery of a batch with durable
+retirement progress can retain its previously validated metadata for those exact
+now-unloaded native objects. A later opaque batch without previously validated
+reader metadata must be loaded and freshly acknowledged before its own retirement
+begins. Ordinary supported public headers can identify unloaded files directly.
+
+### Monitor or pause a migration
+
+Use `xchplot2 plan --status --from-plan migration.plan --json` for read-only
+progress. Status separates the durable phase, completed receipts, retirement
+states and used early-deletion allowance from current filesystem observations.
+It shows exact active claim and replacement paths, pending replica publication
+and the next safe action. It reports the selected verification policy and each
+group's actual full-proof evidence separately; structural completion never
+appears as a validated proof. It also distinguishes an active policy from a pending
+successor, a stale reviewed boundary or a different active policy, showing both
+the reviewed and current journal digests. By default, it does not contact
+farming or compute services. Add `--live` for current service-readiness queries;
+these queries do not establish why a previous process stopped.
+Missing replicas are reported as incomplete observations. No journal found is
+not proof that the job never ran; preserve remaining artifacts before recovery.
+
+To follow an active migration, use `xchplot2 status --watch --from-plan migration.plan`.
+If the coordinator updates its journal throughout an inspection, a one-time
+status query exits with code 2. Its JSON reports `snapshot-changing` and
+`inspection_complete: false`. The watch stays open and reports progress as
+soon as it can read one consistent revision. If the drive holding the selected
+review goes offline during a watch, reconnect that drive to resume the display.
+
+`xchplot2 pause DIR`, `drain DIR` and `resume DIR` also control migrations; a saved
+review can select the job instead. `--destination DIR` targets one destination.
+Pause fences new construction and retirement at safe boundaries, while drain
+allows admitted work to finish. Controls persist across restarts. Status shows
+the live coordinator, its wait reason, pending outputs, completed outputs per
+destination and controller authority separately from the global receipt prefix.
+Use `--policy-only` to save intent for a stopped coordinator; this does not start it.
+
+### Revise or revalidate a stopped migration
+
+To review changed installed readers or resource declarations, stop the
+coordinator, keep the original source and replacement objects, and save an
+updated local profile separately:
+
+```bash
+xchplot2 plan --revalidate --from-plan migration.plan \
+  --harvester updated-farm.json --save-plan migration-successor.plan --json
+xchplot2 fill --from-plan migration-successor.plan --harvester updated-farm.json
+```
+
+Verification policy changes also require a saved successor: add
+`--replot-verification structural|sampled|strict` and any sampled schedule to
+the revalidation command. Execution and status cannot override a saved policy.
+Older reviews without an explicit policy retain their original strict proof
+requirement until a successor explicitly changes it. Completed groups and
+already recorded full-proof results keep their actual evidence across policy
+changes; selecting strict later does not relabel earlier structural completion
+as a solved proof.
+
+Revalidation audits every original inventory entry, exact claims, completed
+receipts and sealed replacements, then refreshes reader observations and current
+farming acknowledgements. Review covers current and remaining phases; decoder
+residency or queues remain charged until fresh observations confirm unload.
+The successor preserves the original keys, fixed output identities and layout,
+selected native sources, completed receipts and early-deletion limit and used allowance.
+Claimed or retired files retain their original identification; separate current
+reader observations do not identify them again. Active opaque files must still
+be loaded and freshly identified by the current reader.
+
+A successor is bound to the exact stopped journal revision and any retained
+unfinished construction checkpoint. If either advances before activation, save
+a new review, even when the journal itself has not changed. Valid unfinished
+checkpoints can be reviewed with a compatible engine build, compatible memory and
+I/O grants, and their complete target and scratch reservations. Review leaves
+the checkpoint and its scratch files intact. Empty bootstrap files, orphan tails
+without a valid checkpoint and saved external work without its exact stage
+target must first recover through the active review to a supported checkpoint
+or verified boundary.
+
+After activation, ordinary checkpoint progress can continue through that
+successor; the original review cannot remove its policy. Further revalidation
+uses the currently active successor. Preserve the original review because
+completed receipts remain bound to its identity. Handoff and completed jobs need
+status or ordinary recovery rather than revalidation. If activation is
+interrupted before local defaults are saved, a profile with multiple reader
+routes may need to be supplied explicitly once more.
+
+New reviews can record a removal-compatible fingerprint for conventional Chia
+configuration. Once the private journal has durable retirement intent, removing
+that reviewed source directory from the reader's configuration is permitted.
+Keep all replacement directories configured and preserve every other setting,
+executable and service binding. Removing an ancestor of a replacement directory
+is refused.
+This also applies when the source and target share that configuration; fresh
+target acknowledgements remain required. Directory additions are refused.
+Native configuration rewrites may reorder keys or remove comments without
+changing the other settings. Older reviews and unsupported configuration syntax
+retain the exact-configuration requirement; keep or restore the reviewed
+configuration to resume those jobs.
+
+New inventories and reviews can record persistent native object evidence on
+Linux Btrfs, ext4/XFS when native filesystem UUID and object-handle interfaces
+are available, and local Windows NTFS. Linux tmpfs evidence covers only the same
+live filesystem instance and cannot survive a reboot. This permits device
+renumbering after a remount when the same source, destination and scratch objects
+remain at their reviewed paths.
+Recovery checks the recorded filesystem and object generations, immutable file
+metadata and current physical storage sharing before using the reviewed resource
+bounds. It does not grant additional capacity. Keep all recorded paths and owned
+scratch files intact; explicitly selected temporary directories must belong to
+the review. Older records and filesystems without this evidence still require
+their original native device identifiers. A successor reviewed with unfinished
+construction retains its exact checkpoint snapshot; after a remount, save a
+fresh revalidation before its first activation.
+
+### Finish a migration
+
+After all replacements and retirements pass the final audit, the job publishes
+ordinary `.xchplot2/grow-farm.plan` copies for new jobs, or top-level copies for
+legacy jobs. Completed replacement files retain their
+identities and fixed member counts; ordinary recovery never grows them.
+An unfinished migration must finish through its active reviewed plan before
+ordinary fill or extension can operate on its destinations.
+Reassess any remaining legacy workload before extending a completed ordinary job.
+
+[Command reference](../REFERENCE.md)

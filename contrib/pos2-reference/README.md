@@ -1,4 +1,16 @@
-# PoS2 1.0 compatibility and reference tools
+# PoS2 compatibility and reference tools
+
+<a name="pos2-10-compatibility-and-reference-tools"></a>
+
+Use the installed `xchplot2` CLI for farming plots. Use the tools in this directory to compare output with the independent CPU implementation or to test experimental file layouts. [Plot files and resume jobs](../../guides/plot.md)
+
+| File or job | Compatibility and action |
+|---|---|
+| Ordinary PoS2 1.0 `.gplot` | Installed `plot`, `fill` and `grow` write version 2 groups starting at member index zero. Farming needs a compatible farmer and active network. |
+| Plots or job manifests from pos2-chip 1.0.0 | The pinned 1.0.1 implementation keeps the 1.0.0 format. |
+| Pre-1.0 experimental plots or jobs | Replot with a fresh manifest. The Feistel cipher changed the fragments themselves. |
+| Experimental file starting at a nonzero index | Version `0x82` requires the patched reference reader. Use ordinary version 2 for the upstream reader. |
+| Raw-v2 `.plot2` | Use as temporary assembler input or a reference fixture. Publish the completed `.gplot` for farming. |
 
 Normal builds and this separate reference build pin
 [pos2-chip 1.0.1, `077c692`](https://github.com/Chia-Network/pos2-chip/commit/077c692b51a32cde748e6a8f1ccefe5354c81fa8).
@@ -9,15 +21,6 @@ and corrected decompression buffer sizing ([#120](https://github.com/Chia-Networ
 Version 1.0.1 keeps the 1.0.0 plot format and adds solver candidate
 headroom, recoverable solver errors and fixed Feistel vectors.
 xchplot2 keeps its growing candidate buffers and solver thread limit. [Upstream changes from 1.0.0](https://github.com/Chia-Network/pos2-chip/compare/1.0.0...1.0.1)
-
-Normal Linux and experimental native Windows builds include multi-member
-construction, planning, growth and shared compute. Use the installed commands
-described in the [command reference](../../REFERENCE.md#grouped-plotting-and-drive-filling)
-and [compute setup](../../REFERENCE.md#shared-compute).
-
-This directory retains the independent reference tools and experimental
-nonzero-index reader extension. Files starting at nonzero indices use the
-0x82 extension; normal xchplot2 and upstream readers reject that extension.
 
 Farming requires a farmer that supports the PoS2 1.0 group format. Chia has
 merged its farmer integration and the CPU reference plotting command
@@ -93,6 +96,8 @@ repeating the same plotting parameters produces distinct group and member IDs.
 `--seed` makes the group reproducible. k must be even
 in 18..28; `--testnet` is explicitly rejected because PoS2 1.0 removes it.
 
+### Split a reference group across files
+
 Add `--files N` to write multiple files sharing one group ID and memo.
 `--group-size` is the number of members in each file. For example,
 `--out /plots/example.gplot --group-size 2 --files 3` writes six unique members
@@ -118,6 +123,8 @@ upstream reader. Rebuild the grouped-job tool before using `--files` or
 `--plot-index`. **Unmodified upstream readers and farmers cannot read the
 0x82 extension.** Farmer support requires adopting the reader extension; these
 files are experimental output, not qualified farming plots.
+
+### Keep reference keys and resume records
 
 The runner publishes a private `.gplot.job.json` before plotting and keeps its
 private raw directory beside each output. These contain secret plot keys.
@@ -197,7 +204,7 @@ fixture needs network compute. These flags are unnecessary for the installed
 `plan`, `plot`, `fill`, `grow`, and `compute` commands. The CPU reference build
 accepts `-DXCHPLOT2_BUILD_GROUP_POOL=ON` for its network tests.
 
-Use the installed commands and their [recovery guidance](../../REFERENCE.md#construction-and-recovery)
+Use the installed commands and their [recovery guidance](../../guides/construction.md#select-a-construction-method)
 for normal work, including checkpoint compatibility requirements.
 
 ## Streaming assembly prototype
@@ -227,6 +234,8 @@ temporary record overhead and merge passes, but retain more decoded raw chunks.
 Larger buffers reduce small I/O requests while consuming more memory per active
 stream. Do not change raw files or scratch files while the job is running.
 
+### Set memory and temporary-space limits
+
 Each batch becomes a range-ordered stream of compressed contributions with
 their final member indices. Intermediate passes copy those records without
 recompression. The final pass decodes contributions into the existing group
@@ -251,6 +260,8 @@ after its replacement run and checkpoint are durable. This deletion is permanent
 the work directory then holds data needed to finish the group. Keep the entire
 work directory and original `group.inputs` until the completed group is verified.
 Raw input filesystems must also support directory `fsync` when using this option.
+
+### Resume assembly
 
 To resume after an interruption or write failure, rerun the same command with
 `--resume`. Keep the same inputs, work directory, batch size, fan-in, buffer and
@@ -283,6 +294,8 @@ usage excludes raw inputs and the small checkpoint/lock/metrics files. Both stor
 filesystem metadata, block rounding and copy-on-write/snapshot retention. These
 counters do not measure physical disk traffic or peak allocated filesystem space.
 
+### Test assembly and recovery
+
 Run the regression harness against the existing assembler and production
 reader/prover. It compares complete output bytes across batching/merge settings,
 checks full proofs and single-member native output, exercises segment reclamation,
@@ -314,7 +327,7 @@ python3 contrib/pos2-reference/stream-recovery-test.py \
 
 ### Comparing assembly methods
 
-Use [`xchplot2 bench`](../../REFERENCE.md#benchmarking) to measure ordinary
+Use [`xchplot2 bench`](../../guides/verify-and-bench.md#benchmark-a-device) to measure ordinary
 direct plotting. For a complete group-creation comparison, report group size,
 time per member, warmup exclusions, and raw staging costs. Write savings from
 eliminating raw staging apply to the staged workflow; ordinary direct plotting
@@ -354,14 +367,4 @@ measure farming challenge latency or model a drive-filling build.
 
 ## Migration boundaries
 
-Installed commands write ordinary version 2 `.gplot` files. Saved manifests
-record group IDs, plot parameters and private memos; see
-[batch manifests](../../REFERENCE.md#batch-manifests) for the current formats.
-Raw-v2 `.plot2` files are temporary assembler inputs, not farming output.
-
-Do not rename or convert old `.plot2` files or earlier experimental groups.
-The Feistel change alters every plot's fragments, so these files and saved
-jobs require replotting even where a group header still says version 2.
-The experimental runner's recorded upstream source identity prevents resuming
-an older job against this pin. Official groups start at member index zero;
-0x82 files need the separate patched reader and remain experimental.
+Preserve the private manifests for supported jobs. They bind group IDs, parameters and memos. The experimental runner also records its upstream revision and rejects incompatible saved work. Use the format table above to decide which existing outputs need replotting. [Batch manifests](../../guides/plot.md#batch-manifests)

@@ -1,0 +1,340 @@
+# Run continuous integration checks
+
+Choose the workflow for the code you changed. A hosted build checks compilation and CPU behavior. Run the hardware suite when correctness or performance depends on a GPU.
+
+## CI workflows
+
+Keep each workflow focused on its own checks:
+
+| Workflow | Purpose |
+| --- | --- |
+| `Repository lint` | Workflow syntax, spelling, Markdown, and local documentation links |
+| `CI` | Shell and container lint, Rust, host C++ tests with sanitizers, CPU construction and compute tests, Python harness checks, and container-installer fixtures |
+| `arch-matrix` | Compile sm_86 and sm_89 together with CUDA 13 and sm_120 with CUDA 12.9. The installation containers cover sm_61 and sm_75. |
+| `install-matrix` | Fresh dependency installation, complete Cargo/CMake builds, installed CLI tests, and production container builds |
+| `Binary release` | Package and test Linux and Windows archives on both host architectures |
+| `GPU hardware` | Execute correctness and memory suites on the trusted GPU fleet |
+
+Repository lint checks every PR and `main` push, including deletions and
+renames that could break local links. Dependabot groups its spelling,
+Markdown, and workflow linter updates in one weekly PR per target branch
+when updates are available. Dependabot also checks the release Rust version
+on both branches. A change to that pin runs all four archive checks.
+Build workflows select jobs by their inputs.
+Release PRs select Linux and Windows builds separately. Manual dispatch runs
+all checks for the selected workflow, subject to its platform, architecture
+or suite inputs. Scheduled installation checks and new tag release builds run
+their full matrices.
+CI and installation workflows keep each push run because their job filters
+cover only that push. Their PR and manual runs, and architecture workflow
+runs, cancel older runs for the same event and ref. Release builds cancel
+superseded PR runs only; running tag and manual release builds are not cancelled.
+GPU execution remains separate from hosted build and CPU checks.
+Update path filters when adding a build input or a script called by a workflow.
+For workflows with job filters, update both the workflow trigger and the
+`changes` job. Keep test fixtures scoped to the jobs that build or run them.
+
+## Install CI
+
+`install-matrix` runs the dependency installer on fresh OS images, followed
+by `cargo install --path . --locked`, a complete CMake CLI build, and the
+existing CPU-safe plot/proof tests. It checks that the requested AdaptiveCpp
+backend exists and that Intel's SPIR-V translator runs. No installed
+toolchains are restored from cache in these jobs. Runtime checks select the
+OpenMP backend because hosted runners have no GPU drivers or devices.
+
+| Platform | NVIDIA | AMD | Intel |
+| --- | --- | --- | --- |
+| Ubuntu 24.04 | Yes | Yes | Yes |
+| Debian 13 | Yes | Yes | No compute-runtime package in stable or backports |
+| Fedora 44 | Yes | Yes | Yes |
+| Arch rolling | Yes | Yes | Yes |
+| Ubuntu 24.04 on WSL2 / Windows Server 2025 | Yes | Yes | Yes |
+
+### Run installation checks locally
+
+The same check is runnable locally with
+`bash scripts/test/native-install.sh nvidia` (or `amd` / `intel`). It installs
+system packages and builds AdaptiveCpp, just like the public installer.
+Additional Fedora AMD and Ubuntu NVIDIA/Intel jobs pass `--no-acpp` and
+exercise Cargo's automatic AdaptiveCpp build and install to `~/.local`.
+Both the installed Cargo executable and the CMake executable run
+`scripts/test/recovery.py`: real CPU plots interrupted by Linux SIGINT and
+SIGTERM, saved manifest and completed-file preservation on resume, forced
+publication failure, partial cleanup, and full proofs. Windows uses the same
+harness with Ctrl-Break and keeps its Unicode benchmark checks.
+
+### Select install jobs for a change
+
+On PRs and `main` pushes, application changes, including `keygen-rs` dependency
+updates, run one clean Ubuntu 24.04 NVIDIA install. A keygen dependency PR
+also runs Rust tests and checks the Linux and Windows release archives on
+x86-64 and Arm64. Installer changes exercise every native and WSL install in
+the table, including the three Cargo toolchain bootstrap cases. Changes to
+the build system or its toolchains also rebuild the five production containers.
+GPU source changes exercise those containers alongside the representative
+install. Changes to the Containerfile, Compose services or build helper run
+the container matrix. The CPU lane uses the Compose entrypoint to generate a
+plot, verify full proofs and reopen saved compute settings in a fresh container.
+Weekly and manual runs cover all installs and containers. The
+[binary release job](releases.md) checks native Windows separately.
+
+The native Ubuntu NVIDIA install runs `scripts/test/group-cli.py --automatic-compute`
+and `scripts/test/compute-cli.py` with the Cargo binary. Its WSL counterpart
+uses `--full-cmake` to run those suites with the CMake binary. Other installs
+use `native-install.sh VENDOR --smoke`
+to check the backend, parity, interrupted plots, recovery and full proofs.
+The grouped suite covers read-only plans, all construction engines' crash
+recovery, saved enrollment, several brokers sharing a worker, worker
+replacement and broker outages. The compute suite checks authenticated status,
+pause/drain/resume, renewal, revocation and background service commands.
+The compute fixtures cover first-time LAN pairing through a dedicated broker,
+CLI and dashboard approval, and adding an independent pool to a queued fill.
+They verify completed plots with full proofs and exercise continued work when
+a pool leaves.
+Linux service checks use an isolated test manager. Native Windows archive
+checks run the same suites on NTFS, including a temporary Task Scheduler task
+with `--service-manager`; the harness removes that task before returning.
+After building the binaries, the install and archive checks run each selected
+CLI suite and report their failures together.
+The same flag exercises a temporary systemd user service on Linux when a
+user manager is available.
+Discovery checks use loopback multicast and do not qualify a physical LAN.
+
+For network changes, `scripts/test/compute-network-test.py` checks the
+qualification harness, then run:
+
+```bash
+python3 scripts/test/compute-network.py /path/to/xchplot2 --logs /path/to/logs
+```
+
+This requires Linux user/network namespaces, `ip`, `nft`, `unshare` and
+`nsenter`. It tests IPv4/IPv6, multiple interfaces, routed dedicated brokers,
+firewall interruption and address changes inside disposable namespaces.
+`--hosts hosts.json` instead uses explicitly supplied SSH hosts; the script's
+header documents the host configuration and existing runtime requirements.
+SSH-host checks do not change their network or firewall settings. Keep
+namespace, forwarded SSH and direct physical LAN results distinct.
+
+These are build and install checks, not GPU driver or hardware certification.
+Hosted WSL2 jobs also lack GPUs; actual WSL GPU support depends on the card
+and its Windows driver. Vendor kernel execution and production plotting use
+the GPU suites below.
+
+Apple Silicon qualification is pending. On a Mac with the experimental
+AdaptiveCpp Metal backend, build the generic SYCL target, check the matching
+kernels against the CPU reference, then generate and verify a full plot
+member. Record peak unified memory and time per completed member.
+The upstream build requirements are in the
+[AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md).
+
+## GPU CI
+
+Hosted PR jobs lint and build without GPU hardware. `GPU hardware` runs only
+on trusted `main` / `cuda-only` pushes, schedules, and manual dispatches:
+
+Register runners and set `GPU_CORRECTNESS_MATRIX` to the installed fleet before
+setting the Actions repository variable `GPU_RUNNERS_READY` to `true`.
+That enables automatic push and daily runs. Pushes test the changed branch
+only; schedules and manual dispatch can also test other configured refs.
+Without a correctness matrix,
+the original NVIDIA, AMD, Intel, and `cuda-only` lanes remain the default.
+Automatic weekly physical runs additionally require `GPU_PHYSICAL_MATRIX`;
+manual physical dispatch retains the default matrix below. Until readiness
+is enabled, automatic GPU jobs are skipped. Manual dispatch requires matching
+runners.
+
+| Suite | When | Checks |
+| --- | --- | --- |
+| `quick` | Branch pushes and manual runs | CTest cases for the selected backend, then k=18 CPU byte parity and 100 full-proof challenges for every tier and disk-spill variant |
+| `correctness` | Manual runs on a shared GPU | CTest cases for the selected backend, then k=28 CPU byte parity and full proofs for every tier and spill variant, with the production VRAM caps |
+| `vram` | Daily, 04:17 UTC; manual | Quick CTest tests, three k=28 plots at each tier's budget, rejection 1 MiB below it, then k=28 CPU byte parity and full proofs for every tier and spill variant |
+| `physical` | Sunday, 07:47 UTC; manual | Actual 2/4/6/8 GiB capacity, every k=28 tier that fits, plus three uncapped auto-tier plots with full-proof verification |
+
+`quick` and `correctness` record device-wide memory measurements as diagnostics.
+Other applications can change those counters, so they do not establish the
+plotter's memory use on a shared GPU. Allocation and admission guards remain
+active. `vram` and `physical` enforce the device-wide memory assertion and
+require an isolated GPU; the summary records which policy ran. A correctness
+pass does not qualify memory usage.
+
+Integrated GPUs with shared host memory can run `quick` and `correctness`
+on backends supported by automatic dispatch when their capacity permits.
+The suite declines integrated Intel Level Zero before kernel execution.
+Shared-memory counters include CPU and cache activity. The `vram` and
+`physical` suites require verified dedicated memory. If the probe reports
+`memory_kind=unknown`, use `quick` or `correctness`. The `physical` suite
+also checks the device's actual capacity.
+
+Every suite also compares three k=18 raw-member vectors against CPU output on each
+selected tier and spill variant. Strength 3 uses an all-`ff` group ID, maximum
+index/collection (65535/255), and a patterned 255-byte memo. Strength 4 uses a
+group ID containing bytes `00` through `1f` and index/collection 1/1. Strength 9
+exercises the smaller match index required at this test size. Each path must
+report positive solved full proofs. The summary records vector parameters,
+reference hashes, and proof counts. Production k=28 checks and original log
+names remain intact. The baseline writes an official single-member `.gplot`; the boundary
+vectors write temporary raw-v2 members. PoS2 1.0 removes testnet-specific
+proof parameters.
+
+On the SYCL build, `quick`, `correctness` and the daily `vram` suite also
+run a grouped GPU batch containing strengths 2 and 3. Each output must
+match its CPU reference byte for byte and yield a positive full-proof count.
+The daily case uses the production k=28 size for both rows.
+
+Archive runs of `correctness`, `vram`, and `physical` also compare k=22 group
+files to the CPU reference and validate full proofs on each selected path.
+Archive `correctness` records tiers exceeding the device's total capacity
+and requires enough free memory to test every tier it can support.
+CUDA lanes run native CUDA and portable parity tests. HIP, Level Zero, and
+OpenCL lanes run the portable tests and select their backend explicitly.
+
+By default, the default branch schedules both `main` and `cuda-only`, because
+[GitHub schedules run only on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+Pushes to `cuda-only` also run that branch's quick suite directly.
+A configured fleet matrix can narrow this coverage. Both branches must contain
+the GPU CI changes before enabling a schedule that tests both.
+
+The SYCL branch tests five tiers and four disk variants. Native CUDA tests
+four tiers, Compact's spill engine, and Minimal's file mappings; native Tiny
+cannot spill its GPU-visible host tables.
+
+Provide Linux x64 self-hosted runners with these additional labels:
+
+| Label | Hardware / toolchain |
+| --- | --- |
+| `gpu-cuda` | NVIDIA, CUDA toolkit, AdaptiveCpp with its CUDA backend; enough free VRAM for every k=28 tier |
+| `gpu-hip` | AMD, ROCm, AdaptiveCpp with its HIP backend; enough free VRAM for every k=28 tier |
+| `gpu-level-zero` | Intel, Level Zero runtime and Sysman, AdaptiveCpp with its Level Zero backend and LLVM SPIR-V translator; enough free VRAM for every k=28 tier |
+| `gpu-cuda-2gb`, `gpu-cuda-4gb`, `gpu-cuda-6gb`, `gpu-cuda-8gb` | Physical NVIDIA cards with those capacities; use CUDA 12.9 for Pascal cards |
+| `gpu-hip-4gb`, `gpu-level-zero-8gb` | Physical 4 GiB AMD and 8 GiB Intel cards with the same vendor toolchains as above |
+
+The default physical matrix covers these four NVIDIA capacities plus AMD 4 GiB
+and Intel 8 GiB on `main`, and all four NVIDIA capacities on `cuda-only`.
+Set `GPU_PHYSICAL_MATRIX` to the installed fleet to enable weekly physical
+runs, including AMD and Intel:
+
+```json
+{"include":[{"backend":"cuda","ref":"main","runner":"my-2gb-nvidia","vram_mib":2048},{"backend":"hip","ref":"main","runner":"my-4gb-amd","vram_mib":4096},{"backend":"level_zero","ref":"main","runner":"my-8gb-intel","vram_mib":8192},{"backend":"cuda","ref":"cuda-only","runner":"my-2gb-nvidia","vram_mib":2048}]}
+```
+
+Keep entries for the capacities and vendors you intend to certify. Missing
+runner labels leave jobs queued; no GPU or a wrong backend fails the job.
+Physical capacity comes from the device inventory, so a software-capped 24 GiB
+GPU cannot pass a 2 GiB lane. The lane requires enough free VRAM for every
+k=28 tier that fits the card's physical capacity. A card with no fitting
+tier fails.
+
+Install the project's build dependencies before registering runners: CMake
+3.24+, a supported C++ compiler, Rust, Python 3.11+, and the matching GPU
+toolchain. `scripts/install-deps.sh --gpu nvidia|amd|intel` covers the SYCL
+build; follow [INSTALL.md](../../INSTALL.md) for vendor driver setup. Pin runner images and
+toolchain versions, and update them deliberately. Put custom toolchain paths
+in the runner service environment (`PATH`, `CMAKE_PREFIX_PATH`, `CUDACXX`,
+`CXX`, `CUDAHOSTCXX`, `LD_LIBRARY_PATH` as needed).
+
+Use dedicated ephemeral runners with one visible GPU per job and sufficient
+host RAM and fast scratch storage; 64 GiB host RAM and 40 GiB scratch are a
+useful starting point for the k=28 suites. Configure device visibility in the
+runner environment (`CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, or
+`ZE_AFFINITY_MASK`). Jobs set the AdaptiveCpp backend mask themselves and fail
+if zero or multiple GPUs remain visible. No PR workflow targets these hosts.
+The harness serializes GPU tests per host; other GPU workloads, including a
+desktop, can still inflate driver memory measurements.
+
+For a fleet containing only an NVIDIA 24 GiB card with about 32 GiB host RAM,
+start with this `GPU_CORRECTNESS_MATRIX` value:
+
+```json
+{"include":[{"backend":"cuda","ref":"main","runner":"gpu-cuda","max_host_ram_gib":18}]}
+```
+
+This enables NVIDIA `main` coverage only. Add other branches and vendors after
+their runner toolchains and hardware pass; leave `GPU_PHYSICAL_MATRIX` unset
+until real small cards are installed. Each matrix entry can specify
+`max_host_ram_gib`; zero or omission uses the plotter's default host budget.
+The explicit budget survives the harness's environment cleanup and applies
+to boundary and normal plots; spill cases still use `min`.
+
+On a designated Linux GPU host, download and verify the runner using the
+repository's **Settings → Actions → Runners → New self-hosted runner**
+instructions. Install it in a separate directory owned by the runner user,
+with no personal credentials. For one supervised job, use the fresh
+registration token from that page and run from that directory:
+
+```bash
+./config.sh --url https://github.com/Jsewill/xchplot2 \
+    --token "$RUNNER_REGISTRATION_TOKEN" --unattended --ephemeral \
+    --name xchplot2-cuda --labels gpu-cuda --work work
+systemd-run --user --unit=xchplot2-gpu-runner --collect --wait --same-dir \
+    --property=MemoryMax=22G --property=MemorySwapMax=0 \
+    --property=CPUQuota=400% --setenv=CUDA_VISIBLE_DEVICES=0 \
+    --setenv=PATH="$PATH" "$PWD/run.sh"
+```
+
+The 18 GiB plot budget bounds modelled allocations; the 22 GiB cgroup limit
+separately bounds the whole runner and its child processes, with no swap.
+Keep `RUNNER_TEMP` on real disk with space for the build and at least 40 GiB
+of plotting scratch. The workflow places plots and spills in its isolated
+temporary directory. Stop this transient runner with
+`systemctl --user stop xchplot2-gpu-runner.service`.
+
+[Ephemeral runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#ephemeral-runners-for-autoscaling)
+accept one job and automatically deregister. Preserve their `_diag` logs,
+then provision a clean runner for the next job. A regular schedule needs that
+runner lifecycle supplied by the designated fleet operator; a single launch
+does not provide continuing capacity. Confirm a manual `quick` and `vram`
+run and retained artifacts before enabling `GPU_RUNNERS_READY`. Each job
+still checks its actual backend and capacity, and missing vendors remain
+uncertified.
+
+`gpu_ci_info` obtains each k=28 floor from the production backend, including
+sort scratch, and records physical/free VRAM and the safety margin. The
+boundary script requires a positive driver-reported peak within the allowed
+budget, independently of allocator bookkeeping. `--vram-margin SIZE`
+remains available for driver/hardware calibration; record why a runner needs
+a different value. Other plotting overrides and self-test bypasses are
+removed by the harness.
+
+Run the same checks locally after building all CMake targets:
+
+Temporary plots and spill files use the checkout's filesystem by default.
+Use `--max-host-ram-gib 18` to budget 18 GiB for boundary and normal tier
+plots; explicit spill cases still use `min`. This limits modelled pinned and
+anonymous allocations, not total RSS. A container limit can separately bound
+total memory use.
+
+On `main`, the `quick` and `correctness` suites also run a single grouped
+manifest with strength 2 and strength 3 rows. Each output must match its
+CPU reference byte for byte and return full proofs. The quick fixture
+changes from k=18 to k=20 in the same manifest. The correctness fixture
+uses the production k=28 for both strengths.
+
+Use `--scratch /path/to/disk` to select another existing directory. RAM-backed
+filesystems such as tmpfs cannot validate disk spilling and are rejected by
+the plotter.
+
+```bash
+python3 scripts/test/gpu-ci-test.py
+python3 scripts/test/gpu-ci.py build --backend cuda --suite quick --logs /tmp/gpu-quick
+python3 scripts/test/gpu-ci.py build --backend cuda --suite correctness --logs /tmp/gpu-correctness
+python3 scripts/test/gpu-ci.py build --backend hip --suite vram --logs /tmp/gpu-vram
+python3 scripts/test/gpu-ci.py build --backend level_zero --suite physical --physical-vram-mib 8192 --logs /tmp/gpu-physical
+```
+
+Actions retain build logs, device inventory, CTest JUnit results, per-tier
+boundary/rejection logs, proof logs, and a JSON summary for 14 days. Generated
+plots are temporary; byte comparisons and reference hashes are recorded.
+Artifact names use the matrix job index so separate runners do not collide;
+`revision.txt` records the requested ref, runner label and checked-out commit.
+The summary records failed stages, exception messages, and subprocess command
+and exit code when available, including archive and inventory failures.
+NVIDIA runs additionally retain best-effort driver XML snapshots at suite
+start and failure, including process-memory evidence. Watchdog measurements
+are sampled device-wide changes in free memory; they cannot attribute memory
+to this process, and endpoint snapshots can miss transient external usage.
+Use `correctness` on a shared desktop. Reserve strict `vram` and `physical`
+qualification for isolated GPUs; retrying until a shared-device counter passes
+does not establish memory attribution.
+
+[Contributor guide](../../CONTRIBUTING.md) · [Release packaging](releases.md)

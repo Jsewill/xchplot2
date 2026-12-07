@@ -1,0 +1,326 @@
+# Select devices and fit a job in memory
+
+Identify the CPU or GPU that should plot, inspect its free memory, and set limits when the machine also has other work to do.
+
+```bash
+xchplot2 devices -v
+```
+
+Match the model and PCI address before using `--devices gpu0` or `gpu1`. The ordinal belongs to xchplot2 and can differ from the number in a desktop GPU monitor. Use a listed `pci:DOMAIN:BUS:DEVICE.FUNCTION` selector to keep choosing the same adapter. [Hardware and installation requirements](../INSTALL.md#binary-archives)
+
+[CPU workers](#cpu-worker-count-and-numa) · [GPU tiers](#per-gpu-streaming-tier) · [Required free memory](#memory-requirements) · [Disk spill](#use-host-ram-and-disk-spill)
+
+## Identify your device
+
+`xchplot2 devices` lists each visible GPU by model and shows its `--devices`
+selector. GPU numbers follow the plotting runtime's visible device order and
+can differ from a system monitor. To match identical cards on NVIDIA systems,
+compare the PCI addresses in `xchplot2 devices -v` with
+`nvidia-smi --query-gpu=index,name,pci.bus_id --format=csv`.
+
+PCI selection also works with the worker’s `--device` option, for example
+`xchplot2 compute join --device pci:0000:01:00.0`. If several runtime devices
+share an address and there is no unique backend choice, use the index beside
+the intended device.
+
+An ordinary single-member `plot` without shared compute uses one GPU by default.
+Grouped plotting and `fill` can select eligible CPU and GPU resources
+automatically. CPU plotting uses xchplot2's native C++ member generator.
+A CPU worker generates and sorts the member in RAM, then hands the fragments to
+the plot writer. The RAM estimate accounts for k, strength and the number of CPU
+threads. Supported plot sizes are even k values from 18 through 28. Strength ranges
+from 2 through the smaller of 17 and k − 3. When all match targets for a key fit in one bucket, threads share a read-only
+index and can skip the temporary query table.
+The SYCL and CUDA-only builds use the same generator. When CPU and GPU workers
+share a batch, the scheduler starts with estimates for the selected k and
+strength. It uses observed completion times to decide whether another member
+on a slower worker will shorten the job.
+
+Combine selectors with commas:
+
+| Selector | Workers |
+|---|---|
+| `0` or `gpu0` | One GPU by its current xchplot2 index |
+| `pci:0000:01:00.0` | The GPU at that PCI address on this machine. Copy its address from `xchplot2 devices -v`. |
+| `gpu` | Every GPU eligible for automatic plotting |
+| `cpu` | Every CPU NUMA node available to the process |
+| `cpu1` | One CPU NUMA node |
+| `all` or `gpu,cpu` | Every eligible GPU and available CPU NUMA node |
+
+For example, use `--devices gpu0,gpu2,cpu` to select two listed GPUs and CPU workers together. To give each selected CPU node two plot workers, use `--devices cpu --cpu-workers 2`.
+
+Ordinarily, `plot` and `batch` distribute independent plots through a shared queue,
+with one worker per GPU. Repeated selectors are deduplicated. Each GPU
+chooses a tier from its own free VRAM; host memory scales with the workers
+and their tiers. Storage, CPU compression, and PCIe bandwidth are shared.
+
+## CPU worker count and NUMA
+
+`--cpu-workers auto|max|N|off` sets the count **per selected NUMA node**.
+Selecting a nonzero count also opts in to CPU plotting. `auto` starts from
+four workers per node when CPU-only, or one per node beside a GPU, then
+reduces the count to fit available RAM and CPUs. `max` allows one worker
+per available logical CPU on each selected node, subject to RAM. An explicit
+`N` requests up to that many workers per node. Available host RAM and the
+Linux CPU quota limit their combined count.
+`0` or `off` disables CPU workers even with `--devices all`.
+
+Each CPU worker needs its own working set. Before each new plot, it checks
+available RAM again and waits for a peer to free memory if necessary. It
+retires after five minutes if memory stays unavailable.
+Use `--reserve-ram SIZE` to keep RAM available for other work.
+
+CPU workers run at nice +10 by default and are pinned to their selected NUMA
+node on Linux. Device enumeration and worker placement honor the inherited
+affinity mask, including `taskset` and cpuset limits. Automatic thread budgets
+and worker offers also honor the tightest Linux cgroup CPU quota. They use
+whole CPU lanes, rounded down, with one lane for a positive quota below one CPU.
+The native generator sizes its thread team from the available CPUs and
+its input size. Each worker reserves its own table memory before generation.
+The writer uses the existing shared compression pool.
+
+```text
+[cpu1#0] pinned to NUMA node 1 (cpus 32-63)
+```
+
+For a running plotter, inspect all thread masks with:
+
+```bash
+grep -h Cpus_allowed_list /proc/$(pgrep -n xchplot2)/task/*/status | sort | uniq -c
+```
+
+Use
+[`bench`](verify-and-bench.md#benchmark-a-device) on your machine before increasing worker counts.
+
+## Batch completion and worker rates
+
+With `-v`, multi-worker jobs report each worker's rate and suggested batch
+sizes that reduce idle time at the end. A slower CPU or GPU takes another
+plot when it can help finish the job. It stands down when faster workers can
+finish all the queued plots sooner. This estimate accounts for whole plots
+and work each device already has in flight.
+
+Shared stderr lines may interleave between workers. The stdout paths identify
+successfully completed outputs; see [plotting and recovery](plot.md#create-and-resume-a-plot).
+
+## Per-GPU streaming tier
+
+Append `:tier` to a GPU selector to override its tier:
+
+| Device selection | Effect |
+|---|---|
+| `--devices gpu,2:tiny` | Use all eligible GPUs and require Tiny on GPU 2. |
+| `--devices all,2:tiny` | Include CPU workers as well. |
+| `--devices gpu:tiny,2:plain` | Require Tiny on the other GPUs and Plain on GPU 2. |
+| `--devices gpu:tiny,2:auto` | Let GPU 2 choose its tier automatically. |
+
+Precedence, highest first:
+
+1. A specific GPU's `<id>:<tier>` token.
+2. `gpu:<tier>` or `all:<tier>`.
+3. A non-auto global `--tier`.
+4. Automatic selection from free VRAM.
+
+The specific `:auto` override restores automatic selection for that GPU.
+Global `--tier auto` restores automatic selection.
+CPU tier suffixes, unknown tiers, and conflicting tiers for the same GPU ID
+are rejected. See [memory requirements](#memory-requirements) for this branch's
+tiers. `scripts/test-multi-gpu.sh` checks parsing and, when enough GPUs are
+visible, runs a multi-GPU smoke test.
+
+## Single-plot multi-GPU strategies
+
+`--shard-plot` makes the selected GPUs cooperate on each plot. Peer transport
+is the default; `--host-bounce` uses explicit host-pinned staging when the
+peer staging does not fit:
+
+```bash
+xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots --devices gpu0,gpu1 --shard-plot
+```
+
+Use the two selectors listed on your machine. Add `--host-bounce` to use host staging. Replace the keys and destination as in the [quickstart](../README.md#quick-start).
+
+Sharding is experimental and GPU-only. Its replicated tables and distributed
+sort scratch have no per-shard peak model. Use the work queue for
+`--max-host-ram`, a nonzero `--max-vram`, an explicit `--vram-margin`, or
+`--check-vram on`. Sharding runs without a modeled VRAM reserve or peak check.
+
+`--strategy auto|work-queue|pipeline|shard` explicitly selects the strategy.
+Auto runs independent workers. A multi-device work queue reports and skips
+GPUs that cannot dispatch kernels or fit the selected tier and margin in
+measured free memory. With automatic tiers each GPU must fit at least Tiny.
+The remaining GPUs and selected CPU workers can continue.
+The pipeline requires two or three GPUs and assigns different stages to
+them. `--pipeline-plot` opts in directly, and
+`--pipeline-stage-tiers tiny:minimal` sets one tier per stage (two or three
+colon-separated `tiny` or `minimal` values). Each stage needs its full tier
+peak, backend sort scratch and VRAM margin. Use `--strategy work-queue` for
+`--max-host-ram` or `--check-vram on`.
+`--pipeline-depth N` controls the preallocated boundary-buffer count
+(default 2); increasing it uses more pinned host RAM. These strategy and
+stage controls apply to `plot` and `batch`. Remove `--prefer-peer-copy`
+from older commands. Sharded plots use peer transport by default. A
+two-GPU pipeline uses pinned host memory by default and accepts
+`--pipeline-peer-copy on` for a device-memory handoff. The receiving GPU's
+`--max-vram` limit includes every handoff buffer at the selected depth.
+The stage uses the remaining VRAM for its tier and final sort. If the usual
+device order cannot fit the selected stage tiers and handoff buffers, the
+pipeline checks other placements on the selected GPUs.
+
+## Memory requirements
+
+At k=28, auto selection tries the persistent pool, then Plain, Compact,
+Minimal, and Tiny. Pinned is a separate manual tier, not a smaller automatic fallback.
+The owning driver supplies free VRAM after context creation. A missing
+reading or insufficient `peak + buffer` causes refusal before allocation.
+
+During grouped plotting, if free VRAM drops before a member starts, automatic
+tier selection can retry that member at a smaller tier. Its working data must
+still fit in host RAM. The progress log and dashboard show the tier change.
+An explicit tier stays selected. A `[plot] FAILED` message means that invocation
+stopped. In a shell loop over collections, append `|| break` to the plot command
+to stop at the first failure.
+
+The pool reuses table storage across stages. Its minimum depends on the
+GPU backend, sort workspace and plot strength. At k28 strength 2, the
+tested Linux Arc B580 and RX 6700 XT could use it at 7,441 MiB including
+the default margin. Additional free memory can go to matching or overlapping
+work. [GPU measurements](measurements/gpus.md#reusing-gpu-memory-across-stages)
+
+OpenCL plotting requires a live free-memory counter from the selected
+adapter. Supported sources are the AMD OpenCL free-memory extension, Intel
+Sysman for a matching PCI function, and on Windows the DXCore budget and
+usage counters for a matching adapter LUID. Automatic selection skips
+unmeasured devices and ambiguous OpenCL matches. `xchplot2 devices -v` also
+reports missing OpenCL kernel requirements (SPIR-V, Intel USM or fine-grained
+system SVM, and 64-bit atomics). Shared-memory counters support admission only.
+
+On Windows with the HIP backend, direct single-GPU plotting and its memory
+watchdog use the driver's reading for the plotting process. When sharing the
+Radeon with another application, `--max-vram SIZE` can bound a direct
+plot's memory use. A compute worker with an automatic GPU limit also reads
+Windows' adapter-wide usage and process budget as it updates its offer.
+
+Integrated Intel GPUs share host memory. Admission uses the driver's free
+host-memory reading, bounded by physical host RAM and the runtime's allocation
+cap. CPU allocations and cache activity affect those counters.
+See the [integrated Intel limitation](troubleshooting.md#troubleshoot-a-gpu) before production use.
+
+`--check-vram on` requires a verified dedicated GPU memory counter. Shared
+or unverified GPU memory supports admission and throughput benchmarking.
+The SYCL CPU test worker uses host RAM for admission and skips peak sampling.
+
+The table gives the modeled device allocations for k28 at the default strength
+of 2. Higher strengths use more memory for the T2 and T3 match indexes. The
+tier selector accounts for the requested strength in [VramBudget.hpp](../src/host/VramBudget.hpp).
+For measured driver usage and host RSS, see [BENCHMARKS.md](measurements/legacy-gpus.md#gpu-results).
+
+| Tier | Base peak, MiB | Base + default 128 MiB buffer |
+|---|---:|---:|
+| Plain | 7,290 | 7,418 |
+| Compact | 5,200 | 5,328 |
+| Minimal | 3,900 | 4,028 |
+| Tiny | 1,100 | 1,228 |
+| Pinned (manual) | 1,150 | 1,278 |
+
+The selected backend's sort scratch can raise these base peaks. On roomy
+GPUs, Plain/Compact can receive up to 780 MiB of optional two-phase match
+scratch and Minimal up to 1,170 MiB. The grant uses memory left after the
+base peak, backend adjustment, and buffer; it shrinks on a tighter card.
+A roomy card's measured use is therefore not a required tier floor.
+
+With `--verbose`, the `vram:` line shows the sampled decrease in free GPU
+memory and the modeled allowance. An over-budget sample produces a warning
+in ordinary plotting and throughput benchmarks. A benchmark still reports
+its completed plots. Use `--check-vram on` on an idle GPU to make a
+model overrun fail the run. Other applications can change adapter-wide
+free memory while a plot is running.
+`--vram-margin SIZE` changes the buffer; desktop activity may need more
+than the default. Models scale with k.
+
+Lower VRAM tiers generally need more host RAM. Set `--max-host-ram` to leave
+room for the OS and other workers; see [host RAM and disk-offload](#use-host-ram-and-disk-spill).
+Host admission uses a separate model of pinned and anonymous memory, plus a
+reserve. Eligible storage can be moved to disk when that model does not fit.
+
+Memory quantities in this guide use MiB/GiB. Environment names ending in
+`_MB` take MiB counts; existing diagnostic output may label them `MB`.
+For boundary tests and the limits of software caps, see
+[CONTRIBUTING.md](development/ci.md#gpu-ci).
+
+## Use host RAM and disk spill
+
+Lower VRAM tiers keep more intermediate data in host RAM. A tier can fit
+the GPU and still exceed the host's available memory.
+
+xchplot2 checks each tier's estimated host peak before allocation. If the tier
+would exceed available host RAM, the plotter automatically tries to reduce its
+working set. If the remaining working set still does not fit, it refuses the plot.
+
+| What you want | Option to add to the plotting command |
+|---|---|
+| Let automatic mode use available storage | Omit scratch and memory overrides. |
+| Choose a spill directory | `--temp-dir /mnt/nvme/xchplot2-spill` |
+| Cap modeled host memory | `--max-host-ram 8G` |
+| Spill all tables the selected tier supports | `--max-host-ram min` |
+| Keep automatic plotting in RAM | `--no-auto-spill` |
+
+A numeric `--max-host-ram` applies to the whole work queue. Native CPU workers
+share that budget with GPU workers. The persistent GPU pool can use fewer
+drain buffers, and streaming GPU tiers can also spill tables. A CPU-only
+job with `--max-host-ram min` runs one member at a time. Linux admission
+uses the memory available inside the process’s cgroup.
+The diagnostic `--sycl-cpu-test on` runs a device implementation on host
+memory and requires an uncapped test run. Use the native CPU backend for a
+RAM-limited CPU job.
+
+A single pending plot first tries a smaller output ring when host RAM is tight.
+With `--no-auto-spill`, any batch can reduce the ring from three slots to two
+or one to fit in RAM. An explicit `--drain-slots N` keeps that depth. For
+longer batches, automatic disk offload can preserve overlap between plotting
+and writing. If the temp directory is unavailable, the worker uses the largest
+ring that fits in RAM. GPU workers sharing one temp directory divide its available
+space, giving priority to plots that need disk to fit their RAM grant.
+
+A numeric `--max-host-ram` still allows disk spill and caps the reduced ring
+when spill storage is unavailable. `--max-host-ram min` requests all eligible
+tables on disk. Use `--auto-spill` to re-enable
+the fallback after an earlier flag or configuration setting. Replace an exported
+`XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
+or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
+
+The plotter makes these adjustments in order until the budget fits.
+
+1. Spill the cold cap-sized tables largest first. Two shared 32 MiB staging
+   windows let disk I/O overlap compute. The `tiny` and `pinned` tiers can route
+   `h_t1_meta`, `h_t3`, `h_t2_meta` and `h_t2_xbits`. The `compact` and
+   `minimal` tiers can route `h_t3`, `h_frags` and `h_t2_xbits`.
+2. Reduce the D2H drain slot count from three toward one. Fewer slots use less
+   pinned host RAM and reduce producer/consumer overlap across plots.
+
+Notes:
+
+- **Only spilled tables need a temp directory.** Before spilling, xchplot2
+  checks that the directory is writable and disk-backed. Spilling to a
+  RAM-backed directory such as a `/tmp` mounted on tmpfs consumes host memory.
+  Set `--allow-ram-temp on` to allow it.
+- **Budget ~7.1 GiB of free space** for tiny at k=28, ~5.1 GiB for
+  compact or minimal — the latter two route `h_frags` as well, a full
+  2.03 GiB table even though it makes no engine I/O. This is checked
+  against the temp dir before the batch starts, and it is per *worker*:
+  each GPU in a multi-GPU run spills into its own files, so size the dir
+  for the number of cards you are plotting with.
+- **Repeated sort passes increase temporary I/O.** Inspect the
+  `[spill] this plot:` line for your configuration and size the drive's
+  endurance from its write volume.
+- **`--max-host-ram` bounds the unswappable class** — pinned plus
+  anonymous, the class that gets a process OOM-killed. One table
+  (`h_frags`, on compact/minimal) is spilled as a file-backed mapping
+  instead: those bytes leave the dangerous class but stay resident
+  until the kernel needs them back, so they still show in RSS. Where
+  the two differ, the log reports both.
+- Linux unlinks temporary files at creation. Windows uses delete-on-close.
+  Streamed writes can grow the file on filesystems without preallocation.
+  Mapped scratch needs a filesystem that can back the writable range.
+
+[Command reference](../REFERENCE.md)

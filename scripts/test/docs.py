@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 
 def markdown(text):
-    # ponytail: inline links and ATX headings only; use a Markdown parser if
+    # Inline links, explicit bookmark anchors and ATX headings. Use a Markdown parser if
     # the guides adopt reference links, setext headings, or richer markup.
     headings, links, counts = set(), [], Counter()
     fence = None
@@ -32,6 +32,7 @@ def markdown(text):
             counts[slug] += 1
             headings.add(slug + suffix)
         line = re.sub(r"(`+).*?\1", "", line)
+        headings.update(re.findall(r'<a name="([^"<>]+)"></a>', line))
         links.extend((number, match[1]) for match in re.finditer(r"\]\(([^)]+)\)", line))
     return headings, links
 
@@ -66,15 +67,15 @@ def self_test():
         root = Path(directory)
         (root / "README.md").write_text(
             "# Guide\n[API](Reference.md#cpu-workers)\n"
-            "[Repeat](Reference.md#cpu-workers-1)\n[Web](https://example.com)\n"
+            "[Repeat](Reference.md#cpu-workers-1)\n[Bookmark](Reference.md#old-name)\n[Web](https://example.com)\n"
             "```md\n[Example](missing.md)\n```\n`[Example](missing.md)`\n")
-        (root / "Reference.md").write_text("# CPU workers\n## CPU workers\n")
+        (root / "Reference.md").write_text('# CPU workers\n## CPU workers\n<a name="old-name"></a>\n`<a name="example"></a>`\n')
         tracked = {"README.md", "Reference.md"}
         assert not check(root, ["README.md"], tracked)
         with (root / "README.md").open("a") as output:
             output.write("[Broken](Reference.md#absent)\n[Missing](missing.md)\n"
-                         "[Outside](../private.md)\n[Local](#absent)\n")
-        assert len(check(root, ["README.md"], tracked)) == 4
+                         "[Outside](../private.md)\n[Local](#absent)\n[Inline example](Reference.md#example)\n")
+        assert len(check(root, ["README.md"], tracked)) == 5
     print("Documentation link check self-test passed.")
 
 

@@ -1,0 +1,330 @@
+# Choose group sizes and collections
+
+Choose a layout the harvester can farm within its lookup deadline. Member count sets the size of a group file. Its collection controls which challenges make that group eligible.
+
+| Setting | Default on a new job | When to change it |
+|---|---|---|
+| `--group-members` | `auto` sizes files using the destination and the harvester | Supply a maximum when your harvester or drive needs a specific group size. |
+| `--collection` | The planner spreads numbers across the farming filter | Set a starting number for consecutive files on each drive. |
+| `--max-groups` | Capacity and farming limits determine the file count | Set a maximum number of files **per directory**. |
+
+[Select destinations](fill.md#select-destinations) · [Check the collection in a plot file](plot.md#plot-indices-and-collections)
+
+[Collection numbering](#start-a-collection-sequence-on-each-drive) · [Harvester profile](#use-the-intended-harvesters-profile) · [Measure lookups](#measure-lookups-on-the-harvester)
+
+## Size groups for your harvester
+
+For a new k28 farm, `plan` and `fill` aim for **72 members per file** on an
+uncalibrated HDD or an unidentified drive. They can use 71 or 73 to fit the
+drive. On a detected SSD, including NVMe, automatic sizing compares group
+sizes using the storage and harvester estimates. A short final group, a tight
+replot opening, or a storage or farming limit can call for fewer members.
+The preview tells you when the file count or eligible-group limit leaves space
+unused. To choose a different maximum yourself, use `--group-members N`.
+
+To tune the size for your harvester, measure plots at two or more different
+group sizes. HDDs and unidentified drives use the sampled range in place of
+the 71–73 preference. Solid-state drives compare widths against the modeled
+farming limits and objective, including widths outside the sample. The preview
+shows when it extrapolates. Even a sample at a single size can inform lookup
+costs. A saved job keeps its recorded layout when you resume it.
+Use the same or a newer xchplot2 build to run a newly saved plan.
+
+### Start a collection sequence on each drive
+
+On a new job, `fill` rotates collections among files on each physical drive.
+By default the planner spreads collection numbers across the farming filter.
+To write up to 50 files per HDD, starting at `m001` on each, use one
+destination directory per drive. Supply your [public plotting keys](../README.md#quick-start).
+
+```bash
+xchplot2 fill --discover-drives /mnt/farm -f FARMER_KEY -c POOL_ADDRESS \
+  --collection 1 --max-groups 50
+```
+
+The command above numbers files on each drive `m001`, `m002`, and so on, up to `m050` if space
+and farming limits allow. All members inside one file share its collection.
+Several directories on the same physical drive share a sequence. Distinct drives
+can reuse numbers because they have separate group-ID families. After `m255`
+numbering wraps to `m000`. Saved jobs retain their recorded assignments,
+including jobs created with a fixed collection by 0.15.0.
+
+To start at `m007`, use `--collection 7`. For strength 3 and groups of up to 128 members, add `-s 3 --group-members 128`. On a standalone `plot`, `--collection N` selects the same collection for every requested file.
+
+The plotting machine's RAM, GPU speed and temporary disks determine how to construct that layout.
+The planner models the harvester using the destination's physical-resource topology and the CPU
+and cache capacities in the declared farming profile. The default preview
+reports the profile's source, CPU and memory allowances and initial file counts.
+`--verbose` adds response estimates, assumptions, detected configuration,
+identity families, resource sharing and workload estimates.
+For measured construction and lookup costs at 71, 72 and 73 members, see
+[grouped plots on HDDs](measurements/farm-storage.md#grouped-plots-on-hdds).
+
+File sizes are estimates: compressed output can be slightly larger or smaller,
+and a small difference can decide whether one more whole member fits. Filling
+checks actual storage use before admitting more work. Temporary construction
+and recovery space is a separate allowance, so it can limit filling even when
+the final files would fit.
+
+### Use the intended harvester’s profile
+
+Use `--harvester local` when plotting on the intended harvester, or
+`--harvester FILE` to use a profile from another machine. To transfer a profile,
+export it on the intended harvester and copy it to the plotter:
+
+```bash
+# On the intended harvester; no destination or plotting keys are needed:
+xchplot2 plan --harvester local --save-profile harvester.json
+# Copy harvester.json to the plotter, then review its destinations:
+xchplot2 plan /disk-a/plots --harvester harvester.json --save-plan farm.plan
+xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS
+```
+
+`--save-profile` refuses to overwrite an existing file and needs no destination.
+It also works alongside an ordinary destination preview, including explicit
+farming overrides in the reusable export. A saved plan already contains its harvester profile; execution
+does not need the profile file again. A file literally named `local` can be
+selected as `--harvester ./local`.
+
+For repeated use, set the harvester in the existing
+[configuration file](configuration.md#choose-a-configuration-file), so normal plan and
+fill commands need no selection flag:
+
+```toml
+[plan]
+harvester = "/path/to/harvester.json"
+
+[fill]
+harvester = "/path/to/harvester.json"
+```
+
+Use `harvester = "local"` on the intended harvester. Command-line
+`--harvester` overrides the saved selection. Without a selection, the planner
+uses its declared defaults and reports them as assumptions.
+
+Detection observes the CPUs and RAM available to this process, reads
+the local Chia configuration, and attempts read-only authenticated harvester
+RPCs through the installed `chia` executable. It starts no Chia services.
+You can override the Chia data directory with `--chia-root DIR` and the
+installed CLI with `--chia-executable FILE`. With both omitted, the root
+follows `CHIA_ROOT`, then `~/.chia/mainnet`, and xchplot2 looks for the CLI
+on `PATH` and in the usual installation locations. RPC detection is limited to a
+configured loopback endpoint; missing tools, unsupported configuration or an
+offline service are reported as unavailable, not as an empty farm.
+
+The public [Chia development implementation](https://github.com/Chia-Network/chia-blockchain/tree/f94da8ed38485c7c1cb5f9a3d252d26f68ad6efb/chia/harvester)
+uses the configured harvester lookup thread pool for v2 partial proofs.
+Detection can use that observed concurrency. It does not establish finalized
+PoS2 CPU, memory or cache defaults. Available hardware is not measured spare
+capacity: CPU/memory budgets and service costs remain declared assumptions.
+Explicit `--farming-*` options override imported or detected inputs for a new
+job; for example, lower `--farming-cores` and `--farming-memory-bytes` to leave
+resources for other services. Saved jobs keep the resolved profile and its
+provenance on resume.
+
+The JSON report's `farming_profile` can be imported either on its own or inside
+the full report. It carries harvester inputs, hostname, observation time and
+loaded-plot counts. Destination assignments and plot keys stay with the job.
+Each loaded PoS2 group contributes one file to
+`inventory_v2_files` and its reported group size to `inventory_v2_members`.
+Loaded PoS1 files appear in `inventory_v1_files`. Snapshots do not establish
+refresh completion or the cost of unmanaged plots. The assessment covers this
+job only, even when other plots were detected. Reserve an allowance for outside
+work and qualify the intended reader before relying on the estimate.
+
+### Measure lookups on the harvester
+
+To tune group sizes, run calibration on the intended reader machine with two
+ordinary plots that have different member counts. Both must have the same k and
+strength. Save the reader measurements with the profile.
+
+```bash
+xchplot2 plan --calibrate /plots/smaller.gplot /plots/larger.gplot --calibration-samples 16 \
+  --save-profile reader-profile.json --json
+xchplot2 plan /new/plots --harvester reader-profile.json --save-plan farm.plan
+```
+
+Calibration reads the supplied files without changing them. It reports fresh
+and retained-reader quality lookups, foreground reader CPU time, and separate
+read-only storage observations. Each file reports p50, p95, p99 and maximum
+wall time for opening a reader and looking up its first challenge, and for a
+different challenge on the retained reader. Percentiles use nearest rank across
+the requested samples. The repeated-challenge timing remains available under
+`retained_lookup`. The report also gives the smallest and largest sampled
+membership. The operating system controls which file pages stay in cache between
+reader lookups.
+Calibration does not solve full proofs or measure spare harvester capacity.
+
+To measure storage, supply existing plots on the filesystems you intend to
+farm. With at least eight samples and a sufficiently large file, calibration
+also tries read-only, unbuffered 4 KiB and 1 MiB reads with one, two and four
+concurrent readers. A higher concurrency must improve both read sizes in both
+passes. The profile applies its safety margin to access time and bandwidth.
+The planner uses these measurements when the host, filesystem and underlying
+storage match. Other destinations and filesystems without direct reads keep
+their storage model. Linux can reuse measurements after a reboot when it can
+identify the filesystem and its backing devices persistently. Otherwise,
+recalibrate after a reboot to use measured costs in new plans. A saved plan
+retains the rates used to create it.
+
+The per-member CPU estimate uses the higher measured CPU time from the repeated
+and distinct challenges on the retained reader. Calibration can raise the
+existing CPU estimates using the sampled maxima and margin. The resulting
+estimates are editable and apply to the sampled conditions.
+The saved profile records the sampled k, strength, reader, method and margin,
+with its own calibration hostname/time. An imported baseline's configuration,
+inventory and hardware snapshot keep their original hostname/time. Planning
+rejects a calibrated profile for a different k, strength or reader; test-size
+profiles require matching explicit test-size options rather than default k28.
+
+Supply at most 64 plots with the same k and strength. Samples default to 16 per
+plot and are capped at 1024. `--calibration-timeout-ms` defaults to 30000 and
+`--calibration-memory-bytes` to `512M`, per reader worker. The worker cap is
+admitted alongside the parent's buffers under `--max-host-ram`; its platform
+limit covers address space on Linux or committed process memory on Windows,
+and does not promise an equal RSS or filesystem-cache limit. Use `--json` or
+`--save-profile FILE`; saving refuses an existing file. Harvester imports and
+explicit farming inputs can supply the baseline. Calibration samples only the
+supplied plots.
+
+### Farming limits and default estimates
+
+Defaults are deliberately independent of the plotting host:
+
+| Farming input | Default | Override |
+| --- | --- | --- |
+| Members per file on a new k28 farm | HDDs and unidentified drives target 72 or use the reader's measured size range. SSDs and NVMe drives use their respective storage models. | `--group-members auto\|N` |
+| Objective | Minimize recurring dynamic work within the hard response deadline; latency breaks ties | `--farming-objective energy\|latency` |
+| Eligible groups per physical storage resource | At most 1 per filter check | `--farming-max-eligible-groups N` |
+| Relative CPU and I/O work weights | 1 and 1 | `--farming-cpu-work-weight N`, `--farming-io-work-weight N` |
+| Concurrent CPU work | 4 cores | `--farming-cores N` |
+| Synchronous lookups | 4 workers | `--farming-lookup-workers N` |
+| Reader working memory | 512 MiB | `--farming-memory-bytes N` |
+| Index cache | Stateless reader, no cache | `--farming-reader stateless\|cached`, `--farming-index-cache-bytes N` |
+| Per-member CPU time | 4 ms for decoding, chaining and reader work | `--farming-chain-us-per-member N` |
+| Index/open CPU allowance | 50 ns per expanded entry | `--farming-index-ns-per-entry N` |
+| Hard modeled quality-response deadline | 8 seconds | `--farming-deadline-ms N` |
+| Filter horizon | Base bits 9 and 8, adjusted for strength and capped at 13 | `--farming-filter-bits N`, `--farming-future-filter-bits N` set effective bits directly |
+
+The response deadline is an operational latency limit, not a consensus deadline.
+The future profile models one scheduled filter reduction without assigning a
+calendar activation date. The default cadence is 75/8 seconds. The default CPU
+coefficients are assumed service envelopes, not measurements of the user's
+harvester. Deadline admission is conditional on those envelopes covering the
+reader and storage's actual service costs.
+
+Cold-reader admission reserves up to eight compressed bytes per index entry,
+the valid format's maximum codeword size. Capacity forecasting uses an expected
+index size separately. This avoids treating the average compressed index as a
+worst-case read bound.
+
+### Model HDDs, SSDs and NVMe
+
+The initial HDD model uses a 10 ms access cost, 250 MB/s transfers and one
+active read. The NVMe model assumes 1 ms, 1,000 MB/s and up to four active
+reads when every underlying drive is identified as NVMe. Other detected SSDs
+start at 0.2 ms, 500 MB/s and up to four active reads. Unknown devices
+use 20 ms, 125 MB/s and one active read, with shared resources serialized
+conservatively. These are model inputs, not storage benchmarks. Shared transfer
+bandwidth, synchronous lookup workers and harvester CPU capacity constrain the
+modeled job. Per-file member processing remains serial.
+
+Where the host exposes the topology, the planner recognizes stripes, mirrors
+and parity arrays, and accounts for shared PCIe, SAS, USB and network links.
+Separate mounts can compete for the same link. A compute worker sending data
+over the same network interface as a NAS also consumes that interface's
+bandwidth in the corresponding direction. `xchplot2 plan --json`
+shows the detected paths and any reported link ceilings. A mixed array can
+use reader measurements taken on that volume. If part of a storage stack is
+hidden, the planner keeps a conservative estimate for the unresolved part.
+
+Larger files reduce repeated index work and disk accesses, but processing more
+members serially makes each lookup longer. Smaller files shorten individual
+lookups while increasing the repeated work. The planner compares balanced
+layouts and layouts with a fixed group size and a final remainder within the
+declared storage, CPU, worker and memory limits. On a fresh automatic plan,
+`group_sizing.layout_search` in the JSON report tells you whether it checked
+or ruled out every combination of its candidate layouts. A bounded search
+can leave a better combination unexplored. For very large selections the
+planner samples file counts and group sizes around the drive's capacity and
+the reader's sizing range. It still assesses the full proposed farm. When available,
+`additional_members_upper_bound` gives the most extra members those candidates
+could fit. Zero means another layout could improve lookup performance but
+cannot increase the predicted member count. Both outcomes depend on the
+accuracy of the harvester and storage inputs.
+An efficient average workload alone does not establish a response deadline.
+
+### Estimate eligible groups per challenge
+
+Collections change eligibility correlations, so choose them together with file
+size. The [filter implementation](https://github.com/Chia-Network/chia-blockchain/blob/main/chia/types/blockchain_format/proof_of_space.py)
+compares a hash of the group ID and filter challenge with the signage-point
+index XOR the collection number, masked by the effective filter. Within one
+group ID, distinct masked collection numbers exclude simultaneous eligibility.
+Rotating collection numbers while generating unrelated group IDs does not provide
+that guarantee. When the effective filter shrinks, some collection numbers alias.
+Window scheduling also correlates neighboring signage points; a planner must
+evaluate consecutive challenges, including carried-over work.
+
+Within one shared-ID family, balance member counts across its usable collection
+slots. With one file per slot and no other eligible work on the drive, this
+minimizes the largest activation. Ordinary files start at member index zero:
+reusing both the group ID and collection number in another such file duplicates member
+identities. Exhausted collection slots require a new identity family. Assign families
+per physical storage resource, keeping that assignment stable on resume.
+
+Measure or explicitly model the actual reader. The pinned k28 C++ reader
+expands a chunk index to 32 MiB per resident group reader. The pinned C API
+constructs a reader for each quality request, so it instead pays index loading
+and decoding on each lookup. The on-disk index is compressed and data dependent;
+32 MiB describes the expanded index, not a fixed read size. It also reads the
+selected chunks for all members and chains them before returning the group's
+qualities. Index-cache policy,
+decoding/chaining work and total farm concurrency therefore matter alongside
+disk access. Do not infer farming CPU or cache capacity from the plotting host.
+
+The cached profile assumes persistent readers loaded before farming. It removes
+index-loading costs only when the entire expanded index set fits the declared
+cache; otherwise it uses cold costs. The working-memory budget includes that
+cache and concurrent reader scratch. Repeated lookups on one persistent reader
+are serialized. These memory estimates constrain the profile; they are not a
+strict RSS bound on the farmer's variable proof and fragment allocations.
+
+Deadline admission considers every identity family that could be eligible
+together, including families on different drives. It bounds CPU, lookup-worker
+and physical I/O contention for that burst. The bound must fit both the response
+deadline and the signage-point interval, so admitted work finishes before the
+next arrival. The model assumes work-conserving queues with FIFO admission to
+CPU and read resources. Same-family collection exclusion is retained under both
+modeled filter settings. A finite sample with no late responses cannot replace
+this admission check.
+
+### Read the planner’s objective and result
+
+`--farming-objective energy`, the default, minimizes an expected dynamic-work
+proxy: weighted CPU-active seconds plus I/O-active seconds per signage point.
+The positive `--farming-cpu-work-weight` and `--farming-io-work-weight` values
+express their relative costs. The defaults compare active time with equal
+weights. This proxy does not measure joules or account for idle power, spin-down
+policies or memory power. `--farming-objective latency` instead minimizes the
+response bound, with work as a tie-break. Both modes must satisfy the same hard
+deadline and eligibility limits.
+
+The JSON report includes `response_bound_seconds`, `feasible` and
+`infeasibility_reason`, along with `dynamic_work_seconds_per_sp` and its CPU/I/O
+components. `max_eligible_groups` is the configured per-resource limit;
+`certified_max_eligible_groups` is the assessed maximum. An infeasible profile
+produces a report and an error exit, without publishing a new plan or starting
+plot production. Adding destinations must pass a joint assessment of the new
+and existing assignments using the saved identities and profile.
+
+The search compares layouts across drives and refines individual directories
+within the sizing, work and memory limits. A mixed farm can have more
+combinations than the planner can compare. Its prediction depends on how
+closely the measured reader and assumed storage costs match the live farm. Exact
+file-format and construction admission still apply when plotting.
+[Chia's farming estimates](https://docs.chia.net/chia-blockchain/consensus/proof-of-space-2.0/new-proof-farming-requirements/)
+provide context for the tradeoff; qualify the intended storage and reader before
+relying on a latency bound.
+
+[Command reference](../REFERENCE.md)

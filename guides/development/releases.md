@@ -1,0 +1,213 @@
+# Build and qualify a release
+
+Use the same version on the SYCL and native CUDA branches. Check the exact archives users will download before publishing the combined release.
+
+Public release notes describe user-visible changes, breaking changes, required
+user actions, and material limitations. Link to installation and compatibility
+guides instead of repeating them.
+
+Keep test results, qualification records, logs, CI links, build and machine
+details, and retry history in local records or CI artifacts. Exclude them from
+release notes and release attachments unless explicitly requested. Before
+publishing, review the final notes and asset list for relevance to users.
+
+The release workflow builds Linux archives and experimental Windows ZIPs
+for x86-64 and ARM64 through the standalone CMake executable and CPack.
+The x86-64 Linux image pins Ubuntu 24.04, AdaptiveCpp
+25.10, CUDA 12.9.1, ROCm 7.1.1, and LLVM 20, with Level Zero.
+Linux and Windows use the same [release Rust version](../../ci/release/rust-toolchain).
+ROCm 7.1.1 provides the LLVM 20 runtime compiler needed by the shared generic
+build; the former AMD-only archive used ROCm 6.2 with LLVM 18.
+Keep `INSTALL.md` and the archive README in sync with these pins.
+
+## Build the Linux archive
+
+Build the Linux archive locally:
+
+```bash
+podman build -t xchplot2-release -f ci/release/Containerfile ci/release
+podman run --rm -v "$PWD:/src" xchplot2-release bash scripts/build-release.sh
+```
+
+The Linux release matrix builds natively on x86-64 and ARM64 and checks
+each extracted archive on its matching runtime. On ARM64, build the same
+Containerfile with `--build-arg BASE_IMAGE=ubuntu:26.04`; Ubuntu 26.04 supplies
+ARM64 HIP packages, and the image builds the Level Zero loader from source.
+CUDA 12.9's math declarations are adjusted for the newer glibc so the
+release retains pre-Turing code generation. The application uses the system
+C++ compiler for C++20 support. On ARM64, NVCC uses GCC 11 for its compatible
+NEON headers.
+ARM64 includes every numeric CUDA GPU architecture reported by its compiler.
+The pinned LLVM 20 SYCL compiler uses compatible PTX targets for newer NVIDIA
+GPUs via `ci/release/adaptivecpp-cuda-llvm20.patch`. This release-only patch
+lives in the Docker build context and is shared with the Windows toolchain.
+`ci/release/check-cuda-ptx.py` checks the actual selector and assembles its PTX
+for every GPU target reported by NVCC, without needing GPU hardware.
+Both architectures include CUDA, HIP, and Level Zero; ARM64 also includes
+OpenCL. The ARM64 archive therefore has a newer glibc baseline. Hosted
+checks do not qualify GPU drivers or hardware.
+
+All project-managed AdaptiveCpp builds apply
+`ci/release/adaptivecpp-level-zero-events.patch`, which backports upstream's
+event-pool rotation fix. The first event in a new pool must consume its slot
+before another command can allocate one. They also apply
+`ci/release/adaptivecpp-level-zero-event-lifetime.patch` to retain native wait
+events until their consuming commands complete. Ownership is prepared before
+submission, and completed dependencies are released under the queue mutex.
+Existing Intel toolchains need the
+[rebuild described in INSTALL.md](../../INSTALL.md#native-install).
+
+Linux archives also include OpenSSL 3 and the mdns license.
+Artifacts are written to `build/release-linux/dist/`. `acpp --acpp-deploy`
+collects CPU, CUDA, HIP, and ARM64 OpenCL runtime/JIT dependencies; the build
+script adds Level Zero, checks the GPU backends, collects license notices, and
+makes library paths relative.
+
+## Select a release build
+
+PR and manual builds retain workflow artifacts. PRs select platforms by
+their changed inputs. Manual builds can select one platform and host
+architecture. New tag runs build both architectures on each platform.
+Only tag pushes attach archives to a draft release; manual checks against a
+tag retain their archives as workflow artifacts.
+Keep the version in `Cargo.toml`, `Cargo.lock`, and `CMakeLists.txt` identical
+on `main` and `cuda-only`. Tag `main` as `vVERSION` and native CUDA as
+`vVERSION-cuda-only`, and push both tags together. The CUDA tag identifies
+its source revision; both workflows attach their archives to the same
+`vVERSION` draft release. Publish after both backends' Linux and Windows
+archives and checksums are present and the extracted archives have been
+qualified on the supported GPUs. Do not rebuild between qualification and
+publication.
+
+## Reissue a published version
+
+To reissue a published version, run the full `Binary release` workflow
+manually at each candidate commit and qualify the retained archives before
+moving either tag. This also applies when the release has
+been converted back to a draft. On an existing tag update, the workflow
+requires one successful manual run at the tagged commit with the Linux and
+Windows packages and qualification tools for both host architectures. It
+skips rebuilding and attaching files when that check passes. Replace the
+release archives and checksums with the exact qualified files. A draft that
+has never been published follows the normal tag build and attachment flow.
+
+The Linux job checks extraction, bundled libraries, offline AMD and Intel
+kernel compilation, the packaged SYCL JIT through `hellosycl`, CPU/SYCL plot
+byte parity, and full proofs in an image without development toolchains.
+
+## Build Windows archives
+
+The Windows x86-64 job uses VS 2022, LLVM/Clang 20.1.8, CUDA 12.9.1, and HIP
+SDK 6.4.2. ARM64 uses Visual Studio's 14.44 tools and CUDA 13.4.2, with CUDA,
+Level Zero, and OpenCL backends; AMD's Windows HIP SDK has no ARM64 runtime.
+Both build AdaptiveCpp into LLVM using
+`ci/release/build-adaptivecpp-windows.ps1`, including the Level Zero loader
+and LLVM-SPIRV translator. The Windows cache key covers the host tools and
+SDK, build script, patches, PTX check, and embedded manifest. OpenSSL and
+the Rust notice generator have separate caches. When their build inputs land
+on `main`, the workflow refreshes the shared Windows caches for subsequent PRs.
+After a runner image changes, select `windows-toolchain` in a manual
+`Binary release` run on `main` to refresh them.
+`scripts/build-release.ps1` collects runtime DLLs and notices, runs the
+host checks, and writes one combined `build/release-windows/dist/*-windows-ARCH-sycl.zip`.
+PRs changing only the keygen Cargo manifest, lockfile or release Rust pin
+build the archive and all its test executables. Other builds also compile the
+development targets. The extracted Windows archive runs grouped plotting and
+farm policy tests concurrently in separate temporary directories.
+It also requires `cargo-about` 0.9.2, native Windows Perl, and the toolchain
+in `ACPP_PREFIX`. `ci/release/build-openssl-windows.ps1` builds the pinned
+static OpenSSL libraries with the active Visual Studio tools; their license
+and the mdns license are included in the archive.
+The toolchain applies `contrib/adaptivecpp-windows-hip.patch` for upstream
+device-IR fixes and `contrib/adaptivecpp-windows-level-zero.patch` for
+Windows headers, linking, DLL installation, and integrated SPIR-V builds.
+ARM64 also applies `contrib/adaptivecpp-windows-opencl.patch` for the backend
+DLL's install location and builds Khronos's OpenCL loader. Toolchain caches
+are separate for each host architecture. The archive tests check native
+executable architecture and run without the development SDKs.
+The ARM64 runner's side-by-side 14.44 toolset keeps its STL compatible with
+LLVM 20; the default Visual Studio 2026 STL needs a newer Clang.
+Windows uses `generic;omp`: generic GPU kernels and precompiled CPU kernels,
+because the Windows CPU JIT needs Visual Studio static CRT libraries.
+The archive test hides the compiler and installed GPU SDKs, clears
+SDK paths, loads bundled DLLs and LLVM tools, compiles an AMD `gfx1031`
+kernel when HIP is bundled, translates Intel SPIR-V, dispatches a CPU
+kernel, and runs the
+shared CPU recovery check in `scripts/test/recovery.py`. CUDA and HIP backend DLL loading
+additionally requires their graphics drivers, so those two checks run only
+when their drivers are installed. The ZIP includes the compiler and
+redistributable runtime dependencies; users need only their graphics driver.
+These checks do not qualify Windows GPU execution.
+Windows GPU qualification requires allocation and kernel parity checks,
+k=22/k=28 CPU byte comparisons and full proofs, every fitting tier and disk-spill
+variant, memory-pressure rejection, cancellation and recovery using the
+extracted archive on Windows hardware.
+
+## Verify an extracted package
+
+Run `scripts/test/release.py ARCHIVE.tar.gz` (or `ARCHIVE.zip` on Windows)
+from a writable directory on disk for the archive and CPU checks. Use
+`--scratch DIR` to choose another existing directory for extraction, plots
+and spill. On Windows, use an uncompressed, unencrypted scratch directory
+with persistent ACLs for the test pool credentials and spill files.
+The archive check also compares the SYCL plotting pipeline
+on OpenMP against the CPU reference, covering CUDA-enabled builds without
+an NVIDIA driver.
+Add `--sycl-probe build/release-linux/tools/sanity/hellosycl` to test kernel execution
+(use `build/release-windows/tools/sanity/hellosycl.exe` on Windows).
+For GPU qualification, use the exact archive and its matching build or
+retained qualification tools on the target operating system.
+
+```bash
+python3 scripts/test/gpu-ci.py build/release-linux --backend cuda --suite quick \
+    --archive build/release-linux/dist/ARCHIVE.tar.gz --logs /tmp/release-cuda
+```
+
+On Windows ARM64, run the OpenCL check with a supported adapter and CTest on `PATH`.
+
+```powershell
+python scripts/test/gpu-ci.py build/release-windows --backend opencl --suite correctness `
+    --archive D:/releases/ARCHIVE.zip --scratch D:/plot-test --logs D:/qualification
+```
+
+## Bind hardware checks to the archive
+
+The archive must match its adjacent `.sha256`. The original build or retained
+qualification tools also provide `candidate.sha256`, which identifies both the
+archive and its private `BUILDINFO.txt` inventory. GPU qualification also
+compares the packaged CLI's version and source revision with the inventory.
+Use the inventory and parity tools from the build that produced the archive.
+Full binary-release jobs retain a separate `qualification-PLATFORM-ARCH`
+Actions artifact. Extract its tarball to a directory on disk and pass that
+directory as the build argument. It contains
+the same build's test executables, CTest inventory, GPU probe, and candidate
+checksum. Use the public archive and checksum from that same workflow run.
+The packaged runtime libraries take precedence
+over installed toolchain libraries for these checks.
+Use `correctness` for k=22 and k=28 archive byte comparisons and proofs on a shared GPU,
+and record memory qualification separately. Run the `vram` and `physical` suites
+on isolated supported GPUs as described above for memory limits and spill variants.
+The `--binary` option remains
+available for an already extracted executable, but does not record archive
+identity or verify the qualification inventory.
+
+The single-GPU suites exercise both pipeline roles on one adapter. On a host
+with two supported GPUs, identify their distinct physical IDs with
+`xchplot2 devices -v`. Run the matching `sycl_pipeline_parallel_parity`
+executable with `--batch --k 22 --dev-first 0 --dev-second 1`, substituting
+the visible indices. On a peer-capable pair, exercise device-memory handoff by running the same
+single-member manifest through the extracted CLI with `xchplot2 batch MANIFEST --devices 0,1
+--pipeline-plot --pipeline-peer-copy on` and compare the resulting plot
+against the CPU run in a separate output directory. Use `verify --full`
+on the GPU result.
+
+## Retain qualification records
+
+Keep `summary.json` and relevant inventory, parity, boundary, and proof logs
+in local qualification records or CI artifacts. Archive runs record the archive
+name, SHA256, `BUILDINFO.txt`, UTC start time, host platform, and pass status in
+the summary.
+Keep generated plots out of the tree. These commands require GPU hardware;
+there is no automatic release GPU gate until the required runners are configured.
+
+[Contributor guide](../../CONTRIBUTING.md)

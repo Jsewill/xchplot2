@@ -1,89 +1,62 @@
-xchplot2 — Windows SYCL/AdaptiveCpp binary
+xchplot2 for Windows — SYCL
 
-Run .\bin\xchplot2.exe --help or .\bin\xchplot2.exe devices.
-Add the extracted bin directory to PATH to run the CLI elsewhere.
+Open a PowerShell window in the extracted directory containing bin. Run
+.\bin\xchplot2.exe devices -v to see the supported adapters and available memory.
+Keep the extracted tree together. Use --version to identify the build.
 
 Replot a full PoS1 farm
 
-Run this in PowerShell on the harvester to replace eligible PoS1 plots in
-its configured plot directories. On a full drive the default can delete old
-plots to make room.
+On the harvester, replace FARMER_KEY with the public key from chia keys show
+and POOL_ADDRESS with the Plot NFT contract address from chia plotnft show.
+An OG pool uses -p POOL_KEY in place of -c POOL_ADDRESS.
 
   .\bin\xchplot2.exe fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
-Use the farmer public key from chia keys show and the Plot NFT contract
-address from chia plotnft show. xchplot2 looks for chia.exe on PATH, then
-in the usual per-user and system-wide install locations. The data directory
-defaults to CHIA_ROOT if set, otherwise .chia\mainnet in your user profile.
-You can override either with --chia-executable FILE or --chia-root DIR.
+On a full drive the default can delete old plots before replacements are
+ready. Add --replot-delete-ahead off to wait for replacements if space
+permits. For an optional key-free preview, run .\bin\xchplot2.exe plan --replot.
+Chia's configured directories are the default. Execution needs a synced
+full node with active PoS2, a connected farmer, harvester and running solver.
 
-fill plans automatically. For an optional preview, run this without keys.
+Fill free space with one remote worker
 
-  .\bin\xchplot2.exe plan --replot
+On the machine with the drives, give the directory containing your mounted
+plot drives. This keeps existing plots and starts a LAN pool when RAM permits.
 
-To keep each old plot until its replacement is ready, add
---replot-delete-ahead off to fill and to any preview.
-Resume with .\bin\xchplot2.exe fill DIR on a member drive.
-The farmer, harvester, solver and synced full node must support active PoS2.
+  .\bin\xchplot2.exe fill D:\Plots -f FARMER_KEY -c POOL_ADDRESS --tui
 
-Fill drives with one remote worker
+On the worker, leave this running. The worker needs no plotting keys.
 
-To use free space and keep existing plots, run each command from the extracted
-xchplot2 directory on the machine named below.
+  .\bin\xchplot2.exe compute join
 
-  Machine with the plot drives
-    .\bin\xchplot2.exe fill D:\Plots -f FARMER_KEY -c POOL_ADDRESS --tui
+Press 3 on the plotting machine for worker deliveries. Press q to hide the
+dashboard or Enter on an empty line to reopen it. A new pool admits machines
+that can reach its enrollment listener. See the guide for approval policies.
 
-  Remote worker
-    .\bin\xchplot2.exe compute join
+Resume a saved job with .\bin\xchplot2.exe fill DIR on an available member drive.
+Check a finished plot with .\bin\xchplot2.exe verify FILE --full --trials 100.
 
-Replace D:\Plots with your plot directory or the parent of your mounted
-plot drives. Use the same kinds of plotting keys as above. The worker
-needs no keys or drive paths. The optional --tui opens the dashboard immediately.
-On first use, fill starts a compute pool when RAM permits. Leave the worker
-running. Press 3 for Workers on the plotting machine to see its deliveries.
-If you started fill without --tui, press Enter on an empty line to open the
-dashboard. Press q to hide it while plotting continues.
+System requirements
 
-x86_64 requirements:
-  Windows 10 22H2, Windows 11, or Windows Server 2022/2025, x86_64.
-  CPU with AES, SSSE3, and SSE4.1 instructions.
-  NVIDIA: Maxwell or newer; driver 576.57+ recommended for CUDA 12.9.1.
-  AMD: a Windows HIP-capable GPU and an Adrenalin driver with HIP runtime 6.
-  Intel: a GPU and graphics driver supporting Level Zero.
+Windows x86-64 needs Windows 10 22H2, Windows 11 or Server 2022/2025 and
+a CPU with AES, SSSE3 and SSE4.1. Windows ARM64 needs Windows 11 and crypto
+extensions. Native Windows GPU plotting is experimental.
 
-The x86_64 ZIP includes all three GPU backends, AdaptiveCpp, LLVM, CUDA runtime,
-HIP runtime compiler libraries and device bitcode, the Intel Level Zero
-loader and SPIR-V translator, and Microsoft Visual C++ runtime DLLs.
-No CUDA, HIP/ROCm, or oneAPI SDK installation is needed. Install your normal
-graphics driver and keep the complete bin/ tree together.
-AMD's graphics driver supplies the HIP runtime (amdhip64_6.dll).
-The Radeon compiler uses the Windows temporary directory even for plots
-generated in RAM. If you change that directory, point both TMP and TEMP
-to an existing folder your plotting account can write to.
+NVIDIA x86-64 supports Maxwell and newer with CUDA 12.9.1 (driver 576.57+
+recommended). ARM64 CUDA requires Turing or newer and a compatible ARM64
+driver for CUDA 13.4.2. On x86-64, AMD needs an Adrenalin driver with HIP 6
+and a writable Windows temp directory. Intel needs a Level Zero driver. The
+ARM64 build includes Level Zero and OpenCL. AMD HIP is available on x86-64.
 
-The ARM64 ZIP requires Windows 11 ARM64 with crypto extensions. It includes
-CUDA 13.4.2 (Turing and newer), Level Zero, and OpenCL, with native ARM64
-runtime libraries. Each backend needs a compatible ARM64 graphics driver.
-OpenCL requires SPIR-V, Intel USM or fine-grained system SVM, and 64-bit
-atomics and a supported live free-memory counter for the selected adapter.
-There is no native Windows ARM64 HIP runtime in AMD's SDK.
+When a destination cannot protect private job records, back up the account's
+%LOCALAPPDATA%\xchplot2 state alongside the plot drive. Use --temp-dir to
+select scratch. See the install guide for filesystem and driver requirements.
 
-Plot files can use a writable destination such as exFAT. If the destination
-cannot protect private job records, xchplot2 keeps them under %LOCALAPPDATA%.
-Grouped construction requires reliable file identity, locking and write-through
-publication. See the installation guide for filesystem and spill requirements.
-
-Windows support is experimental, including GPU plotting. After restarting a
-drained background worker, run xchplot2 compute resume to accept new tasks.
 Dependency notices are in licenses/.
 
-First Ctrl-C or Ctrl-Break finishes the current plot; a second aborts.
-Use --resume with the saved manifest to continue an interrupted job.
-The default config is %APPDATA%\xchplot2\config.toml.
-Use --temp-dir to select a disk with enough free space for spill files.
-
-Usage: https://github.com/Jsewill/xchplot2
-Installation: https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md
-Commands and shared compute: https://github.com/Jsewill/xchplot2/blob/main/REFERENCE.md
-Report issues: https://github.com/Jsewill/xchplot2/issues
+Installation and driver requirements
+  https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md
+Plotting, compute policies and recovery
+  https://github.com/Jsewill/xchplot2/blob/main/REFERENCE.md
+Report an issue
+  https://github.com/Jsewill/xchplot2/issues
