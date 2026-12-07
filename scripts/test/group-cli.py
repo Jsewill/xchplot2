@@ -5949,20 +5949,11 @@ def check_replot(binary, root, reference=None):
 
     def await_queue(process, predicate, timeout=120):
         until = time.monotonic() + timeout
-        limit = until + 4 * timeout
-        previous = None
-        while time.monotonic() < min(until, limit):
+        while time.monotonic() < until:
             assert process.poll() is None, queue_log.read_text(encoding="utf-8")
             value = queue_status()
-            if value["journal_snapshot_consistent"]:
-                if predicate(value):
-                    return value
-                # Reader and farm health checks take wall time. A durable file
-                # completion proves that the available destination is advancing.
-                completed = tuple(row["completed_files"] for row in value["destination_completions"])
-                if previous is not None and completed != previous:
-                    until = time.monotonic() + timeout
-                previous = completed
+            if value["journal_snapshot_consistent"] and predicate(value):
+                return value
             time.sleep(0.2)
         raise AssertionError(("migration state did not converge", value, queue_log.read_text(encoding="utf-8")))
 

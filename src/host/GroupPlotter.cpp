@@ -14743,13 +14743,16 @@ void map_replot_sources(group_grow::ReplotReview& review, group_grow::farm::Farm
     {
         std::vector<size_t> ranks;
         size_t next = 0, count = 0;
-        uint64_t bytes = 0, output_files = 0, output_bytes = 0;
+        uint64_t weight = 0, output_files = 0, output_bytes = 0;
     };
     std::map<std::string, Sources> pools;
+    // Pace replacement by the old plots' allocation. A sparse or shared
+    // plot still needs a replacement even when retiring it frees no space.
+    auto source_weight = [](auto const& plot) { return std::max<uint64_t>(1, plot.identity.allocated_bytes); };
     for (auto index : ranked)
     {
         auto const& plot = inventory.plots.at(size_t(index)); auto& pool = pools[inventory.roots.at(plot.root).storage.filesystem];
-        ++pool.count; pool.bytes = sum(pool.bytes, reclaim.bytes(index, plot.identity.allocated_bytes));
+        ++pool.count; pool.weight = sum(pool.weight, source_weight(plot));
     }
     for (auto const& batch : review.batches)
     {
@@ -14795,14 +14798,18 @@ void map_replot_sources(group_grow::ReplotReview& review, group_grow::farm::Farm
     {
         auto& batch = review.batches[index]; auto const& filesystem = review.farm.directories.at(size_t(batch.lane)).filesystem;
         auto& local = pools.at(filesystem); std::vector<uint64_t> selected; selected.reserve(std::min(remaining, batch_limit));
-        uint64_t local_bytes = 0, remote_bytes = 0;
+        uint64_t local_weight = 0, remote_weight = 0, local_released = 0;
         auto take = [&](Sources& pool)
         {
             auto const source = ranked.at(pool.ranks.at(pool.next++)); auto const& plot = inventory.plots.at(size_t(source));
-            auto const released = reclaim.bytes(source, plot.identity.allocated_bytes);
-            pool.bytes -= released; --pool.count; --remaining; selected.push_back(source);
-            auto& bytes = inventory.roots.at(plot.root).storage.filesystem == filesystem ? local_bytes : remote_bytes;
-            bytes = sum(bytes, released);
+            auto const weight = source_weight(plot);
+            pool.weight -= weight; --pool.count; --remaining; selected.push_back(source);
+            if (&pool == &local)
+            {
+                local_weight = sum(local_weight, weight);
+                local_released = sum(local_released, reclaim.bytes(source, plot.identity.allocated_bytes));
+            }
+            else remote_weight = sum(remote_weight, weight);
         };
         auto first_pool = [&](bool remote_only) -> Sources*
         {
@@ -14812,9 +14819,9 @@ void map_replot_sources(group_grow::ReplotReview& review, group_grow::farm::Farm
                     (!best || pool.ranks[pool.next] < best->ranks[best->next])) best = &pool;
             return best;
         };
-        long double const local_goal = local.output_bytes ? static_cast<long double>(local.bytes) * batch.final_bound_bytes / local.output_bytes : 0;
+        long double const local_goal = local.output_bytes ? static_cast<long double>(local.weight) * batch.final_bound_bytes / local.output_bytes : 0;
         uint64_t remote_remaining = 0;
-        for (auto const& [source_fs, pool] : pools) if (!pool.output_files) remote_remaining = sum(remote_remaining, pool.bytes);
+        for (auto const& [source_fs, pool] : pools) if (!pool.output_files) remote_remaining = sum(remote_remaining, pool.weight);
         long double const remote_goal = remaining_output ? static_cast<long double>(remote_remaining) * batch.final_bound_bytes / remaining_output : 0;
         if (resource_capacity && review.reclaim_before_bytes && !resource_capacity(index, review.sources, {}))
         {
@@ -14862,9 +14869,9 @@ void map_replot_sources(group_grow::ReplotReview& review, group_grow::farm::Farm
                 inventory.plots.at(size_t(ranked[pool.ranks[end]])).workload_id == workload) ++end;
             if (end - pool.next <= room) while (pool.next < end) take(pool);
         };
-        while (local.count && selected.size() < batch_limit && local_bytes < local_goal) take(local);
+        while (local.count && selected.size() < batch_limit && local_weight < local_goal) take(local);
         finish_cohort(local);
-        while (selected.size() < batch_limit && remote_bytes < remote_goal)
+        while (selected.size() < batch_limit && remote_weight < remote_goal)
         { auto* pool = first_pool(true); if (!pool) break; take(*pool); finish_cohort(*pool); }
         uint64_t const needed = sum(review.farm.headroom, sum(sum(batch.final_bound_bytes, batch.workspace_bound_bytes),
             sum(batch.receipt_allowance_bytes, batch.receipt_staging_bytes)));
@@ -14909,7 +14916,7 @@ void map_replot_sources(group_grow::ReplotReview& review, group_grow::farm::Farm
                 auto const& next_source = inventory.plots.at(size_t(ranked[local.ranks[local.next]]));
                 auto const bytes = next_source.identity.allocated_bytes;
                 auto const credit = bytes <= review.reclaim_before_bytes ? reclaim.bytes(ranked[local.ranks[local.next]], bytes) : 0;
-                if (sum(sum(available[filesystem], local_bytes), credit) >= needed_after_ready) break;
+                if (sum(sum(available[filesystem], local_released), credit) >= needed_after_ready) break;
                 take(local);
             }
         }

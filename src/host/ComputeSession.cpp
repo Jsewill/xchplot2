@@ -170,7 +170,7 @@ struct AdditionalPlottingPools::Impl
     Use use = Use::Plotting;
     bool include_fill_source = true;
     Clock::time_point next_scan{}, reload_profiles{};
-    std::optional<std::filesystem::file_time_type> stamp;
+    std::optional<std::filesystem::file_time_type> stamp, profile_stamp;
     std::optional<pool::PoolIdentity> primary;
     std::vector<pool::PoolIdentity> members;
     std::vector<pool::PoolEnrollmentIssue> issues;
@@ -194,18 +194,20 @@ struct AdditionalPlottingPools::Impl
         auto const now = Clock::now();
         if (now < next_scan) return;
         next_scan = now + std::chrono::seconds(1);
-        std::error_code error;
+        std::error_code error, profile_error;
         auto const modified = std::filesystem::last_write_time(private_storage_path(directory), error);
-        if (!error && stamp == modified && now < reload_profiles) return;
-        // Joining or removing a membership changes the parent immediately.
-        // Also pick up route edits and renewed credentials inside existing profiles.
+        auto const profile = std::filesystem::last_write_time(private_storage_path(directory / "profile"), profile_error);
+        auto const current_profile = profile_error ? std::nullopt : std::optional(profile);
+        if (!error && stamp == modified && profile_stamp == current_profile && now < reload_profiles) return;
+        // Replacing the primary profile need not change its parent directory's
+        // timestamp. Periodically reload credentials and nested profiles as well.
         reload_profiles = now + std::chrono::seconds(30);
         issues.clear();
         try { primary = pool::load_pool(directory); }
         catch (std::exception const& e) { primary.reset(); issues.push_back({{}, e.what()}); }
         try { members = use == Use::ComputeStatus ? pool::additional_enrollments(directory, issues) : pool::additional_plotting_pools(directory, issues); }
         catch (std::exception const& e) { members.clear(); issues.push_back({{}, e.what()}); }
-        stamp = modified;
+        stamp = modified; profile_stamp = current_profile;
         std::set<std::vector<std::string>> needed;
         for (auto const& member : members)
         {

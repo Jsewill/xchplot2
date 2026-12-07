@@ -2949,23 +2949,24 @@ void automatic_pool_growth(bool separate_pool = false)
     config.generation_capacity_changed = [&](uint8_t, uint8_t, WorkerGenerationCapacity const& value)
     { if (value.roster && value.roster->complete) { std::lock_guard lock(mutex); rosters.push_back(value.roster->routes.size()); } };
     WorkerClient client(config);
+    auto select_primary = [&](bool selected)
+    {
+        // NTFS can leave the parent timestamp unchanged when replacing a profile.
+        auto const dir = pos2gpu::private_storage_path(owner_id.directory);
+        auto const stamp = std::filesystem::last_write_time(dir);
+        pool::set_plotting_source(owner_id, owner_id, selected);
+        std::filesystem::last_write_time(dir, stamp);
+    };
     if (separate_pool)
     {
         require(args.pool_owner == owner_id.node_id && session.owner_brokers().empty(),
             "a lending-only primary changed the seed owner or entered the plotting routes");
-        pool::set_plotting_source(owner_id, owner_id, true);
+        select_primary(true);
         auto until = Clock::now() + std::chrono::seconds(5);
         while (session.owner_brokers().empty() && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        require(!session.owner_brokers().empty(), "running owner missed the selected primary pool");
     }
     auto empty = client.generation_capacity(18, 2);
-    // Each advisory poll has a short deadline. Cold TLS and a second address
-    // for the same broker can need another poll before the inventory is complete.
-    auto const survey_deadline = Clock::now() + std::chrono::seconds(5);
-    while ((!empty.roster || !empty.roster->complete) && Clock::now() < survey_deadline)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        empty = client.generation_capacity(18, 2);
-    }
     require(empty.roster && empty.roster->complete && empty.roster->routes.empty() && !empty.slots,
         "cold automatic owner did not expose its empty broker before the first worker arrived");
     std::promise<void> receiving, release; auto resume = release.get_future().share();
@@ -2994,12 +2995,12 @@ void automatic_pool_growth(bool separate_pool = false)
     require(control.status().queued == 1, "empty broker failed to retain the pending owner's request");
     if (separate_pool)
     {
-        pool::set_plotting_source(owner_id, owner_id, false);
+        select_primary(false);
         auto until = Clock::now() + std::chrono::seconds(5);
         while (control.status().queued && Clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         require(!control.status().queued && cold.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready,
             "a remote-only plotting job left a queued task on the removed primary source or stopped waiting for a source");
-        pool::set_plotting_source(owner_id, owner_id, true);
+        select_primary(true);
     }
     session.offer_local(offer(args));
     auto baseline = cold.get();
