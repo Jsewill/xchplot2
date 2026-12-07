@@ -99,9 +99,14 @@ volume, resume needs write access to an ordinary plot to confirm a replacement
 was flushed.
 If a previous build reported a GPU error while writing
 a file, use `xchplot2 verify FILE --full` to check a sample of its proofs.
-After a failed ordinary job, `plot` and `batch` print a resume command with
-the original manifest, including in quiet mode. When a GPU is unavailable,
-the command selects `--devices cpu` and keeps any host RAM limit. With
+If a saved job stops, `plot` and `batch` print a command to resume from its
+original manifest, even in quiet mode. For grouped jobs, they show how many
+requested files they confirmed complete in each collection. The resume
+command keeps the selected devices, memory limits and construction options.
+If you moved a finished group to a different drive, check that drive before
+resuming. Resume looks for completed files in the recorded destination.
+When an ordinary job loses its GPU, the suggested command selects
+`--devices cpu` and keeps the host RAM limit. With
 `--continue-on-error`, workers continue past per-plot failures. A worker
 that loses its GPU stops claiming plots. Other selected workers can finish
 the remaining queue. Manifest paths may
@@ -4139,6 +4144,13 @@ At k=28, auto selection tries the persistent pool, then Plain, Compact,
 Minimal, and Tiny. Native CUDA has no separate Pinned tier.
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
+
+During grouped plotting, if free VRAM drops before a member starts, automatic
+tier selection can retry that member at a smaller tier. Its working data must
+still fit in host RAM. The progress log and dashboard show the tier change.
+An explicit tier stays selected. A `[plot] FAILED` message means that invocation
+stopped. In a shell loop over collections, append `|| break` to the plot command
+to stop at the first failure.
 
 The persistent pool reuses table storage across stages. Its minimum depends
 on plot strength and the sort workspace requested by the CUDA runtime.

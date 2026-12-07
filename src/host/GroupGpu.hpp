@@ -138,6 +138,9 @@ public:
     // Rebind cached and future scratch to this grant. False requires a new
     // producer because persistent device buffers must be dropped or acquired.
     bool apply_device_budget(uint64_t room);
+    // After a streaming admission refusal, an automatic producer can select
+    // a lower tier. The caller must admit its host peak before generating.
+    bool use_lower_streaming_tier(uint64_t available);
     ~GpuProducer();
     GpuProducer(GpuProducer const&) = delete;
     GpuProducer& operator=(GpuProducer const&) = delete;

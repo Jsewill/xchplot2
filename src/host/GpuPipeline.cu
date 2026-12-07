@@ -249,22 +249,42 @@ inline uint64_t s_pool_reserved_now(cudaMemPool_t pool)
 constexpr uint64_t kStreamSafetyBytes = 128ULL << 20;
 
 // The physical VRAM this plot may hold: what the driver says is free right now,
-// plus whatever the pool is already sitting on (that memory is ours and
-// reusable), less the safety headroom. Computed per plot from the card's actual
-// state rather than hardcoded, so it is right on any card and accounts for
-// whatever else happens to be resident at the time.
+// plus idle pages in the pool, less the safety headroom. Other live pool
+// allocations remain charged against available memory.
 //
 // Spare bytes above the tier's working set determine the pool's release
 // threshold. The allocator also checks reservations before and after allocating.
-inline void s_init_budget(StreamingStats& s, uint64_t expected_peak)
+inline void s_init_budget(StreamingStats& s, int k, int strength, StreamingTier tier)
 {
     size_t free_b = 0, total_b = 0;
     CHECK(cudaMemGetInfo(&free_b, &total_b));
-    uint64_t have = std::min(uint64_t(total_b), uint64_t(free_b) + s_pool_reserved_now(s.pool));
+    if (!total_b || free_b > total_b)
+        throw InsufficientVramError("CUDA returned an invalid free-device-memory counter");
+    uint64_t reusable = 0;
+    if (s.pool) {
+        auto const reserved = s_pool_reserved_now(s.pool);
+        uint64_t used = 0;
+        CHECK(cudaMemPoolGetAttribute(s.pool, cudaMemPoolAttrUsedMemCurrent, &used));
+        reusable = std::min<uint64_t>(reserved - std::min(reserved, used), total_b - free_b);
+    }
+    uint64_t have = free_b + reusable;
     if (s.cap) have = std::min(have, uint64_t(s.cap));
+    auto const expected_peak = streaming_base_peak_bytes(k, tier, strength);
     uint64_t const buffer = vram_safety_margin();
-    if (!vram_fits(have, expected_peak, buffer))
-        throw std::runtime_error("streaming tier cannot fit including the VRAM buffer");
+    if (!vram_fits(have, expected_peak, buffer)) {
+        auto const required = vram_peak_with_margin(expected_peak, buffer);
+        std::string message = std::string("CUDA ") + native_tier_name(tier) + " tier for k=" +
+            std::to_string(k) + " strength=" + std::to_string(strength) + " needs " + fmt_alloc_bytes(required) +
+            " including the VRAM buffer of " + fmt_alloc_bytes(buffer) + ". The plotting budget is " +
+            fmt_alloc_bytes(have) + ". CUDA reports " + fmt_alloc_bytes(free_b) + " free of " + fmt_alloc_bytes(total_b);
+        if (reusable) message += ", with another " + fmt_alloc_bytes(reusable) + " reusable in its pool";
+        StreamingAdmissionError error(message + ".");
+        error.required_bytes = required;
+        error.available_bytes = have;
+        error.free_bytes = free_b;
+        error.total_bytes = total_b;
+        throw error;
+    }
     s.cap = expected_peak + buffer;
     // Bound both live allocations and the CUDA pool's physical reservation.
     s.budget = s.cap - std::min(buffer, kStreamSafetyBytes);
@@ -1132,7 +1152,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     auto const tier = scratch.tiny_mode ? StreamingTier::Tiny :
         scratch.gather_tile_count > 1 ? StreamingTier::Minimal :
         have_h_meta ? StreamingTier::Compact : StreamingTier::Plain;
-    s_init_budget(stats, streaming_base_peak_bytes(cfg.k, tier, cfg.strength));
+    s_init_budget(stats, cfg.k, cfg.strength, tier);
 
     // --- pipeline-wide tiny allocations ---
     // d_counter: per-phase uint64 count output (reused).

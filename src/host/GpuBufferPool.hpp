@@ -46,6 +46,13 @@ struct InsufficientVramError : std::runtime_error {
     size_t total_bytes    = 0;
 };
 
+// The streaming admission check rejected this member before any output. A
+// caller may select another tier and re-admit its host memory before retrying.
+struct StreamingAdmissionError : InsufficientVramError {
+    using InsufficientVramError::InsufficientVramError;
+    size_t available_bytes = 0; // After reusable memory and plotting limits.
+};
+
 // Device headroom retained for the runtime and other workloads (--vram-margin).
 size_t vram_safety_margin();
 struct DeviceMemInfo { size_t free_bytes = 0, total_bytes = 0; };

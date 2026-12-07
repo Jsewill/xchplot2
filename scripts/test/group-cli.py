@@ -2580,6 +2580,54 @@ def check_farm(run, command, verify, root):
     check_farm_returning_drives(run, command, verify, root)
 
 
+def check_grouped_failure_recovery(binary, run, verify, root, keys):
+    directory = root / "collection plots"
+    plot = ["plot", "-k", 18, *keys, "-o", directory, "--group-members", 2]
+    local = ["--devices", "cpu", "--compute", "off", "--workers", "1", "--max-host-ram", "536870912", "--quiet"]
+    previous = Path(run(*plot, "--collection", 6, *local).stdout.strip())
+    before = digest(previous), previous.stat().st_mtime_ns
+    job = root / "farmer's saved collection.tsv"
+    scratch = root / "external $scratch"
+    scratch.write_bytes(b"occupied")
+    runtime = [*local, "--construction", "external", "--temp-dir", scratch, "--temp-capacity-bytes", "128M"]
+    failed_plot = run(*plot, "--collection", 7, "--manifest", job, *runtime, code=2)
+    saved = job.read_bytes()
+    row, = (shlex.split(line) for line in saved.decode("utf-8").splitlines() if line and not line.startswith("#"))
+    target = directory / row[8]
+    assert row[3] == "7" and row[9] == "2" and set(directory.glob("*.gplot")) == {previous}
+    failed_batch = run("batch", job, "--resume", *runtime, code=2)
+    limited = run("batch", job, "--resume", *local, "--capacity-bytes", 1, code=3)
+
+    def retry(failure):
+        assert not failure.stdout and "Collection 7: confirmed 0 of 1 requested group file" in failure.stderr, failure
+        line, = (line for line in failure.stderr.splitlines() if "To resume this job, run " in line)
+        command = line.split("To resume this job, run ", 1)[1]
+        if os.name == "nt":
+            # The PowerShell call operator and doubled apostrophes in literal arguments.
+            assert command.startswith("& "), command
+            command = command[2:].replace("''", "'\\''")
+        args = shlex.split(command)
+        assert Path(args[0]) == binary and args[1:3] == ["batch", "--resume"] and args[-2:] == ["--", str(job)], args
+        return args
+
+    assert "capacity stopped" in limited.stderr and "--capacity-bytes" in retry(limited)
+    assert scratch.read_bytes() == b"occupied" and not target.exists()
+    scratch.unlink()
+    scratch.mkdir()
+    for failure in (failed_plot, failed_batch):
+        assert str(scratch) in failure.stderr, failure
+        args = retry(failure)
+        for key, value in (("--devices", "cpu"), ("--construction", "external"), ("--temp-dir", str(scratch)),
+                           ("--workers", "1"), ("--max-host-ram", "536870912"), ("--compute", "off")):
+            assert args[args.index(key) + 1] == value, args
+        subprocess.run(args, check=True, capture_output=True, timeout=180)
+    assert set(directory.glob("*.gplot")) == {previous, target} and job.read_bytes() == saved
+    assert (digest(previous), previous.stat().st_mtime_ns) == before
+    group, _, _, members, collection, memo = header(target)
+    assert (group, members, collection, memo) == (row[5], 2, 7, row[6])
+    verify(target)
+
+
 def check_plot_membership_recovery(run, root, keys):
     enrollment = root / "resume enrollment"
     plain = ["plot", "-k", 18, *keys, "--devices", "cpu", "-M", "512M", "--compute-directory", enrollment, "--quiet"]
@@ -3503,6 +3551,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert not unused_pool.exists() and digest(ordinary_one) == digest(grouped_one)
     invalid = run("batch", ordinary_job, "--compute", "invalid", code=2)
     assert "--compute requires auto or off" in invalid.stderr
+    check_grouped_failure_recovery(binary, run, verify, root, keys)
     check_plot_membership_recovery(run, root, keys)
     ordinary = ["--devices", "cpu", "--cpu-workers", 1, "--compute", "off", "--quiet"]
     run("grow", ordinary_one, "--max-members", 2, *construction, point="publication-hidden", code=86)

@@ -243,17 +243,29 @@ struct GpuProducer::Impl
             }
         }
         auto const room = available_room(device_limit);
+        if (select_streaming_tier(room, margin)) return;
+        auto const tier = options.tier == "auto" ? pos2gpu::native_tiers.back() : native_tier(options.tier);
+        auto const needed = pos2gpu::vram_peak_with_margin(pos2gpu::streaming_base_peak_bytes(k, tier, strength), margin);
+        throw pos2gpu::InsufficientVramError(std::string(pos2gpu::native_tier_name(tier)) + " tier needs " +
+            pos2gpu::fmt_alloc_bytes(needed) + " including the VRAM buffer. The plotting budget is " +
+            pos2gpu::fmt_alloc_bytes(room));
+    }
+
+    bool select_streaming_tier(uint64_t room, uint64_t margin)
+    {
+        bool past_selected = selected.empty();
         for (auto tier : pos2gpu::native_tiers)
         {
             auto const name = pos2gpu::native_tier_name(tier);
+            if (!past_selected) { past_selected = selected == name; continue; }
             if (options.tier != "auto" && options.tier != name) continue;
             auto const peak = pos2gpu::streaming_base_peak_bytes(k, tier, strength);
+            if (!pos2gpu::vram_fits(room, peak, margin)) continue;
             selected = name;
             base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
-            if (pos2gpu::vram_fits(room, peak, margin)) return;
+            return true;
         }
-        throw pos2gpu::InsufficientVramError(selected + " tier needs " + pos2gpu::fmt_alloc_bytes(base_device_floor) +
-            " including the VRAM buffer. The plotting budget is " + pos2gpu::fmt_alloc_bytes(room));
+        return false;
     }
 
     ~Impl()
@@ -427,6 +439,17 @@ bool GpuProducer::apply_device_budget(uint64_t room)
         return false;
     if (p.workspace) p.workspace->scratch().device_limit = room;
     p.device_limit = room;
+    return true;
+}
+
+bool GpuProducer::use_lower_streaming_tier(uint64_t available)
+{
+    auto& p = *impl_;
+    p.check_generation();
+    if (p.device_limit) available = std::min(available, p.device_limit);
+    if (p.options.tier != "auto" || p.pool || available >= p.base_device_floor) return false;
+    if (!p.select_streaming_tier(available, pos2gpu::vram_safety_margin())) return false;
+    p.workspace.reset();
     return true;
 }
 
