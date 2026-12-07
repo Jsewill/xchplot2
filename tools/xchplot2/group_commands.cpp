@@ -26,6 +26,9 @@ constexpr std::string_view fill_key_help =
     "  -p, --pool-pk HEX         OG pool public key\n";
 void require(bool condition, std::string const& message)
 { if (!condition) throw std::invalid_argument(message); }
+constexpr char farm_collection_help[] =
+    "  -g, --collection N        start at N (0..255) on each drive and count up once per plot file\n"
+    "                           omit for automatic collection order\n";
 pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<std::string> tokens,
     std::optional<uint64_t> configured_delete_ahead = {})
 {
@@ -138,8 +141,8 @@ void command_help_all(std::string_view command)
         "  --relocate OLD NEW       move a saved destination; NEW locates the job, OLD must be offline\n";
     std::cout <<
         "  -k, --k N                 default 28 for farming; even 18..26 for testing\n"
-        "  -s, --strength N          default 2\n"
-        "  -g, --collection N        collection number (0..255)\n";
+        "  -s, --strength N          default 2\n";
+    std::cout << (command == "grow" ? "  -g, --collection N        collection number (0..255)\n" : farm_collection_help);
     if (command == "grow") std::cout <<
         "  --max-members N           total members in the existing file\n"
         "  -r, --resume              recover interrupted work before growing (always enabled)\n";
@@ -342,7 +345,7 @@ void command_help(std::string_view command, bool all)
         "                           End path lists with another option or -- before positional destinations.\n"
         "  -k, --k N                 plot size, default 28\n"
         "  -s, --strength N          plot strength, default 2\n"
-        "  -g, --collection N        collection number (0..255)\n"
+        << farm_collection_help <<
         "  --group-members auto|N    maximum members per file (default auto, based on drive and harvester)\n"
         "  --capacity-bytes SIZE     budget per filesystem, e.g. 500G\n"
         "  --leave-free SIZE         leave this space free, default 64M; also --headroom-bytes\n"

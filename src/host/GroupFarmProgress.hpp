@@ -68,6 +68,8 @@ inline FarmingProgressAssignment assignment(FarmingCohort const& value)
     result.k = value.config.k; result.strength = value.config.strength;
     result.layout.schedule = value.layout.schedule; result.layout.collection_slots = value.layout.collection_slots;
     result.layout.collection_bits = value.layout.collection_bits; result.layout.collection_base = value.layout.collection_base;
+    result.layout.consecutive_collections = value.layout.consecutive_collections;
+    result.layout.collection_offset = value.layout.collection_offset;
     result.layout.resource_rank = value.layout.resource_rank; result.layout.resource_lanes = value.layout.resource_lanes;
     return result;
 }
@@ -142,7 +144,8 @@ inline void validate(FarmingProgress const& value)
             row.first_file < value.granted_extents.size() && row.identity_resources &&
             row.identity_resource < row.identity_resources && row.identity_epoch < value.source_revision &&
             plan.resource_lanes && plan.resource_rank < plan.resource_lanes &&
-            plan.collection_bits <= 8 && plan.collection_slots && plan.collection_slots <= (1u << plan.collection_bits),
+            plan.collection_bits <= 8 && plan.collection_slots && plan.collection_slots <= (1u << plan.collection_bits) &&
+            (plan.consecutive_collections || !plan.collection_offset),
             "invalid farming progress identity assignment");
     }
     // Actual blocks retained by a completed file need not fit its logical
@@ -347,12 +350,20 @@ inline uint64_t farming_progress_memory_bound(FarmingProgress const& progress)
         farming_detail::product(grow_add(progress.granted_extents.capacity(), progress.extents.capacity()), sizeof(uint16_t) * 2),
         farming_detail::product(progress.assignments.capacity(), sizeof(FarmingProgressAssignment) * 4)));
 }
+inline constexpr std::string_view farming_progress_collection_prefix = "ordinary-group-farming-progress-v3-policy-";
+inline bool farming_progress_consecutive(FarmingProgress const& progress)
+{
+    return std::any_of(progress.assignments.begin(), progress.assignments.end(),
+        [](auto const& row) { return row.layout.consecutive_collections; });
+}
 inline std::string farming_progress_text(FarmingProgress const& value)
 {
     farming_progress_detail::validate(value);
     std::ostringstream out;
-    out << "ordinary-group-farming-progress-v" << value.version << '\n' << std::quoted(farming_current_model_identity) << ' '
-        << std::quoted(farming_cohort_key_identity) << '\n' << std::quoted(value.job_id) << ' ' << std::quoted(value.fingerprint) << ' '
+    bool const consecutive = farming_progress_consecutive(value);
+    out << (consecutive ? farming_progress_collection_prefix : "ordinary-group-farming-progress-v") << value.version << '\n'
+        << std::quoted(farming_state_model(8, false, consecutive)) << ' ' << std::quoted(farming_state_keys(8, consecutive)) << '\n'
+        << std::quoted(value.job_id) << ' ' << std::quoted(value.fingerprint) << ' '
         << std::quoted(value.directory_identity) << ' ' << std::quoted(value.source_policy) << '\n'
         << value.source_revision << ' ' << value.source_policy_revision << ' ' << value.sequence << ' ' << value.capacity_bytes << ' '
         << value.progress_reserved_bytes << ' ' << value.headroom_bytes << '\n';
@@ -370,7 +381,9 @@ inline std::string farming_progress_text(FarmingProgress const& value)
         auto const& p = row.layout;
         out << row.first_file << ' ' << row.identity_resources << ' ' << row.identity_resource << ' ' << row.identity_epoch << ' '
             << unsigned(row.k) << ' ' << unsigned(row.strength) << ' ' << p.schedule << ' ' << p.collection_slots << ' '
-            << unsigned(p.collection_bits) << ' ' << unsigned(p.collection_base) << ' ' << p.resource_rank << ' ' << p.resource_lanes << '\n';
+            << unsigned(p.collection_bits) << ' ' << unsigned(p.collection_base) << ' ' << p.resource_rank << ' ' << p.resource_lanes;
+        farming_collection_layout_write(out, p, consecutive);
+        out << '\n';
     }
     auto const& summary = value.summary;
     out << std::quoted(summary.observed_at) << ' ' << std::quoted(summary.writer_state) << ' ' << summary.completed_files << ' '
@@ -381,8 +394,10 @@ inline FarmingProgress parse_farming_progress(std::string const& body, uint64_t 
 {
     require(body.size() < memory_limit / 4, "farming progress exceeds its parsing memory budget");
     std::istringstream in(body); std::string magic, model, keys; std::getline(in, magic); in >> std::quoted(model) >> std::quoted(keys);
+    bool const consecutive = magic.starts_with(farming_progress_collection_prefix);
+    if (consecutive) magic.replace(0, farming_progress_collection_prefix.size(), "ordinary-group-farming-progress-v");
     require((magic == "ordinary-group-farming-progress-v1" || magic == "ordinary-group-farming-progress-v2") &&
-        model == farming_current_model_identity && keys == farming_cohort_key_identity,
+        model == farming_state_model(8, false, consecutive) && keys == farming_state_keys(8, consecutive),
         "unsupported farming progress journal");
     FarmingProgress result;
     result.version = magic == "ordinary-group-farming-progress-v2" ? 2 : 1;
@@ -415,6 +430,7 @@ inline FarmingProgress parse_farming_progress(std::string const& body, uint64_t 
         unsigned k = 0, strength = 0, slots = 0, bits = 0, collection = 0;
         in >> row.first_file >> row.identity_resources >> row.identity_resource >> row.identity_epoch >> k >> strength >> p.schedule >> slots
             >> bits >> collection >> p.resource_rank >> p.resource_lanes;
+        farming_collection_layout_read(in, p, consecutive);
         require(in && k <= UINT8_MAX && strength <= UINT8_MAX && slots <= UINT16_MAX && bits <= 8 && collection <= UINT8_MAX,
             "invalid farming progress identity row");
         row.k = uint8_t(k); row.strength = uint8_t(strength); p.collection_slots = uint16_t(slots); p.collection_bits = uint8_t(bits);
@@ -424,6 +440,7 @@ inline FarmingProgress parse_farming_progress(std::string const& body, uint64_t 
     in >> std::quoted(summary.observed_at) >> std::quoted(summary.writer_state) >> summary.completed_files >> summary.completed_members
         >> summary.pending_files >> summary.charged_bytes >> summary.reserved_bytes;
     require(bool(in), "incomplete farming progress journal"); in >> std::ws; require(in.eof(), "unexpected farming progress data");
+    require(consecutive == farming_progress_consecutive(result), "farming progress schema differs from its collection schedules");
     farming_progress_detail::validate(result); return result;
 }
 inline uint64_t farming_progress_allocation(FarmingMetadataDirectory const& metadata)

@@ -1494,9 +1494,26 @@ shows when it extrapolates. Even a sample at a single size can inform lookup
 costs. A saved job keeps its recorded layout when you resume it.
 Use the same or a newer xchplot2 build to run a newly saved plan.
 
-The planner assigns collections within each shared-ID family. The plotting
-machine's RAM, GPU speed and temporary disks determine how to construct that layout. It models
-the harvester using the destination's physical-resource topology and the CPU
+On a new job, `fill` rotates collections among files on each physical drive.
+By default the planner spreads collection numbers across the farming filter.
+To write up to 50 files per HDD, starting at `m001` on each, use one
+destination directory per drive:
+
+```bash
+xchplot2 fill /mnt/hdd1 /mnt/hdd2 -f FARMER_KEY -p POOL_KEY \
+  --collection 1 --max-groups 50
+```
+
+The files on each drive use `m001`, `m002`, and so on, up to `m050` if space
+and farming limits allow. All members inside one file share its collection.
+Several directories on the same physical drive share a sequence. Distinct drives
+can reuse numbers because they have separate group-ID families. After `m255`
+numbering wraps to `m000`. Saved jobs retain their recorded assignments,
+including jobs created with a fixed collection by 0.15.0. For a standalone
+`plot`, `--collection N` still selects the collection for every requested file.
+
+The plotting machine's RAM, GPU speed and temporary disks determine how to construct that layout.
+The planner models the harvester using the destination's physical-resource topology and the CPU
 and cache capacities in the declared farming profile. The default preview
 reports the profile's source, CPU and memory allowances and initial file counts.
 `--verbose` adds response estimates, assumptions, detected configuration,
@@ -3900,13 +3917,17 @@ Pass `--config` directly on the command line, not inside an argument file.
 
 ## Plot indices and collections
 
-Both are v2 PoS fields and default to 0. `plot -n N` writes N independent
-`.gplot` groups with fresh keys. `--group-members M` chooses M members per
-file; every file starts at member index zero.
+Every ordinary v2 group starts at member index zero. `plot -n N` writes N
+independent `.gplot` groups with fresh keys. `--group-members M` chooses
+how many members each file contains.
 `--seed` and saved-job resume preserve those identities. The collection number (u8)
 selects a challenge-isolation boundary. Every member of a group shares its
 group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || collection`.
-Use `--collection N` or `-g N` to choose a number from 0 through 255.
+For `plot`, `--collection N` (`-g N`) chooses one number from 0 through 255
+for every file in that command. It defaults to 0. For a new `plan` or `fill`,
+the same option sets the first collection on each drive. Each subsequent
+file advances the number, wrapping from 255 to 0. Omit the option to let
+the planner spread collections across the farming filter. [Farming layout](#farming-layout)
 In planner JSON, each destination's `collection_slots` counts the collections
 available per identity family. For PoS2 plots, the `collection` field in
 inventory JSON (schema 3 and later) gives the number read from the plot header.

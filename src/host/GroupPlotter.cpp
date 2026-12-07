@@ -9928,7 +9928,7 @@ struct FarmingRun
             { return RolloverForecast::File{size, cohort.config.k, cohort.config.strength,
                 cohort.layout.collection(at - cohort.first_file)}; };
             uint64_t const full = std::min(until - ordinal, room / members);
-            uint64_t const period = cohort.layout.collection_slots / std::gcd(cohort.layout.collection_slots, cohort.layout.resource_lanes);
+            uint64_t const period = cohort.layout.collection_period();
             for (uint64_t i = 0; i < std::min(full, period); ++i)
                 result.add(file(ordinal + i, members), 1 + (full - i - 1) / period);
             ordinal += full; room -= full * members;
@@ -10448,12 +10448,20 @@ uint64_t farming_new_file_bound(fs::path const& path, group_grow::FarmingConfig 
         ". Free space on an eligible drive or choose a different destination");
     return bound;
 }
+void restore_farming_collection(Arguments& args, group_grow::FarmingConfig const& config)
+{
+    args.fixed_collection = config.collection_order == group_grow::FarmingCollectionOrder::fixed;
+    if (config.collection_order == group_grow::FarmingCollectionOrder::automatic) args.collection.reset();
+    else args.collection = config.collection_override;
+}
 group_grow::FarmingConfig farming_configuration(Arguments const& args)
 {
     group_grow::FarmingConfig config = args.farming_profile ? args.farming_profile->config : group_grow::FarmingConfig{};
     config.k = uint8_t(args.k.value_or(28)); config.strength = uint8_t(args.strength.value_or(2));
     config.group_members_override = uint16_t(args.group_members);
-    config.fixed_collection = args.collection.has_value(); config.collection_override = uint8_t(args.collection.value_or(0));
+    using Order = group_grow::FarmingCollectionOrder;
+    config.collection_order = !args.collection ? Order::automatic : args.fixed_collection ? Order::fixed : Order::consecutive;
+    config.collection_override = uint8_t(args.collection.value_or(0));
     if (args.farming_reader) config.reader = *args.farming_reader == "cached" ?
         group_grow::FarmingReader::cached : group_grow::FarmingReader::stateless;
     if (args.farming_objective) config.objective = *args.farming_objective == "latency" ?
@@ -10506,7 +10514,7 @@ void farming_requested(Arguments const& args, group_grow::FarmingConfig const& s
     require(!args.group_auto || !saved.group_members_override, "--group-members auto differs from the saved farming plan");
     require(!args.group_members || args.group_members == saved.group_members_override,
         "--group-members differs from the saved farming plan");
-    require(!args.collection || (saved.fixed_collection && *args.collection == saved.collection_override),
+    require(!args.collection || (saved.collection_order != group_grow::FarmingCollectionOrder::automatic && *args.collection == saved.collection_override),
         "--collection differs from the saved farming plan");
     if (args.farming_profile)
     {
@@ -10519,7 +10527,7 @@ void farming_requested(Arguments const& args, group_grow::FarmingConfig const& s
         requested.strength = expected.strength;
         requested.group_members_override = expected.group_members_override;
         requested.collection_slots_override = expected.collection_slots_override;
-        requested.fixed_collection = expected.fixed_collection;
+        requested.collection_order = expected.collection_order;
         requested.collection_override = expected.collection_override;
         requested.filter_bits = uint8_t(group_grow::farming_filter_bits(requested));
         requested.future_filter_bits = uint8_t(group_grow::farming_filter_bits(requested, true));
@@ -10935,7 +10943,7 @@ void farming_preview_arguments(Arguments& args, group_grow::FarmingPreview const
     args.k = state.config.k; args.strength = state.config.strength;
     args.group_members = state.config.group_members_override;
     args.group_auto = !args.group_members;
-    if (state.config.fixed_collection) args.collection = state.config.collection_override;
+    restore_farming_collection(args, state.config);
     args.target = file_io::native_path(state.directories.front().directory);
     for (size_t i = 1; i < state.directories.size(); ++i)
         args.destinations.push_back(file_io::native_path(state.directories[i].directory));
@@ -11367,7 +11375,9 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         args.seed_owner = saved.seed_owner;
         if (!args.k) args.k = saved.config.k;
         if (!args.strength) args.strength = saved.config.strength;
-        if (!args.collection && saved.config.fixed_collection) args.collection = saved.config.collection_override;
+        if (!args.collection || (saved.config.collection_order == group_grow::FarmingCollectionOrder::fixed &&
+            *args.collection == saved.config.collection_override && !(args.update && args.collection_set)))
+            restore_farming_collection(args, saved.config);
         if (!args.group_members_set && !args.group_members && !args.group_auto)
             args.group_members = saved.config.group_members_override;
         auto limit = [&](bool specified, uint64_t& value, uint64_t original, char const* name)
@@ -11669,7 +11679,7 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         }
     }
     bool const parameters = state.config.k != before.config.k || state.config.strength != before.config.strength ||
-        state.config.group_members_override != before.config.group_members_override || state.config.fixed_collection != before.config.fixed_collection ||
+        state.config.group_members_override != before.config.group_members_override || state.config.collection_order != before.config.collection_order ||
         state.config.collection_override != before.config.collection_override || state.config.collection_slots_override != before.config.collection_slots_override;
     if (farming_membership_obligations(before).unfenced)
     {
@@ -11712,6 +11722,12 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
     size_t const count = job.directories.size(), previous = before.directories.size();
     std::vector<uint64_t> owned(count), promised(count), first(count);
     std::vector<uint8_t> fresh(count);
+    std::set<uint64_t> added_collection_lanes;
+    if (state.config.collection_order == FarmingCollectionOrder::consecutive)
+        added_collection_lanes.insert(resources.begin() + previous, resources.end());
+    // A successor keeps numbering from the latest committed position on its
+    // physical drive. Directories on that drive must share the same offset.
+    std::map<uint64_t, std::tuple<uint64_t, uint64_t, uint8_t>> collection_cursors;
     auto const sampled = farming_member_range(state);
     bool const larger_quota = (args.extend && !job.preview) || (before.capacity && (!state.capacity || state.capacity > before.capacity)) ||
         state.headroom < before.headroom || state.max_groups > before.max_groups || state.max_total_members > before.max_total_members;
@@ -11725,9 +11741,19 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         first[i] = lane.group_count();
         for (auto const& output : lane.outputs) owned[i] = sum(owned[i], output.charge());
         for (size_t file = 0; file < first[i]; ++file) promised[i] = sum(promised[i], d.extents.at(file));
-        fresh[i] = parameters || i >= previous;
-        if (parameters && i < previous)
+        fresh[i] = parameters || i >= previous || added_collection_lanes.contains(resources[i]);
+        if (fresh[i] && i < previous)
         {
+            if (first[i] && state.config.collection_order == FarmingCollectionOrder::consecutive) {
+                auto const last = farming_cohort(before, before.directories[i], first[i] - 1);
+                if (last.layout.consecutive_collections && last.layout.collection_base == state.config.collection_override) {
+                    auto const ordinal = first[i] - 1 - last.first_file;
+                    auto const offset = uint8_t(last.layout.collection(ordinal) + 1 - last.layout.collection_base);
+                    auto const cursor = std::tuple{last.layout.schedule, last.layout.resource_file(ordinal), offset};
+                    auto& latest = collection_cursors[resources[i]];
+                    latest = std::max(latest, cursor);
+                }
+            }
             if (d.cohorts.size() == d.cohorts.capacity())
                 cohort_growth = sum(cohort_growth, product(sum(d.cohorts.size(), 1), 2 * sizeof(FarmingCohort)));
             require(sum(run.metadata, cohort_growth) < args.max_ram, "farming cohort history exceeds --max-host-ram");
@@ -11806,6 +11832,8 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
             {
                 auto& d = state.directories[new_lanes[row]];
                 d.layout = planned.destinations[row]; d.layout.schedule = sum(schedule, resources[new_lanes[row]]);
+                if (auto cursor = collection_cursors.find(resources[new_lanes[row]]); cursor != collection_cursors.end())
+                    d.layout.collection_offset = std::get<2>(cursor->second);
             }
         }
         for (size_t i = 0; i < count; ++i)
@@ -13267,7 +13295,7 @@ void farming_update_arguments(Arguments& args, group_grow::FarmingUpdate const& 
     args.manifest = manifest; args.from_plan.clear(); args.mounts_under.clear(); args.relocations.clear();
     args.resume = args.update = true; args.extend = args.allow_missing = false;
     args.k = update.config.k; args.strength = update.config.strength;
-    args.collection = update.config.fixed_collection ? std::optional<uint64_t>{update.config.collection_override} : std::nullopt;
+    restore_farming_collection(args, update.config);
     args.group_members = update.config.group_members_override; args.group_auto = !args.group_members;
     args.k_set = args.strength_set = args.collection_set = args.group_members_set = true;
     args.capacity = update.capacity; args.headroom = update.headroom;
@@ -13360,7 +13388,7 @@ std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
     std::set<std::string> explicit_fields;
     auto explicit_field = [&](bool set, char const* field) { if (set) explicit_fields.insert(field); };
     explicit_field(args.k_set, "k"); explicit_field(args.strength_set, "strength");
-    explicit_field(args.collection_set, "collection"); explicit_field(args.collection_set, "fixed-collection");
+    explicit_field(args.collection_set, "collection"); explicit_field(args.collection_set, "collection-order");
     explicit_field(args.group_members_set, "group-members"); explicit_field(args.capacity_set, "capacity-bytes");
     explicit_field(args.headroom_set, "leave-free"); explicit_field(args.max_groups_set, "max-groups");
     explicit_field(args.max_total_members_set, "max-total-members"); explicit_field(args.farming_profile_set, "harvester-profile");
@@ -16345,7 +16373,7 @@ Arguments replot_review_options(Arguments const& supplied, group_grow::ReplotRev
     same_limit(args.max_groups_set, args.max_groups, review.farm.max_groups, "--max-groups");
     same_limit(args.max_total_members_set, args.max_total_members, review.farm.max_total_members, "--max-total-members");
     args.k = review.farm.config.k; args.strength = review.farm.config.strength; args.headroom = review.farm.headroom;
-    if (review.farm.config.fixed_collection) args.collection = review.farm.config.collection_override;
+    restore_farming_collection(args, review.farm.config);
     if (!args.from_plan.empty() && args.temporary.empty() && !args.destination_temp_set)
     {
         if (!review.owned_roots.empty())
@@ -18724,6 +18752,14 @@ std::string farming_scratch_notice(Arguments const& args)
 void print_farming_plan(FarmingRun const& run, Arguments const& args)
 {
     auto const& c = run.state.config; auto const& e = run.state.estimate;
+    using Order = group_grow::FarmingCollectionOrder;
+    auto const collection_order = c.collection_order == Order::consecutive ? "consecutive" :
+        c.collection_order == Order::fixed ? "fixed" : "automatic";
+    std::string collection_summary;
+    if (c.collection_order == Order::consecutive)
+        collection_summary = "Collection numbers start at " + std::to_string(c.collection_override) + " on each drive and increase once per plot file.";
+    else if (c.collection_order == Order::fixed)
+        collection_summary = "Every file uses saved collection " + std::to_string(c.collection_override) + ".";
     auto const sizing = farming_group_sizing(run.state, run.planned_group_sizes);
     auto const& assessment = run.admission ? *run.admission : static_cast<group_grow::FarmingAssessment const&>(e);
     auto const requirements = group_grow::farming_requirements(c, assessment);
@@ -18801,6 +18837,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         }
         else frame.add(Frame::overview,run.feasible() ? "Feasible under the selected farming profile" : run.infeasibility_reason());
         frame.add(Frame::overview,"Plot layout   k"+std::to_string(c.k)+" strength "+std::to_string(c.strength));
+        if (!collection_summary.empty()) frame.add(Frame::farm, "Collection numbering", collection_summary, Frame::Section::farm_plan);
         sizing.add_to(frame);
         frame.add(Frame::workers,"Worker availability","Assessed during plotting");
         auto const& forecast = run.performance.forecast;
@@ -18833,6 +18870,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             << "; " << run.state.directories.size() << " destinations, " << files << " files, " << members << " members"
             << (run.state.capacity_fill ? " initially" : "") << "; " << farming_size(capacity) << " budget\n";
         out << group_grow::farming_member_count(run.state) << " required destinations.\n";
+        if (!collection_summary.empty()) out << collection_summary << '\n';
         for (auto const& [path, bytes] : args.full_destinations)
             out << "Skipped " << file_io::path_text(path) << " (" << farming_size(bytes) << " available, "
                 << farming_size(args.headroom) << " reserved by --leave-free). To include it later, free space and supply it to plan again.\n";
@@ -18999,6 +19037,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     }
     std::cout << "],\"skipped_destinations\":"; write_skipped_farming_json(std::cout, args);
     std::cout << ",\"model\":" << json_string(group_grow::farming_state_model(run.state))
+        << ",\"collection_order\":" << json_string(collection_order)
+        << ",\"collection_start\":" << (c.collection_order == Order::consecutive ? std::to_string(c.collection_override) : "null")
         << ",\"required_destinations\":" << group_grow::farming_member_count(run.state)
         << ",\"reader\":" << json_string(c.reader == group_grow::FarmingReader::cached ? "cached" : "stateless")
         << ",\"objective\":" << json_string(c.objective == group_grow::FarmingObjective::latency ? "latency" : "energy")

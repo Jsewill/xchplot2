@@ -12,7 +12,7 @@ namespace group_grow
 {
 struct FarmingUpdate
 {
-    static constexpr unsigned current_version = 4;
+    static constexpr unsigned current_version = 5;
     unsigned version = current_version;
     std::string id, job_id, source_policy;
     uint64_t source_revision = 0, generation = 0;
@@ -35,17 +35,26 @@ inline std::string farming_policy_digest(FarmingState state)
     for (auto& d : state.directories) { d.extents.clear(); d.sealed_files = 0; d.fill_stop.clear(); }
     return stream_state::digest(farming_state_text(state));
 }
-// V3 request IDs bind the original, lexicographically ordered field names.
+// Request IDs bind each version's original, lexicographically ordered field names.
 inline constexpr std::pair<std::string_view, std::string_view> farming_update_v3_fields[] = {
-    {"meta-group", "collection"}, {"meta-slots", "collection-slots"}, {"fixed-meta", "fixed-collection"}
+    {"meta-group", "collection"}, {"meta-slots", "collection-slots"}, {"fixed-meta", "collection-order"}
 };
+inline constexpr std::pair<std::string_view, std::string_view> farming_update_v4_fields[] = {
+    {"fixed-collection", "collection-order"}
+};
+inline std::span<std::pair<std::string_view, std::string_view> const> farming_update_legacy_fields(unsigned version)
+{
+    if (version == 3) return farming_update_v3_fields;
+    if (version == 4) return farming_update_v4_fields;
+    return {};
+}
 inline std::string farming_update_text(FarmingUpdate const& update)
 {
     std::ostringstream out;
     out << std::setprecision(std::numeric_limits<long double>::max_digits10)
         << "ordinary-group-farming-update-v" << update.version << '\n' << std::quoted(update.id) << ' ' << std::quoted(update.job_id) << ' '
         << std::quoted(update.source_policy) << '\n';
-    farming_config_write(out, update.config);
+    farming_config_write(out, update.config, update.version >= 5);
     out << update.profile.has_value() << '\n';
     if (update.profile) out << farming_profile_metadata_text(*update.profile, 7);
     out << update.capacity << ' ' << update.headroom << ' ' << update.max_groups << ' ' << update.max_total_members << '\n'
@@ -61,13 +70,13 @@ inline std::string farming_update_text(FarmingUpdate const& update)
     if (update.version >= 3)
     {
         out << update.source_revision << ' ' << update.generation << ' ' << update.expected.size() << '\n';
-        if (update.version == 3)
+        if (auto aliases = farming_update_legacy_fields(update.version); !aliases.empty())
         {
             std::map<std::string_view, std::string_view> saved;
             for (auto const& [field, value] : update.expected)
             {
                 std::string_view name = field;
-                for (auto [old, current] : farming_update_v3_fields) if (field == current) name = old;
+                for (auto [old, current] : aliases) if (field == current) name = old;
                 saved.emplace(name, value);
             }
             for (auto [field, value] : saved) out << std::quoted(field) << ' ' << std::quoted(value) << '\n';
@@ -96,7 +105,7 @@ template<class Visitor> inline void farming_update_fields_visit(FarmingUpdate& t
     GROW_UPDATE_FIELD("farming-cpu-work-weight", config.cpu_work_weight); GROW_UPDATE_FIELD("farming-io-work-weight", config.io_work_weight);
     GROW_UPDATE_FIELD("farming-deadline-ms", config.deadline_seconds); GROW_UPDATE_FIELD("farming-challenge-period", config.challenge_seconds);
     GROW_UPDATE_FIELD("group-members", config.group_members_override); GROW_UPDATE_FIELD("collection-slots", config.collection_slots_override);
-    GROW_UPDATE_FIELD("collection", config.collection_override); GROW_UPDATE_FIELD("fixed-collection", config.fixed_collection);
+    GROW_UPDATE_FIELD("collection", config.collection_override); GROW_UPDATE_FIELD("collection-order", config.collection_order);
     GROW_UPDATE_FIELD("farming-chain-us-per-member", config.chain_seconds_per_member); GROW_UPDATE_FIELD("farming-index-ns-per-entry", config.index_seconds_per_entry);
     GROW_UPDATE_FIELD("farming-index-entry-bytes", config.compressed_index_bytes_per_entry);
     GROW_UPDATE_FIELD("farming-lookup-member-bytes", config.lookup_memory_per_member);
@@ -241,14 +250,14 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
 {
     std::istringstream in(body); std::string magic; std::getline(in, magic);
     require(magic == "ordinary-group-farming-update-v1" || magic == "ordinary-group-farming-update-v2" ||
-        magic == "ordinary-group-farming-update-v3" || magic == "ordinary-group-farming-update-v4",
+        magic == "ordinary-group-farming-update-v3" || magic == "ordinary-group-farming-update-v4" || magic == "ordinary-group-farming-update-v5",
         "unsupported farming update request");
     FarmingUpdate result;
     result.version = unsigned(magic.back() - '0');
     in >> std::quoted(result.id) >> std::quoted(result.job_id) >> std::quoted(result.source_policy);
     require(in && farming_update_digest(result.id) && farming_update_digest(result.job_id) && farming_update_digest(result.source_policy),
         "invalid farming update identity");
-    result.config = farming_config_read(in); farming_detail::validate(result.config, {});
+    result.config = farming_config_read(in, result.version >= 5); farming_detail::validate(result.config, {});
     bool profile = false; in >> profile;
     if (profile)
     {
@@ -294,15 +303,17 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
         for (size_t i = 0; i < fields; ++i)
         {
             std::string field, value; in >> std::quoted(field) >> std::quoted(value);
-            if (result.version == 3)
-                for (auto [old, current] : farming_update_v3_fields)
-                {
-                    require(field != current, "invalid farming update field precondition");
-                    if (field == old) { field = current; break; }
-                }
+            for (auto [old, current] : farming_update_legacy_fields(result.version))
+            {
+                require(field != current, "invalid farming update field precondition");
+                if (field == old) { field = current; break; }
+            }
             require(in && field.size() <= 512 && value.size() <= (farming_profile_metadata_bytes + std::string_view("1\n").size()) * 16 && desired.contains(field),
                 "invalid farming update field precondition");
-            (void)farming_update_expected_values(value);
+            auto const expected = farming_update_expected_values(value);
+            if (field == "collection-order")
+                for (auto const& order : expected)
+                    require(order == "0" || order == "1" || (result.version >= 5 && order == "2"), "invalid farming collection order precondition");
             require(result.expected.emplace(std::move(field), std::move(value)).second, "duplicate farming update field precondition");
         }
         size_t replaced = 0; in >> replaced;

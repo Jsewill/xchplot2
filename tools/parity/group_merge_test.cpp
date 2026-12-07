@@ -4750,7 +4750,7 @@ FarmingState farming_format_fixture(unsigned version)
     c.reader = FarmingReader::cached; c.objective = FarmingObjective::latency;
     c.harvester_cores = 3; c.lookup_workers = 4; c.index_cache_bytes = 1024; c.memory_bytes = 8192;
     c.deadline_seconds = 8; c.challenge_seconds = 16; c.group_members_override = c.collection_slots_override = 2;
-    c.collection_override = 1; c.fixed_collection = true; c.chain_seconds_per_member = 0.125L;
+    c.collection_override = 1; c.collection_order = FarmingCollectionOrder::fixed; c.chain_seconds_per_member = 0.125L;
     c.index_seconds_per_entry = 0.25L; c.compressed_index_bytes_per_entry = 8; c.lookup_memory_per_member = 64;
     c.cpu_work_weight = 2; c.io_work_weight = 3; c.max_eligible_families_per_resource = 4;
     auto& e = state.estimate;
@@ -6688,6 +6688,28 @@ void farming_compatibility_format(fs::path const& root)
             "unsupported numeric representation was normalized during recovery or inspection");
     auto changed = state; changed.producer_build = std::string(64, 'f');
     require(!valid_farming_extent_revision(state, changed), "farming revision rewrote its producer provenance");
+    for (bool opaque : {false, true}) {
+        auto numbered = state;
+        numbered.config.collection_order = FarmingCollectionOrder::consecutive;
+        numbered.config.collection_override = 254;
+        numbered.directories.front().storage.opaque_backing = opaque;
+        for (auto& d : numbered.directories) {
+            d.layout.collection_base = 254;
+            d.layout.consecutive_collections = true;
+            d.layout.collection_offset = 1;
+        }
+        auto const body = farming_state_text(numbered);
+        auto const restored = parse_farming_state(body);
+        require(farming_state_schema(restored) == 12 && farming_state_text(restored) == body &&
+            restored.directories.front().layout.collection(0) == 255 && restored.directories.front().layout.collection(1) == 0 &&
+            std::string_view(farming_state_keys(restored)) != farming_state_keys(state),
+            "saved starting collection lost its offset, wrapping, or identity on reload");
+        auto wrong = numbered;
+        wrong.directories.front().layout.consecutive_collections = false;
+        wrong.directories.front().layout.collection_offset = 0;
+        reject([&] { (void)parse_farming_state(farming_state_text(wrong)); },
+            "saved sequential job silently switched one drive to automatic numbering");
+    }
 }
 
 void farming_joint_forecasts(fs::path const& root, fs::path const& temporary)
@@ -7012,7 +7034,7 @@ void cached_publications(fs::path const& root)
 void farming_reader_scope()
 {
     using namespace grow_controller_test;
-    auto state = farming_format_fixture(6); state.config.fixed_collection = false;
+    auto state = farming_format_fixture(6); state.config.collection_order = FarmingCollectionOrder::automatic;
     FarmingProfile profile; profile.config = state.config; profile.source = "foreign baseline snapshot";
     profile.host_name = "foreign harvester"; profile.captured_at = "2026-10-01T00:00:00Z";
     profile.chia_version = "foreign snapshot"; profile.inventory_available = true; profile.inventory_v1_files = 7;
@@ -7120,7 +7142,7 @@ void farming_legacy_format()
 void farming_compact_format()
 {
     auto state = farming_format_fixture(5);
-    state.config.fixed_collection = false;
+    state.config.collection_order = FarmingCollectionOrder::automatic;
     auto& different = state.directories.back().storage;
     different.known_device = false; different.nonrotating = true;
     different.read_bytes_per_second = 192; different.read_latency_seconds = 0.25L; different.read_concurrency = 3;
@@ -8270,7 +8292,7 @@ void farming_extent_admission(fs::path const& root)
     {
         FarmingRun farm; farm.memory_limit = 512 * mib; farm.metadata = 2 * mib;
         auto& config = farm.state.config; config.k = 18; config.group_members_override = 1;
-        config.fixed_collection = true; config.max_eligible_families_per_resource = family_limit;
+        config.collection_order = FarmingCollectionOrder::fixed; config.max_eligible_families_per_resource = family_limit;
         farm.state.fingerprint = std::string(64, '0'); farm.state.manifest_reserved_bytes = 4096;
         farm.state.job_id = farm.state.seed = farm.state.pool = std::string(64, '0');
         farm.state.farmer = std::string(96, '0');
@@ -8936,20 +8958,21 @@ void farming_update_protocol(fs::path const& root, FarmingState state, uint64_t 
         farming_update_preconditions(update, state); return update;
     };
     auto changed = propose(state.capacity + mib, state.headroom);
-    for (unsigned version : {3u, FarmingUpdate::current_version})
+    for (unsigned version : {3u, 4u, FarmingUpdate::current_version})
     {
         auto update = farming_update_snapshot(state); update.version = version; update.generation = 1;
-        update.config.fixed_collection = true; update.config.collection_override = 255; update.config.collection_slots_override = 1;
-        farming_update_preconditions(update, state, {"collection", "collection-slots", "fixed-collection"});
+        auto const order = version >= 5 ? FarmingCollectionOrder::consecutive : FarmingCollectionOrder::fixed;
+        update.config.collection_order = order; update.config.collection_override = 255; update.config.collection_slots_override = 1;
+        farming_update_preconditions(update, state, {"collection", "collection-slots", "collection-order"});
         update.id = farming_update_id(update);
         auto const body = farming_update_text(update);
         auto const read = parse_farming_update(body);
         auto const rebased = farming_update_rebase(read, state);
         require(body.find(version == 3 ? "\"meta-group\"" : "\"collection\"") != body.npos &&
             body.find(version == 3 ? "\"meta-slots\"" : "\"collection-slots\"") != body.npos &&
-            body.find(version == 3 ? "\"fixed-meta\"" : "\"fixed-collection\"") != body.npos &&
+            body.find(version == 3 ? "\"fixed-meta\"" : version == 4 ? "\"fixed-collection\"" : "\"collection-order\"") != body.npos &&
             read.expected == update.expected && farming_update_text(read) == body && farming_update_id(read) == update.id &&
-            rebased.config.fixed_collection && rebased.config.collection_override == 255 && rebased.config.collection_slots_override == 1,
+            rebased.config.collection_order == order && rebased.config.collection_override == 255 && rebased.config.collection_slots_override == 1,
             "collection update lost its saved identity or failed to apply to the current plan");
     }
     auto legacy = changed; legacy.version = 2; legacy.id = std::string(64, 'f');

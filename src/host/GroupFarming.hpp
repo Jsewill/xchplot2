@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -23,6 +24,7 @@ namespace group_grow
 inline constexpr char farming_model_identity[] = "group-farming-3";
 enum class FarmingReader : uint8_t { stateless, cached };
 enum class FarmingObjective : uint8_t { energy, latency };
+enum class FarmingCollectionOrder : uint8_t { automatic, fixed, consecutive };
 class FarmingResourceError : public std::runtime_error
 {
 public:
@@ -41,7 +43,7 @@ struct FarmingConfig
     long double deadline_seconds = 8, challenge_seconds = 75.0L / 8;
     uint16_t group_members_override = 0, collection_slots_override = 0;
     uint8_t collection_override = 0;
-    bool fixed_collection = false;
+    FarmingCollectionOrder collection_order = FarmingCollectionOrder::automatic;
     // Declared service envelopes, not measured worst-case CPU/fragment costs.
     long double chain_seconds_per_member = 0.004L;
     long double index_seconds_per_entry = 0.00000005L;
@@ -93,6 +95,8 @@ struct FarmingDrivePlan
     uint64_t total_members = 0, files = 0, families = 0, group_bytes = 0;
     uint16_t group_members = 0, collection_slots = 1;
     uint8_t collection_bits = 8, collection_base = 0;
+    bool consecutive_collections = false;
+    uint8_t collection_offset = 0; // Earlier file positions on this resource when a new cohort starts.
     bool fixed_members = false;
     uint64_t resource_rank = 0, resource_lanes = 1;
     uint16_t opening_members = 0;
@@ -139,10 +143,18 @@ struct FarmingDrivePlan
     uint64_t family(uint64_t ordinal) const { return resource_file(ordinal) / collection_slots; }
     uint8_t collection(uint64_t ordinal) const
     {
-        unsigned value = unsigned(resource_file(ordinal) % collection_slots), reversed = 0;
+        auto const position = resource_file(ordinal);
+        if (consecutive_collections)
+            return uint8_t(collection_base + collection_offset + uint8_t(position));
+        unsigned value = unsigned(position % collection_slots), reversed = 0;
         for (unsigned bit = 0; bit < collection_bits; ++bit)
         { reversed = (reversed << 1) | (value & 1); value >>= 1; }
         return uint8_t(reversed ^ collection_base);
+    }
+    uint64_t collection_period() const
+    {
+        uint64_t const count = consecutive_collections ? 256 : collection_slots;
+        return count / std::gcd(count, resource_lanes);
     }
     bool operator==(FarmingDrivePlan const&) const = default;
 };
@@ -442,7 +454,7 @@ inline void validate(FarmingConfig const& config, std::vector<FarmingDestination
     unsigned const slots = 1u << std::min({8u, filter(config, false), filter(config, true)});
     farming_require(!config.collection_slots_override || config.collection_slots_override <= slots,
         "farming collection slots alias under a forecast filter");
-    farming_require(!config.fixed_collection || !config.collection_slots_override || config.collection_slots_override == 1,
+    farming_require(config.collection_order != FarmingCollectionOrder::fixed || !config.collection_slots_override || config.collection_slots_override == 1,
         "fixed farming collection cannot rotate slots");
     for (auto const& destination : destinations)
         farming_require(std::isfinite(destination.read_bytes_per_second) && destination.read_bytes_per_second >= 0 &&
@@ -635,14 +647,18 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
         unsigned const collection_bits = std::min({8u, filter(parameters, false), filter(parameters, true)});
         farming_require(plan.resource_rank == prepared->ranks[lane] && plan.resource_lanes == prepared->lanes[lane] &&
             plan.collection_slots && plan.collection_slots <= (1u << collection_bits) && plan.collection_bits == collection_bits &&
-            plan.collection_base == parameters.collection_override && (!parameters.fixed_collection || plan.collection_slots == 1) &&
+            plan.collection_base == parameters.collection_override &&
+            plan.consecutive_collections == (parameters.collection_order == FarmingCollectionOrder::consecutive) &&
+            (plan.consecutive_collections || !plan.collection_offset) &&
+            (parameters.collection_order != FarmingCollectionOrder::fixed || plan.collection_slots == 1) &&
             (!parameters.collection_slots_override || plan.collection_slots == parameters.collection_slots_override),
             "farming assessment layout aliases resource/collection identities");
         auto const& first = layouts[prepared->first[lane]];
         auto const& identity = services.configs[prepared->first[lane]];
         farming_require(!services.individual(lane) || (identity.k == parameters.k && identity.strength == parameters.strength),
             "farming identity schedule combines incompatible plot parameters");
-        farming_require(first.collection_slots == plan.collection_slots && (!services.individual(lane) ||
+        farming_require(first.collection_slots == plan.collection_slots && first.consecutive_collections == plan.consecutive_collections &&
+            first.collection_offset == plan.collection_offset && (!services.individual(lane) ||
             (first.collection_bits == plan.collection_bits && first.collection_base == plan.collection_base)),
             "farming resource lanes use incompatible family schedules");
         auto const resource = prepared->physical.resource[lane];
@@ -817,7 +833,10 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
         // A saved identity schedule can now span several physical resources.
         farming_require(plan.resource_rank == prepared->ranks[lane] && plan.resource_lanes == prepared->lanes[lane] &&
             plan.collection_slots && plan.collection_slots <= (1u << collection_bits) && plan.collection_bits == collection_bits &&
-            plan.collection_base == parameters.collection_override && (!parameters.fixed_collection || plan.collection_slots == 1) &&
+            plan.collection_base == parameters.collection_override &&
+            plan.consecutive_collections == (parameters.collection_order == FarmingCollectionOrder::consecutive) &&
+            (plan.consecutive_collections || !plan.collection_offset) &&
+            (parameters.collection_order != FarmingCollectionOrder::fixed || plan.collection_slots == 1) &&
             (!parameters.collection_slots_override || plan.collection_slots == parameters.collection_slots_override),
             "farming assessment layout aliases resource/collection identities");
         auto const& first = layouts[prepared->first[lane]];
@@ -828,7 +847,8 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
             farming_require(identity.k == parameters.k && identity.strength == parameters.strength,
                 "farming identity schedule combines incompatible plot parameters");
         }
-        farming_require(first.collection_slots == plan.collection_slots && (!individual ||
+        farming_require(first.collection_slots == plan.collection_slots && first.consecutive_collections == plan.consecutive_collections &&
+            first.collection_offset == plan.collection_offset && (!individual ||
             (first.collection_bits == plan.collection_bits && first.collection_base == plan.collection_base)),
             "farming resource lanes use incompatible family schedules");
         auto const resource_index = prepared->physical.resource[lane];
@@ -970,6 +990,7 @@ inline FarmingDrivePlan candidate(FarmingConfig const& config, FarmingDestinatio
 {
     FarmingDrivePlan plan; plan.collection_slots = slots; plan.resource_rank = rank; plan.resource_lanes = lanes;
     plan.collection_bits = uint8_t(std::min({8u, filter(config, false), filter(config, true)})); plan.collection_base = config.collection_override;
+    plan.consecutive_collections = config.collection_order == FarmingCollectionOrder::consecutive;
     long double const bytes = member_bytes(config), overhead = std::ldexp(2.0L, config.k - 6) + 256;
     if (!files || files > destination.max_groups || files * overhead >= destination.capacity_bytes) return plan;
     uint64_t const per_file = std::min<uint64_t>(file_member_limit(config, destination), max_file_members);
@@ -1139,7 +1160,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         schedule = std::max(schedule, layout.schedule + 1);
     }
     unsigned const slots_limit = 1u << std::min({8u, filter(config, false), filter(config, true)});
-    uint16_t const slots = config.fixed_collection ? 1 : config.collection_slots_override ? config.collection_slots_override : uint16_t(slots_limit);
+    uint16_t const slots = config.collection_order == FarmingCollectionOrder::fixed ? 1 : config.collection_slots_override ? config.collection_slots_override : uint16_t(slots_limit);
     // More distinct metas can only merge mutually exclusive family demand;
     // expected work and memory are unchanged. The full nonalias schedule
     // therefore dominates smaller automatic schedules and leaves growth room.
