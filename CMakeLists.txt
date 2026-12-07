@@ -7,6 +7,24 @@ if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
 endif()
 
+if(WIN32 AND NOT MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
+   CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
+    # CMake links this Clang frontend with -nostdlib on Windows. Optimized
+    # 64-bit loops can still require compiler-rt's wide arithmetic builtins.
+    set(_runtime_target)
+    if(CMAKE_CXX_COMPILER_TARGET)
+        set(_runtime_target "--target=${CMAKE_CXX_COMPILER_TARGET}")
+    endif()
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" ${_runtime_target}
+        --rtlib=compiler-rt --print-libgcc-file-name
+        OUTPUT_VARIABLE _clang_builtins OUTPUT_STRIP_TRAILING_WHITESPACE
+        COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT EXISTS "${_clang_builtins}")
+        message(FATAL_ERROR "Install the compiler-rt builtins for this Windows Clang target: ${_clang_builtins}")
+    endif()
+    link_libraries("${_clang_builtins}")
+endif()
+
 option(XCHPLOT2_HOST_TESTS_ONLY "Build host tests without GPU toolchains or downloads" OFF)
 if(XCHPLOT2_HOST_TESTS_ONLY)
     set(CMAKE_CXX_STANDARD 20)

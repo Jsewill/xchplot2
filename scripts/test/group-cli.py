@@ -1201,7 +1201,13 @@ def check_farm_guided_plans(run, command, verify, root):
     assert snapshot(directory) == before and SEED not in older_review.read_text(encoding="utf-8")
     run("fill", older_review, *runtime, "--quiet")
     applied_upgrade = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
-    assert applied_upgrade["schema_version"] == 10 and applied_upgrade["update_reserved_bytes"] and applied_upgrade["owner_reserved_bytes"]
+    # Upgrading restores the policy for this destination. Storage with hidden
+    # backing records the same v10 policy inside its v11 storage schema.
+    previous_header = current.split(b"\n", 1)[0]
+    schemas = {b"ordinary-group-farming-v10": 10, b"ordinary-group-farming-v11-policy-10": 11}
+    assert manifest.read_bytes().split(b"\n", 1)[0] == previous_header
+    assert applied_upgrade["schema_version"] == schemas[previous_header]
+    assert applied_upgrade["update_reserved_bytes"] and applied_upgrade["owner_reserved_bytes"]
     assert SEED in manifest.read_text(encoding="utf-8") and manifest.stat().st_nlink == 1
     if os.name != "nt":
         assert manifest.stat().st_mode & 0o777 == 0o600
@@ -5943,11 +5949,20 @@ def check_replot(binary, root, reference=None):
 
     def await_queue(process, predicate, timeout=120):
         until = time.monotonic() + timeout
-        while time.monotonic() < until:
+        limit = until + 4 * timeout
+        previous = None
+        while time.monotonic() < min(until, limit):
             assert process.poll() is None, queue_log.read_text(encoding="utf-8")
             value = queue_status()
-            if value["journal_snapshot_consistent"] and predicate(value):
-                return value
+            if value["journal_snapshot_consistent"]:
+                if predicate(value):
+                    return value
+                # Reader and farm health checks take wall time. A durable file
+                # completion proves that the available destination is advancing.
+                completed = tuple(row["completed_files"] for row in value["destination_completions"])
+                if previous is not None and completed != previous:
+                    until = time.monotonic() + timeout
+                previous = completed
             time.sleep(0.2)
         raise AssertionError(("migration state did not converge", value, queue_log.read_text(encoding="utf-8")))
 

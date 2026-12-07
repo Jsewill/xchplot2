@@ -44,6 +44,7 @@ struct StorageDevice
     uint64_t pool_free_bytes = UINT64_MAX, pool_footprint_bytes = 0;
     bool thin = false;
     std::vector<std::string> aliases; // Persistent SCSI LUN identifiers across distinct kernel paths.
+    std::string zfs_dataset;
 };
 inline bool storage_backing_unknown(StorageDevice const& device)
 { return device.drives.empty() && device.remote_endpoint.empty() && !device.ram_backed; }
@@ -330,28 +331,30 @@ inline void zfs_available(std::istream& input, ZpoolLayout& pool)
     if (!guid || available == UINT64_MAX) return;
     pool.pool_id = "zfs:" + std::to_string(guid); pool.available = available;
 }
+inline std::string zfs_query(char const* command, std::vector<std::filesystem::path> const& arguments)
+{
+    for (std::filesystem::path const prefix : {"/usr/sbin", "/sbin"})
+    {
+        auto executable = prefix / command;
+        if (::access(executable.c_str(), X_OK)) continue;
+        auto value = profile_detail::run_query(executable, arguments, std::chrono::seconds(2), 65536);
+        if (value.started && !value.timed_out && !value.limit_exceeded && !value.exit_code) return value.output;
+        break;
+    }
+    return {};
+}
+struct ZfsDatasetSpace { uint64_t quota, used, available, refquota, reservation, usedbyrefreservation; };
+using ZfsDatasetSpaces = std::map<std::string, std::optional<ZfsDatasetSpace>>;
 inline ZpoolLayout inspect_zpool(std::string const& pool)
 {
     ZpoolLayout result;
     if (pool.empty() || pool.size() > 255 || !std::isalpha(static_cast<unsigned char>(pool.front())) ||
         pool.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:-") != pool.npos) return result;
-    auto query = [&](char const* command, std::vector<std::filesystem::path> const& arguments)
-    {
-        for (std::filesystem::path const prefix : {"/usr/sbin", "/sbin"})
-        {
-            auto executable = prefix / command;
-            if (::access(executable.c_str(), X_OK)) continue;
-            auto value = profile_detail::run_query(executable, arguments, std::chrono::seconds(2), 65536);
-            if (value.started && !value.timed_out && !value.limit_exceeded && !value.exit_code) return value.output;
-            break;
-        }
-        return std::string{};
-    };
-    std::istringstream status(query("zpool", {"status", "-LP", pool}));
+    std::istringstream status(zfs_query("zpool", {"status", "-LP", pool}));
     result = zpool_layout(status, pool); result.pool_id = "zfs:" + pool;
     // The pool root dataset reports usable bytes after redundancy and ZFS
     // reserves. A child's available count can additionally be limited by quota.
-    std::istringstream available(query("zfs", {"get", "-Hp", "-o", "property,value", "guid,available", pool}));
+    std::istringstream available(zfs_query("zfs", {"get", "-Hp", "-o", "property,value", "guid,available", pool}));
     zfs_available(available, result);
     return result;
 }
@@ -457,6 +460,7 @@ struct StorageProbeCache
 {
 #ifdef __linux__
     std::map<std::string, storage_detail::ZpoolLayout> zpools;
+    storage_detail::ZfsDatasetSpaces datasets;
 #elif defined(_WIN32)
     std::map<DWORD, StorageDevice> spaces;
     std::map<std::string, std::vector<StorageLink>> smb;

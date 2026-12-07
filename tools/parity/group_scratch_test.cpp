@@ -90,7 +90,47 @@ void backing_capacity(fs::path const& directory)
     share_backing_capacity(free, limits);
     require(free.at("a") == 15 && free.at("b") == 15 && free.at("c") == 60,
         "a shared parent quota stranded space outside its group");
+    BackingCapacity guaranteed{"pool", 30};
+    guaranteed.reservations = {{"parent", 60}};
+    limits = {{"a", {guaranteed}}, {"b", {guaranteed}}, {"c", {{"pool", 30}}}};
+    limits.at("a").front().reservations.push_back({"ref:a", 12});
+    free = {{"a", 100}, {"b", 90}, {"c", 30}};
+    share_backing_capacity(free, limits);
+    require(free.at("a") == 52 && free.at("b") == 40 && free.at("c") == 10,
+        "a reserved subtree or a private refreservation was credited to the wrong destination");
+    for (auto& [fs, backing] : limits) backing.front().available.reset();
+    free = {{"a", 72}, {"b", 60}, {"c", 0}};
+    share_backing_capacity(free, limits);
+    require(free.at("a") == 42 && free.at("b") == 30 && free.at("c") == 0,
+        "unreported pool space counted a shared guarantee a second time");
 #ifdef __linux__
+    StorageDevice zfs; zfs.pool_id = "zfs:1234";
+    storage_detail::ZfsDatasetSpaces datasets;
+    datasets["tank"] = {0, 100, 400, 0, 0, 0};
+    datasets["tank/farm"] = {100, 4, 12, 16, 0, 0};
+    datasets["tank/farm/a"] = datasets["tank/farm/b"] = {64, 0, 64, 0, 0, 0};
+    datasets["tank/c"] = {0, 0, 400, 0, 0, 0};
+    auto dataset = [&](char const* name) { zfs.zfs_dataset = name; return zfs_dataset_backing(zfs, datasets); };
+    limits = {{"b", dataset("tank/farm/b")}, {"c", dataset("tank/c")}, {"a", dataset("tank/farm/a")}};
+    free = {{"a", 64}, {"b", 64}, {"c", 400}};
+    share_backing_capacity(free, limits);
+    require(free.at("a") == 48 && free.at("b") == 48 && free.at("c") == 304,
+        "a ZFS parent quota was ignored or its private refquota was applied to children");
+    datasets["tank"] = {0, 120, 16, 16, 0, 0};
+    datasets["tank/farm"] = {100, 40, 16, 0, 80, 0};
+    datasets["tank/farm/a"] = {64, 16, 48, 0, 32, 8};
+    auto const prepaid = dataset("tank/farm/a");
+    require(prepaid.size() == 3 && !prepaid[0].available && prepaid[0].unreserved(72) == 8 &&
+        prepaid[1].available == 60 && prepaid[1].unreserved(72) == 48 &&
+        prepaid[2].available == 48 && prepaid[2].unreserved(72) == 64,
+        "ZFS reservations were debited at the wrong ancestor or the root refquota limited the whole pool");
+    datasets["tank/farm"].reset();
+    auto const hidden = dataset("tank/farm/b");
+    require(hidden.size() == 3 && !hidden[1].available && hidden[1].pool == "zfs-dataset:tank/farm",
+        "an inaccessible ZFS parent lost its shared capacity limit");
+    auto const hidden_parent = dataset("tank/farm");
+    require(hidden_parent.size() == 2 && hidden_parent[1].pool == hidden[1].pool,
+        "files directly in an inaccessible parent dataset escaped the children's shared limit");
     auto const group = directory / "quota";
     fs::create_directory(group);
     for (auto const& [name, value] : std::map<std::string, int>{{"limit_flags", 3}, {"max_referenced", 900},
@@ -116,6 +156,14 @@ void backing_capacity(fs::path const& directory)
     pool.seal_recovery();
     pool.cancel(1); pool.cancel(0);
     require(pool.available_for_output(2, b) == 90 * unit, "released storage failed to return to the shared pool");
+    guaranteed.available = 5 * unit; guaranteed.reservations = {{"parent", 70 * unit}};
+    a.backing = b.backing = {guaranteed};
+    ScratchPool reserved({a}, 0);
+    require(reserved.try_reserve_output(0, a, 60 * unit), "one child could not draw on its entire subtree reservation");
+    require(reserved.available_for_output(1, b) == 15 * unit && !reserved.try_reserve_output(1, b, 16 * unit) &&
+        reserved.try_reserve_output(1, b, 15 * unit), "a newly added sibling spent an outstanding scratch or output grant twice");
+    reserved.seal_recovery(); reserved.cancel(0);
+    require(reserved.available_for_output(1, b) == 75 * unit, "unused reserved space did not return to the active child");
 }
 
 void whole_file_placement(fs::path const& directory)

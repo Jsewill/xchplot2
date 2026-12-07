@@ -17,7 +17,7 @@ struct ScratchRoot
     uint64_t directory_device = 0, directory_inode = 0;
     std::vector<BackingCapacity> backing;
 
-    static ScratchRoot inspect(std::filesystem::path const& path)
+    static ScratchRoot inspect(std::filesystem::path const& path, StorageProbeCache* probes = nullptr)
     {
         auto const directory = file_io::resolved_path(path);
         file_io::Stat value{}; file_io::Space space{};
@@ -27,8 +27,8 @@ struct ScratchRoot
             "cannot inspect scratch/destination directory: " + file_io::path_text(directory) +
             ". Check that the original drive is mounted and accessible");
         require(uint64_t(space.f_bavail) <= UINT64_MAX / uint64_t(space.f_frsize), "scratch capacity overflow");
-        auto device = storage_device(directory);
-        auto backing = storage_backing(directory, device, space);
+        auto device = storage_device(directory, nullptr, probes);
+        auto backing = storage_backing(directory, device, space, probes);
         return {file_io::path_text(directory), std::move(device), uint64_t(space.f_bavail) * uint64_t(space.f_frsize),
             std::max({uint64_t(space.f_frsize), uint64_t(space.f_bsize), uint64_t(value.st_blksize), uint64_t(page)}),
             new_file_bytes(directory), uint64_t(value.st_dev), uint64_t(value.st_ino), std::move(backing)};
@@ -60,10 +60,11 @@ public:
     {
         require(!directories.empty(), "scratch pool needs at least one root");
         roots_.reserve(directories.size()); filesystems_.reserve(directories.size());
+        StorageProbeCache probes;
         for (auto const& directory : directories)
         {
             require_disk_scratch(directory);
-            add_root(ScratchRoot::inspect(file_io::native_path(directory)), true);
+            add_root(ScratchRoot::inspect(file_io::native_path(directory), &probes), true);
         }
     }
     ScratchPool(ScratchPool const&) = delete;
@@ -555,7 +556,11 @@ public:
         for (auto const& filesystem : filesystems_)
         {
             bytes = grow_add(bytes, filesystem.name.capacity() + 1 + filesystem.backing.capacity() * sizeof(BackingCapacity));
-            for (auto const& backing : filesystem.backing) bytes = grow_add(bytes, backing.pool.capacity() + 1);
+            for (auto const& backing : filesystem.backing)
+            {
+                bytes = grow_add(bytes, backing.pool.capacity() + 1 + backing.reservations.capacity() * sizeof(BackingCapacity::Reservation));
+                for (auto const& credit : backing.reservations) bytes = grow_add(bytes, credit.dataset.capacity() + 1);
+            }
         }
         for (auto const& entry : owners_)
         {
@@ -601,20 +606,30 @@ private:
         {
             auto reported = backing.available;
             uint64_t used = 0, visible = 0;
+            uint64_t committed = backing.committed;
+            std::vector<capacity_detail::BackingMember> reserved;
             for (auto const& other : filesystems_)
                 for (auto const& share : other.backing) if (share.pool == backing.pool)
                 {
                     if (share.available) reported = std::min(reported.value_or(UINT64_MAX), *share.available);
-                    visible = std::max(visible, share.physical(other.budget - std::min(other.budget, share.committed)));
-                    if (&other != &filesystem)
+                    visible = std::max(visible, share.physical(share.unreserved(other.budget)));
+                    if (!share.reservations.empty())
+                        reserved.push_back({&share, &other == &filesystem ? other.budget : other.reserved});
+                    else if (&other != &filesystem)
                     {
                         auto const allocated = share.physical(other.reserved - std::min(other.reserved, share.committed));
                         used += std::min(allocated, UINT64_MAX - used);
                     }
                 }
+            if (!reserved.empty()) capacity_detail::divide_reservations(reserved, &backing);
+            for (auto const& member : reserved)
+            {
+                if (member.limit == &backing) committed = member.credit;
+                else used += std::min(member.limit->physical(member.budget - member.credit), UINT64_MAX - used);
+            }
             auto const total = reported ? *reported - std::min(*reported, backing.physical(headroom_)) : visible;
             auto const spare = backing.logical(total - std::min(total, used));
-            room = std::min(room, backing.committed + std::min(spare, UINT64_MAX - backing.committed));
+            room = std::min(room, committed + std::min(spare, UINT64_MAX - committed));
         }
         return room;
     }
@@ -662,6 +677,7 @@ private:
             filesystems_[filesystem].headroom_available = filesystems_[filesystem].headroom_available && root.available_bytes >= headroom_;
         }
         if (bandwidth_) bandwidth_->register_device(root.device, root.directory_device);
+        root.backing = {}; // The filesystem owns the shared capacity snapshot.
         roots_.push_back({std::move(root), filesystem, supplied, supplied}); return roots_.size() - 1;
     }
     size_t supplied_root(std::string const& directory) const

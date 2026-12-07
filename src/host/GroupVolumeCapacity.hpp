@@ -25,6 +25,16 @@ struct BackingCapacity
     bool thin = false;
     uint64_t committed = 0;
     unsigned data_columns = 1, physical_columns = 1;
+    // A dataset reservation can already be charged to its parent while
+    // several selected descendants can still draw on that same reservation.
+    struct Reservation { std::string dataset; uint64_t bytes; };
+    std::vector<Reservation> reservations;
+    uint64_t unreserved(uint64_t visible) const
+    {
+        if (reservations.empty()) return visible - std::min(visible, committed);
+        for (auto const& reservation : reservations) visible -= std::min(visible, reservation.bytes);
+        return visible;
+    }
     uint64_t physical(uint64_t logical) const
     {
         auto const whole = logical / data_columns;
@@ -42,6 +52,43 @@ struct BackingCapacity
 
 namespace capacity_detail
 {
+struct BackingMember { BackingCapacity const* limit; uint64_t budget, credit = 0; };
+inline void divide_reservations(std::vector<BackingMember>& members, BackingCapacity const* applicant = nullptr)
+{
+    struct Credit { uint64_t bytes = UINT64_MAX; std::vector<BackingMember*> members; };
+    // The callers pass the datasets participating in a single backing pool.
+    std::map<std::string_view, Credit> credits;
+    for (auto& member : members)
+    {
+        for (auto const& reservation : member.limit->reservations)
+        {
+            auto& credit = credits[reservation.dataset];
+            credit.bytes = std::min(credit.bytes, reservation.bytes);
+            credit.members.push_back(&member);
+        }
+    }
+    // Spend guarantees belonging to a single dataset before shared ones.
+    std::vector<Credit*> order;
+    for (auto& [id, credit] : credits) order.push_back(&credit);
+    std::stable_sort(order.begin(), order.end(), [](auto a, auto b) { return a->members.size() < b->members.size(); });
+    auto remaining = [](BackingMember const* m) { return m->budget - m->credit; };
+    for (auto* credit : order)
+    {
+        auto& group = credit->members;
+        std::stable_sort(group.begin(), group.end(), [&](auto a, auto b)
+        {
+            if ((a->limit == applicant) != (b->limit == applicant)) return b->limit == applicant;
+            return remaining(a) < remaining(b);
+        });
+        for (size_t i = 0; i < group.size(); ++i)
+        {
+            // Planning divides a guarantee fairly. Live admission covers the
+            // other outstanding grants first, then lends the applicant the rest.
+            auto const share = std::min(remaining(group[i]), applicant ? credit->bytes : credit->bytes / (group.size() - i));
+            group[i]->credit += share; credit->bytes -= share;
+        }
+    }
+}
 inline uint64_t bytes(uint64_t count, uint64_t unit)
 { return unit && count > UINT64_MAX / unit ? UINT64_MAX : count * unit; }
 inline std::optional<uint64_t> number(std::string_view text)
@@ -317,18 +364,31 @@ inline void share_backing_capacity(std::map<std::string, uint64_t>& free,
         {
             auto& pool = pools[limit.pool];
             pool.volumes[fs] = limit;
-            auto const quota = free.at(fs);
-            pool.visible = std::max(pool.visible, limit.physical(quota - std::min(quota, limit.committed)));
             if (limit.available) pool.bytes = std::min(pool.bytes.value_or(UINT64_MAX), *limit.available);
         }
     if (pools.empty()) return;
     // Apply a volume's own quota before dividing its shared pool. A small
     // subvolume must not strand the other subvolumes' share of the pool.
-    for (auto const& [fs, limits] : backing) if (auto entry = free.find(fs); entry != free.end())
-        for (auto const& limit : limits) if (limit.available)
+    for (auto& [id, pool] : pools)
+    {
+        std::vector<capacity_detail::BackingMember> reserved;
+        for (auto const& [fs, limit] : pool.volumes)
         {
+            auto const quota = free.at(fs);
+            pool.visible = std::max(pool.visible, limit.physical(limit.unreserved(quota)));
+            if (!limit.reservations.empty()) reserved.push_back({&limit, quota});
+        }
+        if (reserved.empty()) continue;
+        capacity_detail::divide_reservations(reserved);
+        size_t index = 0;
+        for (auto& [fs, limit] : pool.volumes) if (!limit.reservations.empty()) limit.committed = reserved[index++].credit;
+    }
+    for (auto const& [id, pool] : pools)
+        for (auto const& [fs, limit] : pool.volumes) if (limit.available)
+        {
+            auto& quota = free.at(fs);
             auto const spare = limit.logical(*limit.available);
-            entry->second = std::min(entry->second, limit.committed + std::min(spare, UINT64_MAX - limit.committed));
+            quota = std::min(quota, limit.committed + std::min(spare, UINT64_MAX - limit.committed));
         }
     // Resolve nested quota groups before sharing the outer allocation pool.
     std::vector<Pool const*> order;
