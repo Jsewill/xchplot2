@@ -152,6 +152,45 @@ bool check_plot_parameters(int k, int strength)
     return true;
 }
 
+pos2gpu::VerifyDevices resolve_verify_gpus(pos2gpu::BatchOptions& selection)
+{
+    pos2gpu::VerifyDevices devices;
+    devices.allow_cpu = !selection.devices_specified || selection.cpu_selected();
+    std::vector<pos2gpu::GpuDeviceInfo> available;
+    try {
+        available = pos2gpu::list_gpu_devices();
+    } catch (std::exception const& error) {
+        if (!devices.allow_cpu)
+            throw std::runtime_error(std::string("Cannot list GPUs: ") + error.what() +
+                ". Run xchplot2 devices -v or use --devices cpu.");
+        std::cerr << "[verify] WARNING: GPU discovery failed (" << error.what()
+                  << "). Using the CPU for proof candidate search.\n";
+        return devices;
+    }
+    auto unavailable = [&](std::string const& label) {
+        auto const message = "GPU " + label + " is unavailable. Run xchplot2 devices -v or use --devices cpu.";
+        if (!devices.allow_cpu) throw std::runtime_error(message);
+        std::cerr << "[verify] WARNING: " << message << '\n';
+        return true;
+    };
+    std::erase_if(selection.device_ids, [&](int id) {
+        return std::none_of(available.begin(), available.end(), [id](auto const& gpu) { return gpu.id == size_t(id); }) &&
+            unavailable(pos2gpu::device_label(id));
+    });
+    std::erase_if(selection.pci_device_tiers, [&](auto const& named) {
+        return std::none_of(available.begin(), available.end(), [&](auto const& gpu) { return gpu.physical_identity == named.first; }) &&
+            unavailable(named.first);
+    });
+    if (!selection.devices_specified || selection.use_all_devices)
+        for (auto const& gpu : available)
+            if (gpu.auto_dispatchable) selection.device_ids.push_back(int(gpu.id));
+    pos2gpu::bind_batch_pci_devices(selection, available);
+    if (!devices.allow_cpu && selection.device_ids.empty())
+        throw std::runtime_error("No eligible GPU for proof verification. Run xchplot2 devices -v or use --devices cpu.");
+    devices.gpu_ids = std::move(selection.device_ids);
+    return devices;
+}
+
 // Tri-state --progress resolution: explicit --progress/--no-progress
 // wins; otherwise default to on when stderr is a TTY (where the line
 // rewrites in place) and off when redirected or under -q/--quiet.
@@ -319,9 +358,11 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    --no-auto-spill                 : keep automatic plotting in RAM. The output ring\n"
         << "                                      shrinks to fit unless --drain-slots fixes its size.\n"
         << "                                      An explicit --max-host-ram still allows disk spill.\n"
-        << "  " << prog << " verify <plotfile> [--trials N] [--full]\n"
+        << "  " << prog << " verify <plotfile> [--trials N] [--full] [-d|--devices SPEC]\n"
         << "    Sample quality chains for N random challenges (default 100).\n"
-        << "    --full also solves and validates full proofs; this costs more CPU time.\n"
+        << "    --full searches for proof candidates on eligible GPUs by default, with CPU fallback.\n"
+        << "    Proof reconstruction and validation finish on the CPU.\n"
+        << "    -d, --devices SPEC selects cpu, gpu, all, GPU indices or PCI addresses for --full.\n"
         << "    A sample with no quality chains is inconclusive. Increase --trials and retry.\n"
         << "  " << prog << " parity-check [--dir PATH]\n"
         << "    Run every *_parity and *_test binary in PATH and summarize\n"
@@ -417,7 +458,9 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
         out << " [OPTIONS] [--] FILE\n"
             "Sample quality chains. A sample with no chains is inconclusive.\n"
             "  -n, --trials N      random challenges, default 100\n"
-            "  --full              validate full proofs\n";
+            "  --full              reconstruct and validate full proofs\n"
+            "  -d, --devices SPEC  search for proof candidates on cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
+            "                      combine selectors with commas. Default for --full is eligible GPUs with CPU fallback.\n";
     else if (command == "devices")
         out << " [OPTIONS]\nList selectable GPUs and CPU nodes.\n";
     else if (command == "parity-check")
@@ -2356,6 +2399,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         std::string plotfile;
         size_t trials = 100;
         bool full = false, verbose = false, quiet = false, literal = false;
+        pos2gpu::BatchOptions selection;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
             if (!literal && a == "--") { literal = true; continue; }
@@ -2368,6 +2412,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     return 1;
                 }
                 trials = static_cast<size_t>(v);
+            } else if (!literal && (a == "--devices" || a == "-d")) {
+                if (i + 1 >= argc || !pos2gpu::parse_verify_devices_arg(argv[++i], selection)) {
+                    std::cerr << "Error: verify --devices expects cpu, gpu, all, GPU indices or PCI addresses. "
+                                 "Combine selectors with commas.\n";
+                    return 1;
+                }
             } else if (!literal && a == "--full") full = true;
             else if (!literal && a == "--no-full") full = false;
             else if (!literal && (a == "--verbose" || a == "-v")) verbose = true;
@@ -2385,10 +2435,26 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         if (quiet && verbose) {
             std::cerr << "Error: -q/--quiet and -v/--verbose are mutually exclusive\n"; return 1;
         }
+        bool const gpu_selected = selection.use_all_devices || !selection.device_ids.empty() ||
+            !selection.pci_device_tiers.empty();
+        if (!full && gpu_selected) {
+            std::cerr << "Error: GPU selection requires --full. Quality-chain sampling uses the CPU.\n";
+            return 1;
+        }
         try {
+            pos2gpu::VerifyDevices devices;
+            if (full && (!selection.devices_specified || gpu_selected)) devices = resolve_verify_gpus(selection);
             if (verbose) std::cerr << "[verify] " << plotfile << ": running " << trials
                       << " random challenges\n";
-            auto res = pos2gpu::verify_plot_file(plotfile, trials, full);
+            auto res = pos2gpu::verify_plot_file(plotfile, trials, full, devices);
+            for (auto const& warning : res.device_warnings) std::cerr << "[verify] WARNING: " << warning << '\n';
+            if (verbose && (!res.proof_gpu_devices.empty() || res.cpu_candidate_searches)) {
+                std::cerr << "[verify] full proof candidate search:";
+                for (size_t i = 0; i < res.proof_gpu_devices.size(); ++i)
+                    std::cerr << (i ? ", " : " ") << pos2gpu::device_label(res.proof_gpu_devices[i]);
+                if (res.cpu_candidate_searches) std::cerr << (res.proof_gpu_devices.empty() ? " " : ", ") << "cpu";
+                std::cerr << '\n';
+            }
             if (res.trials != trials) {
                 std::cerr << "[verify] interrupted after " << res.trials << " of " << trials << " trials\n";
                 return 4;
@@ -3129,6 +3195,7 @@ _xchplot2() {
         compute) [[ "${COMP_WORDS[2]}" == join ]] && tiers+=" pool" ;;
     esac
     local devices_tokens="all gpu cpu 0 1 2 3"
+    [[ "${COMP_WORDS[1]}" == verify ]] && devices_tokens+=" gpu0 gpu1 gpu2 gpu3"
     if [[ "${COMP_WORDS[1]}" == plan || "${COMP_WORDS[1]}" == fill || "${COMP_WORDS[1]}" == status || "${COMP_WORDS[1]}" == pause || "${COMP_WORDS[1]}" == drain || "${COMP_WORDS[1]}" == resume || "${COMP_WORDS[1]}" == retire ]]; then
         local i option paths="" values=0 literal=0
         for ((i=2; i<COMP_CWORD; ++i)); do
@@ -3211,7 +3278,7 @@ _xchplot2() {
     fi
     if [[ "${COMP_WORDS[1]}" == verify ]]; then
         if [[ "$cur" == -* ]]; then
-            COMPREPLY=( $(compgen -W "--trials -n --full --no-full -v --verbose --no-verbose -q --quiet --no-quiet --config -h --help --help-all" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--trials -n --full --no-full -d --devices -v --verbose --no-verbose -q --quiet --no-quiet --config -h --help --help-all" -- "$cur") )
         elif [[ "$prev" != --trials && "$prev" != -n ]]; then
             COMPREPLY=( $(compgen -f -- "$cur") )
         fi
@@ -3262,6 +3329,8 @@ _xchplot2() {
     if [[ "${words[2]}" == verify ]]; then
         _arguments '--trials[Random challenges]:count:' '-n[Random challenges]:count:' \
             '--full[Validate full proofs]' '--no-full[Quality-chain sample]' \
+            '-d[Full proof candidate search devices]:spec:(all gpu cpu 0 1 2 3 gpu0 gpu1 gpu2 gpu3)' \
+            '--devices[Full proof candidate search devices]:spec:(all gpu cpu 0 1 2 3 gpu0 gpu1 gpu2 gpu3)' \
             '-v[Additional verification details]' '--verbose[Additional verification details]' '--no-verbose[Concise output]' \
             '-q[Suppress informational output]' '--quiet[Suppress informational output]' '--no-quiet[Show informational output]' \
             '-h[Show help]' '--help[Show help]' '--help-all[Show the complete reference]' \
@@ -3749,6 +3818,7 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l json -d 'Benchmar
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -s n -l trials -x -d 'Random challenges'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l full -d 'Validate full proofs'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l no-full -d 'Quality-chain sample'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -s d -l devices -x -a 'all gpu cpu 0 1 2 3 gpu0 gpu1 gpu2 gpu3' -d 'Full proof candidate search devices'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -F
 complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh fish'
 )";

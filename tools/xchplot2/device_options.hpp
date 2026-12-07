@@ -183,4 +183,12 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
     return true;
 }
 
+inline bool parse_verify_devices_arg(std::string const& value, BatchOptions& selection)
+{
+    return parse_devices_arg(value, selection) && selection.cpu_node_ids.empty() &&
+        selection.all_gpus_tier.empty() && selection.per_device_tier.empty() &&
+        std::none_of(selection.pci_device_tiers.begin(), selection.pci_device_tiers.end(),
+            [](auto const& gpu) { return !gpu.second.empty(); });
+}
+
 } // namespace pos2gpu

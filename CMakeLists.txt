@@ -399,6 +399,7 @@ add_library(pos2_gpu_cuda_obj OBJECT
     src/gpu/AesGpu.cu
     src/gpu/AesGpuBitsliced.cu
     src/gpu/XsKernel.cu
+    src/gpu/GpuSolverFilter.cu
     src/gpu/T1Kernel.cu
     src/gpu/T2Kernel.cu
     src/gpu/T3Kernel.cu
@@ -696,6 +697,10 @@ message(STATUS "pos2-gpu configured for CUDA arch(es): ${CMAKE_CUDA_ARCHITECTURE
 
 add_executable(solver_filter_parity tools/parity/solver_filter_parity.cpp)
 target_link_libraries(solver_filter_parity PRIVATE pos2_chip_headers Threads::Threads)
+
+add_executable(gpu_solver_filter_parity tools/parity/gpu_solver_filter_parity.cpp
+    $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
+target_link_libraries(gpu_solver_filter_parity PRIVATE pos2_gpu_host Threads::Threads)
 
 add_executable(gpu_ci_info tools/sanity/gpu_ci_info.cpp
     $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)

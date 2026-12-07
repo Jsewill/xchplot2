@@ -81,6 +81,10 @@ extern "C" int xchplot2_main(int, char**);
 namespace {
 size_t verified_trials = 0;
 bool verified_full = false;
+pos2gpu::VerifyDevices verified_devices;
+std::vector<pos2gpu::GpuDeviceInfo> visible_gpus;
+int gpu_discovery_calls = 0;
+bool fail_gpu_discovery = false;
 pos2gpu::BatchOptions last_options;
 pos2gpu::GpuPlotOptions last_test_options;
 int batch_calls = 0;
@@ -126,7 +130,12 @@ std::array<uint8_t, 32> plot_id_for_group(
     return id;
 }
 CudaDeviceQueryResult list_cuda_devices() { return {}; }
-std::vector<GpuDeviceInfo> list_gpu_devices() { return {}; }
+std::vector<GpuDeviceInfo> list_gpu_devices()
+{
+    ++gpu_discovery_calls;
+    if (fail_gpu_discovery) throw std::runtime_error("GPU discovery unavailable");
+    return visible_gpus;
+}
 std::string plot_to_file(GpuPlotOptions const& options, std::string const&)
 { last_test_options = options; return {}; }
 std::vector<std::string> worker_labels(std::vector<int> const& d) { return std::vector<std::string>(d.size(), "test"); }
@@ -212,12 +221,21 @@ int run_compute_service(int argc, char** argv, bool, bool)
 int run_compute_firewall(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 #endif
-VerifyResult verify_plot_file(std::string const& path, size_t trials, bool full)
+VerifyResult verify_plot_file(std::string const& path, size_t trials, bool full, VerifyDevices const& devices)
 {
-    verified_trials = trials; verified_full = full;
-    if (path == "no-chains.gplot") return {trials, 0, 0, 0};
+    verified_trials = trials; verified_full = full; verified_devices = devices;
+    VerifyResult result;
+    result.trials = trials;
+    if (path == "no-chains.gplot") return result;
     if (path == "invalid-proof.gplot") throw std::runtime_error("Quality chain has no valid full proof");
-    return {trials, 1, 1, full ? size_t{1} : size_t{0}};
+    result.challenges_with_proof = result.proofs_found = 1;
+    if (full) {
+        result.full_proofs_validated = 1;
+        if (path == "gpu-fallback.gplot") result.device_warnings.emplace_back("GPU candidate search failed");
+        else result.proof_gpu_devices = devices.gpu_ids;
+        if (result.proof_gpu_devices.empty()) result.cpu_candidate_searches = 1;
+    }
+    return result;
 }
 }
 extern "C" {
@@ -406,7 +424,7 @@ int main(int argc, char** argv)
     }
     assert(batch_calls == 0 && keygen_calls == 0);
     for (auto setting : {"[plot]\ngroupp-members=1", "[verify]\nfull=possibly", "[test]\nout-name=../other", "[bench]\nwarmup=three",
-                         "[verify]\ntrials=0", "[fill]\nconstruction=unknown", "[compute.join]\nbackground=maybe",
+                         "[verify]\ntrials=0", "[verify]\ndevices=gpu:tiny", "[fill]\nconstruction=unknown", "[compute.join]\nbackground=maybe",
                          "[compute.join]\ntls-timeout-ms=7200000", "[compute.join]\nmax-task-bytes=4095",
                          "[plot]\ncompute-inflight=+2", "[compute.join]\nname=\"Office\tPC\"",
                          "[compute.join]\ninterface=\"invalid\tinterface\"", "[compute.broker]\nowner-share=\"bad owner:1\"",
@@ -475,6 +493,51 @@ int main(int argc, char** argv)
     }
     assert(capture({"verify", "invalid-proof.gplot", "--config", config.string(), "--full"}, &detail).first == 2);
     assert(detail.find("no valid full proof") != detail.npos && detail.find("INCONCLUSIVE") == detail.npos);
+    {
+        auto verify = [&](std::vector<std::string> options, std::string const& file = "unused.gplot") {
+            options.insert(options.begin(), {"verify", file, "--config", config.string(), "--verbose"});
+            return capture(options, &detail).first;
+        };
+        auto const before = gpu_discovery_calls;
+        assert(verify({"--no-full"}) == 0 && detail.find("candidate search:") == detail.npos);
+        assert(verify({"--devices", "cpu"}) == 0 && detail.find("full proof candidate search: cpu") != detail.npos);
+        assert(verify({"--no-full", "-d", "cpu"}) == 0);
+        for (auto const* selector : {"gpu", "all", "1,cpu", "pci:0000:07:00.0"}) {
+            assert(verify({"-d", selector, "--no-full"}) == 1 && detail.find("requires --full") != detail.npos);
+        }
+        for (auto const* selector : {"cpu1", "gpu0:tiny", "pci:0000:07:00.0:plain"})
+            assert(verify({"--devices", selector}) == 1);
+        assert(gpu_discovery_calls == before);
+
+        assert(verify({}) == 0 && verified_devices.gpu_ids.empty() && verified_devices.allow_cpu);
+        assert(verify({"--devices", "gpu"}) == 2 && detail.find("--devices cpu") != detail.npos);
+        pos2gpu::GpuDeviceInfo first{}, second{}, third{};
+        first.id = 0; first.auto_dispatchable = true;
+        second.id = 1; second.physical_identity = "pci:0000:07:00.0";
+        third.id = 2; third.auto_dispatchable = true;
+        visible_gpus = {first, second, third};
+        std::vector<int> const eligible{0, 2};
+        assert(verify({}) == 0 && verified_devices.gpu_ids == eligible && verified_devices.allow_cpu);
+        assert(detail.find("full proof candidate search: gpu0, gpu2") != detail.npos);
+        assert(verify({"-d", "gpu"}) == 0 && verified_devices.gpu_ids == eligible && !verified_devices.allow_cpu);
+        assert(verify({"--devices", "all"}) == 0 && verified_devices.gpu_ids == eligible && verified_devices.allow_cpu);
+        assert(verify({"-d", "gpu1,1,cpu"}) == 0 && verified_devices.gpu_ids == std::vector<int>{1} && verified_devices.allow_cpu);
+        assert(verify({"--devices", "gpu9"}) == 2 && detail.find("gpu9 is unavailable") != detail.npos);
+        assert(verify({"-d", "gpu9,cpu"}) == 0 && detail.find("gpu9 is unavailable") != detail.npos &&
+            detail.find("candidate search: cpu") != detail.npos);
+        assert(verify({"--devices", "gpu"}, "no-chains.gplot") == 4 && detail.find("candidate search:") == detail.npos);
+        assert(verify({}, "gpu-fallback.gplot") == 0 && detail.find("WARNING: GPU candidate search failed") != detail.npos);
+        assert(detail.find("full proof candidate search: cpu") != detail.npos && detail.find("gpu0") == detail.npos);
+        put(config, "[verify]\nfull=true\ndevices=pci:0000:07:00.0\n");
+        assert(verify({}) == 0 && verified_devices.gpu_ids == std::vector<int>{1} && !verified_devices.allow_cpu);
+        assert(verify({"-d", "cpu"}) == 0 && verified_devices.gpu_ids.empty() && verified_devices.allow_cpu);
+        put(config, "[verify]\ntrials=1\nfull=true\n");
+        fail_gpu_discovery = true;
+        assert(verify({}) == 0 && detail.find("WARNING: GPU discovery failed") != detail.npos);
+        assert(verify({"--devices", "gpu"}) == 2 && detail.find("--devices cpu") != detail.npos);
+        fail_gpu_discovery = false;
+        visible_gpus.clear();
+    }
     // Strict conversion rejects prefixes/overflow without changing numeric
     // signs, leading whitespace, config precedence, or verification aliases.
     for (auto const* value : {"2junk", "", "9999999999999999999999999"}) {

@@ -34,6 +34,7 @@ a farm through one name and reopens its private records through the other.
 The parity binaries under `tools/parity/` are the correctness gate:
 
 - AES, Xs, T1, T2, and T3 tests check agreement with pos2-chip's CPU reference.
+- `gpu_solver_filter_parity` compares ordered candidates and hashes with the CPU solver at k=18, k=22, and k=28.
 - Backend-specific sort and bucket tests cover vendor kernels and scratch.
 - `plot_file_parity` covers the writer/reader round-trip.
 - Host tests cover memory budgets, spill storage, recovery, and reporting.

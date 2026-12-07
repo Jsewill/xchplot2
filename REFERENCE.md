@@ -4327,9 +4327,26 @@ xchplot2 verify /path/to/NAME.gplot --full --trials 100
 
 `verify` checks file structure, then samples quality chains for N random
 challenges (default 100). `--full` also reconstructs and cryptographically
-validates a full proof for every returned chain, failing if any cannot be
-validated. Both modes fail on an empty sample. Sampling does not validate
-every part of a plot; use byte comparison with a CPU reference for parity.
+validates a full proof for every returned chain. An invalid plot structure
+or invalid full proof returns status 2. In either mode, a sample with no
+quality chains is inconclusive and returns status 4. Increase `--trials`
+and retry. For byte parity, compare the plot with a matching CPU reference.
+Ctrl-C stops sampling at a challenge or proof boundary and reports the
+number of completed trials. An interrupted verification exits with status 4.
+
+Quality-chain sampling runs on the CPU. With `--full`, eligible GPUs share
+the search for proof candidates by default. The CPU finishes reconstructing
+each proof and validates it against the challenge. If GPU search is
+unavailable, the default uses the CPU for that step as well.
+
+Use `-d` or `--devices` to select the hardware for the candidate search.
+`--devices cpu` runs the entire check on the CPU. `--devices gpu` requires
+eligible GPUs. To select particular GPUs, use the indices or PCI addresses
+from `xchplot2 devices -v`, for example `-d gpu0,gpu2` or
+`-d pci:0000:01:00.0`. A GPU-only selection reports an error if GPU search
+is unavailable. `all` and mixed selections such as `gpu0,cpu` allow CPU
+fallback. Add `--verbose` to see which devices actually searched for
+proof candidates.
 
 ### Parity checks
 

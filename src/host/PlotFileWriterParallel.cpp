@@ -18,6 +18,7 @@
 #include "host/CpuTables.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/BoundedProofSampling.hpp"
+#include "host/VerifyCandidateSearch.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/GroupFarmMetadata.hpp"
 #include "host/GroupPublication.hpp"
@@ -676,7 +677,7 @@ size_t write_plot_file_parallel(
 }
 
 
-VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full)
+VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full, VerifyDevices const& devices)
 {
     VerifyResult res;
     if (n_trials == 0 || cancel_requested()) return res;
@@ -696,6 +697,14 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
             group->getPlotGroup().getInfo().meta_group)
         : raw->getGroupParams();
 
+    std::optional<VerifyCandidateSearch> candidate_search;
+    if (full) {
+        try {
+            candidate_search.emplace(devices, res);
+        } catch (PlotInterrupted const&) {
+            return res;
+        }
+    }
     std::random_device rd;
     std::mt19937_64 gen(rd());
     std::uniform_int_distribution<uint64_t> dist;
@@ -716,6 +725,10 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
             if (!full || member.quality_chains.empty()) continue;
             auto const params = group_params.get_plot_params_for_index(member.plot_index);
             Solver solver(params, std::max(1u, available_cpu_threads()));
+            Solver::CandidateFilter const filter = [&](std::span<uint32_t const> mask, unsigned shift,
+                std::vector<uint32_t>& xs, std::vector<uint32_t>& hashes) {
+                return candidate_search->filter(params.get_plot_id().span(), params.get_k(), shift, mask, xs, hashes);
+            };
             ProofFragmentCodec codec(params);
             ProofValidator validator(group_params, member.plot_index);
             for (auto const& chain : member.quality_chains) {
@@ -725,7 +738,13 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
                 for (auto fragment : chain.chain_links)
                     for (auto x : codec.get_x_bits_from_proof_fragment(fragment)) x_bits.at(index++) = x;
                 bool valid = false;
-                for (auto const& proof : solver.solve(x_bits)) {
+                Solver::SolveResult proofs;
+                try {
+                    proofs = solver.solve(x_bits, {}, filter);
+                } catch (PlotInterrupted const&) {
+                    return res;
+                }
+                for (auto const& proof : proofs) {
                     if (cancel_requested()) return res;
                     auto const links = validator.validate_full_proof(proof, challenge);
                     if (links && *links == chain.chain_links) { valid = true; break; }

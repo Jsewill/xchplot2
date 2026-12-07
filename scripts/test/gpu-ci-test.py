@@ -457,7 +457,14 @@ if kind == "batch":
     corrupt = failure == "parity" or (failure == "vector-parity" and name.startswith("index-collection-max-"))
     Path(name).write_bytes(b"different" if corrupt else json.dumps(params).encode())
 if kind == "verify":
-    assert "--full" in sys.argv and sys.argv[sys.argv.index("--trials") + 1] == "100"
+    assert "--full" in sys.argv and "--verbose" in sys.argv and sys.argv[sys.argv.index("--trials") + 1] == "100"
+    device = sys.argv[sys.argv.index("--devices") + 1]
+    assert device in ("cpu", "gpu0")
+    if Path(sys.argv[2]).read_bytes()[5:6] == bytes([0xfe]) and (failure, device) != ("accepted-damage", "gpu0"):
+        print("[verify] FAILED: Quality chain has no valid full proof")
+        sys.exit(2)
+    actual_device = "cpu" if failure == "wrong-solver" else device
+    print(f"[verify] full proof candidate search: {actual_device}")
     missing_mixed_proof = (failure, Path(sys.argv[2]).name) in (
         ("mixed-second-proof", "mixed-k18-s3.gplot"), ("daily-second-proof", "mixed-k28-s3.gplot"))
     count = 0 if failure == "zero-proofs" or missing_mixed_proof else 2
@@ -503,6 +510,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("verify", "tiny-proofs", "CalledProcessError", 17),
              ("zero-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
              ("missing-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
+             ("wrong-solver", "tiny-proofs-proof-count", "RuntimeError", None),
+             ("accepted-damage", "index-collection-max-damaged-gpu0", "RuntimeError", None),
              ("mixed-second-proof", "group-mixed-k18-s3-proofs-proof-count", "RuntimeError", None),
              ("daily-second-proof", "group-mixed-k28-s3-proofs-proof-count", "RuntimeError", None),
              ("daily", "complete", None, None),
@@ -592,7 +601,11 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             host_cap_checks = int(suite in ("quick", "correctness"))
             assert sum(sample["stage"] == "tiny-host-budget" for sample in samples) == host_cap_checks
             assert device_batches == tier_runs + 2 + host_cap_checks + (5 if group_ran else 0)
-            assert sum(command[0] == "verify" for command in calls) == tier_runs + len(mixed_shapes) + 2 * int(group_ran) + len(standalone)
+            proof_runs = [call for call in calls if call[0] == "verify"]
+            controls = [call for call in proof_runs if Path(call[1]).name == "reference.plot2"]
+            assert [call[call.index("--devices") + 1] for call in controls] == ["cpu", "cpu", "gpu0"]
+            assert len(proof_runs) == tier_runs + len(mixed_shapes) + 2 * int(group_ran) + len(standalone) + len(controls)
+            assert summary["vectors"][1]["cpu_full_proofs_validated"] == 2
             assert summary["mixed_groups"]["rows"] == [dict(k=k, strength=s, full_proofs_validated=2)
                                                        for k, s in mixed_shapes]
             if suite == "correctness":

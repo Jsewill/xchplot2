@@ -412,13 +412,18 @@ def main():
             if expect_error and (not result.returncode or expect_error not in (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")):
                 raise RuntimeError(f"{label}: expected rejection containing '{expect_error}'")
 
-        def verify(label, plot):
-            run(label, [binary, "verify", plot, "--full", "--trials", "100", "--config", os.devnull])
+        def verify(label, plot, device="gpu0", expect_error=None):
+            run(label, [binary, "verify", plot, "--full", "--trials", "100", "--devices", device,
+                        "--verbose", "--config", os.devnull], expect_error=expect_error)
+            if expect_error:
+                return
             summary["stage"] = f"{label}-proof-count"
-            counts = re.findall(r"^\[verify\] ([0-9]+) full proofs validated$",
-                                (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+            trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
+            counts = re.findall(r"^\[verify\] ([0-9]+) full proofs validated$", trace, re.MULTILINE)
             if len(counts) != 1 or int(counts[0]) == 0:
                 raise RuntimeError(f"{label}: missing or zero validated full proofs")
+            if f"[verify] full proof candidate search: {device}" not in trace.splitlines():
+                raise RuntimeError(f"{label}: full proof candidate search did not run on {device}")
             return int(counts[0])
 
         summary["stage"] = "gpu-lock"
@@ -540,6 +545,16 @@ def main():
                                     f"got {plot.stat().st_size} bytes, SHA256 {actual}")
                             vector["full_proofs_validated"][label] = verify(f"{label}-proofs", plot)
                             plot.unlink()
+                    if vector["name"] == "index-collection-max":
+                        vector["cpu_full_proofs_validated"] = verify(prefix + "cpu-proofs", reference, "cpu")
+                        # The raw-v2 header has an all-ff group ID after the magic and version.
+                        # Give the intact chunks a different identity so only full proofs fail.
+                        with reference.open("r+b") as source:
+                            source.seek(5)
+                            source.write(b"\xfe")
+                        for device in ("cpu", "gpu0"):
+                            verify(prefix + "damaged-" + device, reference, device,
+                                   expect_error="Quality chain has no valid full proof")
                     reference.unlink()
                     vector["status"] = "passed"
                 summary.pop("vector")

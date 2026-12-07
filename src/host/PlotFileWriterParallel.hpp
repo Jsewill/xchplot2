@@ -104,12 +104,21 @@ struct VerifyResult {
     size_t challenges_with_proof = 0;
     size_t proofs_found          = 0;
     size_t full_proofs_validated  = 0;
+    std::vector<int> proof_gpu_devices;
+    size_t cpu_candidate_searches = 0;
+    std::vector<std::string> device_warnings;
+};
+
+struct VerifyDevices {
+    std::vector<int> gpu_ids;
+    bool allow_cpu = true;
 };
 
 // Samples quality chains. With full=true, solve and validate a full proof for
 // every returned chain; a chain without a valid full proof throws. Cancellation
 // returns the results of the fully verified trials so far.
-VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full = false);
+VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full = false,
+    VerifyDevices const& devices = {});
 
 // Check a complete ordinary v2 group's header, payload bounds and canonical
 // chunk index without reading quality chains or reconstructing full proofs.

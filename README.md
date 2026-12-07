@@ -348,6 +348,9 @@ also covers byte-for-byte CPU-reference comparisons.
 xchplot2 verify /mnt/plots/NAME.gplot --full --trials 100
 ```
 
+Full verification uses eligible GPUs to search for proof candidates and the
+CPU to validate each proof. Use `--devices cpu` to run the whole check on the CPU.
+
 ### Testing
 
 | Command | Purpose and guide |

@@ -95,6 +95,11 @@ add_executable(bounded_proof_sampling_test tools/parity/bounded_proof_sampling_t
 target_include_directories(bounded_proof_sampling_test PRIVATE src)
 target_compile_features(bounded_proof_sampling_test PRIVATE cxx_std_20)
 
+add_executable(verify_candidate_search_test tools/parity/verify_candidate_search_test.cpp src/host/Cancel.cpp)
+target_include_directories(verify_candidate_search_test PRIVATE src)
+target_compile_features(verify_candidate_search_test PRIVATE cxx_std_20)
+target_link_libraries(verify_candidate_search_test PRIVATE Threads::Threads)
+
 add_executable(cli_host_test tools/parity/cli_host_test.cpp tools/xchplot2/cli.cpp
     src/host/ConfigFile.cpp src/host/BatchManifest.cpp src/host/NumaTopology.cpp src/host/Cancel.cpp src/host/TempFile.cpp)
 target_include_directories(cli_host_test PRIVATE src keygen-rs/include)
