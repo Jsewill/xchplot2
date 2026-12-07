@@ -164,6 +164,39 @@ def windows_legacy_file_id(file):
     return True
 
 
+def check_verify_interruption(binary, plot, log, cancel_signal):
+    for sample in ([], ["--full"]):
+        verifier = subprocess.Popen([binary, "verify", plot, *sample, "--trials", "1000000", "--verbose",
+            "--config", os.devnull], stderr=subprocess.PIPE, stdout=log, text=True, encoding="utf-8",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
+        started = queue.Queue()
+        messages = []
+
+        def read_verifier():
+            # Device discovery can emit diagnostics before verification starts.
+            with verifier.stderr as stream:
+                for line in stream:
+                    messages.append(line)
+                    if line.startswith("[verify] ") and line.rstrip().endswith(" random challenges"):
+                        started.put(True)
+            started.put(False)
+
+        reader = threading.Thread(target=read_verifier)
+        reader.start()
+        try:
+            assert started.get(timeout=30), "".join(messages)
+            time.sleep(0.25)
+            verifier.send_signal(cancel_signal)
+            verifier.wait(timeout=30)
+        finally:
+            if verifier.poll() is None:
+                verifier.kill()
+                verifier.wait()
+            reader.join()
+        detail = "".join(messages)
+        assert verifier.returncode == 4 and "[verify] interrupted" in detail and "[verify] OK" not in detail, detail
+
+
 def check_test_interruption(binary, out, cancel_signal):
     destination = out / "diagnostic plot"
     args = [binary, "test", "22", "ab" * 32, "--out", str(destination), "--config", os.devnull]
@@ -890,22 +923,7 @@ def main(cancel_signal):
                 assert job.read_bytes() == saved
                 run([binary, "verify", failed, "--full", "--trials", "100", "--config", os.devnull])
                 print(f"{label} publication failure: correct status, partial cleanup, recovery, and full proofs")
-                for sample in ([], ["--full"]):
-                    verifier = subprocess.Popen([binary, "verify", failed, *sample, "--trials", "1000000", "--verbose",
-                        "--config", os.devnull], stderr=subprocess.PIPE, stdout=log, text=True, encoding="utf-8",
-                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0)
-                    started = queue.Queue()
-                    threading.Thread(target=lambda: started.put(verifier.stderr.readline()), daemon=True).start()
-                    try:
-                        assert "random challenges" in started.get(timeout=30)
-                        time.sleep(0.25)
-                        verifier.send_signal(cancel_signal)
-                        detail = verifier.communicate(timeout=30)[1]
-                        assert verifier.returncode == 4 and "[verify] interrupted" in detail and "[verify] OK" not in detail, detail
-                    finally:
-                        if verifier.poll() is None:
-                            verifier.kill()
-                            verifier.wait()
+                check_verify_interruption(binary, failed, log, cancel_signal)
                 print(f"{label} verification: first signal stopped quality and full proof trials")
                 check_test_interruption(binary, out, cancel_signal)
                 print(f"{label} diagnostic: interrupted before publication")
