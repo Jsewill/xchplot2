@@ -159,7 +159,7 @@ cmake -S . -B $BuildDir -G Ninja -DCMAKE_BUILD_TYPE=Release `
 $hostTests = 'bench_stats_test', 'numa_topology_test', 'temp_file_test', 'spill_engine_test', `
     'spill_coverage_test', 'host_guard_test', 'host_spill_policy_test', 'vram_budget_test', `
     'cli_host_test', 'solver_filter_parity', 'pipeline_control_test', 'vram_probe_test', 'group_file_test', `
-    'bounded_proof_sampling_test', 'group_dashboard_console_test', 'group_harvester_profile_test', 'group_calibration_process_test', `
+    'bounded_proof_sampling_test', 'verify_candidate_search_test', 'group_dashboard_console_test', 'group_harvester_profile_test', 'group_calibration_process_test', `
     'group_farm_resources_test', 'group_farm_metadata_test', 'group_compute_resources_test', `
     'compute_identity_test', 'compute_membership_test', 'compute_discovery_test', 'xchplot2_compute_pool_test', `
     'xchplot2_group_scratch_test', 'xchplot2_group_inventory_test', 'xchplot2_group_retirement_test', `

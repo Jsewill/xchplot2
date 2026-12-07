@@ -1,13 +1,40 @@
 --- a/solve/Solver.hpp
 +++ b/solve/Solver.hpp
-@@ -10,5 +10,6 @@
+@@ -10,5 +10,7 @@
  #include "common/ParallelForRange.hpp"
  #include <algorithm>
 +#include <exception>
++#include <functional>
  #include <array>
  #include <atomic>
  #include <bitset>
-@@ -1181,28 +1182,30 @@
+@@ -135,7 +137,11 @@
+     //        (debug and verify).
+     // Returns: a vector of complete proofs (each proof is an array of TOTAL_XS_IN_PROOF uint32_t
+     // x-values).
+-    SolveResult solve(XBitsList const x_bits_list, std::span<uint32_t const> const x_solution = {})
++    using CandidateFilter = std::function<bool(std::span<uint32_t const>, unsigned,
++        std::vector<uint32_t>&, std::vector<uint32_t>&)>;
++
++    SolveResult solve(XBitsList const x_bits_list, std::span<uint32_t const> const x_solution = {},
++        CandidateFilter const& filter = {})
+     {
+         XBitGroupMappings x_bits_group = compress_with_lookup(x_bits_list, params_.get_k() / 2);
+ #ifdef DEBUG_VERIFY
+@@ -221,8 +227,10 @@
+         std::vector<uint32_t> x2_potential_match_xs;
+         std::vector<uint32_t> x2_potential_match_hashes;
+
+-        filterX2Candidates(
+-            x1_bitmask, num_unique_x_pairs, x2_potential_match_xs, x2_potential_match_hashes);
++        if (!filter || !filter(x1_bitmask, bitmask_shift_, x2_potential_match_xs, x2_potential_match_hashes)) {
++            filterX2Candidates(
++                x1_bitmask, num_unique_x_pairs, x2_potential_match_xs, x2_potential_match_hashes);
++        }
+
+         // Phase 6: Sort the filtered x2 candidates.
+         timer.start("Sorting matches (" + std::to_string(x2_potential_match_xs.size()) + ")");
+@@ -1181,28 +1189,30 @@
                        << std::endl;
          }
  
@@ -46,7 +73,7 @@
                  uint64_t start = uint64_t(t) * chunk_size;
                  uint64_t end = (t + 1 == (int)num_threads) ? NUM_XS : start + chunk_size;
  
-@@ -1215,16 +1218,8 @@
+@@ -1215,16 +1225,8 @@
                          int slot = bitmask_hash >> 5;
                          int bit = bitmask_hash & 31;
                          if (x1_bitmask[slot] & (1u << bit)) {
@@ -65,7 +92,7 @@
                          }
                      }
                  }
-@@ -1233,7 +1228,7 @@
+@@ -1233,7 +1235,7 @@
                      constexpr int PREFETCH_DIST = 128; // must be a power of 2 for the mask below
  
                      if (end <= start) {
@@ -74,7 +101,7 @@
                      }
  
                      // --- Prefetching pipeline ---
-@@ -1280,16 +1275,8 @@
+@@ -1280,16 +1282,8 @@
                          int bit = bitmask_hash & 31;
  
                          if (x1_bitmask[slot] & (1u << bit)) {
@@ -93,7 +120,7 @@
                          }
  
                          // Now compute and prefetch for the future element at x_pref = x +
-@@ -1317,51 +1304,32 @@
+@@ -1317,51 +1311,32 @@
                          int bit = bitmask_hash & 31;
  
                          if (x1_bitmask[slot] & (1u << bit)) {

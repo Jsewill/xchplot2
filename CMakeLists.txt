@@ -790,6 +790,7 @@ set(POS2_GPU_SYCL_SRC
     src/gpu/StreamingPartitionSycl.cpp
     src/gpu/XsKernel.cpp
     src/gpu/XsKernelsSycl.cpp
+    src/gpu/GpuSolverFilterSycl.cpp
     src/gpu/T1Kernel.cpp
     src/gpu/T2Kernel.cpp
     src/gpu/T3Kernel.cpp
@@ -1742,6 +1743,12 @@ x2_add_sycl_to_target(TARGET sycl_twophase_budget_test
 
 add_executable(solver_filter_parity tools/parity/solver_filter_parity.cpp)
 target_link_libraries(solver_filter_parity PRIVATE pos2_chip_headers Threads::Threads)
+
+add_executable(gpu_solver_filter_parity tools/parity/gpu_solver_filter_parity.cpp)
+if(XCHPLOT2_BUILD_CUDA)
+    target_sources(gpu_solver_filter_parity PRIVATE $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
+endif()
+target_link_libraries(gpu_solver_filter_parity PRIVATE pos2_gpu_host Threads::Threads)
 
 include(cmake/HostTests.cmake)
 include(cmake/RegisterTests.cmake)

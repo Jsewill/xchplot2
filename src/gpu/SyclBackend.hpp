@@ -259,6 +259,63 @@ class selftest_dispatch_kernel;
 // launcher is present for requested backend".
 void validate_kernel_dispatch(sycl::queue& q);
 
+inline QueuePtr make_device_queue(int id)
+{
+    QueuePtr q;
+    if (is_cpu_device(id)) {
+        // AdaptiveCpp's OpenMP backend exposes its host device as
+        // `info::device_type::host`, which SYCL 2020's `cpu_selector_v`
+        // *can* reject (host-device is deprecated in 2020), and a custom
+        // selector lambda does too on the 25.10 headers. So we bypass
+        // selectors and pick out of get_devices() by hand.
+        //
+        // This used to take devs.front() and rely on the caller having set
+        // ACPP_VISIBILITY_MASK=omp. Nothing in the tree ever set it. With
+        // the CUDA backend live, devs.front() is the GPU — so asking for
+        // the CPU device silently handed back the GPU, and the whole
+        // pipeline ran there while every log line still said "[batch:cpu]".
+        // --sycl-cpu-test on reported 8.05 s/plot at k=28 for a
+        // "CPU" that was an RTX 4090. A benchmark that can hand you the
+        // wrong device is worse than one that refuses to run, so:
+        // *never* return a GPU here. Filter for a non-GPU device and throw
+        // if there isn't one.
+        //
+        // Accept cpu OR host device_type (AdaptiveCpp has used both across
+        // versions), and reject accelerators — an FPGA/other offload device
+        // is no more "the CPU" than a GPU is.
+        auto devs = sycl::device::get_devices();
+        sycl::device const* host_dev = nullptr;
+        for (auto const& d : devs) {
+            if (!d.is_gpu() && !d.is_accelerator()) { host_dev = &d; break; }
+        }
+        if (!host_dev) {
+            throw std::runtime_error(
+                "sycl_backend::queue (CPU): no CPU/host SYCL device visible"
+                " — this build sees " + std::to_string(devs.size()) +
+                " device(s), all GPU/accelerator. Refusing to fall back to"
+                " a GPU and report it as the CPU. Build AdaptiveCpp with"
+                " the OpenMP backend (ACPP_TARGETS must include omp), or"
+                " run with ACPP_VISIBILITY_MASK=omp.");
+        }
+        q = make_queue(*host_dev, queue_error_handler(*host_dev));
+    } else {
+        auto devices = usable_gpu_devices();
+        int const chosen = id < 0 ? default_dispatch_index() : id;
+        if (chosen < 0)
+            throw std::runtime_error("no GPU with plotting support and a measured memory budget; see xchplot2 devices -v");
+        if (chosen >= static_cast<int>(devices.size())) {
+            throw std::runtime_error(
+                "sycl_backend::queue: device id " + std::to_string(chosen) +
+                " out of range (found " + std::to_string(devices.size()) +
+                " usable GPU device(s))");
+        }
+        if (auto reason = opencl_plotting_error(devices[chosen])) throw std::runtime_error(reason);
+        q = make_queue(devices[chosen], queue_error_handler(devices[chosen]));
+    }
+    validate_kernel_dispatch(*q);
+    return q;
+}
+
 inline sycl::queue& queue()
 {
     struct QueueOwner {
@@ -278,60 +335,7 @@ inline sycl::queue& queue()
     // A coordinator can bind several GPUs on this thread. Keep each queue
     // alive until thread exit so buffers never migrate to a different device.
     auto& q = owner.queues[current_device_id()];
-    if (!q) {
-        int const id = current_device_id();
-        if (is_cpu_device(id)) {
-            // AdaptiveCpp's OpenMP backend exposes its host device as
-            // `info::device_type::host`, which SYCL 2020's `cpu_selector_v`
-            // *can* reject (host-device is deprecated in 2020), and a custom
-            // selector lambda does too on the 25.10 headers. So we bypass
-            // selectors and pick out of get_devices() by hand.
-            //
-            // This used to take devs.front() and rely on the caller having set
-            // ACPP_VISIBILITY_MASK=omp. Nothing in the tree ever set it. With
-            // the CUDA backend live, devs.front() is the GPU — so asking for
-            // the CPU device silently handed back the GPU, and the whole
-            // pipeline ran there while every log line still said "[batch:cpu]".
-            // --sycl-cpu-test on reported 8.05 s/plot at k=28 for a
-            // "CPU" that was an RTX 4090. A benchmark that can hand you the
-            // wrong device is worse than one that refuses to run, so:
-            // *never* return a GPU here. Filter for a non-GPU device and throw
-            // if there isn't one.
-            //
-            // Accept cpu OR host device_type (AdaptiveCpp has used both across
-            // versions), and reject accelerators — an FPGA/other offload device
-            // is no more "the CPU" than a GPU is.
-            auto devs = sycl::device::get_devices();
-            sycl::device const* host_dev = nullptr;
-            for (auto const& d : devs) {
-                if (!d.is_gpu() && !d.is_accelerator()) { host_dev = &d; break; }
-            }
-            if (!host_dev) {
-                throw std::runtime_error(
-                    "sycl_backend::queue (CPU): no CPU/host SYCL device visible"
-                    " — this build sees " + std::to_string(devs.size()) +
-                    " device(s), all GPU/accelerator. Refusing to fall back to"
-                    " a GPU and report it as the CPU. Build AdaptiveCpp with"
-                    " the OpenMP backend (ACPP_TARGETS must include omp), or"
-                    " run with ACPP_VISIBILITY_MASK=omp.");
-            }
-            q = make_queue(*host_dev, queue_error_handler(*host_dev));
-        } else {
-            auto devices = usable_gpu_devices();
-            int const chosen = id < 0 ? default_dispatch_index() : id;
-            if (chosen < 0)
-                throw std::runtime_error("no GPU with plotting support and a measured memory budget; see xchplot2 devices -v");
-            if (chosen >= static_cast<int>(devices.size())) {
-                throw std::runtime_error(
-                    "sycl_backend::queue: device id " + std::to_string(chosen) +
-                    " out of range (found " + std::to_string(devices.size()) +
-                    " usable GPU device(s))");
-            }
-            if (auto reason = opencl_plotting_error(devices[chosen])) throw std::runtime_error(reason);
-            q = make_queue(devices[chosen], queue_error_handler(devices[chosen]));
-        }
-        validate_kernel_dispatch(*q);
-    }
+    if (!q) q = make_device_queue(current_device_id());
     return *q;
 }
 

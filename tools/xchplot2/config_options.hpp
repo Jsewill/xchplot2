@@ -53,7 +53,7 @@ inline bool applies(std::string_view sections, std::string_view section)
     return false;
 }
 
-enum class Value { flag, text, filename, integer, bytes, choice, hex, plot_k, device, devices, runtime, decimal,
+enum class Value { flag, text, filename, integer, bytes, choice, hex, plot_k, device, devices, verify_devices, runtime, decimal,
     address, tiers, pool_id, endpoint, alternatives, owner_share, identifier, printable_name,
     saved_interface, firewall_source, firewall_interface };
 struct Rule {
@@ -95,7 +95,7 @@ constexpr Rule rules[] = {
     {"pool-ph seed", "plot plan fill grow", Value::hex, {}, 32, 32},
     {"pool-contract-address", "plot plan fill grow", Value::address},
     {"memo", "test grow", Value::hex, {}, 0, 255}, {"group-id", "grow", Value::hex, {}, 32, 32},
-    {"devices", plot_resources, Value::devices},
+    {"devices", plot_resources, Value::devices}, {"devices", "verify", Value::verify_devices},
     {"cpu-workers", plots, Value::integer, "auto max off none", 0, 64},
     {"tier", "plot batch plan fill grow compute.join", Value::choice, "auto pool plain compact minimal tiny pinned"},
     {"tier", "bench", Value::choice, "auto plain compact minimal tiny pinned"},
@@ -255,9 +255,10 @@ inline bool valid_scalar(Rule const& rule, std::string_view section, std::string
     case Value::bytes:
         return parse_byte_size(value, number, has_word(rule.choices, "min")) && number >= rule.minimum && number <= rule.maximum;
     case Value::plot_k: return integer(value, number, signed_syntax) && supported_plot_k(number);
-    case Value::devices: {
+    case Value::devices:
+    case Value::verify_devices: {
         BatchOptions selection;
-        return parse_devices_arg(value, selection);
+        return rule.type == Value::verify_devices ? parse_verify_devices_arg(value, selection) : parse_devices_arg(value, selection);
     }
     case Value::runtime: {
         PlotRuntimeOptions options;
