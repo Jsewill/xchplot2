@@ -283,7 +283,30 @@ void test_layout_and_limits()
             check(masked.insert(schedule.collection(slot) & ((1u << bits) - 1)).second,
                   "distinct metas alias after the forecast filter");
         }
+        schedule.consecutive_collections = true;
+        schedule.collection_base = 254;
+        for (unsigned file = 0; file < 512; ++file)
+            check(schedule.collection(file) == uint8_t(254 + file) && schedule.family(file) == file / schedule.collection_slots,
+                "sequential collection wrap changed the number or reused a family slot");
     }
+    FarmingConfig numbered;
+    numbered.group_members_override = 1;
+    numbered.collection_order = FarmingCollectionOrder::consecutive;
+    numbered.collection_override = 1;
+    auto first_disk = hdd(), second_disk = hdd();
+    first_disk.resource = 0; second_disk.resource = 1;
+    first_disk.max_groups = second_disk.max_groups = 50;
+    auto separate = farming_plan(numbered, {first_disk, second_disk});
+    check(separate.feasible && separate.destinations.size() == 2, "two-disk numbered plan was refused");
+    for (auto const& disk : separate.destinations) {
+        check(disk.files == 50 && disk.collection_period() == 256, "per-drive limit changed the numbered collection schedule");
+        for (unsigned i = 0; i < 50; ++i) check(disk.collection(i) == i + 1, "a separate disk skipped a collection");
+    }
+    second_disk.resource = first_disk.resource;
+    auto shared = farming_plan(numbered, {first_disk, second_disk});
+    for (unsigned i = 0; i < 50; ++i)
+        check(shared.destinations.at(0).collection(i) == 2*i+1 && shared.destinations.at(1).collection(i) == 2*i+2,
+            "two directories on one disk received overlapping collections");
     FarmingConfig c;
     c.collection_slots_override = 16;
     c.future_filter_bits = 3;
@@ -432,7 +455,7 @@ void test_k28_automatic_members()
           calibrated.feasible && calibrated.group_count_limited && extents(calibrated.destinations) == std::vector<std::vector<uint16_t>>{{52, 52}},
           "the file cap either exceeded the selected range or lost feasible storage membership");
     auto family = drive; family.max_groups = UINT64_MAX;
-    config.fixed_collection = true;
+    config.collection_order = group_grow::FarmingCollectionOrder::fixed;
     auto const one_family = farming_plan(config, {family});
     check(one_family.feasible && one_family.group_count_limited &&
           extents(one_family.destinations) == std::vector<std::vector<uint16_t>>{{73}},

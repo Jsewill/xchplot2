@@ -422,6 +422,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     result.backend = "auto";
 #endif
     result.command = command;
+    result.fixed_collection = command.empty();
     using group_grow::DashboardStart;
     if (command == "fill" || command == "grow" || command == "plot") result.tui = DashboardStart::on_request;
     result.plan_only = command == "plan";

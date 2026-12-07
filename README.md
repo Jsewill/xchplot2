@@ -129,7 +129,10 @@ shared capacity when several directories use the same storage.
 drives, a new k28 job targets 72 members per file until it has reader
 measurements at different sizes. SSDs and NVMe drives use their respective
 storage and harvester estimates. A smaller group can use the space left on a
-drive or start a replot on a nearly full one. [Automatic group sizing](REFERENCE.md#farming-layout)
+drive or start a replot on a nearly full one. Collections rotate automatically
+on each drive. To number up to 50 files `m001` through `m050` on each HDD,
+add `--collection 1 --max-groups 50` and use one destination directory per
+drive. [Group sizes and collections](REFERENCE.md#farming-layout)
 
 To continue a saved job, run
 `xchplot2 fill` with any member destination, for example

@@ -168,7 +168,7 @@ void json_tests()
     partial.config.reader = FarmingReader::cached; partial.config.index_cache_bytes = 4096;
     partial.config.cpu_work_weight = 0.125L; partial.config.io_work_weight = 2.5L;
     partial.config.filter_bits = 7; partial.config.future_filter_bits = 6;
-    partial.config.group_members_override = 100; partial.config.fixed_collection = true; partial.config.collection_override = 9;
+    partial.config.group_members_override = 100; partial.config.collection_order = group_grow::FarmingCollectionOrder::fixed; partial.config.collection_override = 9;
     partial.config.k = 18; partial.config.strength = 3;
     partial.captured_at = "2026-11-03T19:00:00Z"; partial.chia_version = "development";
     partial.host_name = "final-harvester";
@@ -176,7 +176,7 @@ void json_tests()
     std::ostringstream out; write_farming_profile_json(out, partial);
     auto copied = profile("{\"farming_plan\":true,\"farming_profile\":" + out.str() + ",\"destinations\":[]}");
     auto expected = partial.config; expected.k = FarmingConfig{}.k; expected.strength = FarmingConfig{}.strength;
-    expected.group_members_override = 0; expected.fixed_collection = false; expected.collection_override = 0;
+    expected.group_members_override = 0; expected.collection_order = group_grow::FarmingCollectionOrder::automatic; expected.collection_override = 0;
     check(copied.config == expected && copied.assumptions == partial.assumptions && copied.captured_at == partial.captured_at && copied.host_name == partial.host_name,
         "portable profile lost harvester inputs or imported plot assignments");
     check(out.str().find("\"k\"") == out.str().npos && out.str().find("group_members") == out.str().npos,

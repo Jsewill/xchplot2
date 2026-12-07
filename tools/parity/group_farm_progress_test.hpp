@@ -66,6 +66,18 @@ inline void run(fs::path const& parent)
         "local progress size or fixed memory allowance was understated");
     check(farming_progress_text(parse_farming_progress(farming_progress_text(initial), memory)) == farming_progress_text(initial),
         "local progress canonical bytes changed during reload");
+    auto numbered = initial;
+    for (auto& row : numbered.assignments) {
+        row.layout.consecutive_collections = true;
+        row.layout.collection_base = 254;
+        row.layout.collection_offset = 1;
+    }
+    auto const numbered_body = farming_progress_text(numbered);
+    auto const restored = parse_farming_progress(numbered_body, memory);
+    check(!restored.assignments.empty() && restored.assignments == numbered.assignments &&
+        farming_progress_text(restored) == numbered_body &&
+        !farming_progress_detail::same_assignment(initial.assignments.front(), restored.assignments.front(), 0),
+        "local progress recovery lost the collection sequence or accepted a different file identity");
     rejects([&] { parse_farming_progress(farming_progress_text(initial), 1); }, "local progress parsing ignored its memory budget");
     auto const path = file_io::native_path(state.directories[0].directory);
     DirectoryLock lock(path); FarmingMetadataDirectory metadata(path, false);

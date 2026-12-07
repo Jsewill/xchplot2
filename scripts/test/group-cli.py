@@ -1016,7 +1016,8 @@ def check_farm_guided_plans(run, command, verify, root):
                 verify(next(fresh.glob("*.gplot")))
                 run("fill", *mixed)
                 assert not list(smaller.iterdir())
-    limits = ["-k", 18, "--group-members", 2, "--collection", 0, "--max-groups", 2,
+    # The historical allocation fixture below needs one collection slot per family.
+    limits = ["-k", 18, "--group-members", 2, "--farming-future-filter-bits", 0, "--max-groups", 2,
               "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
               "--destination-temp", "off"]
     for command_prefix in (["plan"], ["fill", "--plan-only"], ["fill"]):
@@ -2567,7 +2568,44 @@ def check_configured_destinations(run, root):
     print("PASS configured drive discovery, explicit recovery choices and retained offline reservations", flush=True)
 
 
+def check_collection_sequence(run, root):
+    destination = root / "numbered collections"
+    destination.mkdir()
+    saved = root / "numbered.plan"
+    runtime = ["--devices", "cpu", "--compute", "off", "--workers", 2, "--max-host-ram", "512M"]
+    options = ["-k", 18, "--collection", 254, "--group-members", 2, "--farming-max-eligible-groups", 3,
+               "--capacity-bytes", "64M", "--leave-free", 0, *runtime]
+    plan = json.loads(run("plan", destination, *options, "--max-groups", 2, "--max-total-members", 4,
+                          "--save-plan", saved, "--json").stdout)
+    assert plan["collection_order"] == "consecutive" and plan["collection_start"] == 254, plan
+    run("fill", saved, "-f", FARMER, "--pool-ph", POOL, *runtime)
+
+    def published():
+        plots = {}
+        for path in destination.glob("*.gplot"):
+            family, k, strength, members, collection, _ = header(path)
+            assert k == 18 and strength == 2 and collection not in plots
+            plots[collection] = (family, members, path.stat().st_mtime_ns)
+        return plots
+
+    first = published()
+    assert set(first) == {254, 255}, first
+    run("fill", destination, "--extend", "--max-groups", 4, "--max-total-members", 8, *runtime)
+    after = published()
+    assert set(after) == {254, 255, 0, 1} and all(after[c] == first[c] for c in first), after
+    assert len({family for family, _, _ in after.values()}) == 1 and all(p[1] == 2 for p in after.values()), after
+    run("fill", destination, *runtime)
+    assert published() == after, "resume replaced a completed collection"
+    run("fill", destination, "--update", "--group-members", 1, "--max-groups", 5, "--max-total-members", 9, *runtime)
+    revised = published()
+    assert revised.keys() - after.keys() == {2} and revised[2][1] == 1 and all(revised[c] == after[c] for c in after), revised
+    run("fill", destination, "--update", "--collection", 50, "--max-groups", 6, "--max-total-members", 10, *runtime)
+    rebased = published()
+    assert rebased.keys() - revised.keys() == {50} and all(rebased[c] == revised[c] for c in revised), rebased
+
+
 def check_farm(run, command, verify, root):
+    check_collection_sequence(run, root)
     check_configured_destinations(run, root)
     check_missing_sealed_groups(run, verify, root)
     check_farm_guided_plans(run, command, verify, root)
