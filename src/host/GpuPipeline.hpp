@@ -464,6 +464,10 @@ struct StreamingPinnedScratch {
     // preserves the historical per-plot malloc_host + free behaviour.
     HostPinnedPool* pool = nullptr;
 
+    // A grouped producer's current device grant, including the safety margin.
+    // Zero uses the ordinary live device and process limits.
+    uint64_t max_device_bytes = 0;
+
     // Device bytes the T2/T3 two-phase match may spend on its candidate
     // scratch — see the identical field on GpuPipelineConfig. Set by
     // BatchPlotter to (free VRAM - tier peak - margin), so that

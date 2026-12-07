@@ -1984,20 +1984,13 @@ BatchResult run_batch_slice(PendingPlots entries,
             auto const tier = requested_tier.value_or(auto_tier);
             writer_window_bytes = GpuWriterWindow::bytes_for(pool_k, tier);
 
-            auto tier_name = [](Tier t) -> char const* {
-                return t == Tier::Plain   ? "plain"
-                     : t == Tier::Compact ? "compact"
-                     : t == Tier::Minimal ? "minimal"
-                     : t == Tier::Tiny    ? "tiny"
-                     :                      "pinned";
-            };
             size_t const required = streaming_tier_peak_bytes(pool_k, tier, pool_strength);
 
             bool const auto_picked = !requested_tier;
             if (!vram_fits(mem.free_bytes, required, margin)) {
                 auto const needed = vram_peak_with_margin(required, margin);
                 InsufficientVramError e(
-                    log_prefix + " tier " + tier_name(tier) + " needs " +
+                    log_prefix + " tier " + streaming_tier_name(tier) + " needs " +
                     fmt_alloc_bytes(needed) + " including the VRAM buffer. The plotting budget is " +
                     fmt_alloc_bytes(mem.free_bytes));
                 e.required_bytes = needed;
@@ -2037,8 +2030,8 @@ BatchResult run_batch_slice(PendingPlots entries,
                         "this GPU and needs ~%.2f GiB. Lower tiers buy VRAM WITH "
                         "host memory — they do not reduce memory overall.\n",
                         log_prefix.c_str(),
-                        tier_name(tier), to_gib(host_required),
-                        tier_name(auto_tier), to_gib(auto_host));
+                        streaming_tier_name(tier), to_gib(host_required),
+                        streaming_tier_name(auto_tier), to_gib(auto_host));
                 }
             }
 
@@ -2136,7 +2129,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                         auto_floor_bytes = floor_bytes;
                     } else {
                         auto const worker_budget = B ? B : usable_host;
-                        std::string message = log_prefix + " tier " + tier_name(tier) + " at k=" +
+                        std::string message = log_prefix + " tier " + streaming_tier_name(tier) + " at k=" +
                             std::to_string(pool_k) + " needs at least " + fmt_alloc_bytes(floor_bytes) +
                             " of host RAM with every routable table spilled. The host RAM budget for this worker is " +
                             fmt_alloc_bytes(worker_budget) + " after reservations (--max-host-ram";
@@ -2191,7 +2184,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                         "host peak ~%.2f GiB%s (routable floor ~%.2f GiB); "
                         "~%.1f GiB/plot of temp-dir traffic, ~%.1f GiB of it "
                         "writes\n",
-                        log_prefix.c_str(), spill_auto ? "automatic " : "", budget_label.c_str(), tier_name(tier), pool_k,
+                        log_prefix.c_str(), spill_auto ? "automatic " : "", budget_label.c_str(), streaming_tier_name(tier), pool_k,
                         GpuBufferPool::kNumPinnedBuffers, num_pinned_slots,
                         num_pinned_slots == 1 ? "" : "s", to_gib(drain_freed),
                         spilled.c_str(),
@@ -2212,7 +2205,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                             "the drive's endurance from that). Pass "
                             "--max-host-ram to control this, --temp-dir to "
                             "move it, or --no-auto-spill to keep automatic plotting in RAM.\n",
-                            log_prefix.c_str(), tier_name(tier),
+                            log_prefix.c_str(), streaming_tier_name(tier),
                             to_gib(host_required), to_gib(budget),
                             spill_dir.c_str(),
                             to_gib(sp.traffic_written + sp.traffic_read),
@@ -2230,7 +2223,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                     why = " Automatic disk-offload is unavailable. " + auto_dir_problem;
                 } else if (auto_unreachable) {
                     why = " Automatic disk-offload cannot close this gap. With every routable "
-                          "table spilled at the minimum allowed D2H drain depth, tier " + std::string(tier_name(tier)) +
+                          "table spilled at the minimum allowed D2H drain depth, tier " + std::string(streaming_tier_name(tier)) +
                           " still needs " + fmt_alloc_bytes(auto_floor_bytes) + ".";
                 } else if (!opts.auto_host_ram_spill) {
                     why = " Automatic disk-offload is disabled by --no-auto-spill.";
@@ -2241,7 +2234,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                     return plan_host_ram_spill(pin, /*allow_disk=*/false).floor_bytes;
                 };
                 std::string message =
-                    log_prefix + " tier " + tier_name(tier) + " at k=" + std::to_string(pool_k) +
+                    log_prefix + " tier " + streaming_tier_name(tier) + " at k=" + std::to_string(pool_k) +
                     " needs " + fmt_alloc_bytes(ram_only.resident) + " of host RAM. The host RAM budget for this worker is " +
                     fmt_alloc_bytes(worker_budget) + " after reservations.";
                 if (have_host)
@@ -2272,14 +2265,14 @@ BatchResult run_batch_slice(PendingPlots entries,
 
             // Record what was actually picked, so a two-pass caller can tell
             // whether its two passes are comparable. See WorkerTimeline.
-            res.pipeline = tier_name(tier);
+            res.pipeline = streaming_tier_name(tier);
 
             if (opts.verbose) {
                 std::fprintf(stderr,
                     "%s streaming tier: %s "
                     "(%.2f GiB plotting budget, %.2f GiB peak, %.2f GiB plain floor, %d output slots)\n",
                     log_prefix.c_str(),
-                    tier_name(tier),
+                    streaming_tier_name(tier),
                     to_gib(mem.free_bytes),
                     to_gib(required),
                     to_gib(streaming_plain_peak_bytes(pool_k, pool_strength) + margin), num_pinned_slots);

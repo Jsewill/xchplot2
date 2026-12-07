@@ -53,6 +53,12 @@ struct InsufficientVramError : std::runtime_error {
     bool   from_allocation = false;
 };
 
+// The streaming pipeline declined its live budget before generating any output.
+struct StreamingAdmissionError : InsufficientVramError {
+    using InsufficientVramError::InsufficientVramError;
+    size_t available_bytes = 0;
+};
+
 struct InsufficientHostMemoryError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -153,6 +159,8 @@ struct DeviceMemInfo {
     size_t total_bytes = 0;
 };
 DeviceMemInfo query_device_memory();
+// The same adapter reading before applying the plotting limit.
+DeviceMemInfo observed_device_memory();
 
 // Driver-level free/total VRAM for a device ordinal, WITHOUT touching the SYCL
 // queue. query_device_memory() goes through sycl_backend::queue(), which is

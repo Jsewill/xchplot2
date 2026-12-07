@@ -3342,6 +3342,41 @@ struct Producer
     }
 #endif
 
+    // A refused streaming admission precedes every fragment and hash update.
+    // Let the member loop recheck host RAM with all prior members still held.
+    template<class Generate>
+    bool generate_at_current_tier(uint16_t index, Generate generate)
+    {
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        try { generate(); }
+        catch (pos2gpu::StreamingAdmissionError const& error)
+        {
+            if (!backend.gpu) throw;
+            if (!backend.gpu->use_lower_streaming_tier(error.available_bytes))
+            {
+                std::string message = error.what();
+                message += args.tier == "auto"
+                    ? " No smaller streaming tier fits. Free GPU memory or choose another device before resuming."
+                    : " This job requested a fixed tier. Free GPU memory or use automatic tier selection when resuming.";
+                pos2gpu::InsufficientVramError exhausted(message);
+                exhausted.required_bytes = error.required_bytes;
+                exhausted.free_bytes = error.free_bytes;
+                exhausted.total_bytes = error.total_bytes;
+                throw exhausted;
+            }
+            backend.tier = backend.gpu->tier();
+            auto const decision = "Selecting the " + backend.tier + " GPU tier for member " + std::to_string(index);
+            if (args.dashboard_job) args.dashboard_job->decision(decision, error.what());
+            construction_notice(args, decision + ". " + error.what());
+            return false;
+        }
+#else
+        (void)index;
+        generate();
+#endif
+        return true;
+    }
+
     // Fill normal, recovered and prefetched batches through the same bounded
     // producer. A pending compact member owns its destination until completion;
     // count its maximum storage before admitting the next device generation.
@@ -3480,7 +3515,9 @@ struct Producer
             }
             else
 #endif
-                values.push_back(generate(index, retained, borrow ? lease : nullptr, hash));
+                if (!generate_at_current_tier(index, [&] {
+                    values.push_back(generate(index, retained, borrow ? lease : nullptr, hash));
+                })) continue;
             if (borrow) break;
         }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -3564,9 +3601,10 @@ struct Producer
             ~Drain() { if (ready.valid()) ready.wait(); }
         } pending;
 #endif
-        for (uint16_t member = 0; member < input.size(); ++member)
+        while (generated < wanted)
         {
             check_cancel(args);
+            auto const member = uint16_t(generated);
             if (member && stop && stop()) { fill_stop = FillStop::requested; break; }
             uint16_t const index = uint16_t(first + member);
             require(fits_input(index, other_retained), "prepared member producer exceeds --max-host-ram or host headroom");
@@ -3596,8 +3634,10 @@ struct Producer
                 }
                 else
                 {
-                    backend.gpu->generate_into(plot_id,
-                        [sink](std::span<uint64_t const> tile, uint64_t total) { sink->raw(tile, total); });
+                    if (!generate_at_current_tier(index, [&] {
+                        backend.gpu->generate_into(plot_id,
+                            [sink](std::span<uint64_t const> tile, uint64_t total) { sink->raw(tile, total); });
+                    })) continue;
                     progress_generated(backend.progress);
                 }
                 ++generated; continue;

@@ -64,6 +64,9 @@ public:
     // for a future high-water-mark policy.
     void release_all() noexcept {}
 
+    // Release cached allocations once the owning queue has finished using them.
+    void clear();
+
     // Total bytes currently pinned across all slots. For diagnostics.
     std::size_t live_bytes() const noexcept;
 

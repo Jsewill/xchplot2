@@ -137,13 +137,25 @@ struct FreePinned
 using PinnedU64 = std::unique_ptr<uint64_t, FreePinned<uint64_t, pos2gpu::streaming_free_pinned_uint64>>;
 using PinnedU32 = std::unique_ptr<uint32_t, FreePinned<uint32_t, pos2gpu::streaming_free_pinned_uint32>>;
 
-uint64_t device_peak(int k, int strength, std::string const& tier)
+uint64_t device_peak(int k, int strength, std::string_view tier)
 {
     if (tier == "plain") return pos2gpu::streaming_plain_peak_bytes(k, strength);
     if (tier == "compact") return pos2gpu::streaming_peak_bytes(k, strength);
     if (tier == "minimal") return pos2gpu::streaming_minimal_peak_bytes(k, strength);
     if (tier == "tiny") return pos2gpu::streaming_tiny_peak_bytes(k, strength);
     return pos2gpu::streaming_pinned_peak_bytes(k, strength);
+}
+
+std::string_view fitting_streaming_tier(int k, int strength, uint64_t room, uint64_t margin,
+                                       std::string_view after = {})
+{
+    bool eligible = after.empty();
+    for (std::string_view tier : {"plain", "compact", "minimal", "tiny"})
+    {
+        if (eligible && pos2gpu::vram_fits(room, device_peak(k, strength, tier), margin)) return tier;
+        if (tier == after) eligible = true;
+    }
+    return {};
 }
 
 uint64_t host_peak(int k, int strength, std::string const& tier)
@@ -331,11 +343,8 @@ struct GpuProducer::Impl
         selected = options.tier;
         if (selected == "auto")
         {
-            for (char const* candidate : {"plain", "compact", "minimal", "tiny"})
-            {
-                selected = candidate;
-                if (pos2gpu::vram_fits(memory.free_bytes, device_peak(k, strength, selected), margin)) break;
-            }
+            auto const tier = fitting_streaming_tier(k, strength, memory.free_bytes, margin);
+            selected = tier.empty() ? "tiny" : tier;
         }
         auto const required = device_peak(k, strength, selected);
         if (!pos2gpu::vram_fits(memory.free_bytes, required, margin))
@@ -446,6 +455,7 @@ struct GpuProducer::Impl
         if (full_output && !output) output.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
         pos2gpu::StreamingPinnedScratch result{};
         result.pool = &host_pool;
+        result.max_device_bytes = base_device_floor + twophase_budget_bytes;
         result.twophase_budget_bytes = twophase_budget_bytes;
         result.plain_mode = selected == "plain";
         result.tiny_mode = selected == "tiny" || selected == "pinned";
@@ -483,13 +493,14 @@ struct GpuProducer::Impl
         return output ? capacity * sizeof(uint64_t) : 0;
     }
 
-    void release(PinnedU64& buffer)
+    template<class T, void (*Free)(T*)>
+    void release(std::unique_ptr<T, FreePinned<T, Free>>& buffer)
     {
         if (!buffer) return;
         pos2gpu::sycl_backend::finish_queue(*queue);
         auto* owned = buffer.release();
         pos2gpu::checked_gpu_free(buffer.get_deleter().bytes, &pos2gpu::GpuCleanupCharges::host,
-            [&] { pos2gpu::streaming_free_pinned_uint64(owned); });
+            [&] { Free(owned); });
     }
 
     uint64_t retained() const
@@ -591,6 +602,35 @@ bool GpuProducer::apply_device_budget(uint64_t room)
         pos2gpu::sycl_backend::set_twophase_budget(*p.queue, scratch);
         p.twophase_budget_bytes = scratch;
     }
+    return true;
+}
+
+bool GpuProducer::use_lower_streaming_tier(uint64_t available)
+{
+    auto& p = *impl_;
+    if (p.options.tier != "auto" || p.pool || available >= p.base_device_floor) return false;
+    auto const margin = pos2gpu::vram_safety_margin();
+    auto const tier = fitting_streaming_tier(p.k, p.strength, available, margin, p.selected);
+    if (tier.empty()) return false;
+
+    // Release the old tier's cached tables before the controller measures the
+    // new host peak. The replacement tier allocates them only once admitted.
+    p.check_generation();
+    pos2gpu::sycl_backend::finish_queue(*p.queue);
+    p.check_backend_result();
+    p.host_pool.clear();
+    p.release(p.meta);
+    p.release(p.keys);
+    p.release(p.xbits);
+    p.release(p.t3);
+    p.release(p.t2_meta);
+    auto const peak = device_peak(p.k, p.strength, tier);
+    auto const scratch = pos2gpu::vram_scratch_budget(available, peak, margin);
+    pos2gpu::sycl_backend::set_twophase_budget(*p.queue, scratch);
+    p.check_backend_result();
+    p.selected = tier;
+    p.base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
+    p.twophase_budget_bytes = scratch;
     return true;
 }
 

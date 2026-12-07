@@ -986,20 +986,33 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // Apply the same admission and allocation limit to standalone and split
     // callers as batch plotting. Existing optional scratch is already resident.
-    size_t base = scratch.plain_mode ? streaming_plain_peak_bytes(cfg.k, cfg.strength)
-                : scratch.pinned_mode ? streaming_pinned_peak_bytes(cfg.k, cfg.strength)
-                : scratch.tiny_mode ? streaming_tiny_peak_bytes(cfg.k, cfg.strength)
-                : scratch.gather_tile_count > 1 ? streaming_minimal_peak_bytes(cfg.k, cfg.strength)
-                : streaming_peak_bytes(cfg.k, cfg.strength);
+    auto const tier = scratch.plain_mode ? StreamingTier::Plain
+                    : scratch.pinned_mode ? StreamingTier::Pinned
+                    : scratch.tiny_mode ? StreamingTier::Tiny
+                    : scratch.gather_tile_count > 1 ? StreamingTier::Minimal : StreamingTier::Compact;
+    size_t base = streaming_tier_peak_bytes(cfg.k, tier, cfg.strength);
     if (scratch.t3_sort_full_cap) base = std::max(base, streaming_peak_bytes(cfg.k, cfg.strength));
-    auto const mem = query_device_memory();
+    auto const mem = observed_device_memory();
     auto const held = sycl_backend::twophase_bytes_held(q);
-    size_t const available = mem.free_bytes + std::min<size_t>(
-        held, mem.total_bytes - std::min(mem.free_bytes, mem.total_bytes));
+    auto const reusable = std::min<size_t>(held, mem.total_bytes - std::min(mem.free_bytes, mem.total_bytes));
+    size_t available = mem.free_bytes + reusable;
+    if (stats.cap) available = std::min(available, stats.cap);
+    if (scratch.max_device_bytes) available = std::min<uint64_t>(available, scratch.max_device_bytes);
     size_t const buffer = vram_safety_margin();
     if (!vram_fits(available, base, buffer)) {
-        throw InsufficientVramError("streaming tier needs " + fmt_alloc_bytes(vram_peak_with_margin(base, buffer)) +
-            " including the VRAM margin. The plotting budget is " + fmt_alloc_bytes(available));
+        auto const required = vram_peak_with_margin(base, buffer);
+        std::string message = std::string("SYCL ") + streaming_tier_name(tier) + " tier for k=" +
+            std::to_string(cfg.k) + " strength=" + std::to_string(cfg.strength) + " needs " + fmt_alloc_bytes(required) +
+            " including the VRAM buffer of " + fmt_alloc_bytes(buffer) + ". The plotting budget is " +
+            fmt_alloc_bytes(available) + ". The device reports " + fmt_alloc_bytes(mem.free_bytes) +
+            " free of " + fmt_alloc_bytes(mem.total_bytes);
+        if (reusable) message += ", with another " + fmt_alloc_bytes(reusable) + " reusable in its match workspace";
+        StreamingAdmissionError error(message + ".");
+        error.required_bytes = required;
+        error.free_bytes = mem.free_bytes;
+        error.total_bytes = mem.total_bytes;
+        error.available_bytes = available;
+        throw error;
     }
     sycl_backend::set_twophase_budget(q, std::min<uint64_t>(
         scratch.twophase_budget_bytes, vram_scratch_budget(available, base, buffer)));

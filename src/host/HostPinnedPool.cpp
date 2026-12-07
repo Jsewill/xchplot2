@@ -21,6 +21,17 @@ HostPinnedPool::~HostPinnedPool()
     }
 }
 
+void HostPinnedPool::clear()
+{
+    for (auto& [_, slot] : slots_) {
+        if (auto* owned = std::exchange(slot.ptr, nullptr)) {
+            checked_gpu_free(std::exchange(slot.bytes, 0), &GpuCleanupCharges::host,
+                [&] { sycl::free(owned, *slot.alloc_q); });
+        }
+    }
+    slots_.clear();
+}
+
 void* HostPinnedPool::acquire(std::string_view name, std::size_t bytes,
                               sycl::queue& q)
 {

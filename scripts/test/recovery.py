@@ -772,19 +772,19 @@ def check_ordinary_gpu_recovery(binary, out, farmer):
                XDG_CONFIG_HOME=str(directory / "empty-config"))
 
     def run(*args, status=0):
-        result = subprocess.run([binary, *args], env=env, text=True, capture_output=True, timeout=90)
+        result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=90)
         assert result.returncode == status, (args, result.stdout, result.stderr)
         return result
 
     def retry(failure, manifest):
         line, = (line for line in failure.stderr.splitlines() if "To resume this job on the CPU, run " in line)
         args = shlex.split(line.split(", run ", 1)[1])
-        assert args == ["xchplot2", "batch", "--resume", "--devices", "cpu",
+        assert args == [str(binary), "batch", "--resume", "--devices", "cpu",
                         "--max-host-ram", "536870912", "--", str(manifest)], args
-        run(*args[1:])
+        run(*args)
 
     options = ["--config", os.devnull, "--compute", "off", "--quiet", "--max-host-ram", "512M"]
-    failure = run("plot", *options, "-k", "18", "-n", "2", "-f", farmer, "--pool-ph", "42" * 32,
+    failure = run(binary, "plot", *options, "-k", "18", "-n", "2", "-f", farmer, "--pool-ph", "42" * 32,
                   "-o", directory, status=2)
     manifest, = directory.glob("xchplot2-job-*.tsv")
     assert not list(directory.glob("*.gplot"))
@@ -793,7 +793,7 @@ def check_ordinary_gpu_recovery(binary, out, farmer):
     original = (first.stat().st_ino, first.stat().st_mtime_ns, first.read_bytes())
     missing = second.read_bytes()
     second.unlink()
-    failure = run("batch", manifest, *options, "--devices", "gpu", "--resume", "--continue-on-error", status=3)
+    failure = run(binary, "batch", manifest, *options, "--devices", "gpu", "--resume", "--continue-on-error", status=3)
     retry(failure, manifest)
     assert original == (first.stat().st_ino, first.stat().st_mtime_ns, first.read_bytes()) and second.read_bytes() == missing
 

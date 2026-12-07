@@ -11,6 +11,18 @@ namespace pos2gpu {
 
 enum class StreamingTier { Plain, Compact, Minimal, Tiny, Pinned };
 
+inline char const* streaming_tier_name(StreamingTier tier)
+{
+    switch (tier) {
+    case StreamingTier::Plain: return "plain";
+    case StreamingTier::Compact: return "compact";
+    case StreamingTier::Minimal: return "minimal";
+    case StreamingTier::Tiny: return "tiny";
+    case StreamingTier::Pinned: return "pinned";
+    }
+    throw std::invalid_argument("unknown streaming tier");
+}
+
 // Device-allocation floors measured at k=28 with optional match scratch off.
 // Backend sort scratch and the configurable safety buffer are added separately.
 inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier, int strength = 2)

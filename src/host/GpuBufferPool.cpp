@@ -52,8 +52,6 @@ std::string fmt_alloc_bytes(size_t bytes)
     return std::string(buf);
 }
 
-namespace {
-
 DeviceMemInfo observed_device_memory()
 {
     // Initialize the SYCL context before sampling its allocatable headroom.
@@ -64,6 +62,8 @@ DeviceMemInfo observed_device_memory()
     memory.free_bytes = std::min(memory.free_bytes, memory.total_bytes);
     return memory;
 }
+
+namespace {
 
 InsufficientVramError pool_allocation_error(size_t bytes, char const* what)
 {
