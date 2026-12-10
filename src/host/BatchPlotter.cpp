@@ -1493,6 +1493,13 @@ struct SpillDirectory {
     std::string path, error, mapping_error;
     uint64_t available = 0;
 
+    uint64_t worker_space(LiveWorker const& worker, size_t temp_workers) const
+    {
+        // A new spill after placement cannot preempt its peers.
+        return worker.gpu_temp_share == UINT64_MAX ? available / temp_workers :
+            std::min(available, worker.gpu_temp_share);
+    }
+
     std::string problem(uint64_t need, bool mapped, LiveWorker const& worker, size_t temp_workers) const
     {
         if (!error.empty()) return error;
@@ -1500,9 +1507,7 @@ struct SpillDirectory {
         if (need > available)
             return "The spill temp dir '" + path + "' needs " + fmt_alloc_bytes(need) + " of free space and has " +
                    fmt_alloc_bytes(available) + ". Set --temp-dir to a directory with more room.";
-        // If live pressure first calls for disk after placement, each GPU may use
-        // an equal portion of the directory without preempting its peers.
-        auto const share = worker.gpu_temp_share == UINT64_MAX ? available / temp_workers : worker.gpu_temp_share;
+        auto const share = worker_space(worker, temp_workers);
         if (need > share)
             return "The spill plan needs " + fmt_alloc_bytes(need) + " but this worker's share of '" + path +
                    "' is " + fmt_alloc_bytes(share) + ". Set --temp-dir to a directory with more room.";
@@ -2052,7 +2057,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             bool        spill_auto  = false;
             bool        do_spill    = opts.has_max_host_ram;
             uint64_t    budget      = budget_limit;   // 0 == "min"
-            std::string auto_dir_problem;
+            std::string spill_problem;
             uint64_t    auto_floor_bytes = 0;
             bool        auto_unreachable = false;
 
@@ -2111,15 +2116,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                 // both, or a user who measures 7.26 GiB against a modelled
                 // "5.33 GiB" concludes the tool lied to them.
                 host_inputs.budget = B;
-                HostRamSpillPlan const sp = plan_host_ram_spill(host_inputs);
+                auto sp = plan_host_ram_spill(host_inputs);
 
-                StreamingPinnedScratch::SpillPlan const& plan = sp.tables;
-                uint64_t const est           = sp.resident;
-                uint64_t const reclaimable   = sp.reclaimable;
-                uint64_t const drain_freed   = sp.drain_freed;
-                uint64_t const floor_bytes   = sp.floor_bytes;
-
-                if (!sp.meets_budget || est > usable_host) {
+                if (!sp.meets_budget || sp.resident > usable_host) {
                     // AUTO cannot reach the host's own free RAM even with
                     // everything routed. Do not throw here — the user never
                     // asked for a spill, so the honest error is the host-RAM
@@ -2127,19 +2126,19 @@ BatchResult run_batch_slice(PendingPlots entries,
                     if (spill_auto) {
                         do_spill         = false;
                         auto_unreachable = true;
-                        auto_floor_bytes = floor_bytes;
+                        auto_floor_bytes = sp.floor_bytes;
                     } else {
                         auto const worker_budget = B ? B : usable_host;
                         std::string message = log_prefix + " tier " + streaming_tier_name(tier) + " at k=" +
-                            std::to_string(pool_k) + " needs at least " + fmt_alloc_bytes(floor_bytes) +
+                            std::to_string(pool_k) + " needs at least " + fmt_alloc_bytes(sp.floor_bytes) +
                             " of host RAM with every routable table spilled. The host RAM budget for this worker is " +
                             fmt_alloc_bytes(worker_budget) + " after reservations (--max-host-ram";
                         if (!opts.max_host_ram) message += " min";
                         else if (opts.max_host_ram != worker_budget) message += " " + fmt_alloc_bytes(opts.max_host_ram);
                         message += "). ";
-                        if (opts.max_host_ram && opts.max_host_ram < floor_bytes) {
+                        if (opts.max_host_ram && opts.max_host_ram < sp.floor_bytes) {
                             message += "Raise --max-host-ram";
-                            if (usable_host < floor_bytes) message += " and free host RAM";
+                            if (usable_host < sp.floor_bytes) message += " and free host RAM";
                         } else {
                             message += "Free host RAM";
                         }
@@ -2148,18 +2147,31 @@ BatchResult run_batch_slice(PendingPlots entries,
                 }
 
                 std::string spill_dir;
-                if (do_spill && plan.any()) {
+                if (do_spill && sp.tables.any()) {
                     auto const storage = inspect_spill_directory(sp.reclaimable != 0, log_prefix);
                     spill_dir = storage.path;
-                    auto_dir_problem = storage.problem(sp.spilled_bytes, sp.reclaimable != 0, live.workers[worker_id], live.gpu_temp_workers);
-                    if (!auto_dir_problem.empty()) {
-                        if (!spill_auto && !opts.max_host_ram)
-                            throw std::runtime_error(log_prefix + " " + auto_dir_problem);
-                        do_spill = false;
+                    auto const& worker = live.workers[worker_id];
+                    spill_problem = storage.problem(sp.spilled_bytes, sp.reclaimable != 0, worker, live.gpu_temp_workers);
+                    if (!spill_problem.empty()) {
+                        if (!spill_auto && !opts.max_host_ram) {
+                            if (!storage.mapping_error.empty())
+                                spill_problem += " Alternatively, use a numeric --max-host-ram to keep the final merge in RAM if it fits.";
+                            throw std::runtime_error(log_prefix + " " + spill_problem);
+                        }
+                        sp = plan_host_ram_spill(host_inputs, storage.worker_space(worker, live.gpu_temp_workers),
+                                                 storage.mapping_error.empty());
+                        if (!sp.meets_budget || sp.resident > usable_host) {
+                            do_spill = false;
+                            spill_problem += " With this scratch allowance, the tier needs at least " +
+                                fmt_alloc_bytes(sp.floor_bytes) + " of host RAM.";
+                        } else {
+                            do_spill = sp.tables.any();
+                        }
                     }
                 }
 
                 if (do_spill) {
+                    auto const& plan = sp.tables;
                     num_pinned_slots = sp.pinned_slots;
                     stream_scratch.spill = plan;
                     auto const budget_label = B ? fmt_alloc_bytes(B) : "min";
@@ -2173,11 +2185,11 @@ BatchResult run_batch_slice(PendingPlots entries,
                     // Only mention RSS when the two figures actually differ —
                     // otherwise the extra clause is noise on every line.
                     char rss_note[128] = "";
-                    if (reclaimable) {
+                    if (sp.reclaimable) {
                         std::snprintf(rss_note, sizeof(rss_note),
                             " (~%.2f GiB RSS; %.2f GiB of that is file-backed and "
                             "reclaimable under pressure)",
-                            to_gib(est + reclaimable), to_gib(reclaimable));
+                            to_gib(sp.resident + sp.reclaimable), to_gib(sp.reclaimable));
                     }
                     std::fprintf(stderr,
                         "%s %shost-RAM budget %s (tier %s, k=%d): D2H drain %d->%d "
@@ -2187,9 +2199,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                         "writes\n",
                         log_prefix.c_str(), spill_auto ? "automatic " : "", budget_label.c_str(), streaming_tier_name(tier), pool_k,
                         GpuBufferPool::kNumPinnedBuffers, num_pinned_slots,
-                        num_pinned_slots == 1 ? "" : "s", to_gib(drain_freed),
+                        num_pinned_slots == 1 ? "" : "s", to_gib(sp.drain_freed),
                         spilled.c_str(),
-                        to_gib(est), rss_note, to_gib(floor_bytes),
+                        to_gib(sp.resident), rss_note, to_gib(sp.floor_bytes),
                         to_gib(sp.traffic_written + sp.traffic_read),
                         to_gib(sp.traffic_written));
 
@@ -2220,8 +2232,8 @@ BatchResult run_batch_slice(PendingPlots entries,
             if (!do_spill) num_pinned_slots = ram_only.pinned_slots;
             if (!do_spill && !ram_only.meets_budget) {
                 std::string why;
-                if (!auto_dir_problem.empty()) {
-                    why = " Automatic disk-offload is unavailable. " + auto_dir_problem;
+                if (!spill_problem.empty()) {
+                    why = " " + spill_problem;
                 } else if (auto_unreachable) {
                     why = " Automatic disk-offload cannot close this gap. With every routable "
                           "table spilled at the minimum allowed D2H drain depth, tier " + std::string(streaming_tier_name(tier)) +
@@ -3681,7 +3693,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
         auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_count * cpu_worker_peak_bytes(k, strength)));
         std::vector<int> users;
         std::vector<SpillSpaceRequest> requests;
-        std::vector<bool> mapped;
+        bool check_mapping = false;
         bool needs_disk = false;
         for (int id : device_ids) {
             auto const found = disk_floor_inputs.find(id);
@@ -3692,16 +3704,19 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             bool const required = memory.floor_bytes > input.budget;
             auto const plan = opts.has_max_host_ram || multiple_rows || required ? plan_host_ram_spill(input) : memory;
             users.push_back(id);
-            requests.push_back({plan.spilled_bytes, required});
-            mapped.push_back(plan.reclaimable != 0);
+            requests.push_back({plan.spilled_bytes, required, input});
+            // Rebalancing can make a mapped table useful even if the first grant did not need it.
+            check_mapping |= plan_host_ram_spill(found->second).reclaimable != 0;
             needs_disk |= required || (gpus.floors.size() > 1 && plan.spilled_bytes);
         }
         if (needs_disk) {
-            auto const storage = inspect_spill_directory(std::find(mapped.begin(), mapped.end(), true) != mapped.end());
+            auto const storage = inspect_spill_directory(check_mapping);
             bool const can_map = storage.mapping_error.empty();
-            for (size_t i = 0; i < users.size(); ++i)
-                if (mapped[i] && !can_map) requests[i].bytes = 0;
-            auto const limits = share_spill_space(requests, storage.available);
+            for (auto& request : requests) {
+                if (request.bytes && (!can_map || request.bytes > storage.available))
+                    request.bytes = plan_host_ram_spill(request.host, storage.available, can_map).spilled_bytes;
+            }
+            auto const limits = share_spill_space(requests, storage.available, can_map);
             // A GPU that missed initial placement may later replace one whose
             // scratch is unavailable. Its host floor must be feasible without it.
             for (auto& [id, limit] : temp_limits) limit = 0;

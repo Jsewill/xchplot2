@@ -72,6 +72,21 @@ constexpr Passes kXbitsPassesTiled {2, 2};
 constexpr Passes kXbitsPassesFlat  {1, 1};
 constexpr Passes kT3Passes         {1, 1};
 
+// Smallest additional extent that lowers the resident floor of this worker.
+// A larger quota can fit the same table set or another full table quantum.
+uint64_t next_spill_extent(HostRamSpillInputs const& host, uint64_t current, uint64_t limit, bool can_map)
+{
+    auto const floor = minimum_host_ram_for_temp_space(host, current, can_map);
+    if (minimum_host_ram_for_temp_space(host, limit, can_map) >= floor) return 0;
+    auto low = current + 1;
+    while (low < limit) {
+        auto const mid = low + (limit - low) / 2;
+        if (minimum_host_ram_for_temp_space(host, mid, can_map) < floor) limit = mid;
+        else low = mid + 1;
+    }
+    return low - current;
+}
+
 }  // namespace
 
 uint64_t host_bytes_with_drain_slots(uint64_t baseline_bytes, uint64_t cap_entries,
@@ -82,6 +97,11 @@ uint64_t host_bytes_with_drain_slots(uint64_t baseline_bytes, uint64_t cap_entri
 }
 
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_disk)
+{
+    return plan_host_ram_spill(in, allow_disk ? UINT64_MAX : 0, true);
+}
+
+HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp_space, bool can_map)
 {
     HostRamSpillPlan out;
 
@@ -103,7 +123,7 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_di
     // guess dressed as a measurement.
     auto consider = [&](uint64_t table, bool available, bool& bit,
                         Passes passes, bool mmap_class = false) {
-        if (!allow_disk || !available) return;
+        if (!available || !temp_space || (mmap_class && !can_map) || table > temp_space - routable_total) return;
         routable_total += table;
         if (B == 0 || est > B) {
             bit = true;
@@ -163,41 +183,73 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_di
 uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map)
 {
     in.budget = 0;
-    auto const memory = plan_host_ram_spill(in, /*allow_disk=*/false);
-    if (!temp_space) return memory.resident;
-    auto const full = plan_host_ram_spill(in);
-    auto fits = [&](HostRamSpillPlan const& plan) {
-        return plan.meets_budget && plan.spilled_bytes <= temp_space && (can_map || !plan.reclaimable);
-    };
-    if (fits(full)) return full.resident;
-
-    // A larger grant routes the same table prefix or a shorter one. A directory
-    // too small for every table can still support a grant below the RAM-only floor.
-    auto low = full.resident, high = memory.resident;
-    while (low < high) {
-        in.budget = low + (high - low) / 2;
-        auto const plan = plan_host_ram_spill(in);
-        if (fits(plan)) high = in.budget;
-        else low = in.budget + 1;
-    }
-    return low;
+    return plan_host_ram_spill(in, temp_space, can_map).resident;
 }
 
-std::vector<uint64_t> share_spill_space(std::vector<SpillSpaceRequest> const& requests, uint64_t available)
+std::vector<uint64_t> share_spill_space(std::vector<SpillSpaceRequest> const& requests, uint64_t available, bool can_map)
 {
-    std::vector<uint64_t> limits(requests.size());
-    if (limits.empty()) return limits;
-    for (bool required : {true, false}) {
+    if (requests.empty()) return {};
+    auto distribute = [&](std::vector<uint64_t>& limits, uint64_t remaining) {
+        for (bool required : {true, false}) {
+            for (size_t i = 0; i < requests.size(); ++i) {
+                if (requests[i].required != required || limits[i] >= requests[i].bytes) continue;
+                auto const extra = std::min(requests[i].bytes - limits[i], remaining);
+                limits[i] += extra;
+                remaining -= extra;
+            }
+        }
+        // Spare capacity remains available to workers whose live host grant changes.
+        auto const extra = remaining / limits.size();
+        for (auto& limit : limits) limit += extra;
+    };
+    std::vector<uint64_t> preferred(requests.size());
+    distribute(preferred, available);
+    if (requests.size() == 1 || std::none_of(requests.begin(), requests.end(),
+        [](auto const& request) { return request.required; })) return preferred;
+    uint64_t host_budget = 0;
+    for (auto const& request : requests)
+        host_budget += std::min(request.host.budget, UINT64_MAX - host_budget);
+    auto fits = [&](std::vector<uint64_t> const& quotas) {
+        auto host_left = host_budget;
         for (size_t i = 0; i < requests.size(); ++i) {
-            if (requests[i].required != required) continue;
-            limits[i] = std::min(requests[i].bytes, available);
-            available -= limits[i];
+            auto const floor = minimum_host_ram_for_temp_space(requests[i].host, quotas[i], can_map);
+            if (floor > host_left) return false;
+            host_left -= floor;
+        }
+        return true;
+    };
+    if (fits(preferred)) return preferred;
+
+    // The first worker's preferred extents can cost a later GPU its slot.
+    // All workers build the same k. Find the smallest additional extent that
+    // releases another host table quantum. On a tie, prefer required spill
+    // and then the original device order.
+    // Reassign quotas only if all the original workers can then be placed.
+    std::vector<uint64_t> limits(requests.size());
+    while (available) {
+        auto selected = requests.size();
+        uint64_t smallest = UINT64_MAX;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            // A worker can receive a tighter host grant at the next placement.
+            // Its cheapest additional table can release RAM for a peer.
+            auto const& request = requests[i];
+            auto const extra = next_spill_extent(request.host, limits[i], limits[i] + available, can_map);
+            if (!extra) continue;
+            if (selected == requests.size() || extra < smallest ||
+                (extra == smallest && request.required && !requests[selected].required)) {
+                smallest = extra;
+                selected = i;
+            }
+        }
+        if (selected == requests.size()) break;
+        limits[selected] += smallest;
+        available -= smallest;
+        if (fits(limits)) {
+            distribute(limits, available);
+            return limits;
         }
     }
-    // Spare capacity remains available to workers whose live host grant changes.
-    auto const extra = available / limits.size();
-    for (auto& limit : limits) limit += extra;
-    return limits;
+    return preferred;
 }
 
 } // namespace pos2gpu

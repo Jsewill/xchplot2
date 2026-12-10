@@ -463,16 +463,16 @@ void test_ram_only_and_temp_space()
     auto const space = disk.spilled_bytes - 1;
     auto const floor = pos2gpu::minimum_host_ram_for_temp_space(in, space);
     in.budget = floor;
-    auto partial = pos2gpu::plan_host_ram_spill(in);
+    auto partial = pos2gpu::plan_host_ram_spill(in, space, true);
     check(ram().meets_budget || (partial.meets_budget && partial.spilled_bytes <= space), "limited scratch: admitted floor fits");
     --in.budget;
-    partial = pos2gpu::plan_host_ram_spill(in);
+    partial = pos2gpu::plan_host_ram_spill(in, space, true);
     check(!ram().meets_budget && (!partial.meets_budget || partial.spilled_bytes > space), "limited scratch: a smaller grant cannot fit");
 
     in = minimal_at(0);
     in.forced_slots = true;
-    check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, UINT64_MAX, false), kMinNeed - kTable8,
-             "no writable mapping: Compact/Minimal can still stream its first table");
+    check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, UINT64_MAX, false), kMinNeed - kTable8 - kTable4,
+             "no writable mapping: Minimal can stream both tables with a fixed drain");
     std::vector<pos2gpu::SpillSpaceRequest> const peers{{3, false}, {4, true}, {2, true}};
     check(pos2gpu::share_spill_space(peers, 0) == std::vector<uint64_t>{0, 0, 0},
           "full shared volume: no worker receives scratch");
@@ -480,6 +480,55 @@ void test_ram_only_and_temp_space()
           "shared scratch: required extents precede optional overlap and never reuse space");
     check(pos2gpu::share_spill_space(peers, 12) == std::vector<uint64_t>{4, 5, 3},
           "shared scratch: keep room for every preferred plan when it fits");
+}
+
+void test_minimal_scratch_grants()
+{
+    auto in = minimal_at(0);
+    in.cap_entries = 8;          // 64-byte T3 and fragment tables, 32-byte X-bits
+    in.host_required = 512;
+    in.budget = 288;
+    auto other = in;
+    other.budget = 352;
+    auto const shares = pos2gpu::share_spill_space({{96, true, in}, {96, true, other}}, 128, false);
+    check_eq(shares[0], 96, "first required worker receives both streamed tables");
+    check_eq(shares[1], 32, "second worker receives the remaining scratch");
+
+    for (auto space : shares) {
+        auto const floor = pos2gpu::minimum_host_ram_for_temp_space(in, space, false);
+        in.budget = floor;
+        auto const plan = pos2gpu::plan_host_ram_spill(in, space, false);
+        check_eq(floor, in.host_required - space - 2 * 64, "admission credits streamed tables and two released slots");
+        check(plan.meets_budget && plan.tables.h_t2_xbits && !plan.tables.h_frags &&
+              plan.tables.h_t3 == (space == 96), "worker selects the supported tables that fit its share");
+        check_eq(plan.pinned_slots, 1, "worker keeps one drain slot at the floor");
+        check_eq(plan.spilled_bytes, space, "worker reserves only its own scratch");
+        check_eq(plan.reclaimable, 0, "retained fragment merge has no mapped RSS credit");
+        --in.budget;
+        check(!pos2gpu::plan_host_ram_spill(in, space, false).meets_budget, "worker rejects one byte below the admitted floor");
+    }
+    in.budget = 352;
+    check(!pos2gpu::plan_host_ram_spill(in, 31, false).meets_budget, "partial X-bits extent cannot earn host credit");
+    in.forced_slots = true;
+    check(!pos2gpu::plan_host_ram_spill(in, 32, false).meets_budget, "a constrained worker retains an explicit drain depth");
+
+    // With two fixed drain slots, the initial host split asks Compact for
+    // only X-bits. Giving it a second extent can keep a stream-only Minimal
+    // worker admitted when that worker needs more of the shared host RAM.
+    in.pinned_slots = 2;
+    in.budget = 320;
+    auto compact = in;
+    compact.tier_tiled_gather = false;
+    compact.budget = 416;
+    auto request = [](auto const& host) {
+        return pos2gpu::SpillSpaceRequest{pos2gpu::plan_host_ram_spill(host, 160, false).spilled_bytes, true, host};
+    };
+    check_eq(request(compact).bytes, 32, "Compact's first grant needs one extent");
+    auto const balanced = pos2gpu::share_spill_space({request(in), request(compact)}, 160, false);
+    check(balanced == std::vector<uint64_t>{96, 64}, "shared spare scratch funds Compact's second extent");
+    check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, balanced[0], false) +
+             pos2gpu::minimum_host_ram_for_temp_space(compact, balanced[1], false), in.budget + compact.budget,
+             "both workers fit after reassigning their host grants");
 }
 
 } // namespace
@@ -511,6 +560,7 @@ int main()
     }
 
     test_ram_only_and_temp_space();
+    test_minimal_scratch_grants();
     // At the one-worker ceiling, outside allocations shrink the physical
     // headroom first. Severe pressure may exhaust it, and can later relent.
     using pos2gpu::cpu::live_worker_budget;

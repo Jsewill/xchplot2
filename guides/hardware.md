@@ -290,10 +290,15 @@ longer batches, automatic disk offload can preserve overlap between plotting
 and writing. If the temp directory is unavailable, the worker uses the largest
 ring that fits in RAM. GPU workers sharing one temp directory divide its available
 space, giving priority to plots that need disk to fit their RAM grant.
+If the preferred split would exclude a GPU, another worker can spill a
+smaller table to free host RAM for it.
 
-A numeric `--max-host-ram` still allows disk spill and caps the reduced ring
-when spill storage is unavailable. `--max-host-ram min` requests all eligible
-tables on disk. Use `--auto-spill` to re-enable
+A numeric `--max-host-ram` and automatic spill use the tables that fit
+the worker's scratch space. On a filesystem that supports positional I/O
+but cannot back a writable mapping, Minimal can still stream T3 and T2
+X-bits and keep the final fragment merge in host RAM. `--max-host-ram min`
+requires scratch that can hold all the tier's eligible tables, including
+the writable mapping on Minimal. Use `--auto-spill` to re-enable
 the fallback after an earlier flag or configuration setting. Replace an exported
 `XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
 or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
