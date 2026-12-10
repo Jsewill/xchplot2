@@ -352,6 +352,7 @@ private:
     Identity identity_;
     FileIdentity target_, work_identity_, parent_, checkpoint_identity_;
     file_io::DurableIdentity target_identity_, work_native_identity_, parent_identity_, checkpoint_native_identity_, index_native_identity_;
+    file_io::LiveIdentityPins live_identities_;
     Stamp completed_;
     int fd_ = -1;
     bool created_ = false, confirmed_ = false, initialized_ = false, released_ = false, bootstrap_recovered_ = false;
@@ -449,10 +450,10 @@ private:
     { return multiply(bytes / alignment + (bytes % alignment != 0), alignment); }
     static FileIdentity file_identity(std::string const& path, bool directory);
     static FileIdentity file_identity(int fd);
-    static file_io::DurableIdentity capture_identity(int fd, std::string const& path, FileIdentity expected, bool directory = false);
-    static file_io::DurableIdentity capture_identity(std::string const& path, FileIdentity expected, bool directory = false);
-    static FileIdentity bind_identity(std::string const& path, bool directory, FileIdentity saved, file_io::DurableIdentity const& identity);
-    static Stamp bind_stamp(std::string const& path, Stamp saved, file_io::DurableIdentity const& identity);
+    static file_io::DurableIdentity capture_identity(int fd, std::string const& path, FileIdentity expected, bool directory = false, file_io::LiveIdentityPins* pins = nullptr);
+    static file_io::DurableIdentity capture_identity(std::string const& path, FileIdentity expected, bool directory = false, file_io::LiveIdentityPins* pins = nullptr);
+    static FileIdentity bind_identity(std::string const& path, bool directory, FileIdentity saved, file_io::DurableIdentity const& identity, file_io::LiveIdentityPins* pins = nullptr);
+    static Stamp bind_stamp(std::string const& path, Stamp saved, file_io::DurableIdentity const& identity, file_io::LiveIdentityPins* pins = nullptr);
     static bool checkpoint_scope(std::istream& in, bool durable, std::string const& target, std::string const& work, std::string const& checkpoint);
     struct CheckpointHeader
     {
@@ -874,21 +875,22 @@ inline ExternalEngine::FileIdentity ExternalEngine::file_identity(int fd)
     require(!file_io::inspect_fd(fd, &value) && file_io::is_regular(value.st_mode) && value.st_nlink == 1, "external file handle is not exclusively owned");
     return {uint64_t(value.st_dev), uint64_t(value.st_ino)};
 }
-inline file_io::DurableIdentity ExternalEngine::capture_identity(int fd, std::string const& path, FileIdentity expected, bool directory)
+inline file_io::DurableIdentity ExternalEngine::capture_identity(int fd, std::string const& path, FileIdentity expected, bool directory, file_io::LiveIdentityPins* pins)
 {
     file_io::Stat value{};
     require(!file_io::inspect_fd(fd, &value) && (directory ? file_io::is_directory(value.st_mode) : (file_io::is_regular(value.st_mode) && value.st_nlink == 1)) &&
         FileIdentity{uint64_t(value.st_dev), uint64_t(value.st_ino)} == expected && file_identity(path, directory) == expected,
         "external native capture does not match its pinned owner");
     file_io::DurableIdentity identity; (void)file_io::capture_durable_identity(fd, &identity);
+    if (pins && !file_io::has_durable_identity(identity)) pins->keep(fd);
     require(file_identity(path, directory) == expected, "external native owner changed during capture"); return identity;
 }
-inline file_io::DurableIdentity ExternalEngine::capture_identity(std::string const& path, FileIdentity expected, bool directory)
+inline file_io::DurableIdentity ExternalEngine::capture_identity(std::string const& path, FileIdentity expected, bool directory, file_io::LiveIdentityPins* pins)
 {
     external_detail::Descriptor file(file_io::open_file(path, file_io::read_only | file_io::no_follow | file_io::close_on_exec | (directory ? file_io::directory : 0)));
-    return capture_identity(file.fd, path, expected, directory);
+    return capture_identity(file.fd, path, expected, directory, pins);
 }
-inline ExternalEngine::FileIdentity ExternalEngine::bind_identity(std::string const& path, bool directory, FileIdentity saved, file_io::DurableIdentity const& identity)
+inline ExternalEngine::FileIdentity ExternalEngine::bind_identity(std::string const& path, bool directory, FileIdentity saved, file_io::DurableIdentity const& identity, file_io::LiveIdentityPins* pins)
 {
     require(file_io::valid_durable_identity(identity), "invalid external owner native evidence");
     auto const current = file_identity(path, directory);
@@ -899,12 +901,14 @@ inline ExternalEngine::FileIdentity ExternalEngine::bind_identity(std::string co
     file_io::Stat value{};
     require(!file_io::inspect_fd(file.fd, &value) && FileIdentity{uint64_t(value.st_dev), uint64_t(value.st_ino)} == current &&
         (!durable || file_io::matches_durable_identity(file.fd, identity)) && file_identity(path, directory) == current,
-        "external owner generation or pinned path changed"); return current;
+        "external owner generation or pinned path changed");
+    if (pins && !durable) pins->keep(file.fd);
+    return current;
 }
-inline ExternalEngine::Stamp ExternalEngine::bind_stamp(std::string const& path, Stamp saved, file_io::DurableIdentity const& identity)
+inline ExternalEngine::Stamp ExternalEngine::bind_stamp(std::string const& path, Stamp saved, file_io::DurableIdentity const& identity, file_io::LiveIdentityPins* pins)
 {
     auto const current = stamp(path);
-    saved.file = bind_identity(path, false, saved.file, identity);
+    saved.file = bind_identity(path, false, saved.file, identity, pins);
     require(saved == current && stamp(path) == current, "external native owner metadata changed"); return current;
 }
 inline bool ExternalEngine::checkpoint_scope(std::istream& in, bool durable, std::string const& target, std::string const& work, std::string const& checkpoint)
@@ -1354,7 +1358,7 @@ inline void ExternalEngine::save(std::string const& label, std::span<Summary con
         Descriptor handle(file_io::temp_file(temporary.data())); auto const temporary_identity = file_identity(handle.fd);
         try
         {
-            auto const native_checkpoint = capture_identity(handle.fd, temporary, temporary_identity);
+            auto const native_checkpoint = capture_identity(handle.fd, temporary, temporary_identity, false, &live_identities_);
             bool const durable = native_evidence() || file_io::has_durable_identity(native_checkpoint);
             CheckpointBuffer out(checkpoint_buffer_bytes(external_));
             auto const record = serialize(out, durable, temporary_identity, native_checkpoint);
@@ -1408,6 +1412,7 @@ inline void ExternalEngine::load()
         "external checkpoint exceeds memory budget");
     Descriptor handle(file_io::open_file(checkpoint.c_str(), file_io::read_only | file_io::close_on_exec | file_io::no_follow));
     require(file_identity(handle.fd) == info.file, "external checkpoint handle was replaced");
+    live_identities_.keep(handle.fd);
     if (!bootstrap_recovered_) checkpoint_identity_ = info.file;
     std::string record(size_t(info.bytes), '\0');
     read(handle.fd, 0, {reinterpret_cast<uint8_t*>(record.data()), record.size()}, nullptr, io_context("checkpoint_manifest", &execution_destination_));
@@ -1421,9 +1426,9 @@ inline void ExternalEngine::load()
     auto const saved_target = get<FileIdentity>(in); if (durable) target_identity_ = get_native_identity(in);
     require(bind_identity(publication::path(path_), false, saved_target, target_identity_) == target_, "external destination inode changed");
     auto const work = get<FileIdentity>(in); if (durable) work_native_identity_ = get_native_identity(in);
-    work_identity_ = bind_identity(work_, true, work, work_native_identity_);
+    work_identity_ = bind_identity(work_, true, work, work_native_identity_, &live_identities_);
     auto const parent = get<FileIdentity>(in); if (durable) parent_identity_ = get_native_identity(in);
-    require(bind_identity(file_io::path_text(file_io::native_path(path_).parent_path()), true, parent, parent_identity_) == parent_, "external destination parent inode changed");
+    require(bind_identity(file_io::path_text(file_io::native_path(path_).parent_path()), true, parent, parent_identity_, &live_identities_) == parent_, "external destination parent inode changed");
     if (durable)
     {
         auto const owner = get<FileIdentity>(in); checkpoint_native_identity_ = get_native_identity(in);
@@ -1448,8 +1453,8 @@ inline void ExternalEngine::load()
         require(root.capacity <= external_.scratch[i].capacity_bytes && root.alignment &&
             file_io::native_path(root.path).parent_path() == external_.scratch[i].directory,
             "external scratch grant or directory changed");
-        root.directory = bind_identity(root.path, true, root.directory, root.directory_identity);
-        root.parent = bind_identity(file_io::path_text(file_io::native_path(root.path).parent_path()), true, root.parent, root.parent_identity);
+        root.directory = bind_identity(root.path, true, root.directory, root.directory_identity, &live_identities_);
+        root.parent = bind_identity(file_io::path_text(file_io::native_path(root.path).parent_path()), true, root.parent, root.parent_identity, &live_identities_);
     }
     phase_ = get<Phase>(in); members_ = get<uint16_t>(in); next_id_ = get<uint64_t>(in);
     require(required_memory() <= config_.memory_limit_bytes, "saved external workspace exceeds memory budget");
@@ -1475,7 +1480,7 @@ inline void ExternalEngine::load()
             segment = get_segment(in, durable); require(segment.root < roots_.size(), "external segment root changed");
             position = grow_add(position, segment.bytes); auto const path = segment_path(run, segment); file_io::Stat exists{};
             if (file_io::inspect_link(path, &exists)) require(errno == ENOENT && position <= run.consumed, "required external segment is missing");
-            else segment.stamp = bind_stamp(path, segment.stamp, segment.identity);
+            else segment.stamp = bind_stamp(path, segment.stamp, segment.identity, &live_identities_);
         }
     }
     count = get<uint64_t>(in);
@@ -1493,7 +1498,7 @@ inline void ExternalEngine::load()
         {
             config_.check_running();
             segment = get_segment(in, durable); require(segment.root < roots_.size(), "external summary root changed");
-            segment.stamp = bind_stamp(segment_path(summary_run_, segment), segment.stamp, segment.identity);
+            segment.stamp = bind_stamp(segment_path(summary_run_, segment), segment.stamp, segment.identity, &live_identities_);
         }
         summary_digest_ = get<std::array<uint8_t, 32>>(in);
     }
@@ -1516,7 +1521,7 @@ inline void ExternalEngine::load()
     {
         auto const path = work_ + "/" + index_name_; file_io::Stat exists{};
         if (file_io::inspect_link(path, &exists)) require(errno == ENOENT && phase_ != Phase::pack, "required external index is missing");
-        else index_identity_ = bind_identity(path, false, index_identity_, index_native_identity_);
+        else index_identity_ = bind_identity(path, false, index_identity_, index_native_identity_, &live_identities_);
     }
     if (phase_ == Phase::pack)
     {
@@ -1593,7 +1598,7 @@ inline void ExternalEngine::load()
             {
                 require(grow_add(segments, orphans_.size()) < descriptor_limit(external_), "external orphan metadata exceeds its memory reservation");
                 orphans_.push_back({uint32_t(i), name, value, reserved,
-                    capture_identity(file.fd, file_io::path_text(entry), value.file)});
+                    capture_identity(file.fd, file_io::path_text(entry), value.file, false, &live_identities_)});
             }
         });
         require(root.used <= root.capacity && root.peak <= root.capacity, "external scratch occupancy exceeds its saved grant");
@@ -1618,7 +1623,7 @@ inline void ExternalEngine::load()
             check_checkpoint_header(candidate_header);
             require(grow_add(segments, orphans_.size()) < descriptor_limit(external_), "external orphan metadata exceeds its memory reservation");
             orphans_.push_back({uint32_t(roots_.size()), file_io::path_text(entry.filename()), saved, 0,
-                capture_identity(file.fd, file_io::path_text(entry), saved.file)});
+                capture_identity(file.fd, file_io::path_text(entry), saved.file, false, &live_identities_)});
         }
     });
 }
@@ -1706,6 +1711,7 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
         }
         else
         {
+            parent_identity_ = capture_identity(file_io::path_text(file_io::native_path(path_).parent_path()), parent_, true, &live_identities_);
             auto const fresh_bytes = initial && config_.identify_new_output ? sizeof(Header) + initial->memo.size() : 0;
             require(initial && target.bytes == fresh_bytes && !initial->header.group_size && initial->memo.size() == initial->header.memo_length,
                 "fresh external construction needs an empty group identity");
@@ -1753,6 +1759,7 @@ inline void ExternalEngine::initialize()
         (void)publication::external(path_, true);
         require(!file_io::make_directory(work_.c_str(), 0700), "cannot exclusively create external checkpoint directory");
         work_identity_ = file_identity(work_, true);
+        work_native_identity_ = capture_identity(work_, work_identity_, true, &live_identities_);
     }
     std::string seed = path_ + ":" + std::to_string(target_.device) + ":" + std::to_string(target_.inode) + ":" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()); token_ = digest(seed);
@@ -1763,6 +1770,9 @@ inline void ExternalEngine::initialize()
         file_io::Space space{}; require(!file_io::space_path(directory.c_str(), &space) && (space.f_frsize || space.f_bsize), "cannot inspect external scratch alignment");
         uint64_t const alignment = space.f_frsize ? space.f_frsize : space.f_bsize;
         roots_.push_back({directory, file_identity(directory, true), file_identity(grant.directory, true), grant.capacity_bytes, alignment, 0});
+        auto& root = roots_.back();
+        root.directory_identity = capture_identity(directory, root.directory, true, &live_identities_);
+        root.parent_identity = capture_identity(grant.directory, root.parent, true, &live_identities_);
         sync_directory(grant.directory, {"directory", &path_});
     }
     initialized_ = true;
@@ -1919,7 +1929,7 @@ inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
             auto const path = segment_path(run, segment);
             external_detail::Descriptor file(file_io::open_file(path.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, 0600));
             segment.stamp = stamp(path); // Preserve ownership even if the first write fails.
-            segment.identity = capture_identity(file.fd, path, segment.stamp.file);
+            segment.identity = capture_identity(file.fd, path, segment.stamp.file, false, &live_identities_);
             auto const header = segment_header(run, segment); external_detail::write(file.fd, 0, header, stats, io_context(role, service));
             external_detail::reserve_file(file.fd, segment.capacity, io_context(role, service));
             external_detail::sync(file.fd, stats, io_context(role, service));
@@ -2191,7 +2201,9 @@ private:
         auto const path = engine_.segment_path(run_, segment);
         auto file = std::make_unique<external_detail::Descriptor>(file_io::open_file(path.c_str(),
             file_io::read_only | file_io::no_follow | file_io::close_on_exec));
-        require(engine_.stamp(path) == segment.stamp && engine_.file_identity(file->fd) == segment.stamp.file &&
+        auto const current = engine_.stamp(path);
+        if (current.file != segment.stamp.file) throw file_io::CheckpointIdentityError(path);
+        require(current == segment.stamp && engine_.file_identity(file->fd) == segment.stamp.file &&
             (!file_io::has_durable_identity(segment.identity) || file_io::matches_durable_identity(file->fd, segment.identity)),
             "external input segment changed");
         return file;
@@ -3666,7 +3678,7 @@ inline void ExternalEngine::start_packing()
             external_detail::Descriptor index(file_io::temp_file(name.data()));
             index_name_ = file_io::path_text(file_io::native_path(name).filename()); index_identity_ = stamp(name).file;
             require(file_identity(index.fd) == index_identity_, "external initial index path was replaced");
-            index_native_identity_ = capture_identity(index.fd, name, index_identity_);
+            index_native_identity_ = capture_identity(index.fd, name, index_identity_, false, &live_identities_);
             external_detail::sync(index.fd, &stats_, io_context("index", &execution_destination_)); sync_directory(work_, io_context("directory", &execution_destination_));
         }
         // Persist ownership before any index write. An interrupted write can

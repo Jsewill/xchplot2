@@ -5,7 +5,7 @@
 using namespace group_grow;
 namespace fs = std::filesystem;
 #ifdef GROW_TEST_WRAP_PWRITE
-std::atomic<bool> reject_native_reservation{false};
+std::atomic<bool> reject_native_reservation{false}, fuse_lookup_ids{false};
 std::atomic<int> extent_error{0};
 std::atomic<bool> low_copy_space{false}, queried_existing_extents{false};
 extern "C" int __real_ioctl(int, unsigned long, void*);
@@ -22,6 +22,7 @@ extern "C" int __wrap_fstatfs(int fd, struct statfs* filesystem)
 {
     int const result = __real_fstatfs(fd, filesystem);
     if (!result && extent_error) filesystem->f_type = V9FS_MAGIC;
+    if (!result && fuse_lookup_ids) filesystem->f_type = file_io::fuse_magic;
     return result;
 }
 extern "C" int __real_fstatvfs(int, struct statvfs*);
@@ -2802,8 +2803,83 @@ std::vector<uint8_t> native_checkpoint(std::vector<uint8_t> const& record, bool 
     auto const body = out.str(); auto const digest = group_tools::hex(grow_digest({reinterpret_cast<uint8_t const*>(body.data()), body.size()}));
     std::vector<uint8_t> result(digest.begin(), digest.end()); result.push_back('\n'); result.insert(result.end(), body.begin(), body.end()); return result;
 }
+#ifdef GROW_TEST_WRAP_PWRITE
+void live_fuse_identities(fs::path const& root, Members input, ExternalConfig const& ext, std::vector<uint8_t> const& reference)
+{
+    // The wrapped filesystem type exercises the actual Linux inode marks.
+    // Inspect the kernel's view after reservation, close, resume and unlink.
+    auto watched = [] {
+        std::vector<uint64_t> inodes;
+        for (auto const& entry : fs::directory_iterator("/proc/self/fdinfo"))
+        {
+            std::ifstream info(entry.path());
+            for (std::string line; std::getline(info, line);)
+            {
+                if (!line.starts_with("inotify wd:")) continue;
+                auto const start = line.find(" ino:"); require(start != line.npos, "inotify mark lost its inode");
+                uint64_t ino = 0;
+                auto const parsed = std::from_chars(line.data() + start + 5, line.data() + line.size(), ino, 16);
+                require(parsed.ec == std::errc{}, "invalid inotify inode"); inodes.push_back(ino);
+            }
+        }
+        return inodes;
+    };
+    auto const previous = watched();
+    auto const path = root / "live-fuse-owner";
+    auto const work = fs::path(path.string() + ".external");
+    auto check = [&] {
+        auto const held = watched();
+        auto contains = [&](fs::path const& name) {
+            file_io::Stat st{};
+            require(!file_io::inspect_link(name, &st) && std::ranges::find(held, uint64_t(st.st_ino)) != held.end(),
+                "live external lookup was not pinned: " + name.string());
+        };
+        contains(root); contains(work); contains(work / "checkpoint");
+        fs::path first;
+        for (auto const& grant : ext.scratch)
+        {
+            auto const dir = fs::path(grant.directory) / (".xchplot2-external-" + ownership_token(path));
+            contains(dir); contains(grant.directory);
+            for (auto const& entry : fs::directory_iterator(dir))
+            {
+                contains(entry.path());
+                if (first.empty() && entry.path().filename().string().starts_with("run-0-")) first = entry.path();
+            }
+        }
+        require(!first.empty(), "missing FUSE extent fixture"); return first;
+    };
+    fuse_lookup_ids = true;
+    {
+        ExternalEngine engine(path.string(), config(), ext, false, initial_identity()); engine.confirm_identity();
+        require(engine.append(input.subspan(0, 1)).accepted, "FUSE fixture rejected input"); check();
+    }
+    require(watched() == previous, "closed engine retained FUSE lookup pins");
+    {
+        ExternalEngine engine(path.string(), config(), ext, true); engine.confirm_identity();
+        auto const segment = check(), held = root / "held-fuse-segment";
+        fs::rename(segment, held); fs::copy_file(held, segment);
+        bool rejected = false;
+        try { engine.start_packing(); } catch (file_io::CheckpointIdentityError const&) { rejected = true; }
+        require(rejected && contents(segment) == contents(held), "FUSE lookup pin gave a replacement reclamation authority");
+        fs::remove(segment); fs::rename(held, segment);
+    }
+    // Rename changes ctime. Regenerate in a separate fixture for full parity.
+    auto const fresh = root / "live-fuse-finish";
+    {
+        ExternalEngine engine(fresh.string(), config(), ext, false, initial_identity()); engine.confirm_identity();
+        require(engine.append(input).accepted, "FUSE publication fixture rejected input");
+        engine.finish(); require(engine.release_completed(), "FUSE publication retained scratch");
+        require(watched().size() <= previous.size() + ext.scratch.size() + 1, "FUSE publication retained retired inode marks");
+    }
+    fuse_lookup_ids = false;
+    require(contents(fresh) == reference && watched() == previous, "FUSE publication changed bytes or leaked lookup pins");
+}
+#endif
 void native_identity_recovery(fs::path const& root, Members input, ExternalConfig const& ext, std::vector<uint8_t> const& reference)
 {
+#ifdef GROW_TEST_WRAP_PWRITE
+    live_fuse_identities(root, input, ext, reference);
+#endif
     // A fresh writer with no group identity does not own a pre-existing
     // empty destination, even when both the name and file type are valid.
     auto const occupied = root / "unidentified-existing.gplot";
