@@ -4,6 +4,32 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Streaming tiers at k28 strength 3
+
+The times below include writing the completed plot to a RAM-backed destination.
+Each comparison used the same compiler, plot inputs and memory limits for both
+builds. Phase timing was enabled. The published files matched byte for byte.
+
+| GPU and tier | Work measured | Earlier seconds per member | Updated seconds per member |
+|---|---|---:|---:|
+| RTX 4090, automatic (persistent pool) | Median of three individual plots | 4.268 | 3.633 |
+| RTX 4090, Plain | Median of three individual plots | 5.967 | 4.008 |
+| RX 6700 XT, Compact | Two individual plots | 20.8345, 19.4468 | 20.4173, 19.2021 |
+| RX 6700 XT, Minimal | The same two plots | 31.1071, 28.8993 | 30.2403, 28.2431 |
+| RTX 3070, Tiny | Two one-member groups | 53.04, 49.72 | 46.57, 45.60 |
+| RTX 3070, Pinned | The same two groups | 48.75, 49.64 | 45.15, 49.01 |
+
+The RTX 3070 was also farming. Plotting had a 2 GiB VRAM limit and four CPU
+threads. The second collection reversed the order of the builds. A larger
+group or a slower destination changes how much time goes into final assembly.
+Use the **seconds per new durable member** from your own grouped job to include
+that cost.
+
+On the RX 6700 XT, a one-member Compact group previously refused a 16 GiB
+host RAM limit because its estimate included three output slots. With one
+slot charged it published in 21.39 seconds at that limit. Peak memory for the
+processes and RAM-backed files together was 10.04 GiB.
+
 ## GPU matching with limited VRAM
 
 On December 1, 2026, a Linux Radeon RX 6700 XT built the same k28 plot
