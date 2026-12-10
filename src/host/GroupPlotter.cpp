@@ -998,6 +998,10 @@ uint64_t batch_hash_bytes(Arguments const& args, size_t count)
     return args.member_storage == "compact" && !has_compute(args) ?
         product(2, group_grow::MemberBatchHash::memory_bytes(count)) : 0;
 }
+std::string farming_count(uint64_t count, char const* singular, char const* plural)
+{
+    return std::to_string(count) + ' ' + (count == 1 ? singular : plural);
+}
 std::string farming_size(uint64_t bytes)
 {
     constexpr char const* units[]{"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
@@ -17175,8 +17179,9 @@ void print_farming_recovery(std::ostream& out, group_grow::FarmingState const& s
                 "finish the active checkpoint with its exact original build before retrying the upgrade; preserve all native checkpoint files and scratch") << '}';
         return;
     }
-    out << "Recovery: " << kind << "; " << completed << " saved sealed files, " << unfinished_files
-        << " saved unsealed files, " << unfinished_members << " unsealed reserved members.\n"
+    out << "Recovery: " << kind << "; " << farming_count(completed, "saved sealed file", "saved sealed files")
+        << ", " << farming_count(unfinished_files, "saved unsealed file", "saved unsealed files")
+        << ", " << farming_count(unfinished_members, "unsealed reserved member", "unsealed reserved members") << ".\n"
         << "These saved counts include unstarted forecast; they do not establish live checkpoint completion.\n";
     if (!original_build.empty())
     {
@@ -17221,11 +17226,13 @@ int print_farming_metadata(Arguments const& args)
             << "\nMetadata only: destination availability, output/checkpoint recovery and current farming readiness were not checked.\n";
         for (auto const& directory : state.directories)
         {
-            std::cout << directory.directory << ": " << group_grow::farming_layout_files(directory) << " planned files, "
-                << group_grow::farming_layout_members(directory) << " planned members, " << directory.sealed_files << " sealed files\n";
+            std::cout << directory.directory << ": " << farming_count(group_grow::farming_layout_files(directory), "planned file", "planned files")
+                << ", " << farming_count(group_grow::farming_layout_members(directory), "planned member", "planned members")
+                << ", " << farming_count(directory.sealed_files, "sealed file", "sealed files") << '\n';
             print_farming_membership(std::cout, state, directory, false);
         }
-        std::cout << group_grow::farming_member_count(state) << " required destinations; detached destinations do not authorize new work.\n";
+        std::cout << farming_count(group_grow::farming_member_count(state), "required destination", "required destinations")
+            << "; detached destinations do not authorize new work.\n";
         print_farming_recovery(std::cout, state, source, args.save_plan, "", "", false);
         if (args.verbose && profile) print_farming_profile(std::cout, *profile, true, "saved metadata");
         return 0;
@@ -18376,7 +18383,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
         std::cout << "Farm revision " << state.revision << "; future groups: k" << unsigned(state.config.k)
             << ", strength " << unsigned(state.config.strength) << ", "
             << (state.config.group_members_override ? std::to_string(state.config.group_members_override) : "automatic") << " members per file\n";
-        std::cout << required << " required destinations.\n";
+        std::cout << farming_count(required, "required destination", "required destinations") << ".\n";
         if (!inspect) std::cout << "Counts come from the last saved progress. Use status --inspect DIR to check the files currently present.\n";
         if (!controls.conflicts.empty()) std::cout << "Concurrent control intent remains restricted. Reconnect peers and submit an explicit action for each conflicting scope.\n";
         if (update_status != "none") std::cout << "Update: " << update_status << (update_reason.empty() ? "" : ": " + update_reason)
@@ -18810,7 +18817,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             }
             total_members=sum(total_members,members); files=sum(files,groups);
             frame.add(Frame::resources,dashboard_directory_name(destination.path),
-                std::to_string(members)+" planned members   "+std::to_string(groups)+" files   "+
+                farming_count(members, "planned member", "planned members") + "   " + farming_count(groups, "file", "files") + "   " +
                 farming_size(d.capacity_bytes)+" capacity budget   "+destination.path);
             frame.add_destination(std::move(destination));
         }
@@ -18820,7 +18827,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             frame.add(Frame::overview, "A required drive is unavailable", offline);
             frame.add(Frame::decisions, "Continue on healthy drives or restore the original", std::move(offline));
         }
-        frame.summary=std::to_string(total_members)+" planned members   "+std::to_string(files)+" files";
+        frame.summary = farming_count(total_members, "planned member", "planned members") + "   " + farming_count(files, "file", "files");
         for (auto const& [path, available] : args.full_destinations)
             frame.add(Frame::resources,"Skipped destination", farming_size(available) +
                 " available. Free space above --leave-free to use this drive.   " + file_io::path_text(path));
@@ -18867,9 +18874,10 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         out << "Plan: " << (!run.feasible() ? "infeasible" : run.construction_blocked() ? "farming layout fits; construction is blocked" :
             !available ? "destinations unavailable" : empty_forecast ? "no members forecast to fit" : "feasible")
             << "; k" << unsigned(c.k) << (c.k == 28 ? "" : " (test only)")
-            << "; " << run.state.directories.size() << " destinations, " << files << " files, " << members << " members"
+            << "; " << farming_count(run.state.directories.size(), "destination", "destinations")
+            << ", " << farming_count(files, "file", "files") << ", " << farming_count(members, "member", "members")
             << (run.state.capacity_fill ? " initially" : "") << "; " << farming_size(capacity) << " budget\n";
-        out << group_grow::farming_member_count(run.state) << " required destinations.\n";
+        out << farming_count(group_grow::farming_member_count(run.state), "required destination", "required destinations") << ".\n";
         if (!collection_summary.empty()) out << collection_summary << '\n';
         for (auto const& [path, bytes] : args.full_destinations)
             out << "Skipped " << file_io::path_text(path) << " (" << farming_size(bytes) << " available, "
@@ -18932,8 +18940,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         for (auto const& d : run.state.directories)
         {
             size_t const index = size_t(&d - run.state.directories.data());
-            out << "  " << d.directory << ": planned " << group_grow::farming_layout_files(d) << " files, " << group_grow::farming_layout_members(d)
-                << " members; " << farming_size(d.capacity_bytes) << " budget";
+            out << "  " << d.directory << ": planned " << farming_count(group_grow::farming_layout_files(d), "file", "files")
+                << ", " << farming_count(group_grow::farming_layout_members(d), "member", "members") << "; " << farming_size(d.capacity_bytes) << " budget";
             if (!run.available[index]) out << " [unavailable]";
             else if (run.previous_destinations && index >= run.previous_destinations) out << " [new]";
             out << '\n';
@@ -18950,7 +18958,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
                 {
                     auto const completed = std::count_if(lane.outputs.begin(), lane.outputs.end(),
                         [](auto const& output) { return output.complete; });
-                    out << "    Completed: " << completed << " files, " << lane.completed_members << " members";
+                    out << "    Completed: " << farming_count(completed, "file", "files") << ", "
+                        << farming_count(lane.completed_members, "member", "members");
                     if (lane.missing_files) out << "; " << lane.missing_files << " sealed "
                         << (lane.missing_files == 1 ? "file missing" : "files missing");
                     if (d.fill_stop == "capacity") out << "; capacity reached";
@@ -18963,11 +18972,14 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
                 }
             }
             if (args.verbose)
-                out << "    Forecast file shape: " << d.layout.group_members << " members/file; " << d.layout.families
-                    << " identity families, " << d.layout.collection_slots << " collection slots; storage resource " << d.resource
+                out << "    Forecast file shape: " << farming_count(d.layout.group_members, "member", "members") << "/file; "
+                    << farming_count(d.layout.families, "identity family", "identity families") << ", "
+                    << farming_count(d.layout.collection_slots, "collection slot", "collection slots") << "; storage resource " << d.resource
                     << "\n    Storage model: " << json_estimate(d.storage.read_bytes_per_second) << " B/s, "
-                    << json_estimate(d.storage.read_latency_seconds) << " s latency, " << d.storage.read_concurrency
-                    << " concurrent reads; " << d.sealed_files << " sealed files, " << d.extents.size() << " admitted files\n";
+                    << json_estimate(d.storage.read_latency_seconds) << " s latency, "
+                    << farming_count(d.storage.read_concurrency, "concurrent read", "concurrent reads") << "; "
+                    << farming_count(d.sealed_files, "sealed file", "sealed files") << ", "
+                    << farming_count(d.extents.size(), "admitted file", "admitted files") << '\n';
         }
         print_farming_group_sizing(out, sizing);
         print_farming_profile(out, profile, args.verbose, profile_input);
