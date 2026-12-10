@@ -95,6 +95,14 @@ The Linux job checks extraction, bundled libraries, offline AMD and Intel
 kernel compilation, the packaged SYCL JIT through `hellosycl`, CPU/SYCL plot
 byte parity, and full proofs in an image without development toolchains.
 
+The Linux archive runs grouped plotting, farm policy and protected replotting
+in separate phases. The replot tests use live worker capacity. To repeat just
+that phase, use the extracted binary and an existing scratch directory.
+
+```bash
+python3 scripts/test/group-cli.py /path/to/xchplot2 --suite replot --scratch /path/to/scratch
+```
+
 ## Build Windows archives
 
 The Windows x86-64 job uses VS 2022, LLVM/Clang 20.1.8, CUDA 12.9.1, and HIP

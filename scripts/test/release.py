@@ -69,10 +69,7 @@ def extract_archive(archive_path, work):
 
 
 def check_cli_suites(binary, work):
-    # Grouped plotting can take over half an hour on a hosted runner.
-    # Each harness also bounds its individual CLI operations.
     service_options = ["--service-manager"] if os.name == "nt" else []
-    group_options = ["--automatic-compute", "--scratch", work]
 
     def run_suite(script, options, timeout):
         label = " ".join(map(str, (script, *options)))
@@ -85,14 +82,24 @@ def check_cli_suites(binary, work):
         except subprocess.TimeoutExpired:
             return f"{label} timed out after {timeout} seconds"
 
+    def run_group(suite, timeout):
+        options = ["--suite", suite, "--scratch", work]
+        if suite == "groups":
+            options.append("--automatic-compute")
+        return run_suite("group-cli.py", options, timeout)
+
     results = [run_suite("recovery.py", [], 720)]
-    if os.name == "nt":
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            farm = pool.submit(run_suite, "group-cli.py", ["--suite", "farm", "--scratch", work], 60 * 60)
-            results.append(run_suite("group-cli.py", ["--suite", "groups", *group_options], 60 * 60))
-            results.append(farm.result())
+    if sys.platform == "linux":
+        # Protected replotting observes live CPU availability. Give each
+        # suite the runner to itself and replotting its own time limit.
+        results.append(run_group("groups", 15 * 60))
+        results.append(run_group("farm", 15 * 60))
+        results.append(run_group("replot", 60 * 60))
     else:
-        results.append(run_suite("group-cli.py", group_options, 60 * 60))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            farm = pool.submit(run_group, "farm", 60 * 60)
+            results.append(run_group("groups", 60 * 60))
+            results.append(farm.result())
     results.append(run_suite("compute-cli.py", ["--scratch", work, *service_options], 15 * 60))
     failures = [error for error in results if error]
     if failures:

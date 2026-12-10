@@ -92,13 +92,13 @@ The compute fixtures cover first-time LAN pairing through a dedicated broker,
 CLI and dashboard approval, and adding an independent pool to a queued fill.
 They verify completed plots with full proofs and exercise continued work when
 a pool leaves.
-Linux service checks use an isolated test manager. Native Windows archive
-checks run the same suites on NTFS, including a temporary Task Scheduler task
-with `--service-manager`; the harness removes that task before returning.
-After building the binaries, the install and archive checks run each selected
-CLI suite and report their failures together.
-The same flag exercises a temporary systemd user service on Linux when a
-user manager is available.
+Linux service checks use an isolated test manager. With a systemd user manager
+available, `--service-manager` exercises a temporary user service. Windows
+archives check grouped plotting, farm policy and compute management on NTFS.
+There, `--service-manager` creates and removes a temporary Task Scheduler task.
+The [Linux archive checks](releases.md#build-the-linux-archive) also run the protected replot suite.
+After building the binaries, the install and archive checks report failures
+from all selected CLI suites.
 Discovery checks use loopback multicast and do not qualify a physical LAN.
 
 For network changes, `scripts/test/compute-network-test.py` checks the

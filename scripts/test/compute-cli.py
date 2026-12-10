@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 
 
 sys.dont_write_bytecode = True
+header = runpy.run_path(str(Path(__file__).with_name("group_fixtures.py")))["header"]
 spec = importlib.util.spec_from_file_location("group_pool_test", Path(__file__).with_name("group-pool-test.py"))
 pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
@@ -58,8 +59,8 @@ def observe_worker(run, name, address, *options, ready=None):
     return worker if ready is None or worker[ready] else None
 
 
-def group_contains_member(path, read_header, member_ids):
-    group, _, _, count, collection, _ = read_header(path)
+def group_contains_member(path, member_ids):
+    group, _, _, count, collection, _ = header(path)
     group_id = bytes.fromhex(group)
     return any(hashlib.sha256(group_id + index.to_bytes(2, "big") + bytes([collection])).hexdigest() in member_ids
                for index in range(count))
@@ -192,7 +193,6 @@ def check_first_fill_late_worker(binary, root, until):
                              "--json", "--timeout-ms", 2000, "--config", os.devnull])
         peer, = json.loads(observed.stdout)["workers"]
         assert peer["authenticated"] and peer["endpoint"] == endpoint, peer
-        read_header = runpy.run_path(str(Path(__file__).with_name("group-cli.py")))["header"]
         delivery = f"[grow-pool-task] worker={peer['identity']} instance={peer['instance']} "
         network_members = re.compile(re.escape(delivery) + r"[^\n]* local_direct=0 [^\n]* member_ids=([0-9a-f,]+)$", re.M)
 
@@ -202,7 +202,7 @@ def check_first_fill_late_worker(binary, root, until):
             if delivered:
                 for target in targets:
                     for path in target.glob("*.gplot"):
-                        if group_contains_member(path, read_header, delivered):
+                        if group_contains_member(path, delivered):
                             return path
             assert lender.process.poll() is None, lender.log.read_text()
             assert fill.process.poll() is None, log[-6000:]
@@ -2068,7 +2068,6 @@ def check(binary, root, service_manager=False):
         replacement = until(replacement_offer)
         delivery = f"[grow-pool-task] worker={fitted['identity']} instance={replacement['instance']} "
         member_ids = re.compile(re.escape(delivery) + r"[^\n]* member_ids=([0-9a-f]{64}(?:,[0-9a-f]{64})*)\b")
-        read_header = runpy.run_path(str(Path(__file__).with_name("group-cli.py")))["header"]
 
         def published_remote_group():
             log = first.log.read_text(encoding="utf-8", errors="replace")
@@ -2079,7 +2078,7 @@ def check(binary, root, service_manager=False):
                     path = Path(line)
                     if path.parent != target:
                         continue
-                    if group_contains_member(path, read_header, delivered):
+                    if group_contains_member(path, delivered):
                         return path
             assert first.process.poll() is None, log[-6000:]
 

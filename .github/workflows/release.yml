@@ -21,6 +21,7 @@ on:
       - scripts/test/recovery.py
       - scripts/test/release.py
       - scripts/test/group-cli.py
+      - scripts/test/group_fixtures.py
       - scripts/test/compute-cli.py
       - scripts/test/group-pool-test.py
   push:
@@ -150,7 +151,7 @@ jobs:
               - 'contrib/cccl-arch-list.patch'
               - 'ci/release/adaptivecpp-*.patch'
               - 'ci/release/{adaptivecpp-third-party.txt,llvm-third-party.txt,licenses.hbs,check-cuda-ptx.py,qualification-tools.py,rust-toolchain}'
-              - 'scripts/test/{recovery,release,group-cli,compute-cli,group-pool-test}.py'
+              - 'scripts/test/{recovery,release,group-cli,group_fixtures,compute-cli,group-pool-test}.py'
             linux:
               - 'ci/release/{Containerfile,README.txt}'
               - 'scripts/build-release.sh'
