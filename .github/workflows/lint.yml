@@ -37,7 +37,7 @@ jobs:
         run: |
           python3 scripts/test/docs.py --self-test
           python3 scripts/test/docs.py
-      - uses: crate-ci/typos@v1.52.2
+      - uses: crate-ci/typos@v1.53.0
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
       - uses: reviewdog/action-actionlint@v1
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
