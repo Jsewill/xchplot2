@@ -57,6 +57,7 @@ void check(bool ok, char const* what)
 struct MemOps final : pos2gpu::SpillHostOps
 {
     int live = 0, fail_after = -1;
+    unsigned device_copies = 0;
     std::vector<void*> staging;
 
     void* alloc_staging(std::size_t bytes, char const*) override
@@ -77,6 +78,7 @@ struct MemOps final : pos2gpu::SpillHostOps
     }
     void copy_blocking(void* dst, void const* src, std::size_t bytes) override
     {
+        ++device_copies;
         if ((std::find(staging.begin(), staging.end(), dst) == staging.end() &&
              std::find(staging.begin(), staging.end(), src) == staging.end()) ||
             bytes > pos2gpu::SpillEngine::kStageBytes)
@@ -202,10 +204,13 @@ int main()
 
         // Interleave so both tables have deferred writes in flight together.
         std::uint64_t const half = n / 2;
+        auto const tail = n - 1024;
         a.write_from_device(a_src.data(), 0, half);
-        b.write_from_device(b_src.data(), 0, half);
+        auto const copies = e.ops.device_copies;
+        b.write_from_host(b_src.data(), 0, tail);
+        check(e.ops.device_copies == copies, "a multi-window host spill issued no device transfer");
         a.write_from_device(a_src.data() + half, half, n - half);
-        b.write_from_device(b_src.data() + half, half, n - half);
+        b.write_from_host(b_src.data() + tail, tail, n - tail);
 
         std::vector<std::uint64_t> a_dst(n, 0), b_dst(n, 0);
         a.read_to_device(a_dst.data(), 0, n);

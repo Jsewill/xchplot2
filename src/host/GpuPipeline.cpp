@@ -3720,26 +3720,11 @@ t3_match_entry:
         uint64_t const t3_section_cap =
             ((cap + num_sections - 1) / num_sections) * 3ULL / 2ULL;
 
-        // Phase 1.5c — Pinned tier only. d_t3_stage (T3 match output
-        // staging buffer, 198 MB at k=26 / ~800 MB at k=28) goes on
-        // host-pinned. The match kernel's writes are atomic-claim
-        // slot allocation — sequential by slot, written via USM-host
-        // pointer (each write → PCIe transaction). Measured at k=26:
-        // -110 MB overall plot peak, +18% wall. The wall cost is
-        // intended for Pinned (target hardware can't run any other
-        // tier anyway); on the dev box's 4090 it's just slower.
-        //
-        // Per pass:
-        //   match writes (~cap/N_sections × T3PairingGpu) via PCIe
-        //   q.memcpy h_t3 ← d_t3_stage becomes host→host (effectively
-        //     a sequential memcpy, fast).
-        //
-        // Free path is symmetric — when host-pinned, sycl::free not
-        // s_free so the StreamingStats tracker stays accurate.
+        // Tiny and Pinned have the match kernel write its output into host
+        // USM. The completed count read makes that pass available to the CPU.
         T3PairingGpu* d_t3_stage      = nullptr;
         void*         d_t3_match_temp = nullptr;
-        bool          d_t3_stage_on_host = scratch.tiny_mode;
-        if (d_t3_stage_on_host) {
+        if (scratch.tiny_mode) {
             d_t3_stage = s_malloc_host<T3PairingGpu>(
                 stats, t3_section_cap * sizeof(T3PairingGpu),
                 "d_t3_stage(pinned T3)", q);
@@ -3924,9 +3909,9 @@ t3_match_entry:
                         throw std::runtime_error("T3 overflow (staged accumulation)");
                     }
                     if (t3_spill)
-                        t3_spill->write_from_device(d_t3_stage, host_offset, pass_count);
+                        t3_spill->write_from_host(d_t3_stage, host_offset, pass_count);
                     else
-                        copy_table(h_t3 + host_offset, d_t3_stage, pass_count).wait();
+                        std::copy_n(d_t3_stage, pass_count, h_t3 + host_offset);
                     host_offset += pass_count;
                     q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                 }
@@ -4001,7 +3986,7 @@ t3_match_entry:
         // d_t2_meta_sorted is null in this path (never allocated) — skip
         // its s_free. Free everything else that was alive across T3 match.
         s_free(stats, d_t3_match_temp);
-        if (d_t3_stage_on_host) {
+        if (scratch.tiny_mode) {
             s_free_host(stats, d_t3_stage, q);
             d_t3_stage = nullptr;
         } else {

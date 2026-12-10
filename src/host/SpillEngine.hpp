@@ -549,16 +549,28 @@ struct SpillBuffer {
     }
     void drain() { eng->drain(); }
 
-    // ---- WRITE: device buffer -> disk, deferred + ping-pong ----
+    // ---- WRITE: stage each chunk before the source can be reused ----
     void write_from_device(void const* d_src, uint64_t entry_off, uint64_t n) {
-        uint8_t const* src = static_cast<uint8_t const*>(d_src);
+        write_staged(d_src, entry_off, n, [this](void* dst, void const* src, size_t bytes) {
+            eng->ops->copy_blocking(dst, src, bytes);
+        });
+    }
+
+    void write_from_host(void const* src, uint64_t entry_off, uint64_t n) {
+        write_staged(src, entry_off, n, std::memcpy);
+    }
+
+private:
+    template<class Copy>
+    void write_staged(void const* source, uint64_t entry_off, uint64_t n, Copy copy) {
+        auto const* src = static_cast<uint8_t const*>(source);
         uint64_t const nb  = n * elem;
         uint64_t const base = entry_off * elem;
         for (uint64_t done = 0; done < nb; ) {
             uint64_t const c    = std::min<uint64_t>(SpillEngine::kStageBytes, nb - done);
             int const      slot = eng->write_slot;
             eng->wait_slot(slot);                                       // prior op on this window done
-            eng->ops->copy_blocking(eng->win[slot], src + done, c);     // D2H into window
+            copy(eng->win[slot], src + done, c);
             eng->enqueue(SpillEngine::Op::Write, slot, &file, base + done, c);  // async pwrite
             note_written(base + done, c);
             if (!eng->overlap) eng->wait_slot(slot);                    // A/B measure: block on the pwrite
@@ -568,6 +580,7 @@ struct SpillBuffer {
         }
     }
 
+public:
     // In verification tests, confirm the chunk just written to
     // `off_bytes` reads back byte-identical. win[slot] still holds the source
     // bytes, so pread the range into the other window and memcmp the two.
