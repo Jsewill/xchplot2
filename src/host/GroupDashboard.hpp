@@ -198,7 +198,7 @@ inline std::string dashboard_plot_count(uint64_t plots)
 
 inline std::string dashboard_filter_forecast(FarmingServiceWindow const& w)
 {
-    auto text = dashboard_plot_count(w.forecast_plots) + " at signage point " + std::to_string(w.forecast_point) + ", ";
+    auto text = "at least " + dashboard_plot_count(w.forecast_plots) + " at signage point " + std::to_string(w.forecast_point) + ", ";
     if (!w.forecast_in_ms) return text + "arrival time unknown";
     auto const ms = *w.forecast_in_ms;
     if (!ms) return text + "due now";

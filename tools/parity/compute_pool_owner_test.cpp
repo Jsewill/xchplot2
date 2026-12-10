@@ -2809,13 +2809,13 @@ void dashboard_filter_activity(DashboardFeed& feed, std::string const& job, Farm
     FarmingServiceWindow untimed; untimed.forecast_plots = 1; untimed.forecast_point = 12; untimed.forecast_expires = now + 3s;
     dashboard_lookup(frame, "reader", "third disk", untimed, 0, now);
     auto const& fallback = frame.rows[DashboardFrame::farm].front().detail;
-    auto const pending = "1 plot at signage point 12, arrival time unknown";
-    require(dashboard_filter_forecast(w) == "3 plots at signage point 11, in 1.8 s" &&
+    auto const pending = "at least 1 plot at signage point 12, arrival time unknown";
+    require(dashboard_filter_forecast(w) == "at least 3 plots at signage point 11, in 1.8 s" &&
         dashboard_filter_forecast(untimed) == pending && dashboard_farm_status(untimed) == "Filter forecast" &&
         frame.rows[DashboardFrame::farm].back().detail.find(pending) != fallback.npos,
         "owner view lost a known point or invented an arrival time");
     require(fallback.find("2 plots passed the harvester filter") != fallback.npos &&
-        fallback.find("3 plots at signage point 11") != fallback.npos && fallback.find("Median") == fallback.npos &&
+        fallback.find("at least 3 plots at signage point 11") != fallback.npos && fallback.find("Median") == fallback.npos &&
         dashboard_farm_status(w) == "Filter passed" && dashboard_farm_summary(frame.farm_observations).starts_with("1 source over deadline"),
         "filter activity hid late lookups, fabricated latency or lost the older monitor's text");
     w.lookup_pressure = true; require(dashboard_farm_status(w) == "Slow lookups", "filter activity hid slow lookups");

@@ -152,9 +152,11 @@ window leaves lookup latency unknown.
 
 ### Monitor the farm while plotting
 
-An ordinary `fill` automatically watches the local Chia log when a configured
-plot directory shares a filesystem or physical disk with a fill destination.
-Use `--harvester local` to also use that reader's profile for planning.
+An ordinary `fill` automatically watches the local Chia log when a selected
+destination is also one of the harvester's plot directories. On Linux it can
+also recognize different directories on the same mounted filesystem or a known
+shared disk. Automatic monitoring skips catalog files on unrelated mounts.
+Use `--harvester local` to select the reader explicitly and use its profile for planning.
 Add `--chia-root DIR` for another Chia installation, or use
 `--harvester off` to turn off optional local lookup monitoring for this run.
 A replot still checks the farming services and verifies each replacement.
@@ -164,13 +166,19 @@ using the harvester log on a smaller memory budget.
 
 When the selected local full node, farmer and harvester supply a fresh PoS2
 filter challenge and a loaded plot catalog, **Farm observations** shows how
-many groups on known local drives pass the filter for the next signage point.
+many groups it can confirm will pass the next filter on known local drives.
+Other groups may also qualify. Groups that cannot pass the filter during the
+rest of the current window need no plot-file reads for the forecast.
 Near its estimated arrival, plotting prefers other scratch drives and briefly
 yields bulk I/O on drives with eligible plots, including SSDs.
 If signage points arrive irregularly, the view shows the next eligible point
 without a countdown. Its drives receive priority when the point arrives.
 A filter pass means the harvester may need a lookup. The harvester determines
 proof quality during that lookup. The next filter window needs a fresh observation. [Chia's PoS2 filter](https://github.com/Chia-Network/chia-blockchain/blob/main/chia/types/blockchain_format/proof_of_space.py)
+
+During a protected replot, drive forecasts use file identities already cached
+by the local Linux system. If those identities are unavailable, fresh
+harvester log entries can still give lookups priority.
 
 PoS1 plots use the actual signage point. For mixed farms, missing RPC data
 or a harvester on another machine, fresh harvester log entries still report

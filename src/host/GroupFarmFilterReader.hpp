@@ -121,7 +121,8 @@ inline std::shared_ptr<Catalog const> refresh_catalog(adapter_detail::Session& s
     return finish();
 }
 inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint const& point,
-    std::shared_ptr<Catalog const>& cached, std::shared_ptr<FarmingFilterVolumes const> const& previous = {}, bool cached_only = false)
+    std::shared_ptr<Catalog const>& cached, std::shared_ptr<FarmingFilterVolumes const> const& previous = {},
+    bool cached_only = false, FarmingFilterScope const* scope = nullptr)
 {
     using namespace std::chrono;
     using namespace adapter_detail;
@@ -226,7 +227,8 @@ inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint
     session.unchanged(); check_bindings(result);
     auto check = [&] { session.running(); };
     auto const space = FarmingFilterVolumes::reader_namespace(options.root);
-    result.volumes = FarmingFilterVolumes::capture(cached, cached->plots, space, options.limits.memory_bytes / 64, check, cached_only, previous);
+    result.volumes = FarmingFilterVolumes::capture(cached, cached->plots, space, options.limits.memory_bytes / 64,
+        check, cached_only, previous, scope, &a);
     result.expires = a.at + a.period * (std::min(a.total, (a.index / a.window_size + 1) * a.window_size) - a.index);
     require(Clock::now() < result.expires, "confirmed signage window expired during observation");
     return result;
@@ -251,6 +253,7 @@ class FarmingFilterReader
     bool requested_ = false, refreshing_ = false;
     std::shared_ptr<filter_reader_detail::Catalog const> cached_;
     std::shared_ptr<FarmingFilterVolumes const> volumes_;
+    std::shared_ptr<FarmingFilterScope const> scope_;
     bool cached_only_ = false;
     std::jthread worker_; // joins before inputs and synchronization objects are released
     explicit FarmingFilterReader(HarvesterAdapterOptions options) : options_(std::move(options)) {}
@@ -266,7 +269,8 @@ class FarmingFilterReader
         }
     }
 public:
-    static std::unique_ptr<FarmingFilterReader> start(HarvesterAdapterOptions options, uint64_t grant, bool background = true) try
+    static std::unique_ptr<FarmingFilterReader> start(HarvesterAdapterOptions options, uint64_t grant, bool background = true,
+        std::shared_ptr<FarmingFilterScope const> scope = {}) try
     {
         if (options.kind != HarvesterAdapterKind::chia || !options.root.is_absolute() || !options.executable.is_absolute()) return {};
         options.services.erase("solver"); // This read-only observation only uses the harvester, farmer and full node.
@@ -289,7 +293,7 @@ public:
         // The idle reader holds one catalog (at most one eighth of the grant)
         // plus options, bindings and the latest point. Active refresh may
         // overlap two catalogs and one bounded adapter Session.
-        uint64_t const fixed = add(65536, multiply(4, paths));
+        uint64_t const fixed = add(add(65536, multiply(4, paths)), scope ? scope->memory_bytes() : 0);
         uint64_t const thread_bytes = background ? 8 << 20 : 0;
         if (fixed > grant / 4 || grant - fixed <= thread_bytes) return {};
         auto const available = grant - fixed - thread_bytes;
@@ -304,6 +308,7 @@ public:
         options.background_health = true;
         auto result = std::unique_ptr<FarmingFilterReader>(new FarmingFilterReader(std::move(options)));
         result->cached_only_ = !background;
+        result->scope_ = std::move(scope);
         if (background) result->worker_ = std::jthread([reader = result.get()](std::stop_token stop) { reader->run(stop); });
         return result;
     }
@@ -326,7 +331,7 @@ public:
                 if (poll) poll();
                 std::lock_guard guard(mutex_); return generation != generation_;
             };
-            confirmed = filter_reader_detail::read(options, point, cache, volumes, cached_only_);
+            confirmed = filter_reader_detail::read(options, point, cache, volumes, cached_only_, scope_.get());
         }
         catch (std::exception const&) {} // An unknown forecast conveys no spare capacity.
         lock.lock(); refreshing_ = false;

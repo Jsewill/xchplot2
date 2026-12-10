@@ -31448,9 +31448,9 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                     catch (std::exception const&) { forecast = false; } // The normal constructor still owns admission.
                     std::vector<group_grow::DiskIoGovernor::FarmingScope> scopes;
                     std::vector<group_grow::StorageDevice> destinations;
+                    std::map<fs::path, size_t> available_devices;
                     if (auto_local || !reader_destinations.empty())
                     {
-                        std::map<fs::path, size_t> available_devices;
                         for (size_t lane = 0; lane < farm->lanes.size(); ++lane)
                         {
                             if (!farm->available[lane] || !group_grow::farming_member(farm->state.directories[lane])) continue;
@@ -31471,7 +31471,8 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                         }
                     }
                     monitor = LocalFarmingService::start(auto_local || args.farming_detect_local ? std::optional{local_reader.root} : std::nullopt,
-                        deadline, grant, std::move(scopes), destinations, forecast ? &local_reader : nullptr, auto_local);
+                        deadline, grant, std::move(scopes), destinations, forecast ? &local_reader : nullptr,
+                        auto_local ? &available_devices : nullptr);
                     borrowed_forecast_ram = monitor && monitor->forecasting();
                     borrowed_automatic_log_ram = monitor && auto_local;
                 }

@@ -1066,13 +1066,13 @@ void signage_lookup_priority()
     a.min_strength = 2; a.max_strength = 8; a.max_effective_bits = 8; a.base_bits = 4;
     FarmingHash id{};
     auto const score = farming_filter_score(id, a.challenge);
-    require(score == 0xf5a5fd42 && next_farming_filter(a, 2, score, 2, 1) &&
-        !next_farming_filter(a, 2, score, 2, 2) && !next_farming_filter(a, 2, score, 1, 1) &&
+    require(score == 0xf5a5fd42 && next_eligible_farming_index(a, 2, score, 2, 1) == 3 &&
+        !next_eligible_farming_index(a, 2, score, 2, 2) && !next_eligible_farming_index(a, 2, score, 1, 1) &&
         !next_farming_index(a, 15) && !next_farming_index(a, 63), "PoS2 filter score, collection, strength or window differs");
     a.base_bits = 0; a.max_effective_bits = 0;
-    require(next_farming_filter(a, 2, score, 8, 201), "zero-bit filter must admit every collection");
+    require(next_eligible_farming_index(a, 2, score, 8, 201) == 3, "zero-bit filter must admit every collection");
     a.base_bits = 32; a.max_effective_bits = 32;
-    require(next_farming_filter(a, 2, 2, 2, 1) && !next_farming_filter(a, 2, 0x80000002, 2, 1),
+    require(next_eligible_farming_index(a, 2, 2, 2, 1) == 3 && !next_eligible_farming_index(a, 2, 0x80000002, 2, 1),
         "full-width plot filter lost a high bit");
     a.base_bits = 4; a.max_effective_bits = 8;
     DiskIoGovernor g({}, 16, DiskIoGovernor::Mode::observed_farm);

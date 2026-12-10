@@ -8,6 +8,12 @@
 #include <map>
 #include <optional>
 #include <sstream>
+#ifdef __linux__
+#include <sys/syscall.h>
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#endif
+#endif
 
 namespace group_grow
 {
@@ -65,13 +71,8 @@ inline std::filesystem::path farming_path_on_mount(std::filesystem::path const& 
     return result;
 }
 
-inline std::optional<uint64_t> farming_mount_id(int fd)
+inline std::optional<uint64_t> farming_proc_mount_id(int fd)
 {
-#ifdef STATX_MNT_ID
-    struct statx native{};
-    if (!::statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID, &native) && (native.stx_mask & STATX_MNT_ID))
-        return native.stx_mnt_id;
-#endif
     std::ifstream info("/proc/self/fdinfo/" + std::to_string(fd));
     for (std::string field; info >> field;) {
         if (field == "mnt_id:") {
@@ -83,6 +84,34 @@ inline std::optional<uint64_t> farming_mount_id(int fd)
     }
     return {};
 }
+
+inline std::optional<uint64_t> farming_mount_id(int fd)
+{
+#ifdef STATX_MNT_ID
+    struct statx native{};
+    if (!::statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID, &native) && (native.stx_mask & STATX_MNT_ID))
+        return native.stx_mnt_id;
+#endif
+    return farming_proc_mount_id(fd);
+}
+
+// An optional observer may identify a resident directory through the VFS
+// and procfs. Opening the filesystem or requesting its attributes can wait
+// on a cold drive, automounter or disconnected file server.
+inline std::optional<uint64_t> farming_cached_mount(std::filesystem::path const& path, int flags)
+{
+#if defined(SYS_openat2) && defined(RESOLVE_CACHED)
+    struct open_how how{}; how.flags = O_PATH | O_CLOEXEC | flags;
+    how.resolve = RESOLVE_CACHED | RESOLVE_NO_SYMLINKS;
+    auto const fd = int(::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how)));
+    if (fd >= 0) { farm::inventory_detail::Handle pin(fd); return farming_proc_mount_id(fd); }
+#else
+    (void)path; (void)flags;
+#endif
+    return {};
+}
+inline std::optional<uint64_t> farming_cached_directory_mount(std::filesystem::path const& path)
+{ return farming_cached_mount(path, O_DIRECTORY); }
 
 struct FarmingMountTable
 {
