@@ -114,12 +114,9 @@ Append `:tier` to a GPU selector to override its tier:
 | `--devices gpu:tiny,2:plain` | Require Tiny on the other GPUs and Plain on GPU 2. |
 | `--devices gpu:tiny,2:auto` | Let GPU 2 choose its tier automatically. |
 
-Precedence, highest first:
-
-1. A specific GPU's `<id>:<tier>` token.
-2. `gpu:<tier>` or `all:<tier>`.
-3. A non-auto global `--tier`.
-4. Automatic selection from free VRAM.
+A per-device setting such as `2:plain` takes precedence over `gpu:tiny` or
+`all:tiny`. These selections take precedence over the global `--tier`.
+Without an override, xchplot2 chooses a tier from the available VRAM.
 
 The specific `:auto` override restores automatic selection for that GPU.
 Global `--tier auto` restores automatic selection.

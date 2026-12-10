@@ -58,9 +58,14 @@ On the same Core Ultra workstation and local Btrfs destination, the RTX 4090 ave
 
 ### Farm storage measurements
 
+#### Planning a fill
+
 - <a name="grouped-plots-on-hdds"></a>[Grouped plots on HDDs](guides/measurements/farm-storage.md#grouped-plots-on-hdds)
 - <a name="automatic-fills-on-an-active-farm"></a>[Automatic fills on an active farm](guides/measurements/farm-storage.md#automatic-fills-on-an-active-farm)
 - <a name="fill-startup-at-1024-directories"></a>[Fill startup at 1,024 directories](guides/measurements/farm-storage.md#fill-startup-at-1024-directories)
+
+#### HDD scratch, assembly and publication
+
 - <a name="external-scratch-bandwidth"></a>[External scratch bandwidth](guides/measurements/farm-storage.md#external-scratch-bandwidth)
 - <a name="final-packing-on-four-scratch-hdds"></a>[Final packing on four scratch HDDs](guides/measurements/farm-storage.md#final-packing-on-four-scratch-hdds)
 - <a name="packing-onto-independent-output-hdds"></a>[Packing onto independent output HDDs](guides/measurements/farm-storage.md#packing-onto-independent-output-hdds)
@@ -70,49 +75,66 @@ On the same Core Ultra workstation and local Btrfs destination, the RTX 4090 ave
 - <a name="scratch-reservations-and-parallel-checkpoint-writes"></a>[Scratch reservations and parallel checkpoint writes](guides/measurements/farm-storage.md#scratch-reservations-and-parallel-checkpoint-writes)
 - <a name="packing-fixed-size-groups-from-hdd-scratch"></a>[Packing fixed-size groups from HDD scratch](guides/measurements/farm-storage.md#packing-fixed-size-groups-from-hdd-scratch)
 - <a name="dedicated-destinations-with-4-gib-of-construction-ram"></a>[Dedicated destinations with 4 GiB of construction RAM](guides/measurements/farm-storage.md#dedicated-destinations-with-4-gib-of-construction-ram)
+- <a name="two-hdds-sharing-one-worker"></a>[Two HDDs sharing one worker](guides/measurements/farm-storage.md#two-hdds-sharing-one-worker)
+
+#### SATA SSD and NVMe destinations
+
 - <a name="publishing-successive-groups-to-one-sata-ssd"></a>[Publishing successive groups to one SATA SSD](guides/measurements/farm-storage.md#publishing-successive-groups-to-one-sata-ssd)
 - <a name="publishing-one-member-to-the-plotting-machines-nvme"></a>[Publishing one member to the plotting machine's NVMe](guides/measurements/farm-storage.md#publishing-one-member-to-the-plotting-machines-nvme)
+
+#### Group size and farming lookups
+
 - <a name="group-size-build-time-and-reader-latency"></a>[Group size, build time and reader latency](guides/measurements/farm-storage.md#group-size-build-time-and-reader-latency)
 - <a name="matched-72-member-builds"></a>[Matched 72-member builds](guides/measurements/farm-storage.md#matched-72-member-builds)
-- <a name="two-hdds-sharing-one-worker"></a>[Two HDDs sharing one worker](guides/measurements/farm-storage.md#two-hdds-sharing-one-worker)
 - <a name="growing-a-published-group"></a>[Growing a published group](guides/measurements/farm-storage.md#growing-a-published-group)
 - <a name="a-385-member-group"></a>[A 385-member group](guides/measurements/farm-storage.md#a-385-member-group)
 - <a name="quality-lookups-on-one-hdd"></a>[Quality lookups on one HDD](guides/measurements/farm-storage.md#quality-lookups-on-one-hdd)
 
 ### Compute pool and delivery measurements
 
-- <a name="more-output-hdds-with-one-gpu-worker"></a>[More output HDDs with one GPU worker](guides/measurements/workers.md#more-output-hdds-with-one-gpu-worker)
-- <a name="worker-assembly-and-destination-writer-count"></a>[Worker assembly and destination writer count](guides/measurements/workers.md#worker-assembly-and-destination-writer-count)
+#### Delegation and time to completion
+
+- <a name="delegating-by-measured-completion-time"></a>[Delegating by measured completion time](guides/measurements/workers.md#delegating-by-measured-completion-time)
+- <a name="choosing-gpu-contribution-batches-with-more-worker-ram"></a>[Choosing GPU contribution batches with more worker RAM](guides/measurements/workers.md#choosing-gpu-contribution-batches-with-more-worker-ram)
+- <a name="time-to-complete-a-job"></a>[Time to complete a job](guides/measurements/workers.md#time-to-complete-a-job)
+- <a name="whole-job-cost-of-changing-the-compute-pool"></a>[Whole-job cost of changing the compute pool](guides/measurements/workers.md#whole-job-cost-of-changing-the-compute-pool)
+- <a name="reassigning-a-slow-member-during-ram-assembly"></a>[Reassigning a slow member during RAM assembly](guides/measurements/workers.md#reassigning-a-slow-member-during-ram-assembly)
+- <a name="adding-a-worker-to-a-running-fill"></a>[Adding a worker to a running fill](guides/measurements/workers.md#adding-a-worker-to-a-running-fill)
+
+#### Network links and encoding
+
+- <a name="encoding-k28-contributions"></a>[Encoding k28 contributions](guides/measurements/workers.md#encoding-k28-contributions)
+- <a name="scheduling-gpu-workers-on-different-network-links"></a>[Scheduling GPU workers on different network links](guides/measurements/workers.md#scheduling-gpu-workers-on-different-network-links)
+- <a name="choosing-a-delivery-route-on-the-live-farm"></a>[Choosing a delivery route on the live farm](guides/measurements/workers.md#choosing-a-delivery-route-on-the-live-farm)
+- <a name="smallest-gpu-delivery-on-the-1-gbe-route"></a>[Smallest GPU delivery on the 1 GbE route](guides/measurements/workers.md#smallest-gpu-delivery-on-the-1-gbe-route)
+- <a name="an-intel-arc-worker-over-wi-fi"></a>[An Intel Arc worker over Wi-Fi](guides/measurements/workers.md#an-intel-arc-worker-over-wi-fi)
+- <a name="a-windows-radeon-over-1-gb-ethernet"></a>[A Windows Radeon over 1 Gb Ethernet](guides/measurements/workers.md#a-windows-radeon-over-1-gb-ethernet)
+- <a name="adding-a-1-gbs-radeon-worker-to-a-10-gbs-rtx-worker"></a>[Adding a 1 Gb/s Radeon worker to a 10 Gb/s RTX worker](guides/measurements/workers.md#adding-a-1-gbs-radeon-worker-to-a-10-gbs-rtx-worker)
+- <a name="shared-compute-over-a-dedicated-ethernet-link"></a>[Shared compute over a dedicated Ethernet link](guides/measurements/workers.md#shared-compute-over-a-dedicated-ethernet-link)
+
+#### Farming load and available memory
+
 - <a name="plot-construction-alongside-live-v1-farming"></a>[Plot construction alongside live v1 farming](guides/measurements/workers.md#plot-construction-alongside-live-v1-farming)
 - <a name="packed-worker-results-during-live-farming"></a>[Packed worker results during live farming](guides/measurements/workers.md#packed-worker-results-during-live-farming)
 - <a name="compressed-scratch-with-a-4-gib-owner"></a>[Compressed scratch with a 4 GiB owner](guides/measurements/workers.md#compressed-scratch-with-a-4-gib-owner)
-- <a name="reading-pooled-contributions-ahead-of-scratch-writes"></a>[Reading pooled contributions ahead of scratch writes](guides/measurements/workers.md#reading-pooled-contributions-ahead-of-scratch-writes)
 - <a name="pooled-construction-with-a-memory-limited-gpu-worker"></a>[Pooled construction with a memory-limited GPU worker](guides/measurements/workers.md#pooled-construction-with-a-memory-limited-gpu-worker)
 - <a name="overlapping-gpu-generation-and-encoding-with-the-full-farm-online"></a>[Overlapping GPU generation and encoding with the full farm online](guides/measurements/workers.md#overlapping-gpu-generation-and-encoding-with-the-full-farm-online)
-- <a name="sizing-ordered-gpu-contributions-on-scratch-hdds"></a>[Sizing ordered GPU contributions on scratch HDDs](guides/measurements/workers.md#sizing-ordered-gpu-contributions-on-scratch-hdds)
-- <a name="encoding-k28-contributions"></a>[Encoding k28 contributions](guides/measurements/workers.md#encoding-k28-contributions)
-- <a name="scheduling-gpu-workers-on-different-network-links"></a>[Scheduling GPU workers on different network links](guides/measurements/workers.md#scheduling-gpu-workers-on-different-network-links)
-- <a name="delegating-by-measured-completion-time"></a>[Delegating by measured completion time](guides/measurements/workers.md#delegating-by-measured-completion-time)
-- <a name="concurrent-gpu-generation-and-independent-hdd-publication"></a>[Concurrent GPU generation and independent HDD publication](guides/measurements/workers.md#concurrent-gpu-generation-and-independent-hdd-publication)
-- <a name="choosing-a-delivery-route-on-the-live-farm"></a>[Choosing a delivery route on the live farm](guides/measurements/workers.md#choosing-a-delivery-route-on-the-live-farm)
-- <a name="choosing-gpu-contribution-batches-with-more-worker-ram"></a>[Choosing GPU contribution batches with more worker RAM](guides/measurements/workers.md#choosing-gpu-contribution-batches-with-more-worker-ram)
 - <a name="keeping-the-faster-gpu-available-under-host-memory-pressure"></a>[Keeping the faster GPU available under host memory pressure](guides/measurements/workers.md#keeping-the-faster-gpu-available-under-host-memory-pressure)
-- <a name="smallest-gpu-delivery-on-the-1-gbe-route"></a>[Smallest GPU delivery on the 1 GbE route](guides/measurements/workers.md#smallest-gpu-delivery-on-the-1-gbe-route)
+- <a name="mixed-workers-on-shared-machines"></a>[Mixed workers on shared machines](guides/measurements/workers.md#mixed-workers-on-shared-machines)
+
+#### Combining workers with storage
+
+- <a name="more-output-hdds-with-one-gpu-worker"></a>[More output HDDs with one GPU worker](guides/measurements/workers.md#more-output-hdds-with-one-gpu-worker)
+- <a name="worker-assembly-and-destination-writer-count"></a>[Worker assembly and destination writer count](guides/measurements/workers.md#worker-assembly-and-destination-writer-count)
+- <a name="reading-pooled-contributions-ahead-of-scratch-writes"></a>[Reading pooled contributions ahead of scratch writes](guides/measurements/workers.md#reading-pooled-contributions-ahead-of-scratch-writes)
+- <a name="sizing-ordered-gpu-contributions-on-scratch-hdds"></a>[Sizing ordered GPU contributions on scratch HDDs](guides/measurements/workers.md#sizing-ordered-gpu-contributions-on-scratch-hdds)
+- <a name="concurrent-gpu-generation-and-independent-hdd-publication"></a>[Concurrent GPU generation and independent HDD publication](guides/measurements/workers.md#concurrent-gpu-generation-and-independent-hdd-publication)
 - <a name="sizing-out-of-order-gpu-contributions-on-hdds"></a>[Sizing out-of-order GPU contributions on HDDs](guides/measurements/workers.md#sizing-out-of-order-gpu-contributions-on-hdds)
 - <a name="overlapping-gpu-deliveries-with-hdd-packing"></a>[Overlapping GPU deliveries with HDD packing](guides/measurements/workers.md#overlapping-gpu-deliveries-with-hdd-packing)
-- <a name="an-intel-arc-worker-over-wi-fi"></a>[An Intel Arc worker over Wi-Fi](guides/measurements/workers.md#an-intel-arc-worker-over-wi-fi)
-- <a name="a-windows-radeon-over-1-gb-ethernet"></a>[A Windows Radeon over 1 Gb Ethernet](guides/measurements/workers.md#a-windows-radeon-over-1-gb-ethernet)
-- <a name="time-to-complete-a-job"></a>[Time to complete a job](guides/measurements/workers.md#time-to-complete-a-job)
-- <a name="whole-job-cost-of-changing-the-compute-pool"></a>[Whole-job cost of changing the compute pool](guides/measurements/workers.md#whole-job-cost-of-changing-the-compute-pool)
 - <a name="choosing-how-the-last-group-reaches-its-hdd"></a>[Choosing how the last group reaches its HDD](guides/measurements/workers.md#choosing-how-the-last-group-reaches-its-hdd)
-- <a name="mixed-workers-on-shared-machines"></a>[Mixed workers on shared machines](guides/measurements/workers.md#mixed-workers-on-shared-machines)
-- <a name="adding-a-1-gbs-radeon-worker-to-a-10-gbs-rtx-worker"></a>[Adding a 1 Gb/s Radeon worker to a 10 Gb/s RTX worker](guides/measurements/workers.md#adding-a-1-gbs-radeon-worker-to-a-10-gbs-rtx-worker)
 - <a name="scheduling-gpu-deliveries-and-hdd-packing"></a>[Scheduling GPU deliveries and HDD packing](guides/measurements/workers.md#scheduling-gpu-deliveries-and-hdd-packing)
 - <a name="pooled-gpus-with-hdd-destinations"></a>[Pooled GPUs with HDD destinations](guides/measurements/workers.md#pooled-gpus-with-hdd-destinations)
-- <a name="reassigning-a-slow-member-during-ram-assembly"></a>[Reassigning a slow member during RAM assembly](guides/measurements/workers.md#reassigning-a-slow-member-during-ram-assembly)
-- <a name="adding-a-worker-to-a-running-fill"></a>[Adding a worker to a running fill](guides/measurements/workers.md#adding-a-worker-to-a-running-fill)
 - <a name="automatic-ram-and-forced-scratch-with-one-rtx-4090-and-16-hdds"></a>[Automatic RAM and forced scratch with one RTX 4090 and 16 HDDs](guides/measurements/workers.md#automatic-ram-and-forced-scratch-with-one-rtx-4090-and-16-hdds)
-- <a name="shared-compute-over-a-dedicated-ethernet-link"></a>[Shared compute over a dedicated Ethernet link](guides/measurements/workers.md#shared-compute-over-a-dedicated-ethernet-link)
 
 ### Historical GPU benchmarks
 

@@ -2,7 +2,7 @@
 
 Use these results to distinguish scratch bandwidth, durable publication and harvester lookup latency. Compare runs within the same workload and output device.
 
-[Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
+[Find a measurement by topic](../../BENCHMARKS.md#farm-storage-measurements) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
 ## Grouped plots on HDDs
 

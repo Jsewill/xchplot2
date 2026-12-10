@@ -2,7 +2,7 @@
 
 These comparisons measure how many members reached durable storage with different worker, network and RAM arrangements. The last worker to register need not be the fastest route for the last group.
 
-[Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
+[Find a measurement by topic](../../BENCHMARKS.md#compute-pool-and-delivery-measurements) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
 ## More output HDDs with one GPU worker
 
