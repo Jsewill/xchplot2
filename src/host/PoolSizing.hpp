@@ -10,6 +10,15 @@
 
 namespace pos2gpu {
 
+// Compact leaves its last T3 pass on the GPU. Each preceding pass can
+// produce at most one staging tile, and their combined size is capped.
+inline constexpr std::uint64_t compact_t3_park_entries(std::uint64_t capacity, unsigned passes = 2)
+{
+    auto const tile = capacity / passes + (capacity % passes != 0);
+    return std::min(capacity, tile * (passes - 1));
+}
+
+
 // Maximum L-side rows that can fall into any single (section, match_key)
 // bucket at the given (k, section_bits). Used to size the persistent
 // pool AND as the safe over-launch upper bound for the match kernels'

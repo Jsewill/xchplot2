@@ -45,27 +45,34 @@ struct GpuPipelineConfig {
 };
 
 namespace detail {
+template<class Run>
+void run_merge_jobs(unsigned jobs, unsigned lanes, Run const& run)
+{
+    for (unsigned first = 0; first < jobs; first += lanes) {
+        std::vector<std::future<void>> workers;
+        for (unsigned i = first + 1; i < std::min(first + lanes, jobs); ++i)
+            workers.emplace_back(std::async(std::launch::async, run, i));
+        run(first);
+        for (auto& worker : workers) worker.get();
+    }
+}
+
 // Native streaming sorts merge disjoint runs at each level. A producer's
 // caller participates in the grant and every spawned merge finishes before
 // any callback error or permit release can expose its buffers to another job.
 template<class Merge>
-void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles, Merge const& merge)
+void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles, unsigned final_lanes, Merge const& merge)
 {
     for (int width = 1; width < n_tiles; width *= 2) {
         unsigned const runs = unsigned((n_tiles - 1 + width) / (2 * width));
-        unsigned const lanes = cfg.host_threads ? std::min(cfg.host_threads, runs) : runs;
+        bool const final = 2 * width >= n_tiles;
+        unsigned const wanted = final ? final_lanes : runs;
+        unsigned const lanes = cfg.host_threads ? std::min(cfg.host_threads, wanted) : wanted;
         auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
-        auto run = [&](unsigned i) {
+        run_merge_jobs(runs, lanes, [&](unsigned i) {
             int const left = int(i) * 2 * width;
-            merge(left, left + width, std::min(left + 2 * width, n_tiles));
-        };
-        for (unsigned first = 0; first < runs; first += lanes) {
-            std::vector<std::future<void>> workers;
-            for (unsigned i = first + 1; i < std::min(first + lanes, runs); ++i)
-                workers.emplace_back(std::async(std::launch::async, run, i));
-            run(first);
-            for (auto& worker : workers) worker.get();
-        }
+            merge(left, left + width, std::min(left + 2 * width, n_tiles), final ? lanes : 1u);
+        });
     }
 }
 
@@ -73,7 +80,7 @@ template<class Merge>
 void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
                          std::vector<uint64_t> const& ends, Merge const& merge)
 {
-    parallel_merge_tree(cfg, n_tiles, [&](int first, int mid, int last) {
+    parallel_merge_tree(cfg, n_tiles, 1, [&](int first, int mid, int last, unsigned) {
         merge(ends[first], ends[mid], ends[last]);
     });
 }
@@ -88,19 +95,21 @@ void merge_pair_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const&
     uint64_t const count = ends.back();
     auto sorted_keys = std::make_unique_for_overwrite<uint32_t[]>(count);
     auto sorted_values = std::make_unique_for_overwrite<uint32_t[]>(count);
-    parallel_merge_tree(cfg, tiles, [&](int first_tile, int mid_tile, int last_tile) {
+    unsigned const ranges = unsigned(std::max<uint64_t>(1, std::min<uint64_t>(tiles, count)));
+    parallel_merge_tree(cfg, tiles, ranges, [&](int first_tile, int mid_tile, int last_tile, unsigned lanes) {
         bool const final = first_tile == 0 && last_tile == tiles;
-        auto merge = [&](uint32_t const* in_keys, uint32_t const* in_values, auto write) {
-            uint64_t left = ends[first_tile], right = ends[mid_tile], pos = left;
-            while (left < ends[mid_tile] && right < ends[last_tile]) {
+        uint64_t const first = ends[first_tile], mid = ends[mid_tile], last = ends[last_tile];
+        auto merge = [](uint32_t const* in_keys, uint32_t const* in_values, uint64_t left, uint64_t left_end,
+                        uint64_t right, uint64_t right_end, uint64_t pos, auto const& write) {
+            while (left < left_end && right < right_end) {
                 uint64_t const from = in_keys[left] <= in_keys[right] ? left++ : right++;
                 write(pos++, in_keys[from], in_values[from]);
             }
-            while (left < ends[mid_tile]) {
+            while (left < left_end) {
                 write(pos++, in_keys[left], in_values[left]);
                 ++left;
             }
-            while (right < ends[last_tile]) {
+            while (right < right_end) {
                 write(pos++, in_keys[right], in_values[right]);
                 ++right;
             }
@@ -120,9 +129,30 @@ void merge_pair_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const&
         prepare(first_tile, mid_tile);
         prepare(mid_tile, last_tile);
         if (final) {
-            merge(sorted_keys.get(), sorted_values.get(), write_final);
+            // At each output boundary take the largest left prefix whose
+            // last key is <= the first remaining right key. Equal keys keep
+            // their original order even when a tie spans several workers.
+            auto left_prefix = [&](uint64_t rank) {
+                uint64_t const right_size = last - mid;
+                uint64_t lo = rank > right_size ? rank - right_size : 0;
+                uint64_t hi = std::min(rank, mid - first);
+                while (lo < hi) {
+                    uint64_t const i = lo + (hi - lo + 1) / 2;
+                    uint64_t const j = rank - i;
+                    if (j < right_size && sorted_keys[first + i - 1] > sorted_keys[mid + j]) hi = i - 1;
+                    else lo = i;
+                }
+                return lo;
+            };
+            run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+                uint64_t const begin = (last - first) * lane / lanes;
+                uint64_t const end = (last - first) * (lane + 1) / lanes;
+                auto const a = left_prefix(begin), b = left_prefix(end);
+                merge(sorted_keys.get(), sorted_values.get(), first + a, first + b,
+                    mid + begin - a, mid + end - b, first + begin, write_final);
+            });
         } else {
-            merge(keys, values, [&](uint64_t pos, uint32_t key, uint32_t x) {
+            merge(keys, values, first, mid, mid, last, first, [&](uint64_t pos, uint32_t key, uint32_t x) {
                 sorted_keys[pos] = key;
                 sorted_values[pos] = x;
             });
@@ -264,10 +294,30 @@ struct GpuFragmentSink {
     void (*consume)(void* context, std::span<uint64_t const> tile,
                     uint64_t total_count) = nullptr;
 
-    void validate() const
+    // A synchronous consumer of a complete device sort may use the retired
+    // radix buffer as scratch. Source and scratch are valid until it returns.
+    void (*consume_device)(void* context, std::span<uint64_t const> sorted,
+                           std::span<uint64_t> scratch) = nullptr;
+
+    void validate(bool allow_device_consumer = false) const
     {
-        if (pinned_window.empty() || !pinned_window.data() || !consume)
+        if (pinned_window.empty() || !pinned_window.data() || (!consume && !(allow_device_consumer && consume_device)))
             throw std::invalid_argument("GPU fragment sink requires a pinned window and consumer");
+    }
+
+    void drain_device(std::span<uint64_t> sorted, size_t count, std::span<uint64_t> alternate) const
+    {
+        validate(true);
+        if (!consume_device || count > sorted.size())
+            throw std::logic_error("invalid sorted device fragment handoff");
+        auto const words = (pinned_window.size() + 1) / 2;
+        // Native radix may finish in the full-capacity input with a short
+        // alternate. Its unused tail then covers the same bounded workspace.
+        if (alternate.size() < words) alternate = sorted.subspan(count);
+        if (alternate.size() < words)
+            throw std::logic_error("GPU compact workspace exceeds the retired sort storage");
+        check_gpu_output();
+        consume_device(context, sorted.first(count), alternate.first(words));
     }
 
     // The transfer operation fills a window slice from the given source offset

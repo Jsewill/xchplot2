@@ -240,6 +240,40 @@ void overlapped_output(std::span<uint64_t const> source)
                         [](auto const& copy) { return copy.ready; }), "cleanup error left a pending transfer");
 }
 
+void sorted_device_output()
+{
+    std::array<uint64_t, 7> window{};
+    std::array<uint64_t, 9> storage{1, 2, 3, 4, 5, 6};
+    std::array<uint64_t, 6> alternate{};
+    struct Context { uint64_t* scratch; size_t count; bool fail = false; unsigned calls = 0; }
+        context{alternate.data(), 6};
+    pos2gpu::GpuFragmentSink sink{window, &context};
+    sink.consume_device = [](void* opaque, std::span<uint64_t const> sorted, std::span<uint64_t> scratch)
+    {
+        auto& state = *static_cast<Context*>(opaque);
+        require(sorted.size() == state.count && scratch.size() == 4 && scratch.data() == state.scratch,
+                "device consumer did not borrow a bounded radix workspace");
+        std::fill(scratch.begin(), scratch.end(), UINT64_MAX);
+        for (size_t i = 0; i < sorted.size(); ++i)
+            require(sorted[i] == i + 1, "device packing workspace overwrote live sorted fragments");
+        ++state.calls;
+        if (state.fail) throw std::runtime_error("device consumer failed");
+    };
+    sink.drain_device(storage, context.count, alternate);
+    // Native CUB may finish in its full input, leaving a very short alternate.
+    context.count = 2; context.scratch = storage.data() + context.count;
+    sink.drain_device(storage, context.count, std::span(alternate).first(context.count));
+    context.count = 0; context.scratch = storage.data();
+    sink.drain_device(storage, 0, {});
+    rejects([&] { sink.drain_device(std::span(storage).first(2), 2, {}); });
+    rejects([&] { sink.drain_device(storage, storage.size() + 1, alternate); });
+    rejects([&] { sink.drain_host({}); });
+    require(context.calls == 3, "invalid device handoff reached its consumer");
+    context.fail = true;
+    rejects([&] { sink.drain_device(storage, 0, {}); });
+    require(context.calls == 4, "device consumer exception was lost");
+}
+
 void member_output(std::span<uint64_t const> source)
 {
     group_grow::detail::OutputHandoff handoff;
@@ -475,10 +509,17 @@ void xs_tile_merge()
     pos2gpu::GpuPipelineConfig cfg{};
     cfg.k = 18;
     uint32_t const boundary = 1u << (cfg.k - 2);
-    for (unsigned lanes : {1u, 2u}) {
+    unsigned grant = 0;
+    cfg.reserve_host_threads = [&](unsigned lanes) {
+        require(!grant && lanes && lanes <= cfg.host_threads, "pair merge exceeded its CPU grant");
+        grant = lanes;
+        return std::shared_ptr<void>(nullptr, [&](void*) { grant = 0; });
+    };
+    for (unsigned lanes : {1u, 2u, 3u, 4u}) {
         cfg.host_threads = lanes;
         for (auto const& ends : std::vector<std::vector<uint64_t>>{
-                 {0, 2, 4, 6, 8}, {0, 2, 4, 6, 8, 8}, {0, 2, 4, 6, 8, 8, 8, 8, 8}, {0, 0, 0, 1}}) {
+                 {0, 4, 8}, {0, 2, 4, 6, 8}, {0, 0, 0, 3, 8}, {0, 2, 4, 6, 8, 8},
+                 {0, 2, 4, 6, 8, 8, 8, 8, 8}, {0, 0, 0, 1}}) {
             std::vector<uint32_t> keys(ends.back()), values(ends.back());
             std::vector<Row> rows(ends.back()), expected;
             for (size_t t = 1; t < ends.size(); ++t) {
@@ -492,7 +533,17 @@ void xs_tile_merge()
                 return a.match_info < b.match_info;
             });
             auto column_keys = keys, column_values = values;
-            pos2gpu::detail::merge_pair_tiles(cfg, ends, column_keys.data(), column_values.data());
+            unsigned const wanted = std::min({lanes, unsigned(ends.size() - 1), unsigned(keys.size())});
+            auto const caller = std::this_thread::get_id();
+            std::atomic<bool> helper_wrote{false};
+            pos2gpu::detail::merge_pair_tiles(cfg, ends, column_keys.data(), column_values.data(),
+                [&](uint64_t pos, uint32_t key, uint32_t value) {
+                    require(grant == wanted, "final pair merge wrote outside its CPU grant");
+                    if (std::this_thread::get_id() != caller) helper_wrote = true;
+                    column_keys[pos] = key;
+                    column_values[pos] = value;
+                });
+            require(helper_wrote == (wanted > 1) && !grant, "pair merge did not use or release its grant");
             for (size_t i = 0; i < expected.size(); ++i)
                 require(column_keys[i] == expected[i].match_info && column_values[i] == expected[i].x,
                         "paired column merge changed the stable permutation");
@@ -506,6 +557,15 @@ void xs_tile_merge()
             for (size_t i = 1; i < expected_starts.size(); ++i) expected_starts[i] += expected_starts[i - 1];
             require(starts == expected_starts, "Xs merge misplaced an empty or nonempty T1 section");
         }
+        std::vector<uint64_t> const ends{0, 2, 4};
+        std::array<uint32_t, 4> keys{1, 1, 1, 1}, values{};
+        rejects([&] {
+            pos2gpu::detail::merge_pair_tiles(cfg, ends, keys.data(), values.data(),
+                [](uint64_t pos, uint32_t, uint32_t) {
+                    if (pos == 3) throw std::runtime_error("final merge writer failed");
+                });
+        });
+        require(!grant, "failed final pair merge kept its CPU grant");
     }
 }
 
@@ -614,6 +674,7 @@ int main()
         xs_tile_merge();
         compact_transfer_layout();
         overlapped_output(source);
+        sorted_device_output();
         member_output(source);
         output_destruction();
         std::cout << "bounded GPU output handoff checks passed\n";

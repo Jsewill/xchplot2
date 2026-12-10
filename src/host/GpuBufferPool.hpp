@@ -89,6 +89,10 @@ std::optional<size_t> worker_gpu_headroom(int device, size_t resident = 0, bool 
 // aliases the rotating D2H slots as device-visible working buffers. A one-plot
 // calibration understates exactly one tier, and it is the tier whose users have
 // the least RAM to spare.
+// Tiny's T2 match holds separate output metadata, match_info and xbits.
+// Its per-bucket sort holds the partitioned metadata and row indices alongside
+// the sorted xbits destination. These lifetimes still set the host requirement
+// when the partition generates original row numbers on the GPU.
 //
 // The fixed term is what does not scale with cap: the CUDA context, the binary,
 // and the file writer's compressed-chunk heap. Keeping it separate matters at

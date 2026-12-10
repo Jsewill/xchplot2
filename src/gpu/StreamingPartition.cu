@@ -1,24 +1,4 @@
-// StreamingPartition.cu — CUDA implementation of
-// launch_streaming_partition_u32_u64 and the triple-val variant.
-//
-// Two-pass algorithm (direct translation of SYCL implementation):
-//   Pass 1 (histogram): kernel walks d_keys_in once, atomic-incs
-//     d_hist[bucket(key)]. D2H to host, exclusive-scan to get
-//     h_bucket_starts. H2D the starts into d_cursors (atomic write
-//     positions, initialized to bucket starts).
-//   Pass 2 (per-tile partition):
-//     For each tile of source positions [tile_off, tile_off + tile_n):
-//       H2D h_vals_in[tile_off..] → d_vals_tile (device)
-//       Partition kernel: for each i in tile, look up bucket from
-//         d_keys_in[tile_off+i], atomicAdd d_cursors[bucket], write
-//         (key, val) to (h_part_keys[slot], h_part_vals[slot]) via
-//         the UVA-mapped host pinned pointers.
-//
-// UVA-mapped writes from kernels: cudaMallocHost-allocated host
-// memory is device-accessible at the same virtual address. The
-// writes go across PCIe — random, uncoalesced. That's the slow cost
-// we accept in exchange for keeping the device peak low.
-
+// Partition match_info and its value columns into host buckets for Tiny's T1 and T2 sorts.
 #include "gpu/StreamingPartition.cuh"
 
 #include <algorithm>
@@ -26,12 +6,18 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include <cub/block/block_scan.cuh>
 
 namespace pos2gpu {
 
 namespace {
 
 constexpr int kThreads = 256;
+// Tiny partitions on at most eight bits. A full block then averages a warp
+// of adjacent rows per bucket, even at the widest production setting.
+constexpr int kBlockBucketBits = 8;
+constexpr int kBlockRows = kThreads * 32;
+static_assert((1u << kBlockBucketBits) == kThreads && kBlockRows <= UINT16_MAX);
 
 // Default tile size: ~16 MiB of u64 values per tile = 2M entries.
 // Gives ~125 tiles at k=28 cap (~250M entries). Each H2D is well
@@ -56,61 +42,114 @@ __device__ inline uint32_t bucket_of(uint32_t key, int top_bit_offset, int num_t
     return (key >> top_bit_offset) & mask;
 }
 
-__global__ void histogram_kernel(
-    uint32_t const* __restrict__ d_keys_in,
-    uint64_t count,
-    int top_bit_offset,
-    int num_top_bits,
-    uint32_t* __restrict__ d_hist)
+uint64_t partition_blocks(uint64_t count, int num_top_bits)
 {
-    uint64_t const i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    uint32_t const b = bucket_of(d_keys_in[i], top_bit_offset, num_top_bits);
-    atomicAdd(&d_hist[b], 1u);
+    uint32_t const rows = num_top_bits <= kBlockBucketBits ? kBlockRows : kThreads;
+    return (count + rows - 1) / rows;
 }
 
-__global__ void partition_kernel_u32_u64(
-    uint32_t const* __restrict__ d_keys_tile,
-    uint64_t const* __restrict__ d_vals_tile,
-    uint64_t tile_n,
-    int top_bit_offset,
-    int num_top_bits,
-    uint32_t* __restrict__ d_cursors,
-    uint32_t* __restrict__ h_part_keys,
-    uint64_t* __restrict__ h_part_vals)
+// The calling block owns at most kBlockRows consecutive input rows. Each
+// thread returns the population of its bucket, including zero for unused bins.
+__device__ uint32_t count_block_buckets(uint32_t const* keys, int rows, int shift, int bits,
+                                        uint32_t* counts)
 {
-    uint64_t const i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= tile_n) return;
-    uint32_t const k = d_keys_tile[i];
-    uint64_t const v = d_vals_tile[i];
-    uint32_t const b = bucket_of(k, top_bit_offset, num_top_bits);
-    uint32_t const pos = atomicAdd(&d_cursors[b], 1u);
-    h_part_keys[pos] = k;
-    h_part_vals[pos] = v;
+    counts[threadIdx.x] = 0;
+    __syncthreads();
+    for (int row = threadIdx.x; row < rows; row += kThreads)
+        atomicAdd(&counts[bucket_of(keys[row], shift, bits)], 1u);
+    __syncthreads();
+    return counts[threadIdx.x];
 }
 
-__global__ void partition_kernel_u32_u64_u32(
-    uint32_t const* __restrict__ d_keys_tile,
-    uint64_t const* __restrict__ d_vals_tile,
-    uint32_t const* __restrict__ d_vals2_tile,
-    uint64_t tile_n,
-    int top_bit_offset,
-    int num_top_bits,
-    uint32_t* __restrict__ d_cursors,
-    uint32_t* __restrict__ h_part_keys,
-    uint64_t* __restrict__ h_part_vals,
-    uint32_t* __restrict__ h_part_vals2)
+__global__ void histogram_kernel(uint32_t const* keys, uint64_t count, int shift, int bits,
+                                 uint32_t* histogram)
 {
-    uint64_t const i = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= tile_n) return;
-    uint32_t const k  = d_keys_tile[i];
-    uint64_t const v  = d_vals_tile[i];
-    uint32_t const v2 = d_vals2_tile[i];
-    uint32_t const b  = bucket_of(k, top_bit_offset, num_top_bits);
-    uint32_t const pos = atomicAdd(&d_cursors[b], 1u);
-    h_part_keys[pos]  = k;
-    h_part_vals[pos]  = v;
-    h_part_vals2[pos] = v2;
+    if (bits > kBlockBucketBits) {
+        uint64_t const row = uint64_t(blockIdx.x) * kThreads + threadIdx.x;
+        if (row < count) atomicAdd(&histogram[bucket_of(keys[row], shift, bits)], 1u);
+        return;
+    }
+    __shared__ uint32_t counts[kThreads];
+    uint64_t const first = uint64_t(blockIdx.x) * kBlockRows;
+    int const rows = static_cast<int>(min(count - first, uint64_t{kBlockRows}));
+    auto const n = count_block_buckets(keys + first, rows, shift, bits, counts);
+    if (n) atomicAdd(&histogram[threadIdx.x], n);
+}
+
+struct PartitionTile {
+    uint32_t const* keys;
+    uint64_t const* vals;
+    uint32_t const* vals2;
+    uint32_t* part_keys;
+    uint64_t* part_vals;
+    uint32_t* part_vals2;
+    uint64_t input_offset;
+
+    __device__ void write(uint64_t row, uint32_t key, uint32_t pos) const
+    {
+        part_keys[pos] = key;
+        part_vals[pos] = vals[row];
+        if (part_vals2) part_vals2[pos] = vals2 ? vals2[row] : static_cast<uint32_t>(input_offset + row);
+    }
+};
+
+// The public primitive also accepts wider bucket fields than Tiny uses.
+__global__ void partition_wide(PartitionTile tile, uint64_t count, int shift, int bits,
+                               uint32_t* cursors)
+{
+    uint64_t const row = uint64_t(blockIdx.x) * kThreads + threadIdx.x;
+    if (row >= count) return;
+    uint32_t const key = tile.keys[row];
+    tile.write(row, key, atomicAdd(&cursors[bucket_of(key, shift, bits)], 1u));
+}
+
+__global__ void partition_bucket_runs(PartitionTile tile, uint64_t count, int shift, int bits,
+                                      uint32_t* cursors)
+{
+    using Scan = cub::BlockScan<uint32_t, kThreads>;
+    __shared__ Scan::TempStorage scan;
+    __shared__ uint32_t next[kThreads];
+    __shared__ uint32_t output_base[kThreads];
+    __shared__ uint16_t row_order[kBlockRows];
+
+    uint64_t const first = uint64_t(blockIdx.x) * kBlockRows;
+    int const rows = static_cast<int>(min(count - first, uint64_t{kBlockRows}));
+    auto const n = count_block_buckets(tile.keys + first, rows, shift, bits, next);
+    uint32_t local_start;
+    Scan(scan).ExclusiveSum(n, local_start);
+    if (n) {
+        // One global reservation per populated bucket in this block. Its
+        // cursor starts after all lower buckets in the complete input.
+        output_base[threadIdx.x] = atomicAdd(&cursors[threadIdx.x], n) - local_start;
+        next[threadIdx.x] = local_start;
+    }
+    __syncthreads();
+
+    for (int row = threadIdx.x; row < rows; row += kThreads) {
+        uint32_t const bucket = bucket_of(tile.keys[first + row], shift, bits);
+        row_order[atomicAdd(&next[bucket], 1u)] = static_cast<uint16_t>(row);
+    }
+    __syncthreads();
+
+    // Consecutive lanes write the same bucket's contiguous mapped-host
+    // span. The original row selects every value column, including ties.
+    for (int pos = threadIdx.x; pos < rows; pos += kThreads) {
+        uint64_t const row = first + row_order[pos];
+        uint32_t const key = tile.keys[row];
+        tile.write(row, key, output_base[bucket_of(key, shift, bits)] + pos);
+    }
+}
+
+cudaError_t partition_tile(PartitionTile tile, uint64_t count, int shift, int bits,
+                           uint32_t* cursors, cudaStream_t stream)
+{
+    uint64_t const blocks = partition_blocks(count, bits);
+    if (blocks > UINT_MAX) return cudaErrorInvalidValue;
+    if (bits <= kBlockBucketBits)
+        partition_bucket_runs<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(tile, count, shift, bits, cursors);
+    else
+        partition_wide<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(tile, count, shift, bits, cursors);
+    return cudaGetLastError();
 }
 
 } // namespace
@@ -168,7 +207,7 @@ cudaError_t launch_streaming_partition_u32_u64(
     err = cudaMemsetAsync(d_hist_cursors, 0, hist_bytes, stream);
     if (err != cudaSuccess) return err;
     {
-        uint64_t const blocks = (count + kThreads - 1) / kThreads;
+        uint64_t const blocks = partition_blocks(count, num_top_bits);
         if (blocks > UINT_MAX) return cudaErrorInvalidValue;
         histogram_kernel<<<dim3(static_cast<unsigned>(blocks)), dim3(kThreads), 0, stream>>>(
             d_keys_in, count, top_bit_offset, num_top_bits, d_hist_cursors);
@@ -209,25 +248,15 @@ cudaError_t launch_streaming_partition_u32_u64(
                               cudaMemcpyHostToDevice, stream);
         if (err != cudaSuccess) return err;
 
-        uint64_t const blocks = (tile_n + kThreads - 1) / kThreads;
-        if (blocks > UINT_MAX) return cudaErrorInvalidValue;
-        partition_kernel_u32_u64<<<dim3(static_cast<unsigned>(blocks)),
-                                   dim3(kThreads), 0, stream>>>(
-            d_keys_in + tile_off, d_vals_tile, tile_n,
-            top_bit_offset, num_top_bits,
-            d_hist_cursors, h_part_keys, h_part_vals);
-        err = cudaGetLastError();
-        if (err != cudaSuccess) return err;
-
-        // Per-tile sync: subsequent tile's H2D reuses d_vals_tile,
-        // and the kernel's UVA writes to host need to land before the
-        // caller observes the output.
-        err = cudaStreamSynchronize(stream);
+        err = partition_tile({d_keys_in + tile_off, d_vals_tile, nullptr,
+                              h_part_keys, h_part_vals, nullptr, tile_off},
+                             tile_n, top_bit_offset, num_top_bits, d_hist_cursors, stream);
         if (err != cudaSuccess) return err;
     }
 
+    // The stream orders tile reuse. The caller can read every host bucket on return.
     scratch_bytes = total_bytes;
-    return cudaSuccess;
+    return cudaStreamSynchronize(stream);
 }
 
 cudaError_t launch_streaming_partition_u32_u64_u32(
@@ -256,7 +285,7 @@ cudaError_t launch_streaming_partition_u32_u64_u32(
     // d_scratch layout:
     //   d_hist_cursors        (num_buckets × u32)
     //   d_vals_tile           (tile_size × u64)
-    //   d_vals2_tile          (tile_size × u32)
+    //   d_vals2_tile          (tile_size × u32; unused for generated row indices)
     size_t const hist_bytes       = num_buckets * sizeof(uint32_t);
     size_t const hist_aligned     = align8(hist_bytes);
     size_t const vals_tile_bytes  = tile_size * sizeof(uint64_t);
@@ -287,7 +316,7 @@ cudaError_t launch_streaming_partition_u32_u64_u32(
     err = cudaMemsetAsync(d_hist_cursors, 0, hist_bytes, stream);
     if (err != cudaSuccess) return err;
     {
-        uint64_t const blocks = (count + kThreads - 1) / kThreads;
+        uint64_t const blocks = partition_blocks(count, num_top_bits);
         if (blocks > UINT_MAX) return cudaErrorInvalidValue;
         histogram_kernel<<<dim3(static_cast<unsigned>(blocks)), dim3(kThreads), 0, stream>>>(
             d_keys_in, count, top_bit_offset, num_top_bits, d_hist_cursors);
@@ -326,27 +355,20 @@ cudaError_t launch_streaming_partition_u32_u64_u32(
                               tile_n * sizeof(uint64_t),
                               cudaMemcpyHostToDevice, stream);
         if (err != cudaSuccess) return err;
-        err = cudaMemcpyAsync(d_vals2_tile, h_vals2_in + tile_off,
-                              tile_n * sizeof(uint32_t),
-                              cudaMemcpyHostToDevice, stream);
-        if (err != cudaSuccess) return err;
+        if (h_vals2_in) {
+            err = cudaMemcpyAsync(d_vals2_tile, h_vals2_in + tile_off,
+                                  tile_n * sizeof(uint32_t), cudaMemcpyHostToDevice, stream);
+            if (err != cudaSuccess) return err;
+        }
 
-        uint64_t const blocks = (tile_n + kThreads - 1) / kThreads;
-        if (blocks > UINT_MAX) return cudaErrorInvalidValue;
-        partition_kernel_u32_u64_u32<<<dim3(static_cast<unsigned>(blocks)),
-                                       dim3(kThreads), 0, stream>>>(
-            d_keys_in + tile_off, d_vals_tile, d_vals2_tile, tile_n,
-            top_bit_offset, num_top_bits,
-            d_hist_cursors, h_part_keys, h_part_vals, h_part_vals2);
-        err = cudaGetLastError();
-        if (err != cudaSuccess) return err;
-
-        err = cudaStreamSynchronize(stream);
+        err = partition_tile({d_keys_in + tile_off, d_vals_tile, h_vals2_in ? d_vals2_tile : nullptr,
+                              h_part_keys, h_part_vals, h_part_vals2, tile_off},
+                             tile_n, top_bit_offset, num_top_bits, d_hist_cursors, stream);
         if (err != cudaSuccess) return err;
     }
 
     scratch_bytes = total_bytes;
-    return cudaSuccess;
+    return cudaStreamSynchronize(stream);
 }
 
 } // namespace pos2gpu

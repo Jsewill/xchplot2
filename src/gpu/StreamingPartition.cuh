@@ -24,11 +24,9 @@
 //     owns.
 //   - It doesn't pick num_top_bits — caller passes it.
 //
-// USM-host writes from CUDA kernels: cudaMallocHost-allocated host
-// memory is device-accessible via UVA on all supported compute
-// capabilities (Kepler+). The writes go across PCIe — random and
-// uncoalesced. Slow but bounded; the alternative (full-cap d_t1_meta
-// on device) doesn't fit on a 2-3 GB card at all.
+// Tiny groups input row indices in block-local shared memory and reserves a
+// contiguous mapped-host span per populated bucket. Each value column uses
+// the same row index. Global scratch still holds the counters and value tile.
 //
 // API contract (mirrors the SYCL header):
 //   d_keys_in:     count × u32 on device. Source keys (e.g. d_t1_mi).
@@ -86,6 +84,8 @@ cudaError_t launch_streaming_partition_u32_u64(
 // API mirrors u32_u64 with an extra (h_vals2_in, h_part_vals2) pair.
 // Both vals are written at the same atomic-claim slot, so the i-th
 // output triple always corresponds to a single input position.
+// With h_vals2_in == nullptr, h_part_vals2 receives zero-based input row
+// indices. Scratch queries are independent of the input pointers.
 cudaError_t launch_streaming_partition_u32_u64_u32(
     void* d_scratch,
     size_t& scratch_bytes,

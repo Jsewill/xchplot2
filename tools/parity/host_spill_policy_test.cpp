@@ -133,7 +133,7 @@ int main()
         check(!ram().meets_budget && (!partial.meets_budget || partial.disk_extent > space), "limited scratch: a smaller grant cannot fit");
 
         in.forced_slots = true;
-        check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, 3 * kTable8), kCompactNeed - kTable8,
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, 2 * kTable8 + kTable4), kCompactNeed - kTable8,
                  "limited scratch: the three meta files leave the entire forced ring in RAM");
 
         in.tier_compact = false;
@@ -253,10 +253,10 @@ int main()
     // ---- traffic model: h_meta crosses the temp dir THREE times each way ----
     {
         auto const p = plan_host_ram_spill(base(0));
-        check_eq(p.traffic_written, 3ull * kTable8 + 1ull * kTable4,
-                 "traffic: h_meta written 3x (one per role), xbits 1x");
-        check_eq(p.traffic_read, 3ull * kTable8 + 1ull * kTable4,
-                 "traffic: h_meta read 3x, xbits 1x");
+        check_eq(p.traffic_written, 2ull * kTable8 + 2ull * kTable4,
+                 "traffic: writes: two full meta parks, half T3 and all xbits");
+        check_eq(p.traffic_read, 2ull * kTable8 + 2ull * kTable4,
+                 "traffic: reads: two full meta parks, half T3 and all xbits");
         check_eq(p.spilled_bytes, kTable8 + kTable4,
                  "spilled_bytes counts each table's extent once, not per pass");
     }
@@ -265,17 +265,14 @@ int main()
     //
     // These two numbers diverge and the gap is the whole point. h_meta gives
     // back ONE table's worth of host RAM but occupies THREE files, because
-    // Compact gives each role its own SpillBuffer and each is fallocate'd to
-    // the full extent. A free-space check sized from spilled_bytes under-books
-    // by 2x kTable8 (~4.06 GiB at k=28) and admits a temp dir that cannot hold
-    // the spill — which then fails on the second role, mid-plot.
+    // Compact gives each role its own SpillBuffer. The T3 park holds half a table.
     {
         auto const p = plan_host_ram_spill(base(0));
-        check_eq(p.disk_extent, 3ull * kTable8 + 1ull * kTable4,
+        check_eq(p.disk_extent, 2ull * kTable8 + 2ull * kTable4,
                  "disk_extent: h_meta occupies 3 files, xbits 1");
         check(p.disk_extent > p.spilled_bytes,
               "disk_extent exceeds spilled_bytes — different questions");
-        check_eq(p.disk_extent - p.spilled_bytes, 2ull * kTable8,
+        check_eq(p.disk_extent - p.spilled_bytes, kTable8 + kTable4,
                  "the gap is exactly the two extra h_meta role files");
     }
 

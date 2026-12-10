@@ -296,14 +296,11 @@ Notes:
   for another. A disk-backed `/tmp` needs no override.
   `--allow-ram-temp on` permits single-member spill to RAM-backed storage
   with a warning. The path must exist and be writable before plotting starts.
-- **Budget ~7.1 GiB of free space** for compact at k=28: three `h_meta`
-  files of 2.03 GiB plus one `h_t2_xbits` of 1.02 GiB. Minimal needs
-  ~3.0 GiB — it maps each table once rather than once per role. This is
-  checked against the temp dir before the batch starts, so an undersized
-  dir is a refusal rather than an ENOSPC part-way through a table; note
-  the check is per *worker*, and each GPU in a multi-GPU run spills into
-  its own files, so size the dir for the number of cards you are
-  plotting with.
+- **Allow scratch space for each GPU worker.** For a full spill at
+  k28, allow 6.1 GiB for Compact or 3.1 GiB for Minimal. Compact
+  parks two full metadata tables, the first table-3 pass and the `xbits`
+  column. Minimal maps each of its two tables once. The batch checks the
+  available space before plotting.
 - **Repeated metadata passes increase temporary I/O.** Inspect the
   `[spill] this plot:` line for your configuration and size the drive's
   endurance from its write volume.

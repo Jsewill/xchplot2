@@ -108,31 +108,14 @@ struct HostRamSpillPlan {
     // Bytes the temp dir must actually HOLD — which is NOT spilled_bytes.
     // spilled_bytes counts each table's extent ONCE, because it answers "how
     // much host RAM did routing this table give back". The disk answers a
-    // different question: h_meta is routed as THREE roles, each its own
-    // SpillBuffer with its own file, so it occupies 3x its extent on disk
-    // while occupying 1x of the RAM saving. Sizing a free-space check from
-    // spilled_bytes would under-book by 2x table8 — 4.06 GiB at k=28 — and
-    // wave through a temp dir that cannot hold the spill.
-    //
-    // Deliberately NOT discounted for lifetime overlap. The roles are
-    // lifetime-disjoint and each SpillBuffer is destroyed when its role ends,
-    // so the true concurrent high-water is lower; but every file is reserved
-    // with fallocate at construction, and a spill that fits only because of
-    // lifetime overlap is one scheduling change away from ENOSPC mid-plot.
+    // different question. Compact reserves two full metadata files and
+    // one half-sized T3 park, although they share one host allocation.
+    // Budget all three extents conservatively across the role changes.
     uint64_t disk_extent = 0;
 
-    // Estimated temp-dir traffic for ONE plot, split by direction. A spilled
-    // table is NOT simply written once and read once. h_meta is written and
-    // read once per ROLE and it has three of them in Compact (T1 meta park, T2
-    // meta park, T3 accumulator), so it makes three of each. h_t2_xbits is
-    // written once during T2 match and read once before the T2 sort gather.
-    //
-    // `traffic_written` is the number that sizes a drive's endurance; the sum
-    // of the two is what sizes its throughput.
-    //
-    // Modelled, not measured. The SpillEngine counts the real bytes and reports
-    // them at the end of each plot; if the two disagree, one of them is wrong
-    // and that is worth knowing.
+    // Estimated per-plot temp traffic in each direction. Compact reads
+    // and writes each reserved extent once. Minimal's file-backed mappings
+    // do not go through the spill engine.
     uint64_t traffic_written = 0;
     uint64_t traffic_read    = 0;
 

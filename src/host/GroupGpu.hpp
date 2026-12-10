@@ -87,8 +87,8 @@ struct GpuProducerOptions
     bool member_overlap = false;
     // Shared worker policy. All native CUDA match storage is included in the pool floor.
     bool preserve_match_scratch = true;
-    // Packed transport for compact consumers without a precomputed recovery
-    // digest. Raw output and unsupported tiers/headroom keep their handoff.
+    // Pack compact consumers' output on the device when its final sort is
+    // device-resident. The independent overlap slot is optional.
     bool compact_transfer = false;
 };
 
@@ -202,6 +202,10 @@ public:
     std::shared_future<uint64_t> generate_into_async(std::array<uint8_t, 32> const& plot_id,
         std::function<void(std::span<uint64_t const>, uint64_t total_count)> consume);
     bool compact_transfer_available() const;
+    // Synchronously pack the final device sort before its buffers are reused.
+    uint64_t generate_packed_into(std::array<uint8_t, 32> const& plot_id,
+        std::function<void(PackedFragmentTile const&, uint64_t total_count)> const& consume);
+    bool packed_overlap_available() const;
     // Same output ownership and ordering as generate_into_async. The prelude
     // follows completed device validation; payload tiles borrow packed words.
     // A compact receiver may hash the reconstructed fields as tiles arrive.
@@ -214,6 +218,9 @@ public:
     std::vector<uint64_t> generate(std::array<uint8_t, 32> const& plot_id);
 
 private:
+    uint64_t generate_tiled_output(std::array<uint8_t, 32> const& plot_id,
+        std::function<void(std::span<uint64_t const>, uint64_t)> const& consume,
+        std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed);
     std::shared_future<uint64_t> generate_output_async(std::array<uint8_t, 32> const& plot_id,
         std::function<void(std::span<uint64_t const>, uint64_t)> consume,
         std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed);

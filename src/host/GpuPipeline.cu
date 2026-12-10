@@ -864,7 +864,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         CHECK(cudaStreamWaitEvent(
             stream, static_cast<cudaEvent_t>(pool.e_d2h_done), 0));
     }
-    uint64_t const* d_frags_sorted = d_frags_out;
+    uint64_t* d_frags_sorted = d_frags_out;
     int p_t3_sort = begin_phase("T3 sort");
     bool sort_ended_in_dedicated = true;
     {
@@ -890,6 +890,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         if (t3_count && d_frags_sorted != d_frags_out)
             CHECK(cudaMemcpyAsync(d_frags_out, d_frags_sorted, t3_count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
         CHECK(cudaStreamSynchronize(stream));
+    } else if (sink && sink->consume_device) {
+        CHECK(cudaStreamSynchronize(stream));
+        auto* alternate = d_frags_sorted == d_frags_out ? d_frags_in : d_frags_out;
+        sink->drain_device({d_frags_sorted, cap}, t3_count, {alternate, cap});
     } else if (sink) {
         drain_fragments(*sink, d_frags_sorted, t3_count, stream);
     } else {
@@ -971,7 +975,7 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& 
 
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool, GpuFragmentSink const& sink)
 {
-    sink.validate();
+    sink.validate(true);
     return run_gpu_pipeline_impl(cfg, pool, 0, {}, &sink, nullptr);
 }
 
@@ -1084,7 +1088,7 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg, GpuFragmentSink const& sink,
                                              StreamingPinnedScratch const& scratch)
 {
-    sink.validate();
+    sink.validate(true);
     return run_gpu_pipeline_streaming_impl(cfg, nullptr, 0, scratch, &sink);
 }
 
@@ -1515,15 +1519,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // already holds the unsorted meta when entering T1 sort, so the
     // existing parking step below becomes a no-op (gated on
     // d_t1_meta != nullptr).
-    // Tiny tier T1 match (Phase 1.4c + 1.6a): per-section-pair tile +
-    // per-bucket-pair sub-section. Reads h_xs_pinned (built in Xs
-    // pack above) and H2Ds one section's L data + ONE R bucket per
-    // sub-pass into d_xs_tile. Drops T1 match phase peak from
-    // 2080 (d_xs) + staging ≈ 2.4 GB at k=28 down to ~1 GB (L+R/4
-    // bucket tile + per-bucket-pair staging). After all sub-passes,
-    // h_meta + h_t1_mi hold the full T1 output and we hydrate d_t1_mi
-    // for the unchanged downstream T1 sort path. Mirrors SYCL's
-    // Tiny T1 match (Phase 1.4c + 1.6a).
+    // Tiny stages a full L section and one bucket from its matching R
+    // section. Each pass appends its T1 output to h_meta and h_t1_mi.
     bool const tiny_t1_match = (scratch.tiny_mode && h_xs_pinned != nullptr);
 
     if (tiny_t1_match) {
@@ -1601,55 +1598,42 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t* h_t1_mi = s_alloc_pinned_u32(stats, cap);
         if (!h_t1_mi) throw std::runtime_error("pinned alloc for h_t1_mi failed");
 
-        // Iterate (section_l, mk) bucket-pairs. Each pass H2Ds L
-        // (full section_l) + R (one bucket of section_r) into
-        // d_xs_tile, runs prepare on the tile, runs match for the
-        // single bucket_id, then D2Hs the staging output.
         uint64_t host_offset = 0;
         for (uint32_t section_l = 0; section_l < num_sections; ++section_l) {
             uint32_t const section_r = matching_section(section_l);
             uint64_t const l_off = h_xs_section_starts[section_l];
             uint64_t const l_n   = h_xs_section_starts[section_l + 1] - l_off;
             uint64_t const r_sec_off = h_xs_section_starts[section_r];
+            if (!l_n || r_sec_off == h_xs_section_starts[section_r + 1]) continue;
+
+            // Keep L at the edge selected by section order. Each R bucket
+            // abuts L, so prepare sees the same contiguous, sorted rows.
+            bool const l_first = section_l < section_r;
+            auto* const d_xs_l = l_first ? d_xs_tile : d_xs_tile + (max_pair - l_n);
+            CHECK(cudaMemcpyAsync(d_xs_l, h_xs_pinned + l_off, l_n * sizeof(XsCandidateGpu),
+                                  cudaMemcpyHostToDevice, stream));
 
             for (uint32_t mk = 0; mk < num_match_keys; ++mk) {
                 uint64_t const r_buck_off_in_sec = section_bucket_starts[section_r][mk];
                 uint64_t const r_buck_n =
                     section_bucket_starts[section_r][mk + 1] - r_buck_off_in_sec;
+                if (!r_buck_n) continue;
                 uint64_t const r_buck_abs_off = r_sec_off + r_buck_off_in_sec;
                 uint64_t const total_for_pass = l_n + r_buck_n;
                 uint32_t const bucket_begin = section_l * num_match_keys + mk;
                 uint32_t const bucket_end   = bucket_begin + 1;
 
-                // Sorted-bucket layout: smaller section first (kernel's
-                // bucket-offset binary search demands monotone bucket-id
-                // ordering across the tile).
-                if (section_l < section_r) {
-                    CHECK(cudaMemcpyAsync(d_xs_tile, h_xs_pinned + l_off,
-                                          l_n * sizeof(XsCandidateGpu),
-                                          cudaMemcpyHostToDevice, stream));
-                    CHECK(cudaMemcpyAsync(d_xs_tile + l_n,
-                                          h_xs_pinned + r_buck_abs_off,
-                                          r_buck_n * sizeof(XsCandidateGpu),
-                                          cudaMemcpyHostToDevice, stream));
-                } else {
-                    CHECK(cudaMemcpyAsync(d_xs_tile, h_xs_pinned + r_buck_abs_off,
-                                          r_buck_n * sizeof(XsCandidateGpu),
-                                          cudaMemcpyHostToDevice, stream));
-                    CHECK(cudaMemcpyAsync(d_xs_tile + r_buck_n,
-                                          h_xs_pinned + l_off,
-                                          l_n * sizeof(XsCandidateGpu),
-                                          cudaMemcpyHostToDevice, stream));
-                }
-                CHECK(cudaStreamSynchronize(stream));
+                auto* const d_xs_r = l_first ? d_xs_l + l_n : d_xs_l - r_buck_n;
+                auto* const d_xs_pair = l_first ? d_xs_l : d_xs_r;
+                CHECK(cudaMemcpyAsync(d_xs_r, h_xs_pinned + r_buck_abs_off,
+                                      r_buck_n * sizeof(XsCandidateGpu), cudaMemcpyHostToDevice, stream));
 
-                CHECK(launch_t1_match_prepare(t1p, d_xs_tile, total_for_pass,
+                CHECK(launch_t1_match_prepare(t1p, d_xs_pair, total_for_pass,
                                               d_counter, d_t1_match_temp,
                                               &t1_temp_bytes, stream));
-                CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
 
                 CHECK(launch_t1_match_range(
-                    cfg.plot_id.data(), t1p, d_xs_tile, total_for_pass,
+                    cfg.plot_id.data(), t1p, d_xs_pair, total_for_pass,
                     d_t1_meta_stage, d_t1_mi_stage, d_counter, t1_bucket_pair_cap,
                     d_t1_match_temp, bucket_begin, bucket_end, stream));
 
@@ -1711,7 +1695,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     if (!tiny_t1_match && tiled_t1_match) {
         uint32_t const num_sections   = 1u << t1p.num_section_bits;
         uint32_t const num_match_keys = 1u << t1p.num_match_key_bits;
-        uint32_t const t1_num_buckets = num_sections * num_match_keys;
         uint64_t const tile_cap_t1    = (cap + uint64_t(num_sections) - 1)
                                         / uint64_t(num_sections);
 
@@ -2563,44 +2546,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // ---------- Phase T2 sort ----------
     stats.phase = "T2 sort";
 
-    // Tiny T2 sort (Phase 1.5b): triple-val streaming partition
-    // (key, meta_u64, global_idx_u32) + per-bucket sort with packed
-    // (key << 32 | global_idx) u64 keys.
-    //
-    // Why packed u64 keys: per-bucket-local identity_idx tiebreak
-    // (the simpler approach we tried in #44) produces different
-    // equal-key ordering than Minimal/Plain's full-array sort
-    // (which tiebreaks by global identity_idx). With global_idx
-    // carried through partition + packed into the sort key, the
-    // per-bucket sort tiebreaks by ORIGINAL position — matching the
-    // global sort and preserving byte-parity.
-    //
-    // Why partition carries global_idx instead of xbits: xbits would
-    // need to stay PAIRED with meta across duplicate keys (atomic-
-    // claim partition shuffles bucket-local order). With global_idx
-    // partitioned alongside meta, sorted_global_idx after the
-    // per-bucket sort lets us gather xbits from the ORIGINAL
-    // scratch.h_t2_xbits at the right positions.
-    //
-    // Output: scratch.h_keys_merged + scratch.h_meta + scratch.h_t2_xbits
-    // hold sorted (mi, meta, xbits) on host pinned. Downstream T3
-    // match consumes these from host pinned. d_merged_vals /
-    // d_t2_keys_merged stay nullptr — no permutation needed.
-    //
-    // Peak win at k=28: -2 GB (d_t2_mi freed after partition;
-    // T2 sort gather hydration of d_t2_meta + d_t2_meta_tile
-    // eliminated; downstream T3 match reads slices from host).
+    // Tiny's partition emits each original row number with its match_info
+    // and metadata. Sorting the packed (match_info, row) key breaks ties in
+    // input order and identifies the original xbits to gather for that row.
     if (scratch.tiny_mode) {
         int const num_top_bits_t2   = std::max(4, std::min(8, cfg.k - 18));
         int const top_bit_offset_t2 = cfg.k - num_top_bits_t2;
         size_t const num_buckets_t2 = size_t{1} << num_top_bits_t2;
-
-        // Pre-compute global_idx [0..t2_count) on host pinned.
-        uint32_t* h_global_idx_in = s_alloc_pinned_u32(stats, t2_count);
-        if (!h_global_idx_in) throw std::runtime_error("pinned alloc h_global_idx failed");
-        for (uint64_t i = 0; i < t2_count; ++i) {
-            h_global_idx_in[i] = static_cast<uint32_t>(i);
-        }
 
         // Partition output arenas. Reuse scratch.h_keys_merged as
         // bucketed-keys arena (T1's sorted mi parked there is no
@@ -2613,11 +2565,11 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t* h_bucket_starts_t2s = s_alloc_pinned_u32(stats, num_buckets_t2 + 1);
         if (!h_bucket_starts_t2s) throw std::runtime_error("pinned alloc h_bucket_starts_t2s failed");
 
-        // Triple-val partition with global_idx as val2.
+        // Generate each original row index while partitioning its key and metadata.
         size_t partition_scratch_bytes = 0;
         CHECK(launch_streaming_partition_u32_u64_u32(
             nullptr, partition_scratch_bytes,
-            d_t2_mi, scratch.h_meta, h_global_idx_in,
+            d_t2_mi, scratch.h_meta, nullptr,
             scratch.h_keys_merged, h_part_meta, h_part_global_idx,
             h_bucket_starts_t2s,
             t2_count, top_bit_offset_t2, num_top_bits_t2,
@@ -2629,7 +2581,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
         CHECK(launch_streaming_partition_u32_u64_u32(
             d_partition_scratch_t2s, partition_scratch_bytes,
-            d_t2_mi, scratch.h_meta, h_global_idx_in,
+            d_t2_mi, scratch.h_meta, nullptr,
             scratch.h_keys_merged, h_part_meta, h_part_global_idx,
             h_bucket_starts_t2s,
             t2_count, top_bit_offset_t2, num_top_bits_t2,
@@ -2639,9 +2591,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // d_t2_mi no longer needed.
         s_free(stats, d_t2_mi);
         d_t2_mi = nullptr;
-
-        // global_idx input array no longer needed (carried through partition).
-        s_free_pinned(stats, h_global_idx_in);
 
         // Find max bucket size.
         uint32_t max_bucket_t2s = 0;
@@ -3410,10 +3359,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // the gather above) drops the d_t3 contribution from cap*8 to
         // cap*8/N: peak becomes 4160 + 2080/N MB. N=2 → 5200 MB at k=28.
         //
-        // After the tile loop, the staging buffers and d_t2_* are freed
-        // before allocating the full-cap d_t3 needed for T3 sort, so
-        // T3 sort itself sees a clean peak (~4160 MB) without the
-        // d_t2_* baseline weighing on it.
+        // Once the last match finishes the full-cap sorted T2 metadata is
+        // dead. Reuse it for T3 sort and park only the preceding passes.
         uint32_t const t3_num_buckets = (1u << t3p.num_section_bits)
                                       * (1u << t3p.num_match_key_bits);
         int const N = scratch.t3_tile_count;
@@ -3440,12 +3387,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // for any trivially-copyable POD of compatible alignment.
         T3PairingGpu* const h_t3 =
             reinterpret_cast<T3PairingGpu*>(scratch.h_meta);
-        // Role 3 of 3: the T3 pairing accumulator. T3PairingGpu is 8 bytes, so
-        // this is the same cap*8 extent as the two meta parks before it, and
-        // role 2's buffer was released at the T2 rehydrate.
+        // Only the passes before the last need a spill extent. The preceding
+        // T2 park was released when its metadata returned to the GPU.
         if (want_h_meta_spill) {
             t3_acc_spill = std::make_unique<pos2gpu::SpillBuffer>(
-                ensure_spill_engine(), sizeof(T3PairingGpu), cap);
+                ensure_spill_engine(), sizeof(T3PairingGpu),
+                compact_t3_park_entries(cap, N));
         }
 
         CHECK(launch_t3_match_prepare(cfg.plot_id.data(), t3p,
@@ -3454,6 +3401,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                       d_t3_match_temp, &t3_temp_bytes,
                                       stream));
 
+        uint64_t parked_count = 0;
         for (int pass = 0; pass < N; ++pass) {
             uint32_t const b_begin = uint32_t(uint64_t(pass)     * t3_num_buckets / uint64_t(N));
             uint32_t const b_end   = uint32_t(uint64_t(pass + 1) * t3_num_buckets / uint64_t(N));
@@ -3478,35 +3426,38 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     " (consider lower t3_tile_count)");
             }
             if (pass_count > cap - t3_count) throw std::runtime_error("T3 overflow");
-            if (t3_acc_spill) {
+            if (pass + 1 == N) {
+                static_assert(sizeof(T3PairingGpu) == sizeof(*d_t2_meta_sorted));
+                parked_count = t3_count;
+                d_t3 = reinterpret_cast<T3PairingGpu*>(std::exchange(d_t2_meta_sorted, nullptr));
+                if (pass_count) {
+                    CHECK(cudaMemcpyAsync(d_t3 + parked_count, d_t3_stage,
+                                          pass_count * sizeof(*d_t3),
+                                          cudaMemcpyDeviceToDevice, stream));
+                }
+            } else if (t3_acc_spill) {
                 t3_acc_spill->write_from_device(d_t3_stage, t3_count, pass_count);
             } else {
                 CHECK(cudaMemcpyAsync(h_t3 + t3_count, d_t3_stage,
                                       pass_count * sizeof(T3PairingGpu),
                                       cudaMemcpyDeviceToHost, stream));
             }
-            CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
+            if (pass + 1 < N) CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
             CHECK(cudaStreamSynchronize(stream));
             t3_count += pass_count;
         }
-        if (t3_count > cap) throw std::runtime_error("T3 overflow");
-
-        // Free staging + match temp + the T3-match inputs before the
-        // full-cap d_t3 alloc, so the H2D-back peak is just d_t3 alone.
         s_free(stats, d_t3_match_temp);
         s_free(stats, d_t3_stage);
-        s_free(stats, d_t2_meta_sorted);
         s_free(stats, d_t2_xbits_sorted);
         s_free(stats, d_t2_keys_merged);
 
-        s_malloc(stats, d_t3, cap * sizeof(T3PairingGpu), "d_t3");
         if (t3_acc_spill) {
             t3_acc_spill->drain();
-            t3_acc_spill->read_to_device(d_t3, 0, t3_count);
+            if (parked_count) t3_acc_spill->read_to_device(d_t3, 0, parked_count);
             t3_acc_spill.reset();   // role 3 over; h_meta is now dead entirely
-        } else {
+        } else if (parked_count) {
             CHECK(cudaMemcpyAsync(d_t3, h_t3,
-                                  t3_count * sizeof(T3PairingGpu),
+                                  parked_count * sizeof(T3PairingGpu),
                                   cudaMemcpyHostToDevice, stream));
         }
         CHECK(cudaStreamSynchronize(stream));
@@ -3549,6 +3500,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         throw std::runtime_error("run_gpu_pipeline_streaming: pinned_capacity " +
             std::to_string(pinned_capacity) + " < t3_count " + std::to_string(t3_count));
 
+    uint64_t* sort_alternate = nullptr;
     if (host_sort && t3_count) {
         unsigned const tiles = scratch.tiny_mode ? 4 : scratch.gather_tile_count;
         uint64_t const rows = (t3_count + tiles - 1) / tiles;
@@ -3588,14 +3540,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         size_t bytes = 0;
         cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
         CHECK(cub::DeviceRadixSort::SortKeys(nullptr, bytes, probe, t3_count, 0, 2 * cfg.k, stream));
-        uint64_t* alternate = nullptr;
         void* sort_scratch = nullptr;
-        s_malloc(stats, alternate, t3_count * sizeof(uint64_t), "T3 alternate output");
+        s_malloc(stats, sort_alternate, t3_count * sizeof(uint64_t), "T3 alternate output");
         s_malloc(stats, sort_scratch, bytes, "T3 radix scratch");
-        cub::DoubleBuffer<uint64_t> keys(d_frags_in, alternate);
+        cub::DoubleBuffer<uint64_t> keys(d_frags_in, sort_alternate);
         CHECK(cub::DeviceRadixSort::SortKeys(sort_scratch, bytes, keys, t3_count, 0, 2 * cfg.k, stream));
-        if (keys.Current() != d_frags_in) std::swap(d_frags_in, alternate);
-        s_free(stats, alternate);
+        if (keys.Current() != d_frags_in) std::swap(d_frags_in, sort_alternate);
+        if (!sink || !sink->consume_device) s_free(stats, sort_alternate);
         s_free(stats, sort_scratch);
     }
 
@@ -3604,7 +3555,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     result.t1_count = t1_count;
     result.t2_count = t2_count;
     result.t3_count = t3_count;
-    if (sink) {
+    if (sink && sink->consume_device && !host_sort) {
+        CHECK(cudaStreamSynchronize(stream));
+        bool const in_original = d_frags_in == reinterpret_cast<uint64_t*>(d_t3);
+        sink->drain_device({d_frags_in, in_original ? cap : t3_count}, t3_count,
+                           {sort_alternate, in_original ? t3_count : cap});
+        s_free(stats, sort_alternate);
+    } else if (sink) {
         if (host_sort) sink->drain_host({host_fragments, size_t(t3_count)});
         else drain_fragments(*sink, d_frags_in, t3_count, stream);
     } else if (t3_count) {

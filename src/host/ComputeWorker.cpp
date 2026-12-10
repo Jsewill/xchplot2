@@ -2586,7 +2586,8 @@ struct WorkerService::Impl
                     options.max_vram_bytes = room;
                     // Only the pooled tier overlaps a separate output consumer.
                     options.host_threads = selected->tier == "pool" ? std::max(1u, threads - 1) : threads;
-                    options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
+                    options.member_overlap = threads > 1;
+                    options.compact_transfer = options.preserve_match_scratch = true;
                     CpuWork compute(offered_cpu, scheduler.get(), cancel, threads);
                     try { gpu = std::make_unique<GpuProducer>(k, strength, options); }
                     catch (std::exception const& error) {
@@ -2628,36 +2629,44 @@ struct WorkerService::Impl
                     }
                     catch (...) { try { gpu->wait_for_output(); } catch (...) {} throw; }
                 }
-                else if ((packed_sink || manifest) && threads > 1 && gpu->compact_transfer_available() &&
+                else if ((packed_sink || manifest) && gpu->compact_transfer_available() &&
                     add(gpu->host_tiled_generation_peak_bytes(),
                         manifest ? multiply(Member::compact_bytes(k, bound), ids.size()) : 0) <= generation)
                 {
-                    // The ordered consumer owns one CPU permit for framing. The
-                    // GPU thread may wait for that consumer before its next sort.
+                    bool const overlap = threads > 1 && gpu->packed_overlap_available();
                     std::shared_future<uint64_t> output;
                     std::optional<CompactMemberReceiver> receiver;
                     size_t words = 0;
                     if (manifest) { compact.reserve(ids.size()); hash = std::make_unique<MemberBatchHash>(ids.size()); }
+                    auto receive = [&](auto const& tile, uint64_t count)
+                    {
+                        cancel.check();
+                        require(count <= bound, "worker GPU output exceeds admitted fragment bound");
+                        if (packed_sink) { packed_sink(tile, count); return; }
+                        CpuWork cpu(offered_cpu, scheduler.get(), cancel);
+                        if (!tile.boundaries.empty())
+                        { receiver.emplace(k, size_t(count), true, hash.get()); words = 0; }
+                        receiver->append(tile); words += tile.words.size();
+                        if (words == (count * (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS) + 63) / 64)
+                        { compact.push_back(receiver->finish()); receiver.reset(); }
+                    };
                     try
                     {
                         for (auto const& id : ids)
                         {
                             cancel.check();
-                            CpuWork compute(offered_cpu, scheduler.get(), cancel, threads - 1);
-                            output = gpu->generate_packed_into_async(id, [&](auto const& tile, uint64_t count)
+                            // Leave a permit for an overlapped consumer. A synchronous
+                            // drain releases generation permits before framing its tiles.
+                            std::optional<CpuWork> compute(std::in_place, offered_cpu, scheduler.get(), cancel,
+                                                          overlap ? threads - 1 : threads);
+                            if (overlap) output = gpu->generate_packed_into_async(id, receive);
+                            else gpu->generate_packed_into(id, [&](auto const& tile, uint64_t count)
                             {
-                                cancel.check();
-                                require(count <= bound, "worker GPU output exceeds admitted fragment bound");
-                                if (packed_sink) { packed_sink(tile, count); return; }
-                                CpuWork cpu(offered_cpu, scheduler.get(), cancel);
-                                if (!tile.boundaries.empty())
-                                { receiver.emplace(k, size_t(count), true, hash.get()); words = 0; }
-                                receiver->append(tile); words += tile.words.size();
-                                if (words == (count * (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS) + 63) / 64)
-                                { compact.push_back(receiver->finish()); receiver.reset(); }
+                                compute.reset();
+                                receive(tile, count);
                             });
                         }
-                        output.get();
+                        if (output.valid()) output.get();
                     }
                     catch (...) { if (output.valid()) output.wait(); throw; }
                     delivered_packed = true;

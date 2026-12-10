@@ -30,7 +30,7 @@ if(_xchplot2_parity_names)
 endif()
 # These tests allocate through the CUDA runtime, including in a combined SYCL build.
 if(BUILD_TESTING AND TARGET aes_parity)
-    set_tests_properties(aes_parity aes_bs_parity xs_parity t1_parity t2_parity t3_parity cuda_spill_ops_test cuda_cooperative_parity gpu_solver_filter_parity
+    set_tests_properties(aes_parity aes_bs_parity xs_parity t1_parity t2_parity t3_parity cuda_spill_ops_test cuda_streaming_partition_parity cuda_cooperative_parity gpu_solver_filter_parity
         PROPERTIES LABELS cuda-required)
 endif()
 if(BUILD_TESTING AND TARGET group_dashboard_console_test)

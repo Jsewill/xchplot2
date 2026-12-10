@@ -655,7 +655,7 @@ endif()
 # device-link step requires (it doesn't honour
 # --allow-multiple-definition).
 foreach(t IN ITEMS aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench
-                   xs_parity xs_bench t1_parity t1_debug t2_parity t3_parity)
+                   xs_parity xs_bench t1_parity t1_debug t2_parity t3_parity cuda_streaming_partition_parity)
     add_executable(${t} tools/parity/${t}.cu $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
     target_link_libraries(${t} PRIVATE pos2_gpu_host)
 endforeach()
@@ -689,7 +689,7 @@ set_target_properties(cuda_spill_ops_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$
 
 # Group binaries under build/tools/...
 set_target_properties(xchplot2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/xchplot2")
-foreach(t aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench xs_parity xs_bench t1_parity t1_debug t2_parity t3_parity)
+foreach(t aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench xs_parity xs_bench t1_parity t1_debug t2_parity t3_parity cuda_streaming_partition_parity)
     set_target_properties(${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
 endforeach()
 
