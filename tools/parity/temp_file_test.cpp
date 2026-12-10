@@ -17,7 +17,9 @@
 #include <string>
 #include <vector>
 #ifdef TEMP_FILE_TEST_WRAP_ALLOCATION
+#include <linux/magic.h>
 #include <sys/mman.h>
+#include <sys/vfs.h>
 static int reservation_error = 0;
 static bool reject_mapping = false;
 extern "C" int __real_fallocate(int, int, off_t, off_t);
@@ -25,11 +27,6 @@ extern "C" int __wrap_fallocate(int fd, int mode, off_t offset, off_t bytes)
 {
     if (reservation_error) { errno = reservation_error; return -1; }
     return __real_fallocate(fd, mode, offset, bytes);
-}
-extern "C" int __real_posix_fallocate(int, off_t, off_t);
-extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t bytes)
-{
-    return reservation_error ? reservation_error : __real_posix_fallocate(fd, offset, bytes);
 }
 extern "C" void* __real_mmap(void*, size_t, int, int, int, off_t);
 extern "C" void* __wrap_mmap(void* request, size_t bytes, int prot, int flags, int fd, off_t offset)
@@ -75,24 +72,60 @@ int main()
         all_ok = check(actual == sentinel, "mapping a shorter view preserves the file tail") && all_ok;
     }
 #ifdef TEMP_FILE_TEST_WRAP_ALLOCATION
-    {
-        pos2gpu::TempFile file;
-        reservation_error = EOPNOTSUPP;
+    std::string backed_directory;
+    for (auto const& dir : {temp, std::string("/dev/shm"), std::string("/tmp")}) {
+        struct statfs fs{};
+        if (!::statfs(dir.c_str(), &fs) && static_cast<unsigned>(fs.f_type) == TMPFS_MAGIC &&
+            pos2gpu::TempFile::dir_problem(dir).empty()) {
+            backed_directory = dir;
+            break;
+        }
+    }
+    reservation_error = EOPNOTSUPP;
+    if (backed_directory.empty() && pos2gpu::TempFile::dir_problem(temp, true).empty()) backed_directory = temp;
+    if (!backed_directory.empty()) {
+        pos2gpu::TempFile file(backed_directory);
         file.preallocate(8192); // Streamed I/O can grow on demand.
         auto* data = static_cast<std::uint8_t*>(file.map(4096));
+        all_ok = check(data[0] == 0 && data[4095] == 0, "fresh fallback mapping reads as zero") && all_ok;
         data[0] = 17; data[4095] = 31;
         file.unmap();
         std::uint8_t first = 0, last = 0;
         file.pread_at(0, &first, 1); file.pread_at(4095, &last, 1);
-        all_ok = check(first == 17 && last == 31, "mapped writes succeed without native or POSIX preallocation") && all_ok;
-        reservation_error = 0;
+        all_ok = check(first == 17 && last == 31, "mapped writes succeed with a sequentially allocated range") && all_ok;
+        file.pwrite_at(1u << 20, &last, 1);
+        data = static_cast<std::uint8_t*>(file.map(4096));
+        all_ok = check(data[0] == first && data[4095] == last, "a backed shorter view can precede a sparse tail") && all_ok;
+        file.unmap();
+        std::uint8_t suffix = 0;
+        file.pread_at(1u << 20, &suffix, 1);
+        all_ok = check(suffix == last, "shorter fallback mapping preserves data beyond the view") && all_ok;
+    }
+    reservation_error = 0;
+    {
+        pos2gpu::TempFile file;
+        struct statfs fs{};
+        if (!::fstatfs(file.fd(), &fs) && static_cast<unsigned>(fs.f_type) == OVERLAYFS_SUPER_MAGIC) {
+            // The underlying data can use CoW even when overlay returns a
+            // complete, unshared FIEMAP for this file.
+            reservation_error = EOPNOTSUPP;
+            auto const problem = pos2gpu::TempFile::dir_problem(temp, true);
+            auto const streamed = pos2gpu::TempFile::dir_problem(temp);
+            reservation_error = 0;
+            all_ok = check(problem.find("cannot confirm private backing") != std::string::npos && streamed.empty(),
+                           "stacked filesystem can stream scratch when native reservation is unavailable") && all_ok;
+        }
         reject_mapping = true;
         bool diagnostic = false;
         try { file.map(4096); } catch (std::exception const& error) {
             diagnostic = std::string(error.what()).find("--temp-dir that supports writable file mapping") != std::string::npos;
         }
+        auto const mapping_problem = pos2gpu::TempFile::dir_problem(temp, true);
+        auto const streaming_problem = pos2gpu::TempFile::dir_problem(temp);
         reject_mapping = false;
         all_ok = check(diagnostic, "missing writable mapping identifies the scratch-directory choice") && all_ok;
+        all_ok = check(mapping_problem.find("supports writable file mapping") != std::string::npos && streaming_problem.empty(),
+                       "mapping probe rejects a stream-only directory without disabling positional I/O") && all_ok;
         reservation_error = ENOSPC;
         bool full = false;
         try { file.map(8192); } catch (std::exception const& error) {
@@ -100,6 +133,28 @@ int main()
         }
         reservation_error = 0;
         all_ok = check(full, "real space exhaustion is reported before mapping") && all_ok;
+    }
+    {
+        pos2gpu::TempFile file(backed_directory.empty() ? temp : backed_directory);
+        constexpr off_t view = 64 << 10;
+        std::uint8_t marker = 37;
+        file.pwrite_at(0, &marker, 1);
+        // Blocks beyond EOF make the aggregate count look sufficient even
+        // though only the first page of the mapped range has backing.
+        if (!::ftruncate(file.fd(), view) && !__real_fallocate(file.fd(), FALLOC_FL_KEEP_SIZE, 2 * view, view)) {
+            struct stat st{};
+            all_ok = check(!::fstat(file.fd(), &st) && st.st_size == view && st.st_blocks * 512 >= view,
+                           "sparse fixture has enough blocks outside its writable view") && all_ok;
+            reservation_error = EOPNOTSUPP;
+            bool refused = false;
+            try { file.map(view); } catch (std::runtime_error const& e) {
+                refused = std::string(e.what()).find("cannot confirm private backing") != std::string::npos;
+            }
+            reservation_error = 0;
+            std::uint8_t actual = 0;
+            file.pread_at(0, &actual, 1);
+            all_ok = check(refused && actual == marker, "fallback mapping rejects a hole despite allocation beyond EOF") && all_ok;
+        }
     }
 #endif
 

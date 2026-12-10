@@ -54,12 +54,11 @@ public:
 
     // Pageable, file-backed home for a CPU-touched buffer (the host-RAM
     // disk-offload; see the README's "Host RAM and disk-offload").
-    // Sizes the file to `bytes` and maps it read/write and shared for CPU
-    // access. Device transfers go through SpillEngine's pinned staging
-    // windows; directly registering a file mapping for DMA can stall in
-    // filesystem writeback. Unlike pinned pages, these are reclaimable:
-    // under memory pressure the kernel writes dirty
-    // pages back to THIS temp file (not swap) and evicts clean ones, so
+    // Reserves and maps the requested range read/write and shared for CPU
+    // access, preserving data beyond a shorter view. Device transfers go
+    // through SpillEngine's pinned staging windows. Registering a file
+    // mapping for DMA can stall in filesystem writeback. Under memory
+    // pressure the kernel writes dirty pages to this file and evicts clean ones, so
     // the resident set can fall below `bytes`. Only ONE mapping per
     // TempFile; call unmap() (or let the destructor run) to release it.
     // NOT usable for buffers a device KERNEL writes via USM-host — the

@@ -50,14 +50,17 @@ bool reserve_private_file(int fd, std::uint64_t bytes, Write write)
 #if defined(__linux__)
     if (bytes > std::uint64_t(std::numeric_limits<off_t>::max()))
         throw std::system_error(EFBIG, std::generic_category(), "reserve private file");
-    // The POSIX implementation can emulate allocation using positional I/O.
-    // Limit it to the tail so it cannot rewrite a byte of a committed plot.
-    int error;
-    do { error = ::posix_fallocate(fd, static_cast<off_t>(size), static_cast<off_t>(bytes - size)); } while (error == EINTR);
-    if (!error) return occupied >= size || confirmed();
+    // A filesystem can support ordinary allocation without KEEP_SIZE. Try the
+    // kernel directly so libc cannot issue a separate write for each block,
+    // bypassing the caller's cancellation and farm I/O limits.
+    int result;
+    do { result = group_grow::file_io::allocate_file(fd, 0, static_cast<off_t>(size), static_cast<off_t>(bytes - size)); }
+    while (result && errno == EINTR);
+    if (!result) return occupied >= size || confirmed();
+    int const error = errno;
     if (!unsupported_reservation(error)) throw std::system_error(error, std::generic_category(), "reserve private file");
 #endif
-    static constexpr std::array<std::uint8_t, 64 << 10> zeros{};
+    static constexpr std::array<std::uint8_t, 256 << 10> zeros{};
     for (auto offset = size; offset < bytes;) {
         auto const count = std::min<std::uint64_t>(bytes - offset, zeros.size());
         write(offset, zeros.data(), std::size_t(count));

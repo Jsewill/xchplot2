@@ -3,6 +3,7 @@
 
 #include "host/TempFile.hpp"
 #include "host/FileReservation.hpp"
+#include "host/GroupFile.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -22,6 +23,9 @@
 #include <sys/mman.h>
 #include <sys/vfs.h>    // statfs / struct statfs — dir_is_ram_backed
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/magic.h>
+#endif
 #endif
 
 namespace pos2gpu {
@@ -61,6 +65,83 @@ DWORD transfer_at(int fd, std::uint64_t offset, void* data, std::size_t bytes, b
 
 } // namespace
 #endif
+
+namespace {
+
+// A block count covers the entire file, including allocations beyond EOF.
+// After writing the private tail, check the actual range that will be mapped.
+bool mapping_range_backed(int fd, std::uint64_t bytes)
+{
+#ifdef __linux__
+    struct statfs fs{};
+    if (::fstatfs(fd, &fs))
+        throw std::system_error(errno, std::generic_category(), "inspect spill filesystem");
+    auto const type = static_cast<unsigned>(fs.f_type);
+    if (type == TMPFS_MAGIC) {
+        // shmem implements SEEK_HOLE from its page map. Other filesystems may
+        // legally return EOF even for a completely sparse file.
+        off_t const position = ::lseek(fd, 0, SEEK_CUR);
+        if (position == -1) throw std::system_error(errno, std::generic_category(), "inspect spill file position");
+        off_t const hole = ::lseek(fd, 0, SEEK_HOLE);
+        if (hole == -1) {
+            if (errno == ENXIO) return false;
+            throw std::system_error(errno, std::generic_category(), "inspect spill file holes");
+        }
+        if (::lseek(fd, position, SEEK_SET) == -1)
+            throw std::system_error(errno, std::generic_category(), "restore spill file position");
+        return static_cast<std::uint64_t>(hole) >= bytes;
+    }
+
+    if (type == BTRFS_SUPER_MAGIC) {
+        // Even an exclusive Btrfs data extent normally needs new blocks on
+        // overwrite. An unshared NOCOW file can reuse its existing blocks.
+        int flags = 0;
+        if (::ioctl(fd, FS_IOC_GETFLAGS, &flags)) {
+            if (group_grow::file_io::extent_map_unavailable(errno)) return false;
+            throw std::system_error(errno, std::generic_category(), "inspect spill file flags");
+        }
+        if (!(flags & FS_NOCOW_FL)) return false;
+    } else if (type != EXT4_SUPER_MAGIC && type != XFS_SUPER_MAGIC &&
+               type != MSDOS_SUPER_MAGIC && type != group_grow::file_io::exfat_magic) {
+        // FIEMAP describes the current blocks. Stacked, remote and unfamiliar
+        // filesystems can still need new space to overwrite a private extent.
+        return false;
+    }
+    std::uint64_t covered = 0;
+    bool const mapped = group_grow::file_io::inspect_file_extents(fd, bytes, FIEMAP_FLAG_SYNC, [&](auto const& extent) {
+        // Unwritten extents have reserved blocks and read as zero. Count only
+        // contiguous private extents with a known, unencoded allocation.
+        constexpr unsigned allowed = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_UNWRITTEN | FIEMAP_EXTENT_MERGED;
+        if (!(extent.fe_flags & ~allowed) && extent.fe_logical == covered)
+            covered += std::min<std::uint64_t>(bytes - covered, extent.fe_length);
+    }, "inspect spill file extents");
+    return mapped && covered == bytes;
+#elif defined(_WIN32)
+    HANDLE const file = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_STANDARD_INFO size{};
+    if (!::GetFileInformationByHandle(file, &info) ||
+        !::GetFileInformationByHandleEx(file, FileStandardInfo, &size, sizeof(size)))
+        throw std::system_error(int(::GetLastError()), std::system_category(), "inspect spill file allocation");
+    // These local formats allocate the full range of a regular, non-sparse
+    // file. Remote, copy-on-write and unfamiliar volumes need native reservation.
+    wchar_t volume[64]{}, format[32]{};
+    DWORD features = 0;
+    if (!::GetFinalPathNameByHandleW(file, volume, 64, VOLUME_NAME_GUID) ||
+        !::GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &features, format, 32) ||
+        (features & FILE_SUPPORTS_BLOCK_REFCOUNTING) || (info.dwFileAttributes &
+            (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_INTEGRITY_STREAM)))
+        return false;
+    return (!_wcsicmp(format, L"NTFS") || !_wcsicmp(format, L"FAT") || !_wcsicmp(format, L"FAT32") || !_wcsicmp(format, L"exFAT")) &&
+           size.EndOfFile.QuadPart >= static_cast<LONGLONG>(bytes) && size.AllocationSize.QuadPart >= static_cast<LONGLONG>(bytes);
+#else
+    // The Linux and Windows GPU backends provide the allocation checks above.
+    (void)fd; (void)bytes;
+    return false;
+#endif
+}
+
+} // namespace
 
 std::string TempFile::resolve_dir(std::string_view explicit_dir)
 {
@@ -113,7 +194,9 @@ std::string TempFile::dir_problem(std::string const& dir, bool needs_mapping)
         TempFile probe(resolved);
         char const byte = 0;
         probe.pwrite_at(0, &byte, 1);
-        if (needs_mapping) probe.map(1);
+        // A one-byte file can live inline in metadata even when the volume
+        // provides private data extents for the spill's page-sized mappings.
+        if (needs_mapping) probe.map(static_cast<std::size_t>(std::max(4096L, group_grow::file_io::page_size())));
         return {};
     } catch (std::exception const& e) {
         return e.what();
@@ -294,10 +377,11 @@ void* TempFile::map(std::size_t bytes)
     std::string const context = "map " + std::to_string(bytes) + " spill bytes on " + path_;
     if (!try_preallocate(bytes)) {
         try {
-            if (!reserve_private_file(fd_, bytes, [this](auto offset, auto data, auto size) { pwrite_at(offset, data, size); }))
-                throw std::runtime_error("filesystem could not confirm the reserved blocks");
+            (void)reserve_private_file(fd_, bytes, [this](auto offset, auto data, auto size) { pwrite_at(offset, data, size); });
+            if (!mapping_range_backed(fd_, bytes))
+                throw std::runtime_error("filesystem cannot confirm private backing for the requested writable mapping");
         } catch (std::exception const& error) {
-            throw std::runtime_error(context + ": " + error.what() + ". Select a --temp-dir with allocatable disk space");
+            throw std::runtime_error(context + ": " + error.what() + ". Select a --temp-dir that can reserve storage for writable file mapping");
         }
     }
     auto mapping_error = [&](std::error_code error, bool unsupported) {

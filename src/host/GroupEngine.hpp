@@ -680,12 +680,11 @@ inline std::array<uint8_t, 32> grow_digest(std::span<uint8_t const> bytes, Codec
 }
 inline uint64_t grow_add(uint64_t a, uint64_t b)
 {
-    require(b <= uint64_t(INT64_MAX) && a <= uint64_t(INT64_MAX) - b, "group file offset overflow");
-    return a + b;
+    return file_io::add_offset(a, b);
 }
 #ifdef __linux__
-inline bool extent_map_unavailable(int error)
-{ return error == EINVAL || error == EOPNOTSUPP || error == ENOTTY || error == ENOSYS; }
+using file_io::extent_map_unavailable;
+using file_io::inspect_file_extents;
 
 inline uint32_t growth_filesystem(int fd)
 {
@@ -711,32 +710,6 @@ inline bool growth_needs_cow_headroom(int fd)
     return true;
 }
 
-template<class Observe>
-inline bool inspect_file_extents(int fd, uint64_t bytes, uint32_t flags, Observe observe, char const* unavailable)
-{
-    alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
-    for (uint64_t position = 0; position < bytes;)
-    {
-        data.fill(0);
-        auto* map = reinterpret_cast<struct fiemap*>(data.data());
-        map->fm_start = position; map->fm_length = bytes - position;
-        map->fm_flags = flags; map->fm_extent_count = 64;
-        if (::ioctl(fd, FS_IOC_FIEMAP, map))
-        {
-            int const error = errno;
-            if (!extent_map_unavailable(error)) throw std::system_error(error, std::generic_category(), unavailable);
-            return false;
-        }
-        if (!map->fm_mapped_extents) break;
-        auto const* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
-        for (uint32_t i = 0; i < map->fm_mapped_extents; ++i) observe(extents[i]);
-        auto const& last = extents[map->fm_mapped_extents - 1];
-        uint64_t const next = grow_add(last.fe_logical, last.fe_length);
-        require(next > position, "invalid construction extent map"); position = next;
-        if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
-    }
-    return true;
-}
 // Keep rejecting extents positively identified as shared. When the mapping
 // API is unavailable, return the complete prefix that might need a CoW copy.
 inline uint64_t possible_shared_prefix(int fd, uint64_t bytes, char const* shared, char const* unavailable)
