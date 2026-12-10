@@ -1488,6 +1488,7 @@ private:
 #if defined(GROW_TEST_CONSTRUCTION) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
 // Owner parity fixtures can supply a ready private GPU without GPU hardware.
 std::optional<std::chrono::nanoseconds> (*fixture_ready_gpu_singleton)() = nullptr;
+thread_local std::function<group_grow::pool::Resources(uint32_t)> fixture_private_resources;
 #endif
 
 struct Backend
@@ -1504,7 +1505,7 @@ struct Backend
     std::shared_ptr<group_grow::PoolRemoteEncoder> pool_remote;
 #ifdef GROW_TEST_CONSTRUCTION
     std::shared_ptr<group_grow::RemoteEncoder> test_remote;
-    std::function<group_grow::pool::Resources(uint32_t)> test_local_resources;
+    std::function<group_grow::pool::Resources(uint32_t)> test_local_resources = fixture_private_resources;
 #endif
     std::mutex pool_mutex;
     uint64_t pool_retained = 0;
@@ -2320,7 +2321,7 @@ struct Backend
     }
 
     bool admit_gpu_generation(Arguments const& args, uint64_t fixed, uint64_t owned, uint64_t borrowed,
-                              std::optional<uint64_t> available = {}, uint64_t retained = 0)
+                              std::optional<uint64_t> available = {}, uint64_t retained = 0, uint64_t* rejected_peak = nullptr)
     {
         // Automatic raw output may use the existing final-member lease when
         // its owning copy cannot fit. Never re-enable overlap on a reused
@@ -2333,7 +2334,23 @@ struct Backend
             (sum(fixed, owned) > args.max_ram || !fits_headroom(owned)))
             generation_overlap = false;
         auto const peak = args.member_storage == "raw" && !generation_overlap ? borrowed : owned;
-        return sum(fixed, peak) <= args.max_ram && fits_headroom(peak);
+        if (sum(fixed, peak) <= args.max_ram && fits_headroom(peak)) return true;
+        if (rejected_peak) *rejected_peak = peak;
+        return false;
+    }
+
+    static std::string gpu_memory_error(std::string const& tier, uint64_t required, uint64_t cap,
+                                        uint64_t additional, std::optional<uint64_t> available)
+    {
+        auto message = "GPU tier " + tier + " requires " + farming_size(required) +
+            " of host RAM. --max-host-ram is " + farming_size(cap) + ". The producer needs " +
+            farming_size(additional) + " of additional host RAM";
+        if (available) message += " and " + farming_size(*available) + " is available";
+        message += ".";
+        if (required > cap) message += " Set --max-host-ram to at least " + std::to_string(required) + " bytes.";
+        if (available && additional > *available) message += " Free at least " +
+            farming_size(additional - *available) + " of host RAM before retrying.";
+        return message;
     }
 
     void initialize(Arguments const& args, Identity const& identity, uint64_t fixed, bool fixture, bool input = false)
@@ -2383,9 +2400,13 @@ struct Backend
             options.compact_transfer = options.member_overlap;
             gpu = std::make_unique<group_grow::GpuProducer>(identity.params.get_k(),
                 identity.params.get_strength(), options);
-            require(admit_gpu_generation(args, fixed, input ? gpu->host_tiled_generation_peak_bytes() : generation_peak(identity, args),
-                        generation_peak(identity, args, true), available_host_bytes(), retained()),
-                    "GPU producer model exceeds --max-host-ram or available host memory");
+            auto const available = available_host_bytes();
+            auto const held = retained();
+            uint64_t rejected_peak = 0;
+            if (!admit_gpu_generation(args, fixed, input ? gpu->host_tiled_generation_peak_bytes() : generation_peak(identity, args),
+                    generation_peak(identity, args, true), available, held, &rejected_peak))
+                throw std::runtime_error(gpu_memory_error(gpu->tier(), sum(fixed, rejected_peak), args.max_ram,
+                    rejected_peak - std::min(rejected_peak, held), available));
             mode = "gpu";
             gpu_label = pos2gpu::gpu_display_label(gpu->device_id());
             tier = gpu->tier();

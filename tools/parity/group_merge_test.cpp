@@ -182,8 +182,21 @@ void test_producer_options()
     backend.generation_overlap = true;
     require(backend.admit_gpu_generation(args, 0, 5 * mib, 4 * mib, 3 * mib, 2 * mib) && backend.generation_overlap,
         "exact live owning headroom unnecessarily disabled overlap");
-    require(!backend.admit_gpu_generation(args, 0, 5 * mib, 4 * mib, 2 * mib - 1, 2 * mib),
+    uint64_t rejected_peak = 0;
+    require(!backend.admit_gpu_generation(args, 0, 5 * mib, 4 * mib, 2 * mib - 1, 2 * mib, &rejected_peak) &&
+            rejected_peak == 4 * mib,
         "live borrowed fallback exceeded available headroom");
+    auto const limited = Backend::gpu_memory_error("compact", 6 * mib, 5 * mib, 2 * mib, mib);
+    require(limited.find("GPU tier compact requires 6.00 MiB") != std::string::npos &&
+            limited.find("--max-host-ram is 5.00 MiB") != std::string::npos &&
+            limited.find("2.00 MiB of additional host RAM and 1.00 MiB is available") != std::string::npos &&
+            limited.find("at least 6291456 bytes") != std::string::npos &&
+            limited.find("Free at least 1.00 MiB") != std::string::npos,
+        "GPU rejection lost the tier, configured limit, or live memory shortfall");
+    auto const live = Backend::gpu_memory_error("plain", 6 * mib, 7 * mib, 2 * mib, mib);
+    auto const capped = Backend::gpu_memory_error("plain", 6 * mib, 5 * mib, 2 * mib, {});
+    require(live.find("Set --max-host-ram") == std::string::npos && capped.find("is available") == std::string::npos &&
+            capped.find("Free at least") == std::string::npos, "GPU rejection recommended changing an unrelated limit");
     backend.generation_overlap = true; args.generation_overlap_auto = false;
     require(!backend.admit_gpu_generation(args, 0, 5 * mib, 4 * mib, 2 * mib, 2 * mib) && backend.generation_overlap,
         "live headroom silently disabled explicit overlap");
