@@ -276,9 +276,11 @@ working set. If the remaining working set still does not fit, it refuses the plo
 
 A numeric `--max-host-ram` applies to the whole work queue. Native CPU workers
 share that budget with GPU workers. The persistent GPU pool can use fewer
-drain buffers, and streaming GPU tiers can also spill tables. A CPU-only
-job with `--max-host-ram min` runs one member at a time. Linux admission
-uses the memory available inside the process’s cgroup.
+drain buffers, and streaming GPU tiers can also spill tables.
+With `--max-host-ram min`, the work queue uses one plotting worker. If a
+GPU's tier cannot use the selected scratch directory, the queue can use the
+next eligible GPU. Linux admission uses the memory available inside the
+process’s cgroup.
 The diagnostic `--sycl-cpu-test on` runs a device implementation on host
 memory and requires an uncapped test run. Use the native CPU backend for a
 RAM-limited CPU job.
