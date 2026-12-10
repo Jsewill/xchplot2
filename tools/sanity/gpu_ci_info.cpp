@@ -13,8 +13,9 @@ int main(int argc, char** argv)
 {
     try {
         bool const group_pool = argc == 3 && std::string(argv[2]) == "--group-pool-k18";
-        if (argc != 2 && !group_pool)
-            throw std::runtime_error("usage: gpu_ci_info cuda|hip|level_zero|opencl [--group-pool-k18]");
+        bool const group_compact = argc == 3 && std::string(argv[2]) == "--group-compact-k28";
+        if (argc != 2 && !group_pool && !group_compact)
+            throw std::runtime_error("usage: gpu_ci_info cuda|hip|level_zero|opencl [--group-pool-k18|--group-compact-k28]");
         auto const devices = pos2gpu::list_gpu_devices();
         if (devices.size() != 1)
             throw std::runtime_error("GPU CI requires exactly one visible GPU; isolate the runner device");
@@ -36,6 +37,16 @@ int main(int argc, char** argv)
         char const* kind = !unified ? "unknown" : (*unified ? "shared" : "dedicated");
         if (!free_bytes || !devices.front().vram_bytes)
             throw std::runtime_error("GPU memory inventory is empty");
+        if (group_compact) {
+            // The two rows use one producer. The ordinary Compact host estimate
+            // keeps two extra full output slots, covering the packed member
+            // and incremental writers in this two-row qualification fixture.
+            std::printf("compact_s2=%zu compact_s3=%zu host_bytes=%zu free_bytes=%zu host_available_bytes=%llu\n",
+                        pos2gpu::streaming_peak_bytes(28, 2), pos2gpu::streaming_peak_bytes(28, 3),
+                        pos2gpu::streaming_compact_host_bytes(28), free_bytes,
+                        static_cast<unsigned long long>(group_grow::profile_detail::available_memory()));
+            return 0;
+        }
         if (group_pool) {
             // These are sizing queries. Exercise both the compact table budget
             // and the coarse-index floor without allocating a commercial plot.

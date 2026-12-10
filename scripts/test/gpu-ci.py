@@ -196,7 +196,26 @@ def cpu_reference(binary, label, vector, reference, ram_flags, run):
         + (["--raw"] if vector["raw"] else []))
 
 
-def mixed_group_batch(binary, baseline, work, ram_flags, run, verify):
+def mixed_group_tier(probe, args, info, logs, run):
+    if not (sys.platform.startswith("linux") and args.backend == "hip" and args.archive and args.suite == "correctness"):
+        return "auto"
+    run("group-compact-k28", [probe, args.backend, "--group-compact-k28"])
+    match = re.search(r"^compact_s2=(\d+) compact_s3=(\d+) host_bytes=(\d+) free_bytes=(\d+) host_available_bytes=(\d+)$",
+                      (logs / "group-compact-k28.log").read_text(encoding="utf-8", errors="replace"), re.MULTILINE)
+    if not match:
+        raise ValueError("Missing grouped Compact memory inventory")
+    s2, s3, host, free, available = map(int, match.groups())
+    if min(s2, s3, host) <= 0:
+        raise ValueError("Invalid grouped Compact memory inventory")
+    device = max(s2, s3) + info["margin_bytes"]
+    if args.max_host_ram_gib is not None and host > args.max_host_ram_gib * 1024 * MIB:
+        return "auto"
+    if info["memory_kind"] != "dedicated":
+        host += device
+    return "compact" if device <= free and host <= available else "auto"
+
+
+def mixed_group_batch(binary, baseline, work, ram_flags, run, verify, tier="auto"):
     first = (baseline["k"], baseline["strength"], baseline["group_id"])
     rows = [first, (baseline["k"], 3, "cd" * 32)]
     if baseline["k"] == 18:
@@ -208,7 +227,7 @@ def mixed_group_batch(binary, baseline, work, ram_flags, run, verify):
     run(f"group-mixed-k{baseline['k']}",
         [binary, "batch", manifest, "--compute", "off", "--devices", "gpu0",
          "--workers", "2", "--construction", "incremental", "--member-storage", "compact",
-         "--no-progress", "--config", os.devnull, *ram_flags], cwd=work)
+         "--no-progress", "--config", os.devnull, *ram_flags] + (["--tier", tier] if tier != "auto" else []), cwd=work)
     results = []
     for k, strength, group_id in rows:
         case = f"group-mixed-k{k}-s{strength}"
@@ -226,7 +245,7 @@ def mixed_group_batch(binary, baseline, work, ram_flags, run, verify):
             raise RuntimeError(f"{case}: grouped output differs from its single-row CPU reference")
         results.append(dict(k=k, strength=strength, full_proofs_validated=verify(case + "-proofs", plot)))
         plot.unlink()
-    return dict(rows=results)
+    return dict(tier=tier, rows=results)
 
 
 def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
@@ -572,7 +591,9 @@ def main():
                     reference.unlink()
                     plot.unlink()
                 if "pinned" in info and args.suite in ("quick", "correctness", "vram"):
-                    summary["mixed_groups"] = mixed_group_batch(binary, summary["vectors"][0], work, ram_flags, run, verify)
+                    mixed_tier = mixed_group_tier(probe, args, info, logs, run)
+                    summary["mixed_groups"] = mixed_group_batch(binary, summary["vectors"][0], work, ram_flags,
+                                                               run, verify, mixed_tier)
                 if args.suite == "correctness":
                     summary["group_handoff"] = grouped_handoff(
                         binary, probe, args, info, env, work, logs, run, verify)

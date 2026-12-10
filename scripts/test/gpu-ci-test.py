@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 import zipfile
 
@@ -77,6 +78,53 @@ rejects(select, dict(small, free_bytes=500 * MIB), 2048)
 rejects(select, dict(small, free_bytes=1228 * MIB), 2048)
 rejects(select, dict(info, free_bytes=2048 * MIB), 8192)
 rejects(select, dict(small, free_bytes=1228 * MIB - 1), 2048)
+
+with tempfile.TemporaryDirectory() as directory, patch.object(sys, "platform", "linux"):
+    root = Path(directory)
+    args = SimpleNamespace(backend="hip", suite="correctness", archive=True, max_host_ram_gib=2)
+    group_info = dict(memory_kind="dedicated", margin_bytes=MIB)
+    host = 2 * 1024 * MIB
+    probe_calls = []
+
+    def mixed_tier(s2=2*MIB, s3=3*MIB, free=4*MIB, available=host):
+        def probe(label, command):
+            probe_calls.append(command)
+            assert command == ["probe", "hip", "--group-compact-k28"]
+            (root / (label + ".log")).write_text(
+                f"compact_s2={s2} compact_s3={s3} host_bytes={host} free_bytes={free} host_available_bytes={available}\n")
+        return ci["mixed_group_tier"]("probe", args, group_info, root, probe)
+
+    assert mixed_tier() == "compact"
+    assert mixed_tier(free=4*MIB - 1) == "auto" and mixed_tier(s2=4*MIB) == "auto"
+    assert mixed_tier(available=host - 1) == "auto"
+    args.max_host_ram_gib = 1
+    assert mixed_tier() == "auto"
+    args.max_host_ram_gib = None
+    group_info["memory_kind"] = "shared"
+    assert mixed_tier() == "auto" and mixed_tier(available=host + 4*MIB) == "compact"
+    before = len(probe_calls)
+    for args.backend, args.suite, args.archive in (("cuda", "correctness", True), ("hip", "quick", True),
+                                                  ("hip", "vram", True), ("hip", "correctness", None)):
+        assert mixed_tier() == "auto"
+    assert len(probe_calls) == before
+
+    for tier in ("auto", "compact"):
+        def run_mixed(label, command, **kwargs):
+            if label == "group-mixed-k28":
+                assert command.count("--tier") == int(tier == "compact") and "--max-vram" not in command
+                if tier == "compact":
+                    assert command[command.index("--tier") + 1] == "compact"
+                for strength in (2, 3):
+                    (root / f"mixed-k28-s{strength}.gplot").write_bytes(bytes([strength]))
+            else:
+                assert label == "group-mixed-k28-s3-reference"
+                (root / "mixed-reference.gplot").write_bytes(bytes([3]))
+            assert command[command.index("--max-host-ram") + 1] == "2G"
+
+        baseline = dict(vectors[0], reference_sha256=hashlib.sha256(bytes([2])).hexdigest())
+        result = ci["mixed_group_batch"]("binary", baseline, root, ["--max-host-ram", "2G"], run_mixed,
+                                         lambda label, plot: plot.read_bytes()[0], tier)
+        assert result == dict(tier=tier, rows=[dict(k=28, strength=s, full_proofs_validated=s) for s in (2, 3)])
 
 env = ci["test_environment"]({"PATH": "/bin", "LD_LIBRARY_PATH": "/toolchain",
     "POS2GPU_MAX_VRAM_MB": "2048", "POS2GPU_SKIP_SELFTEST": "1",
