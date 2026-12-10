@@ -134,34 +134,39 @@ public:
     {
         std::lock_guard lock(mutex_);
         size_t const root = add_root(std::move(directory), false);
-        auto& entry = find_or_add(owner); auto& filesystem = fs_for(root);
-        require(!entry.io, "cannot resize a destination during I/O");
-        require(!saved || !sealed_ || entry.output.has_value(), "restore saved output before sealing resource admission");
-        saved = saved || entry.restored;
-        if (!filesystem.headroom_available) return false;
-        if (allocated > peak) return false;
-        if (entry.output)
-        {
-            require(entry.output->root == root, "destination reservation directory changed");
-            if (peak < entry.output->allocated || (entry.output->saved && peak < entry.output->peak)) return false;
-            uint64_t const old = entry.output->peak - entry.output->allocated;
-            uint64_t const next = peak - entry.output->allocated;
-            if (next > old && next - old > free_bytes(filesystem)) return false;
-            filesystem.reserved = filesystem.reserved - old + next;
-            entry.output->peak = peak; entry.output->saved = entry.output->saved || saved;
-        }
-        else
-        {
-            uint64_t const additional = peak - allocated;
-            if (additional > free_bytes(filesystem)) return false;
-            filesystem.reserved = grow_add(filesystem.reserved, additional);
-            entry.output = Output{root, peak, allocated, saved};
-        }
-        return true;
+        return reserve_output(owner, root, peak, allocated, saved);
     }
     bool try_reserve_output(uint64_t owner, std::filesystem::path const& directory, uint64_t peak,
                             uint64_t allocated = 0, bool saved = false)
     { return try_reserve_output(owner, ScratchRoot::inspect(file_io::native_path(directory)), peak, allocated, saved); }
+
+    // Reserve the largest acceptable output peak from one capacity observation.
+    // Existing physical blocks belong only to their owner; every other output
+    // and scratch obligation must still fit when a pre-seal observation falls.
+    std::optional<uint64_t> try_reserve_output_up_to(uint64_t owner, ScratchRoot directory,
+                                                     uint64_t minimum, uint64_t maximum)
+    {
+        if (minimum > maximum) return {};
+        std::lock_guard lock(mutex_);
+        size_t const root = add_root(std::move(directory), false);
+        auto const& filesystem = fs_for(root);
+        uint64_t other = filesystem.reserved, allocated = 0;
+        if (auto const* entry = find(owner); entry && entry->output)
+        {
+            auto const& output = *entry->output;
+            require(output.root == root, "destination reservation directory changed");
+            allocated = output.allocated;
+            other -= output.peak - allocated;
+        }
+        auto const room = backing_room(filesystem);
+        if (other > room || !filesystem.headroom_available) return {};
+        uint64_t const peak = std::min(maximum, allocated + std::min(UINT64_MAX - allocated, room - other));
+        if (peak < minimum || !reserve_output(owner, root, peak, 0, false)) return {};
+        return peak;
+    }
+    std::optional<uint64_t> try_reserve_output_up_to(uint64_t owner, std::filesystem::path const& directory,
+                                                     uint64_t minimum, uint64_t maximum)
+    { return try_reserve_output_up_to(owner, ScratchRoot::inspect(file_io::native_path(directory)), minimum, maximum); }
 
     uint64_t available_for_output(uint64_t owner, ScratchRoot directory, bool after_fresh_scratch = false)
     {
@@ -647,6 +652,33 @@ private:
     {
         if (auto* found = find(id)) return *found;
         owners_.push_back(Owner{id}); return owners_.back();
+    }
+    bool reserve_output(uint64_t owner, size_t root, uint64_t peak, uint64_t allocated, bool saved)
+    {
+        auto& entry = find_or_add(owner); auto& filesystem = fs_for(root);
+        require(!entry.io, "cannot resize a destination during I/O");
+        require(!saved || !sealed_ || entry.output.has_value(), "restore saved output before sealing resource admission");
+        saved = saved || entry.restored;
+        if (!filesystem.headroom_available) return false;
+        if (allocated > peak) return false;
+        if (entry.output)
+        {
+            require(entry.output->root == root, "destination reservation directory changed");
+            if (peak < entry.output->allocated || (entry.output->saved && peak < entry.output->peak)) return false;
+            uint64_t const old = entry.output->peak - entry.output->allocated;
+            uint64_t const next = peak - entry.output->allocated;
+            if (next > old && next - old > free_bytes(filesystem)) return false;
+            filesystem.reserved = filesystem.reserved - old + next;
+            entry.output->peak = peak; entry.output->saved = entry.output->saved || saved;
+        }
+        else
+        {
+            uint64_t const additional = peak - allocated;
+            if (additional > free_bytes(filesystem)) return false;
+            filesystem.reserved = grow_add(filesystem.reserved, additional);
+            entry.output = Output{root, peak, allocated, saved};
+        }
+        return true;
     }
     size_t add_root(ScratchRoot root, bool supplied)
     {

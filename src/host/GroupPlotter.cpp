@@ -6751,7 +6751,8 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             sum(recovery->target_allocated_bytes, recovery->metadata_allocated_bytes) : allocated_bytes(target));
         uint64_t const minimum = std::max(allocated, sum(auxiliary.retired, recovery ? recovery->peak_bytes : 0));
         require(scratch_pool->try_reserve_output(0, target.parent_path(), minimum, allocated, args.resume),
-            "destination and temporary reservations exceed available capacity");
+            "insufficient space for the output and reserved temporary files on " + file_io::path_text(target.parent_path()) +
+            ". Free space and retry.");
         if (recovery)
         {
             require(sum(recovery->peak_bytes, auxiliary.retired) <= capacity_limit,
@@ -6770,9 +6771,12 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
                 "saved successor output reservation exceeds available capacity");
             scratch_pool->restore(1, saved_next.external, saved_next.allocated_bytes);
         }
-        capacity = std::min(capacity_limit, scratch_pool->available_for_output(0, target.parent_path()));
-        require(capacity >= minimum && scratch_pool->try_reserve_output(0, target.parent_path(), capacity),
-            "saved output and scratch exceed available capacity");
+        require(minimum <= capacity_limit, "the output requires at least " + std::to_string(minimum) +
+            " bytes on " + file_io::path_text(target.parent_path()) + ". Check the destination capacity limit.");
+        auto const grant = scratch_pool->try_reserve_output_up_to(0, target.parent_path(), minimum, capacity_limit);
+        require(grant.has_value(), "insufficient space for the output and reserved temporary files on " +
+            file_io::path_text(target.parent_path()) + ". Free space and retry.");
+        capacity = *grant;
         scratch_pool->restrict_grants(std::span(roots).first(fresh_roots));
         scratch_pool->seal_recovery();
         external_bytes = sum(external_bytes, scratch_pool->memory_bytes());
@@ -7021,10 +7025,10 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     {
         if (!scratch_pool || !scratch_live || engine.external || !engine.scratch_cleanup_complete) return false;
         scratch_pool->release_scratch_after_cleanup(0); scratch_live = false;
-        uint64_t const expanded = std::min(capacity_limit, scratch_pool->available_for_output(0, target.parent_path()));
-        if (expanded <= capacity || !engine.incremental) return false;
-        require(scratch_pool->try_reserve_output(0, target.parent_path(), expanded), "cannot expand destination after scratch cleanup");
-        engine.resize_capacity(expanded); capacity = expanded; metrics.capacity_bytes = expanded; return true;
+        if (!engine.incremental || capacity >= capacity_limit) return false;
+        auto const expanded = scratch_pool->try_reserve_output_up_to(0, target.parent_path(), capacity, capacity_limit);
+        if (!expanded || *expanded == capacity) return false;
+        engine.resize_capacity(*expanded); capacity = *expanded; metrics.capacity_bytes = capacity; return true;
     };
     auto work_horizon = [&](uint64_t first, uint64_t count)
     {
@@ -15878,8 +15882,8 @@ bool replot_external_capacity(Arguments const& args, Identity const& identity, u
         require(sum(recovery->peak_bytes, auxiliary.retired) <= limit, "saved external output and metadata exceed reviewed migration capacity");
         pool.restore(0, recovery->external, recovery->allocated_bytes); scratch = recovery->external; pool.bind_runtime(*scratch);
     }
-    uint64_t const capacity = std::min(limit, pool.available_for_output(0, output));
-    if (capacity < minimum || !pool.try_reserve_output(0, output, capacity)) return false;
+    auto const capacity = pool.try_reserve_output_up_to(0, output, minimum, limit);
+    if (!capacity) return false;
     pool.seal_recovery();
     uint64_t retained = sum(metadata, sum(pool.memory_bytes(), sizeof(ConstructionHistory)));
     if (scratch) retained = sum(retained, external_metadata(*scratch));
@@ -15888,7 +15892,7 @@ bool replot_external_capacity(Arguments const& args, Identity const& identity, u
     // Keep runtime scheduler memory charged above without starting its workers.
     auto scheduler = std::make_shared<CodecScheduler>(unsigned(args.workers), CodecScheduler::Execution::preview);
     auto const remote = replot_preview_encoder(args, scheduler);
-    auto config = configuration(args, capacity, caller, scheduler, remote);
+    auto config = configuration(args, *capacity, caller, scheduler, remote);
     if (!scratch)
     {
         auto const room = args.max_ram - std::min(args.max_ram, sum(caller, generation_peak));
@@ -19969,6 +19973,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         }
         for (size_t i = 0; i < paths.size(); ++i)
             output_room[devices[i].filesystem] = scratch_pool->available_for_output(i, paths[i].parent_path()) - minimum_peaks[i];
+        // Restore all required grants before dividing the remaining space.
+        // Every destination on this filesystem then draws from the same budget.
+        scratch_pool->restrict_grants(farm && farm->scratch_grants_frozen ? std::span<fs::path const>{} :
+            std::span<fs::path const>(roots).first(fresh_roots));
+        scratch_pool->seal_recovery();
     }
     auto write_feedback = scratch_pool ? scratch_pool->bandwidth_feedback() : args.disk_io;
     if (!write_feedback && devices.size() > 1)
@@ -20369,8 +20378,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             // Keep the destination registered for physical placement. A fresh
             // file on its own filesystem needs its byte grant only at admission.
             d.deferred_output = !d.guard && !minimum_peaks[i] && can_lend_output(i);
-            require(capacity <= share && scratch_pool->try_reserve_output(i, d.path.parent_path(), d.deferred_output ? 0 : capacity),
-                "saved output and temporary reservations exceed the destination capacity share");
+            require(capacity <= share, "the output exceeds its destination capacity share on " + file_io::path_text(d.path.parent_path()));
+            auto const grant = scratch_pool->try_reserve_output_up_to(i, d.path.parent_path(), minimum_peaks[i],
+                d.deferred_output ? 0 : capacity);
+            require(grant.has_value(), "insufficient space for the output and reserved temporary files on " +
+                file_io::path_text(d.path.parent_path()) + ". Free space and retry.");
+            if (!d.deferred_output) capacity = *grant;
             if (inspections[i])
             {
                 d.scratch = inspections[i]->external; scratch_pool->bind_runtime(*d.scratch);
@@ -20436,12 +20449,6 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     }
     check_farm();
     for (auto const& destination : destinations) check_guard(*destination);
-    if (scratch_pool)
-    {
-        scratch_pool->restrict_grants(farm && farm->scratch_grants_frozen ? std::span<fs::path const>{} :
-            std::span<fs::path const>(roots).first(fresh_roots));
-        scratch_pool->seal_recovery();
-    }
     if (scratch_pool) for (auto const& d : destinations) if (d->complete && d->output_reserved)
         scratch_pool->release_after_cleanup(d->scratch_owner, d->guard ? sum(allocated_bytes(d->path), d->guard->retired_allocated) : 0);
     update_pool_memory();
@@ -22568,10 +22575,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (scratch_pool)
         {
             d.deferred_output = !d.guard && can_lend_output(d.owner);
-            d.metrics.capacity_bytes = std::min(d.capacity_limit, scratch_pool->available_for_output(d.scratch_owner,
-                d.path.parent_path(), d.deferred_output));
-            require(scratch_pool->try_reserve_output(d.scratch_owner, d.path.parent_path(), d.deferred_output ? 0 : d.metrics.capacity_bytes),
-                "cannot reserve the next farming output");
+            auto const grant = scratch_pool->try_reserve_output_up_to(d.scratch_owner, d.path.parent_path(), d.metrics.peak_file_bytes,
+                d.deferred_output ? 0 : d.capacity_limit);
+            require(grant.has_value(), "insufficient space for the next farming output on " +
+                file_io::path_text(d.path.parent_path()) + ". Free space and retry.");
+            d.metrics.capacity_bytes = d.deferred_output ? std::min(d.capacity_limit,
+                scratch_pool->available_for_output(d.scratch_owner, d.path.parent_path(), true)) : *grant;
             update_pool_memory();
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
             // Use the actual post-publication grant before adopting private input.
@@ -24159,14 +24168,15 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             if (scratch_pool && d.scratch && !d.engine->external && d.engine->scratch_cleanup_complete)
             {
                 scratch_pool->release_scratch_after_cleanup(d.scratch_owner); d.scratch.reset(); update_pool_memory();
-                uint64_t const capacity = std::min(d.capacity_limit,
-                    scratch_pool->available_for_output(d.scratch_owner, d.path.parent_path()));
-                if (capacity > d.metrics.capacity_bytes && d.engine->incremental)
+                if (d.engine->incremental && d.metrics.capacity_bytes < d.capacity_limit)
                 {
-                    require(scratch_pool->try_reserve_output(d.scratch_owner, d.path.parent_path(), capacity),
-                        "cannot expand destination after scratch cleanup");
-                    d.engine->resize_capacity(capacity); d.metrics.capacity_bytes = capacity;
-                    if (task.work == Work::append && !task.appended.accepted) continue;
+                    auto const expanded = scratch_pool->try_reserve_output_up_to(d.scratch_owner, d.path.parent_path(),
+                        d.metrics.capacity_bytes, d.capacity_limit);
+                    if (expanded && *expanded > d.metrics.capacity_bytes)
+                    {
+                        d.engine->resize_capacity(*expanded); d.metrics.capacity_bytes = *expanded;
+                        if (task.work == Work::append && !task.appended.accepted) continue;
+                    }
                 }
             }
             if (task.work == Work::append)
