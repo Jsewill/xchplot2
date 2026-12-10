@@ -1,44 +1,17 @@
-# Verify plots and measure performance
+# Measure plotting performance
 
-Use `verify` on an existing file or `bench` to measure generation and publication on a chosen device. Both work without your farming keys.
+<a name="verify-plots-and-measure-performance"></a>
 
-| Question | Command |
+Choose the device and output storage you want to measure. A benchmark uses synthetic plots and needs no farming keys.
+
+| Measurement | Example |
 |---|---|
-| Can the plot produce valid proofs for sampled challenges? | `xchplot2 verify FILE --full --trials 100` |
-| Which hardware searched for proof candidates? | Add `--verbose` to full verification. Use `--devices gpu0` to require a listed GPU. |
-| How long do ten measured plots take on one GPU? | `xchplot2 bench --devices gpu0 -n 10 --warmup 1 -o /mnt/plots` |
-| How quickly can this CPU plot? | `xchplot2 bench --devices cpu --cpu-workers 1 -n 10 --warmup 1 -o /mnt/plots` |
-
-A `.gplot` can open successfully and still contain an invalid proof. A successful `--full` run validates the proofs it sampled. Compare the bytes with a matching reference or known checksum if you need to verify the entire file.
+| Ten measured plots on one GPU | `xchplot2 bench --devices gpu0 -n 10 --warmup 1 -o /mnt/plots` |
+| Ten measured plots on one CPU worker | `xchplot2 bench --devices cpu --cpu-workers 1 -n 10 --warmup 1 -o /mnt/plots` |
 
 ## Verify a plot
 
-```bash
-xchplot2 verify /path/to/NAME.gplot --full --trials 100
-```
-
-`verify` checks file structure, then samples quality chains for N random
-challenges (default 100). `--full` also reconstructs and cryptographically
-validates a full proof for every returned chain. An invalid plot structure
-or invalid full proof returns status 2. In either mode, a sample with no
-quality chains is inconclusive and returns status 4. Increase `--trials`
-and retry. For byte parity, compare the plot with a matching CPU reference.
-Ctrl-C stops sampling at a challenge or proof boundary and reports the
-number of completed trials. An interrupted verification exits with status 4.
-
-Quality-chain sampling runs on the CPU. With `--full`, eligible GPUs share
-the search for proof candidates by default. The CPU finishes reconstructing
-each proof and validates it against the challenge. If GPU search is
-unavailable, the default uses the CPU for that step as well.
-
-Use `-d` or `--devices` to select the hardware for the candidate search.
-`--devices cpu` runs the entire check on the CPU. `--devices gpu` requires
-eligible GPUs. To select particular GPUs, use the indices or PCI addresses
-from `xchplot2 devices -v`, for example `-d gpu0,gpu2` or
-`-d pci:0000:01:00.0`. A GPU-only selection reports an error if GPU search
-is unavailable. `all` and mixed selections such as `gpu0,cpu` allow CPU
-fallback. Add `--verbose` to see which devices actually searched for
-proof candidates.
+For a file you already have, use `xchplot2 verify FILE --full`. [Check a finished plot](check-a-plot.md) · [Verification options and exit codes](../REFERENCE.md#verification)
 
 ## Benchmark a device
 

@@ -2,26 +2,21 @@
 
 Lend a second machine’s CPU or GPU to a plotting job. The plotting machine owns the files, and workers send their results back over the network.
 
-| Where | First command | What you should see |
-|---|---|---|
-| Machine with the drives | Start an ordinary `fill` with your keys and destination | The local machine plots. When the RAM budget permits, the fill starts and advertises a broker. |
-| Worker on the same LAN | `xchplot2 compute join` | The worker finds a pool or offers a selection, registers and waits for work. |
-| Plotting machine | Press **3** in the dashboard | Workers shows which machine has delivered members to this fill. |
-
-Default enrollment is open to machines that can reach the broker. For a shared network, [set an enrollment policy](#set-enrollment-policy) before the first fill. If discovery fails, [connect by address and check both TCP paths](compute-network.md).
-
-[Enrollment policy](#set-enrollment-policy) · [Attach another pool](#add-pools-to-a-plotting-machine) · [Worker resource limits](#limit-the-resources-a-worker-lends) · [Run at login](#run-at-login) · [Revoke a machine](#renew-or-revoke-a-membership)
+[Join a running fill](#start-the-pool-and-join-a-worker) · [Add another pool to a fill](#add-pools-to-a-plotting-machine) · [Limit a worker](#limit-the-resources-a-worker-lends) · [Stop lending](#pause-or-stop-lending) · [Run at login](#run-at-login)
 
 ## Start the pool and join a worker
 
-A compute pool is a set of trusted machines that share generation and encoding
-capacity. It is independent of the Chia pool destination used for plot keys.
-A plotting host owns its files, checkpoints and publication. A broker assigns
-leases; workers return computed fragments directly to the plotting host.
-Workers never receive destination paths, farmer/pool keys, seeds or private
-plot memos. Enroll only machines you trust to compute correctly.
+Use two machines with xchplot2 installed on the same LAN. Default enrollment lets reachable machines join. If the LAN is shared, [set the enrollment policy](#set-enrollment-policy) you want before starting the first fill.
 
-Start both commands in the [two-machine quickstart](../README.md#fill-drives-with-one-remote-worker).
+1. **On the machine with the drives**, start the [ordinary fill in the quick start](../README.md#fill-drives-with-one-remote-worker). A fresh setup with enough RAM starts its own broker. You can add a worker while local plotting is already in progress.
+2. **On the worker**, run `xchplot2 compute join`. Select the intended pool if prompted and leave the command running. The worker needs no plotting keys.
+3. **On the plotting machine**, press **3** in the fill dashboard to open **Workers**. Registration shows the worker is connected to a broker. A delivered member shows the fill has received work from it. **Operations** counts members after their output reaches disk.
+
+If the worker sees no pool, try the broker address shown on the plotting machine. If it registers but delivers nothing, check whether the job still has eligible work and whether the plotting machine can reach the worker’s port. [Connect by address and check both network paths](compute-network.md) · [Understand work assignment](scheduling.md#read-gpu-scheduling-decisions)
+
+Ctrl-C stops a foreground worker. To end background lending after accepted work finishes, run `xchplot2 compute leave` on that worker. [Worker controls](#pause-or-stop-lending)
+
+### Reuse a pool after a fill
 
 The embedded broker stops when construction exits. The private host
 identity persists so returning workers can recognize the pool. For these

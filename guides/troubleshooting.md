@@ -24,7 +24,7 @@ Run `xchplot2 status DIR --inspect` on an available destination. Check the repor
 A final `[plot] FAILED` line means that invocation stopped. An earlier pass through a shell loop can publish a valid file and a later invocation can fail before publishing its collection. The OS can also change how much VRAM is available while the plotter is running.
 
 1. Read the completion summary and the resume command printed for the failed job. Check any destination to which you moved finished files.
-2. To check a finished group, run `xchplot2 verify FILE --full --trials 100`. File size and successful harvester discovery alone cannot confirm that its proofs are valid.
+2. To check a finished group, run `xchplot2 verify FILE --full --trials 100` and look for `OK (full proof validation)`. File size and harvester discovery alone cannot establish whether proofs are valid. [Read the verification result](check-a-plot.md#read-the-result)
 3. In 0.15.1 automatic tier selection can retry the active member with less VRAM if host RAM permits. Free GPU memory or add suitable scratch if the job still cannot fit. Run the printed resume command to finish missing work.
 
 A lower tier changes the memory and time needed to generate a member. Given the same identity and parameters, it produces the same plot bytes. [GPU tiers and host memory](hardware.md#memory-requirements)
