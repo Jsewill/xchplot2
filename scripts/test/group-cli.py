@@ -18,212 +18,18 @@ import sys
 import tempfile
 import time
 
-# Public BLS12-381 generator; all keys and output in this check are disposable.
-FARMER = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
-POOL = "42" * 32
-SEED = "ab" * 32
-HEADER = struct.Struct("<4sB32sBBHBQB")
-# Public key from the pinned keygen code for SEED's directory-farming family 0,
-# FARMER and POOL. The RPC fixture still checks each generated group's ID.
-FARMING_PLOT_KEY = "8c31b3cca1d31b09bb0172b7654cb2ad9beaef7ae15d59a5e7131aa9162dc966350306c2e8a7096902dac1905c821ddc"
-# The same pinned derivation after compute_owner_seed for the fixture's
-# protected-migration-owner namespace; both public keys are checked by group ID.
-COMPUTE_FARMING_PLOT_KEY = "88485b2103714b3791ae725a4d3049de6cbf83fb6b56c5c788801fd5a4405a8e3b29e057024d59691cb755be061edd93"
-
-
-def replot_rpc_fixture(args):
-    """Typed local RPC fixture; no running farmer or network is contacted."""
-    assert len(args) in (5, 6) and args[0] == "--root-path" and args[2] == "rpc", args
-    root = Path(args[1])
-    fixture = json.loads((root / "fixture.json").read_text(encoding="utf-8"))
-    service, endpoint = args[3:5]
-    if fixture.get("rpc_delay_seconds") and fixture.get("delayed_endpoint", endpoint) == endpoint:
-        time.sleep(fixture["rpc_delay_seconds"])
-    if fixture.get("rpc_trace"):
-        with Path(fixture["rpc_trace"]).open("a", encoding="utf-8") as trace:
-            print(service, endpoint, file=trace)
-    assert service in ("harvester", "full_node", "farmer", "solver"), service
-    assert service == "harvester" or not fixture.get("source_only"), "source reader used as a target service"
-    if service == "harvester" and endpoint == "get_version" and fixture.get("advancing_journal"):
-        journal = Path(fixture["advancing_journal"])
-        stamp = journal.stat()
-        os.utime(journal, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
-    mutation = fixture.get("mutate_source")
-    if mutation and not (root / "source-mutated").exists():
-        source = Path(mutation["source"])
-        claims = list(source.parent.glob(".xchplot2-retire-*/source-*"))
-        published = list(source.parent.glob("*.gplot"))
-        trigger = ((mutation["when"] == "published" and endpoint == "get_plots" and published) or
-                   (mutation["when"] == "claimed" and endpoint == "get_harvesters_summary" and claims))
-        if mutation["change"] == "replacement":
-            # Omit the mapped object from a late registry reply after the
-            # controller has durably authorized this specific retirement.
-            journal = private_record(source.parent, "grow-replot.plan")
-            trigger = False
-            if published and endpoint == "get_plots" and journal.is_file():
-                rows = farming_plan_rows(journal.read_bytes())
-                state = b"1 1 0" if mutation["when"] == "published" else b"1 2 0"
-                # Version 7 binds both pending states to the original directories.
-                recorded = rows[0] in (b"ordinary-group-replot-journal-v8\n", b"ordinary-group-replot-journal-v9\n",
-                                       b"ordinary-group-replot-journal-v10\n")
-                binding = rb' "[0-9a-f]{64}"' if recorded or rows[0] == b"ordinary-group-replot-journal-v7\n" else b""
-                if recorded and mutation["when"] == "claimed":
-                    binding += b" 0"
-                trigger = re.fullmatch(state + binding, rows[3].rstrip(b"\n")) is not None
-        if trigger:
-            old_root = Path(mutation["root"])
-            old_fixture = old_root / "fixture.json"
-            old = json.loads(old_fixture.read_text(encoding="utf-8"))
-            if mutation["change"] == "replacement":
-                replacement, = published
-                replacement.rename(replacement.with_suffix(".saved"))
-            elif mutation["change"] == "config":
-                config = old_root / "config" / "config.yaml"
-                text = config.read_text(encoding="utf-8")
-                assert "num_threads: 1" in text
-                config.write_text(text.replace("num_threads: 1", "num_threads: 2"), encoding="utf-8")
-            elif mutation["change"] == "version":
-                old["version"] = "fixture-gh-v2"
-                old_fixture.write_text(json.dumps(old), encoding="utf-8")
-            elif mutation["change"] == "target_population":
-                # Native harvester discovery precedes completed farmer sync.
-                # The farmer registry and its generation intentionally stay
-                # unchanged until the controller's fresh native route fence.
-                fixture["native_arrival"] = str(root / "unreviewed-native.plot2")
-                (root / "fixture.json").write_text(json.dumps(fixture), encoding="utf-8")
-            else:
-                assert mutation["change"] == "population"
-                arrival = old_root / "unreviewed-arrival"
-                arrival.mkdir()
-                (arrival / "new.plot").write_bytes((source if source.exists() else claims[0]).read_bytes())
-                old["roots"].append(str(arrival))
-                old_fixture.write_text(json.dumps(old), encoding="utf-8")
-            (root / "source-mutated").write_text(mutation["change"], encoding="utf-8")
-    if endpoint == "get_version":
-        if fixture.get(service + "_unavailable"):
-            raise SystemExit(1)
-        result = {"version": fixture.get(service + "_version", fixture.get("version", "fixture-chia-v2"))}
-    elif endpoint == "get_network_info":
-        result = {"network_name": "simulator0", "genesis_challenge": ("b1" if service == "solver" and fixture.get("solver_wrong_network") else "a1") * 32}
-    elif endpoint == "get_connections":
-        assert service in ("harvester", "full_node", "farmer", "solver")
-        peers = []
-        if service == "harvester" and not fixture.get("farmer_disconnected"):
-            peers = [(3, 0, 8447, 8447, "11")]
-        elif service == "farmer":
-            if not fixture.get("farmer_disconnected"):
-                peers.append((2, 8447, 0, 61934, "33"))
-            peers.append((1, 8447, 8445 if fixture.get("node_mismatch") else 8444, 8444, "44"))
-            if not fixture.get("solver_disconnected"):
-                peers.append((8, 8447, 8666, 8666, "55"))
-        elif service == "full_node":
-            peers = [(3, 8444, 8447, 61935, "22")]
-        elif service == "solver" and not fixture.get("solver_disconnected"):
-            peers = [(3, 8666, 8449 if fixture.get("solver_mismatch") else 8447, 61936, "22")]
-        result = {"connections": [{"type": role, "local_port": local, "peer_server_port": remote,
-                                  "peer_port": port, "peer_host": "127.0.0.1", "node_id": node * 32,
-                                  "creation_time": 1.25, "last_message_time": 0}
-                                 for role, local, remote, port, node in peers]}
-    elif endpoint == "get_state":
-        assert service == "solver"
-        result = {"started": not fixture.get("solver_stopped")}
-    elif endpoint == "get_pool_state":
-        assert service == "farmer"
-        pool = "99" * 32 if fixture.get("pool_mismatch") else POOL
-        result = {"pool_state": [{"p2_singleton_puzzle_hash": pool,
-                                 "current_difficulty": None if fixture.get("pool_uninitialized") else fixture.get("pool_difficulty", 17),
-                                 "authentication_token_timeout": 5,
-                                 "pool_config": {"p2_singleton_puzzle_hash": pool,
-                                                 "launcher_id": "11" * 32, "target_puzzle_hash": "22" * 32,
-                                                 "owner_public_key": FARMER, "version": fixture.get("pool_protocol_version", 1),
-                                                 "pool_url": "https://pool.example" if fixture.get("pool_external") else ""}}]}
-    elif endpoint == "get_constants":
-        assert service == "full_node"
-        result = {"constants": {"GENESIS_CHALLENGE": "a1" * 32, "HARD_FORK2_HEIGHT": 100,
-                                "MIN_PLOT_STRENGTH": 2, "MAX_PLOT_STRENGTH": 17, "PLOT_SIZE_V2": 18,
-                                "NUMBER_ZERO_BITS_PLOT_FILTER_V2": 9,
-                                "PLOT_FILTER_V2_RELATIVE_HEIGHT": [90, 80, 70, 60, 50, 40, 30, 20, 10]}}
-    elif endpoint == "get_blockchain_state":
-        assert service == "full_node"
-        height = 99 if fixture.get("inactive") else 101
-        result = {"blockchain_state": {"sync": {"synced": True, "sync_mode": False},
-                  "peak": {"height": height, "prev_transaction_block_height": height - 1,
-                           "timestamp": 0 if fixture.get("stale") else int(time.time())}}}
-    elif endpoint in ("get_plots", "get_harvesters", "get_harvesters_summary"):
-        assert service == ("harvester" if endpoint == "get_plots" else "farmer")
-        plots = []
-        for directory in map(Path, fixture["roots"]):
-            for path in ([] if fixture.get("target_only") else sorted(directory.glob("*.plot"))):
-                with path.open("rb") as stream:
-                    assert stream.read(19) == b"Proof of Space Plot"
-                    plot_id = stream.read(32).hex()
-                    size = stream.read(1)[0]
-                stat = path.stat()
-                plots.append({"filename": str(path), "plot_id": plot_id, "size": size,
-                              "file_size": stat.st_size, "time_modified": int(stat.st_mtime),
-                              "pool_contract_puzzle_hash": POOL, "pool_public_key": None,
-                              "plot_public_key": fixture.get("legacy_plot_public_keys", {}).get(str(path), FARMER)})
-            if fixture.get("unloaded") or fixture.get("source_only") or (endpoint == "get_plots" and fixture.get("harvester_unloaded")):
-                continue
-            replacements = sorted(directory.glob("*.gplot"))
-            if fixture.get("historical_discovery"):
-                replacements.extend(sorted(directory.glob("*.plot2")))
-            # A reader may explicitly register an operator-chosen filename.
-            replacements.extend(path for path in map(Path, fixture.get("registered_replacements", []))
-                                if path.parent == directory and path.is_file())
-            for path in replacements[:1] if fixture.get("first_replacement_only") else replacements:
-                group, _, strength, members, meta, memo = header(path)
-                pooled = len(memo) == 224
-                assert pooled or len(memo) == 256
-                route_bytes = 64 if pooled else 96
-                route = memo[:route_bytes]
-                assert route == (POOL if pooled else FARMER) and memo[route_bytes:route_bytes + 96] == FARMER
-                plot_key = fixture.get("plot_public_key", FARMING_PLOT_KEY)
-                expected = hashlib.sha256(bytes([strength]) + bytes.fromhex(plot_key + route)).hexdigest()
-                assert group == expected, "fixture's public key no longer matches the seeded family"
-                stat = path.stat()
-                plots.append({"filename": str(path), "plot_id": group, "size": 0x80 | strength,
-                              "file_size": stat.st_size, "time_modified": int(stat.st_mtime),
-                              "pool_contract_puzzle_hash": route if pooled else None, "pool_public_key": None if pooled else route,
-                              "plot_public_key": FARMER if fixture.get("wrong_key") else plot_key,
-                              "group_size": members, "collection": meta})
-        if endpoint == "get_plots":
-            if fixture.get("native_arrival"):
-                plots.append({"filename": fixture["native_arrival"], "plot_id": "9f" * 32})
-            result = {"plots": plots, "failed_to_open_filenames": [], "not_found_filenames": []}
-        else:
-            if fixture.get("farmer_unloaded"):
-                plots = [plot for plot in plots if plot["size"] < 0x80]
-            if fixture.get("farmer_wrong_key"):
-                for plot in plots:
-                    if plot["size"] >= 0x80:
-                        plot["plot_public_key"] = FARMER
-            if fixture.get("farmer_wrong_group"):
-                for plot in plots:
-                    if plot["size"] >= 0x80:
-                        plot["group_size"] += 1
-            result = {"harvesters": [{"connection": {"node_id": ("66" if fixture.get("farmer_mismatch") else "33") * 32,
-                                                     "host": "127.0.0.1", "port": 61934},
-                                       "syncing": {} if fixture.get("farmer_syncing") else None,
-                                       "last_sync_time": 0 if fixture.get("farmer_zero_sync") else 1.25,
-                                       "plots": len(plots) if endpoint == "get_harvesters_summary" else plots}]}
-        for plot in plots:
-            if "size" not in plot:
-                continue
-            if fixture.get("packed_plots"):
-                plot.update(compression_level=0, plot_index=0, meta_group=plot.pop("collection", 0),
-                            group_size=plot.get("group_size", 1))
-            elif plot["size"] < 0x80:
-                plot.update(compression_level=0, group_plot_id=None, strength=None, meta_group=None, group_size=None)
-            else:
-                plot.update(group_plot_id=plot["plot_id"], strength=plot["size"] & 0x7f,
-                            meta_group=plot.pop("collection"), plot_id=None, size=None, compression_level=None)
-                if fixture.get("conflicting_group_id"):
-                    plot["plot_id"] = "a5" * 32
-            plot.update(fixture.get("reported_groups", {}).get(plot["filename"], {}))
-    else:
-        raise AssertionError(endpoint)
-    print(json.dumps({"success": True, **result}))
+# Other test harnesses also load this script by its file path.
+fixtures = runpy.run_path(str(Path(__file__).with_name("group_fixtures.py")))
+FARMER = fixtures["FARMER"]
+POOL = fixtures["POOL"]
+SEED = fixtures["SEED"]
+HEADER = fixtures["HEADER"]
+FARMING_PLOT_KEY = fixtures["FARMING_PLOT_KEY"]
+COMPUTE_FARMING_PLOT_KEY = fixtures["COMPUTE_FARMING_PLOT_KEY"]
+farming_plan_rows = fixtures["farming_plan_rows"]
+header = fixtures["header"]
+private_record = fixtures["private_record"]
+replot_rpc_fixture = fixtures["replot_rpc_fixture"]
 
 
 def available_cpu_node(devices):
@@ -258,41 +64,6 @@ def digest(path):
 def construction_grants(log):
     return [dict(field.split("=", 1) for field in shlex.split(row)[1:])
             for row in log.splitlines() if row.startswith("[grow-controller-timing] phase=grant ")]
-
-
-def header(path):
-    with path.open("rb") as stream:
-        magic, version, group, k, strength, count, meta, index, memo_size = HEADER.unpack(stream.read(HEADER.size))
-        memo = stream.read(memo_size)
-    assert magic == b"PoS2" and version == 2 and count, path
-    assert HEADER.size + memo_size < index < path.stat().st_size, path
-    # Windows private ACLs are checked by the native file and membership fixtures.
-    if os.name != "nt":
-        assert path.stat().st_mode & 0o777 == 0o600, path
-    return group.hex(), k, strength, count, meta, memo.hex()
-
-
-def farming_plan_rows(body):
-    # std::quoted permits literal newlines inside metadata strings. Preserve
-    # complete serializer rows rather than treating those as row boundaries.
-    rows = []
-    start = 0
-    quoted = escaped = False
-    for offset, byte in enumerate(body):
-        if quoted:
-            if escaped:
-                escaped = False
-            elif byte == ord("\\"):
-                escaped = True
-            elif byte == ord('"'):
-                quoted = False
-        elif byte == ord('"'):
-            quoted = True
-        elif byte == ord("\n"):
-            rows.append(body[start:offset + 1])
-            start = offset + 1
-    assert not quoted and start == len(body), "incomplete farming fixture row"
-    return rows
 
 
 def rewrite_plan(record, *, producer=None, legacy=False, model=None, schema=None, request_allowance=None):
@@ -438,10 +209,6 @@ def snapshot(root, *, observations=True):
         if ".xchplot2" in result:
             result[".xchplot2"] = (result[".xchplot2"][0], None, None, None)
     return result
-
-
-def private_record(directory, name):
-    return directory / ".xchplot2" / name
 
 
 def check_dashboard(binary, root):
@@ -5674,7 +5441,7 @@ def check_replot(binary, root, reference=None):
                                                   json.dumps(str(farm)) + "\n", encoding="utf-8")
     executable = directory / "chia-fixture"
     executable.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
-                          shlex.quote(str(Path(__file__).resolve())) + ' --replot-rpc-fixture "$@"\n', encoding="utf-8")
+                          shlex.quote(str(Path(__file__).resolve().with_name("group_fixtures.py"))) + ' "$@"\n', encoding="utf-8")
     executable.chmod(0o700)
     fixture = {"roots": [str(farm)]}
 
@@ -8456,11 +8223,16 @@ def main():
     parser.add_argument("--compute", action="store_true", help="also test authenticated loopback compute sharing (needs openssl)")
     parser.add_argument("--automatic-compute", action="store_true", help="test saved enrollment and automatic LAN compute over loopback")
     parser.add_argument("--scratch", type=Path, default=Path.cwd(), help="existing directory on real disk")
-    parser.add_argument("--suite", choices=("all", "groups", "farm"), default="all",
-                        help="run grouped plotting or the independent farm policy and recovery cases")
+    suites = ["all", "groups", "farm"]
+    if sys.platform == "linux":
+        suites.append("replot")
+    parser.add_argument("--suite", choices=suites, default="all",
+                        help="select grouped plotting, farm policy and recovery, or Linux replotting")
     args = parser.parse_args()
-    if args.suite == "farm" and (args.compute or args.automatic_compute or args.reference):
-        parser.error("--compute, --automatic-compute and --reference apply to the group suite")
+    if args.suite in ("farm", "replot") and (args.compute or args.automatic_compute):
+        parser.error("--compute and --automatic-compute apply to grouped plotting")
+    if args.suite == "farm" and args.reference:
+        parser.error("--reference applies to grouped plotting and replotting")
     allocated_console = False
     if os.name == "nt":
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -8479,17 +8251,18 @@ def main():
                 local_data = Path(work) / "local-app-data"
                 local_data.mkdir()
                 os.environ["LOCALAPPDATA"] = str(local_data)
-            if args.suite != "farm":
-                check_dashboard(args.binary.resolve(), Path(work))
-            check(args.binary.resolve(), Path(work), args.reference.resolve() if args.reference else None, args.suite)
-            if args.suite == "farm":
-                return
-            if sys.platform == "linux":
-                check_replot(args.binary.resolve(), Path(work), args.reference.resolve() if args.reference else None)
+            binary = args.binary.resolve()
+            reference = args.reference.resolve() if args.reference else None
+            if args.suite in ("all", "groups"):
+                check_dashboard(binary, work)
+            if args.suite != "replot":
+                check(binary, work, reference, args.suite)
+            if sys.platform == "linux" and args.suite in ("all", "replot"):
+                check_replot(binary, work, reference)
             if args.compute:
-                check_compute(args.binary.resolve(), Path(work))
+                check_compute(binary, work)
             if args.automatic_compute:
-                check_automatic_compute(args.binary.resolve(), Path(work))
+                check_automatic_compute(binary, work)
     finally:
         if allocated_console:
             kernel.FreeConsole()

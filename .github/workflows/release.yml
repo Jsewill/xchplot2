@@ -19,6 +19,7 @@ on:
       - scripts/test/release.py
       - scripts/test/recovery.py
       - scripts/test/group-cli.py
+      - scripts/test/group_fixtures.py
       - scripts/test/compute-cli.py
       - scripts/test/group-pool-test.py
   push:
@@ -131,7 +132,7 @@ jobs:
               - '!tools/xchplot2/*.{rc,manifest}'
               - 'contrib/pos2-*.patch'
               - 'contrib/cccl-arch-list.patch'
-              - 'scripts/test/{release,recovery,group-cli,compute-cli,group-pool-test}.py'
+              - 'scripts/test/{release,recovery,group-cli,group_fixtures,compute-cli,group-pool-test}.py'
             linux:
               - 'ci/release/{Containerfile,README.txt}'
               - 'scripts/build-release.sh'

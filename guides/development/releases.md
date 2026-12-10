@@ -86,7 +86,17 @@ has never been published follows the normal tag build and attachment flow.
 
 The workflow runs host tests and tests the extracted archive on Ubuntu 22.04
 without a GPU toolkit. Run `scripts/test/release.py ARCHIVE.tar.gz` to repeat
-the archive, CPU plotting, and full-proof check. On a CUDA host, use the exact
+the archive, CPU plotting and full-proof checks.
+
+The Linux archive runs grouped plotting, farm policy and protected replotting
+in separate phases. The replot tests use live worker capacity. To repeat just
+that phase, use the extracted binary and an existing scratch directory.
+
+```bash
+python3 scripts/test/group-cli.py /path/to/xchplot2 --suite replot --scratch /path/to/scratch
+```
+
+On a CUDA host, use the exact
 archive and its adjacent `.sha256` with the original build or the matching
 `qualification-PLATFORM-ARCH` Actions artifact. Extract the latter's tarball
 and pass its directory as the build argument. It contains the test
