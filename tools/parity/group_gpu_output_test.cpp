@@ -495,6 +495,32 @@ int main()
         require(consumer.sizes == std::vector<size_t>{3, 3, 2}, "short final tile was not preserved");
         require(transfers == consumer.sizes.size(), "transfer/consume calls differ");
 
+        struct HostSource {
+            std::span<uint64_t const> source;
+            size_t read = 0;
+            bool called = false;
+        } host{source};
+        pos2gpu::GpuFragmentSink host_sink{window, &host, [](void* state, std::span<uint64_t const> tile, uint64_t total) {
+            auto& view = *static_cast<HostSource*>(state);
+            require(total == view.source.size() && tile.size() == std::min<size_t>(3, total - view.read),
+                    "host output changed its tile bound or declared count");
+            if (!tile.empty()) require(tile.data() == view.source.data() + view.read, "host output copied a sorted tile");
+            view.read += tile.size();
+            view.called = true;
+        }};
+        host_sink.drain_host(source);
+        require(host.read == source.size(), "host output omitted a fragment");
+        host = {{}, 0, false};
+        host_sink.drain_host({});
+        require(host.called, "empty host output skipped its consumer");
+        {
+            pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+            pos2gpu::record_async_error("host output failure");
+            host.called = false;
+            rejects([&] { host_sink.drain_host({}); });
+            require(!host.called, "failed empty host output reached its consumer");
+        }
+
         consumer.received.clear();
         consumer.sizes.clear();
         consumer.total = 0;

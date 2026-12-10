@@ -127,6 +127,7 @@ void wait_pipeline_d2h(GpuPipelineResult const& result);
 // The caller owns a pinned transfer allocation and consumes each tile
 // synchronously before its window is reused. Device drains split the allocation
 // into alternating windows so the next transfer can overlap CPU consumption.
+// Host-sort tiers can lend their merged spans directly.
 // Tiles arrive in canonical fragment order;
 // total_count is constant across callbacks, including an empty callback when no
 // fragments were produced. Exceptions from consume propagate to the caller.
@@ -167,6 +168,20 @@ struct GpuFragmentSink {
             consume(context, tile, count);
             offset += size;
         }
+    }
+
+    // A completed host merge owns these spans until the synchronous consumer
+    // returns. Keep the same tile bound without copying into a DMA window.
+    void drain_host(std::span<uint64_t const> fragments) const
+    {
+        validate();
+        auto const count = fragments.size();
+        do {
+            check_gpu_output();
+            auto const tile = fragments.first(std::min(fragments.size(), pinned_window.size()));
+            consume(context, tile, count);
+            fragments = fragments.subspan(tile.size());
+        } while (!fragments.empty());
     }
 
     // Submit returns an event with wait_and_throw(). Drain must complete every
@@ -276,23 +291,10 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& 
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
                                    GpuDeviceFragmentOutput const& output);
 
-// Streaming path: per-phase cudaMalloc / cudaFree instead of a persistent
-// pool. Targets GPUs where the full pool (~15 GB at k=28) will not fit.
-//
-// Two overloads:
-//   run_gpu_pipeline_streaming(cfg)
-//     Allocates an internal pinned staging buffer for the final D2H,
-//     copies fragments into an owning std::vector, frees the pinned
-//     buffer. Self-contained result. Simplest for one-shot callers.
-//
-//   run_gpu_pipeline_streaming(cfg, pinned_dst, pinned_capacity)
-//     Caller supplies a pinned host buffer (size ≥ cap × sizeof(uint64_t))
-//     that the pipeline uses as the D2H target. Result borrows into
-//     pinned_dst via external_fragments_ptr; caller must not overwrite
-//     pinned_dst while the consumer is still reading it. Use this from
-//     BatchPlotter's streaming fallback to amortise the ~600 ms
-//     cudaMallocHost cost across plots and double-buffer D2H with the
-//     FSE consumer thread the same way the pool path does.
+// Streaming allocates each phase within its tier's device budget. A one-shot
+// caller receives an owning vector. A caller-supplied output slot receives the
+// sorted fragments directly and remains borrowed until the consumer finishes.
+// Minimal and Tiny merge their sorted device tiles in host memory.
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg);
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
                                              uint64_t* pinned_dst,
@@ -358,15 +360,9 @@ struct StreamingPinnedScratch {
     // already gives one D2H accumulator pass per section, no separate
     // output staging needed when input slicing is on).
     int t3_input_slice_count = 1;
-    // Tiny tier: most-aggressive streaming. Mirrors the SYCL Tiny tier
-    // (k=28 measured peak 1064 MB) for sub-2GB NVIDIA cards. When set,
-    // GpuPipeline.cu activates per-section-pair T1 match + per-bucket-pair
-    // T1/T2/T3 match sub-section + streaming-partition per-bucket sorts +
-    // CPU merge+pack Xs + host-pinned d_t3_stage + d_frags_out host
-    // alias + host-side T2/T3 prepare offsets. See [project_cuda_only_tiny_port].
-    // Initially scaffolding-only (Tier::Tiny picker entry exists, but
-    // GpuPipeline still routes Tiny through the Minimal code path until
-    // the per-Phase wiring lands).
+    // Tiny keeps sorted metadata on the host and loads the matching slices
+    // for each bucket. Its T3 kernel uses mapped pinned staging. Its final
+    // radix sort uploads one tile at a time and merges the runs on the host.
     bool tiny_mode = false;
 
     // Staged plotting hands the sorted columns and their exact counts to the

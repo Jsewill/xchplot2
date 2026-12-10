@@ -244,6 +244,8 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets_split(
     uint64_t out_capacity,
     uint32_t bucket_begin, uint32_t bucket_end)
 {
+    __shared__ MatchCandidates<uint64_t> pairs;
+    if (threadIdx.x == 0) pairs.count = 0;
     XCHPLOT2_AES_SMEM_DECL(sT);
     XCHPLOT2_AES_SMEM_LOAD(sT);
     __syncthreads();
@@ -266,62 +268,50 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets_split(
     uint32_t r_bucket = section_r * num_match_keys + match_key_r;
 
     uint64_t l = l_start + blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
-    if (l >= l_end) return;
-
-    uint64_t meta_l = meta_l_slice[l - section_l_row_start];
-
-    uint32_t target_l = matching_target_smem(keys, 2u, match_key_r, meta_l, sT, 0)
-                      & target_mask;
-
-    uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-    uint32_t fine_key   = target_l >> fine_shift;
-    uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-    uint64_t lo         = d_fine_offsets[fine_idx];
-    uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-    uint64_t hi         = fine_hi;
-
-    while (lo < hi) {
-        uint64_t mid = lo + ((hi - lo) >> 1);
-        uint32_t target_mid = mi_r_slice[mid - section_r_row_start] & target_mask;
-        if (target_mid < target_l) lo = mid + 1;
-        else                       hi = mid;
-    }
-
     uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
                                                 : ((1u << num_test_bits) - 1u);
     uint32_t info_mask = (num_match_info_bits >= 32) ? 0xFFFFFFFFu
                                                      : ((1u << num_match_info_bits) - 1u);
     int meta_bits = 2 * k;
 
-    for (uint64_t r = lo; r < fine_hi; ++r) {
-        uint64_t r_off    = r - section_r_row_start;
-        uint32_t target_r = mi_r_slice[r_off] & target_mask;
-        if (target_r != target_l) break;
+    auto emit = [&](uint64_t meta_l, uint64_t meta_r) {
+        auto const res = pairing_smem(keys, meta_l, meta_r, sT, 0);
+        if (res.r[3] & test_mask) return;
+        auto const idx = atomicAdd(out_count, 1ULL);
+        if (idx < out_capacity) {
+            uint64_t const meta = uint64_t(res.r[1]) | (uint64_t(res.r[2]) << 32);
+            out_meta[idx] = meta_bits == 64 ? meta : meta & ((1ULL << meta_bits) - 1);
+            out_mi[idx] = res.r[0] & info_mask;
+            auto const left = static_cast<uint32_t>((meta_l >> k) >> half_k);
+            auto const right = static_cast<uint32_t>((meta_r >> k) >> half_k);
+            out_xbits[idx] = (left << half_k) | right;
+        }
+    };
 
-        uint64_t meta_r = meta_r_slice[r_off];
+    if (l < l_end) {
+        auto const meta_l = meta_l_slice[l - section_l_row_start];
+        uint32_t target_l = matching_target_smem(keys, 2u, match_key_r, meta_l, sT, 0)
+                          & target_mask;
 
-        Result128 res = pairing_smem(keys, meta_l, meta_r, sT, 0);
+        uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
+        uint32_t fine_key   = target_l >> fine_shift;
+        uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
+        uint64_t lo         = d_fine_offsets[fine_idx];
+        uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
+        uint64_t hi         = fine_hi;
 
-        uint32_t test_result = res.r[3] & test_mask;
-        if (test_result != 0) continue;
+        while (lo < hi) {
+            uint64_t mid = lo + ((hi - lo) >> 1);
+            uint32_t target_mid = mi_r_slice[mid - section_r_row_start] & target_mask;
+            if (target_mid < target_l) lo = mid + 1;
+            else                       hi = mid;
+        }
 
-        uint32_t match_info_result = res.r[0] & info_mask;
-        uint64_t meta_result_full = uint64_t(res.r[1]) | (uint64_t(res.r[2]) << 32);
-        uint64_t meta_result = (meta_bits == 64)
-                               ? meta_result_full
-                               : (meta_result_full & ((1ULL << meta_bits) - 1ULL));
-
-        uint32_t x_bits_l = static_cast<uint32_t>((meta_l >> k) >> half_k);
-        uint32_t x_bits_r = static_cast<uint32_t>((meta_r >> k) >> half_k);
-        uint32_t x_bits   = (x_bits_l << half_k) | x_bits_r;
-
-        unsigned long long out_idx = atomicAdd(out_count, 1ULL);
-        if (out_idx >= out_capacity) return;
-
-        out_meta [out_idx] = meta_result;
-        out_mi   [out_idx] = match_info_result;
-        out_xbits[out_idx] = x_bits;
+        bool full = false;
+        for (uint64_t r = lo; r < fine_hi && (mi_r_slice[r - section_r_row_start] & target_mask) == target_l; ++r)
+            pairs.add(meta_l, meta_r_slice[r - section_r_row_start], full, emit);
     }
+    pairs.drain(emit);
 }
 
 } // namespace

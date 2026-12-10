@@ -441,21 +441,14 @@ inline void validate_t1_count(uint64_t t1_count, int k)
 }
 
 // =====================================================================
-// Stable 2-way merge of two sorted (key, value) runs — used by the
-// streaming path to recombine per-tile CUB sort outputs into a single
-// sorted stream. Stability (A wins on ties) is load-bearing: the pool
-// path's single CUB radix sort is stable, and we want the merged
-// streaming output to be bit-identical to it for parity testing.
+// Stable merge for the bounded-run radix fallback. Earlier runs win ties,
+// preserving the same original row indices as a full-range CUB sort.
 //
 // Algorithm: per-thread binary merge-path (Odeh/Green/Bader). Each output
 // position p independently locates the path partition (i, j) with
 // i + j = p such that A[i-1] <= B[j] and B[j-1] < A[i], then emits
 // A[i] or B[j] — whichever is smaller, with A winning ties.
 //
-// Work is O(total × log total) — not linear. That is fine at k=18 (a few
-// hundred microseconds) and bearable at k=28; a block-cooperative
-// linear-work version is the natural Phase 6 upgrade if merge time
-// becomes the bottleneck.
 // =====================================================================
 template <typename K, typename V>
 __global__ void merge_pairs_stable_2way(
@@ -497,6 +490,73 @@ __global__ void merge_pairs_stable_2way(
         out_keys[p] = B_keys[j];
         out_vals[p] = B_vals[j];
     }
+}
+
+// Keep sorted match_info and its original row indices in whichever columns
+// CUB selected. A single stable full-range sort needs no merge. On toolkits
+// where its queried scratch exceeds the tier's floor, sort bounded runs and
+// merge them through the same four columns.
+void sort_streaming_match_info(StreamingStats& stats, uint64_t tier_peak, int k, uint64_t count,
+                              uint32_t*& match_info, uint32_t*& indices, unsigned bounded_runs,
+                              cudaStream_t stream)
+{
+    auto scratch_bytes = [&](uint64_t rows) {
+        cub::DoubleBuffer<uint32_t> keys(nullptr, nullptr), values(nullptr, nullptr);
+        size_t bytes = 0;
+        CHECK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, keys, values, rows, 0, k, stream));
+        return bytes;
+    };
+    if (!count) return;
+    auto const column_bytes = count * sizeof(uint32_t);
+    auto bytes = scratch_bytes(count);
+    uint64_t rows = count;
+    if (!vram_fits(tier_peak, stats.live, 3 * column_bytes + bytes)) {
+        rows = (count + bounded_runs - 1) / bounded_runs;
+        bytes = scratch_bytes(rows);
+    }
+
+    uint32_t* other_keys = nullptr;
+    uint32_t* other_indices = nullptr;
+    void* scratch = nullptr;
+    s_malloc(stats, other_keys, column_bytes, "alternate match_info");
+    s_malloc(stats, indices, column_bytes, "match indices");
+    s_malloc(stats, other_indices, column_bytes, "alternate match indices");
+    s_malloc(stats, scratch, bytes, "match radix scratch");
+    constexpr unsigned threads = 256;
+    auto blocks = [](uint64_t n) { return unsigned((n + threads - 1) / threads); };
+    init_u32_identity<<<blocks(count), threads, 0, stream>>>(indices, count);
+    CHECK(cudaGetLastError());
+    for (uint64_t start = 0; start < count; start += rows) {
+        auto const n = std::min(rows, count - start);
+        cub::DoubleBuffer<uint32_t> keys(match_info + start, other_keys + start);
+        cub::DoubleBuffer<uint32_t> values(indices + start, other_indices + start);
+        size_t available = bytes;
+        CHECK(cub::DeviceRadixSort::SortPairs(scratch, available, keys, values, n, 0, k, stream));
+        if (rows == count) {
+            if (keys.Current() != match_info) std::swap(match_info, other_keys);
+            if (values.Current() != indices) std::swap(indices, other_indices);
+        } else {
+            if (keys.Current() != match_info + start)
+                CHECK(cudaMemcpyAsync(match_info + start, keys.Current(), n * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream));
+            if (values.Current() != indices + start)
+                CHECK(cudaMemcpyAsync(indices + start, values.Current(), n * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    s_free(stats, scratch);
+    for (uint64_t width = rows; width < count; width *= 2) {
+        for (uint64_t start = 0; start < count; start += 2 * width) {
+            auto const mid = std::min(start + width, count);
+            auto const end = std::min(mid + width, count);
+            merge_pairs_stable_2way<<<blocks(end - start), threads, 0, stream>>>(
+                match_info + start, indices + start, mid - start, match_info + mid, indices + mid, end - mid,
+                other_keys + start, other_indices + start, end - start);
+            CHECK(cudaGetLastError());
+        }
+        std::swap(match_info, other_keys);
+        std::swap(indices, other_indices);
+    }
+    s_free(stats, other_keys);
+    s_free(stats, other_indices);
 }
 
 } // namespace
@@ -1153,6 +1213,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         scratch.gather_tile_count > 1 ? StreamingTier::Minimal :
         have_h_meta ? StreamingTier::Compact : StreamingTier::Plain;
     s_init_budget(stats, cfg.k, cfg.strength, tier);
+    auto const tier_peak = streaming_base_peak_bytes(cfg.k, tier, cfg.strength);
 
     // --- pipeline-wide tiny allocations ---
     // d_counter: per-phase uint64 count output (reused).
@@ -2103,69 +2164,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // sorted T1 mi stream. The existing T2 match rehydrate path
         // (further below) reads from h_keys_merged unchanged.
     } else if (!scratch.tiny_mode) {
-        // Existing N=2 tile + 2-way merger path for compact / plain.
-        uint64_t const t1_tile_n0  = t1_count / 2;
-        uint64_t const t1_tile_n1  = t1_count - t1_tile_n0;
-        uint64_t const t1_tile_max = (t1_tile_n0 > t1_tile_n1) ? t1_tile_n0 : t1_tile_n1;
-
-        size_t t1_sort_bytes = 0;
-        {
-            cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
-            cub::DoubleBuffer<uint32_t> probe_vals(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortPairs(
-                nullptr, t1_sort_bytes,
-                probe_keys, probe_vals,
-                t1_tile_max, 0, cfg.k, stream));
-        }
-
-        uint32_t* d_keys_out     = nullptr;
-        uint32_t* d_vals_in      = nullptr;
-        uint32_t* d_vals_out     = nullptr;
-        void*     d_sort_scratch = nullptr;
-        s_malloc(stats, d_keys_out,     cap * sizeof(uint32_t), "d_keys_out");
-        s_malloc(stats, d_vals_in,      cap * sizeof(uint32_t), "d_vals_in");
-        s_malloc(stats, d_vals_out,     cap * sizeof(uint32_t), "d_vals_out");
-        s_malloc(stats, d_sort_scratch, t1_sort_bytes,          "d_sort_scratch(t1)");
-
-        init_u32_identity<<<blocks(t1_count), kThreads, 0, stream>>>(d_vals_in, t1_count);
-        CHECK(cudaGetLastError());
-
-        auto sort_t1_tile = [&](uint64_t off, uint64_t n) {
-            if (n == 0) return;
-            cub::DoubleBuffer<uint32_t> dk(d_t1_mi + off, d_keys_out + off);
-            cub::DoubleBuffer<uint32_t> dv(d_vals_in + off, d_vals_out + off);
-            CHECK(cub::DeviceRadixSort::SortPairs(
-                d_sort_scratch, t1_sort_bytes,
-                dk, dv,
-                n, /*begin_bit=*/0, /*end_bit=*/cfg.k, stream));
-            if (dk.Current() != d_keys_out + off) {
-                CHECK(cudaMemcpyAsync(d_keys_out + off, dk.Current(),
-                    n * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream));
-            }
-            if (dv.Current() != d_vals_out + off) {
-                CHECK(cudaMemcpyAsync(d_vals_out + off, dv.Current(),
-                    n * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream));
-            }
-        };
-        sort_t1_tile(0, t1_tile_n0);
-        sort_t1_tile(t1_tile_n0, t1_tile_n1);
-
-        s_free(stats, d_sort_scratch);
-        s_free(stats, d_vals_in);
-        s_free(stats, d_t1_mi);
-
-        s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
-        s_malloc(stats, d_t1_merged_vals, cap * sizeof(uint32_t), "d_t1_merged_vals");
-
-        merge_pairs_stable_2way<<<blocks(t1_count), kThreads, 0, stream>>>(
-            d_keys_out + 0,          d_vals_out + 0,          t1_tile_n0,
-            d_keys_out + t1_tile_n0, d_vals_out + t1_tile_n0, t1_tile_n1,
-            d_t1_keys_merged, d_t1_merged_vals, t1_count);
-        CHECK(cudaGetLastError());
-
-        s_free(stats, d_keys_out);
-        s_free(stats, d_vals_out);
-
+        d_t1_keys_merged = std::exchange(d_t1_mi, nullptr);
+        sort_streaming_match_info(stats, tier_peak, cfg.k, t1_count, d_t1_keys_merged, d_t1_merged_vals, 2, stream);
         if (scratch.h_keys_merged) {
             CHECK(cudaMemcpyAsync(scratch.h_keys_merged, d_t1_keys_merged,
                                   t1_count * sizeof(uint32_t),
@@ -2888,21 +2888,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // !scratch.tiny_mode gates added below.
     }
 
-    constexpr int kNumT2Tiles = 4;
-    uint64_t t2_tile_n  [kNumT2Tiles];
-    uint64_t t2_tile_off[kNumT2Tiles + 1];
-    uint64_t const t2_base_tile = t2_count / kNumT2Tiles;
-    uint64_t       t2_rem       = t2_count % kNumT2Tiles;
-    t2_tile_off[0] = 0;
-    for (int t = 0; t < kNumT2Tiles; ++t) {
-        t2_tile_n[t]     = t2_base_tile + (t2_rem > 0 ? 1 : 0);
-        if (t2_rem > 0) --t2_rem;
-        t2_tile_off[t+1] = t2_tile_off[t] + t2_tile_n[t];
-    }
-    uint64_t t2_tile_max = 0;
-    for (int t = 0; t < kNumT2Tiles; ++t)
-        if (t2_tile_n[t] > t2_tile_max) t2_tile_max = t2_tile_n[t];
-
     uint32_t* d_merged_vals    = nullptr;   // merged sorted src indices.
 
     // Cut #5 (minimal tier): mirror of T1 sort cut #5 — tile T2 sort
@@ -2912,24 +2897,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // stays null (h_keys_merged has the data — existing T3-match
     // rehydrate path picks it up). Drops the cap × u32 × 4 = 4170 MB
     // sort peak to cap × u32 + 3 × cap/N × u32 = 1820 MB at N=4.
-    // Tiny T2 sort (Phase 1.5b) is INTENTIONALLY deferred to a
-    // follow-up commit. Initial attempt at streaming-partition +
-    // per-bucket sort with (key, identity_idx) breaks byte-parity
-    // vs Plain because per-bucket partition atomic-claim ordering
-    // differs from full-array T2 match atomic-claim ordering, and
-    // the per-bucket identity_idx tiebreak therefore differs from
-    // the global identity_idx tiebreak that Minimal/Plain use.
-    //
-    // Tiny T2 match in this commit DOES land its output in the
-    // same shape as Minimal T2 match (h_meta + h_t2_xbits + d_t2_mi
-    // populated). So Tiny falls through to Minimal's T2 sort path
-    // below, which is byte-parity-preserving via its full-array
-    // sort with global identity_idx tiebreak. The peak win this
-    // costs us: d_t2_mi cap-sized stays alive through T2 sort
-    // (~1 GB at k=28); we'd reclaim it in the follow-up commit
-    // alongside a byte-parity-preserving T2 sort using a quad-val
-    // partition that carries (key, meta, xbits, global_idx).
-
     bool const tiled_t2_sort = (scratch.gather_tile_count >= 2 &&
                                 scratch.h_keys_merged != nullptr &&
                                 scratch.h_t2_xbits != nullptr &&
@@ -3048,95 +3015,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // d_t2_keys_merged stays null — h_keys_merged has the sorted
         // T2 mi stream. Existing T3-match rehydrate reads h_keys_merged.
     } else if (!scratch.tiny_mode) {
-        // Existing N=4 tiles + 4-way device merge tree path.
-        size_t t2_sort_bytes = 0;
-        {
-            cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
-            cub::DoubleBuffer<uint32_t> probe_vals(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortPairs(
-                nullptr, t2_sort_bytes,
-                probe_keys, probe_vals,
-                t2_tile_max, 0, cfg.k, stream));
-        }
-
-        uint32_t* d_keys_out     = nullptr;
-        uint32_t* d_vals_in      = nullptr;
-        uint32_t* d_vals_out     = nullptr;
-        void*     d_sort_scratch = nullptr;
-        s_malloc(stats, d_keys_out,     cap * sizeof(uint32_t), "d_keys_out");
-        s_malloc(stats, d_vals_in,      cap * sizeof(uint32_t), "d_vals_in");
-        s_malloc(stats, d_vals_out,     cap * sizeof(uint32_t), "d_vals_out");
-        s_malloc(stats, d_sort_scratch, t2_sort_bytes,          "d_sort_scratch(t2)");
-
-        init_u32_identity<<<blocks(t2_count), kThreads, 0, stream>>>(
-            d_vals_in, t2_count);
-        CHECK(cudaGetLastError());
-
-        for (int t = 0; t < kNumT2Tiles; ++t) {
-            if (t2_tile_n[t] == 0) continue;
-            uint64_t off = t2_tile_off[t];
-            cub::DoubleBuffer<uint32_t> dk(d_t2_mi + off, d_keys_out + off);
-            cub::DoubleBuffer<uint32_t> dv(d_vals_in + off, d_vals_out + off);
-            CHECK(cub::DeviceRadixSort::SortPairs(
-                d_sort_scratch, t2_sort_bytes,
-                dk, dv,
-                t2_tile_n[t], 0, cfg.k, stream));
-            if (dk.Current() != d_keys_out + off) {
-                CHECK(cudaMemcpyAsync(d_keys_out + off, dk.Current(),
-                    t2_tile_n[t] * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream));
-            }
-            if (dv.Current() != d_vals_out + off) {
-                CHECK(cudaMemcpyAsync(d_vals_out + off, dv.Current(),
-                    t2_tile_n[t] * sizeof(uint32_t), cudaMemcpyDeviceToDevice, stream));
-            }
-        }
-
-        s_free(stats, d_sort_scratch);
-        s_free(stats, d_vals_in);
-        s_free(stats, d_t2_mi);
-
-        uint64_t const ab_count = t2_tile_n[0] + t2_tile_n[1];
-        uint64_t const cd_count = t2_tile_n[2] + t2_tile_n[3];
-        uint32_t* d_AB_keys = nullptr;
-        uint32_t* d_AB_vals = nullptr;
-        uint32_t* d_CD_keys = nullptr;
-        uint32_t* d_CD_vals = nullptr;
-        s_malloc(stats, d_AB_keys, ab_count * sizeof(uint32_t), "d_t2_AB_keys");
-        s_malloc(stats, d_AB_vals, ab_count * sizeof(uint32_t), "d_t2_AB_vals");
-        s_malloc(stats, d_CD_keys, cd_count * sizeof(uint32_t), "d_t2_CD_keys");
-        s_malloc(stats, d_CD_vals, cd_count * sizeof(uint32_t), "d_t2_CD_vals");
-
-        if (ab_count > 0) {
-            merge_pairs_stable_2way<<<blocks(ab_count), kThreads, 0, stream>>>(
-                d_keys_out + t2_tile_off[0], d_vals_out + t2_tile_off[0], t2_tile_n[0],
-                d_keys_out + t2_tile_off[1], d_vals_out + t2_tile_off[1], t2_tile_n[1],
-                d_AB_keys, d_AB_vals, ab_count);
-            CHECK(cudaGetLastError());
-        }
-        if (cd_count > 0) {
-            merge_pairs_stable_2way<<<blocks(cd_count), kThreads, 0, stream>>>(
-                d_keys_out + t2_tile_off[2], d_vals_out + t2_tile_off[2], t2_tile_n[2],
-                d_keys_out + t2_tile_off[3], d_vals_out + t2_tile_off[3], t2_tile_n[3],
-                d_CD_keys, d_CD_vals, cd_count);
-            CHECK(cudaGetLastError());
-        }
-
-        s_free(stats, d_keys_out);
-        s_free(stats, d_vals_out);
-
-        s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
-        s_malloc(stats, d_merged_vals,    cap * sizeof(uint32_t), "d_merged_vals");
-
-        merge_pairs_stable_2way<<<blocks(t2_count), kThreads, 0, stream>>>(
-            d_AB_keys, d_AB_vals, ab_count,
-            d_CD_keys, d_CD_vals, cd_count,
-            d_t2_keys_merged, d_merged_vals, t2_count);
-        CHECK(cudaGetLastError());
-
-        s_free(stats, d_AB_keys);
-        s_free(stats, d_AB_vals);
-        s_free(stats, d_CD_keys);
-        s_free(stats, d_CD_vals);
+        d_t2_keys_merged = std::exchange(d_t2_mi, nullptr);
+        sort_streaming_match_info(stats, tier_peak, cfg.k, t2_count, d_t2_keys_merged, d_merged_vals, 4, stream);
     }
 
     // Compact-streaming: park d_t2_keys_merged across the gather peak
@@ -3335,6 +3215,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         !tiny_t3_match && !t3_input_slice_path &&
         scratch.t3_tile_count >= 2 && have_h_meta;
 
+    bool const host_sort = scratch.tiny_mode || (scratch.gather_tile_count >= 2 && scratch.h_meta);
+    // T2 metadata stays live during matching. Keep a separate pinned
+    // accumulator for Tiny's mapped overflow writes and for Minimal's
+    // section transfers, then read it directly for the final sort.
+    uint64_t* host_t3_input = nullptr;
+    auto allocate_t3_accumulator = [&] {
+        host_t3_input = stats.pinned<uint64_t>(cap);
+        return reinterpret_cast<T3PairingGpu*>(host_t3_input);
+    };
+
     if (tiny_t3_match) {
         uint32_t const num_sections_t3   = 1u << t3p.num_section_bits;
         uint32_t const num_match_keys_t3 = 1u << t3p.num_match_key_bits;
@@ -3420,12 +3310,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
         CHECK(cudaStreamSynchronize(stream));
 
-        // Per-plot T3 accumulator on host pinned. h_meta is in use as
-        // T2 meta input source across the loop, so we need a separate
-        // accumulator.
-        uint64_t* h_t3_acc_raw = s_alloc_pinned_u64(stats, cap);
-        if (!h_t3_acc_raw) throw std::runtime_error("pinned alloc for h_t3_acc failed");
-        T3PairingGpu* const h_t3_acc = reinterpret_cast<T3PairingGpu*>(h_t3_acc_raw);
+        auto* const h_t3_acc = allocate_t3_accumulator();
 
         // Per-section L cache: meta_l + xbits_l.
         int32_t cur_section_l = -1;
@@ -3536,17 +3421,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             d_t2_xbits_sorted = nullptr;
         }
 
-        // Tiny T3 sort streaming (task #50): KEEP T3 fragments on host
-        // instead of hydrating d_t3 full-cap (saves cap × 8 = 2 GB at
-        // k=28). Copy h_t3_acc → scratch.h_meta (its T2-meta input
-        // park lifetime ended when Tiny T3 match consumed the last
-        // section's meta data). scratch.h_meta is the function-scope
-        // pinned slot that downstream Tiny T3 sort tile-sort reads
-        // from + merges in place. d_t3 stays nullptr.
-        std::memcpy(scratch.h_meta, h_t3_acc, t3_count * sizeof(T3PairingGpu));
-        s_free_pinned(stats, h_t3_acc_raw);
-        // d_t3 left null — Tiny T3 sort branch below uses scratch.h_meta
-        // as input. Downstream T3 sort phase detects via scratch.tiny_mode.
     } else if (t3_input_slice_path) {
         // Cut #3 (minimal tier): T3 match section-pair input slicing.
         // d_t2_meta_sorted is parked on scratch.h_meta from cut #2's
@@ -3556,12 +3430,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // d_t2_meta_sorted. d_t2_xbits_sorted + d_t2_keys_merged stay
         // full-cap on device for binary-search / target reads.
         //
-        // T3 output goes to d_t3_stage (per-section_l slot, cap/num_sections),
-        // D2H'd per pass to a per-plot pinned h_t3_acc accumulator. We can't
-        // reuse h_meta as the accumulator (cut #5's t3_stage_path trick)
-        // because h_meta is in active read-use across the whole loop. After
-        // all passes, free the per-pass device buffers + d_t2_*, allocate
-        // d_t3 full-cap, H2D from h_t3_acc, free h_t3_acc.
+        // Each section's output is copied from d_t3_stage to the separate
+        // pinned accumulator, which remains readable until its sort completes.
         //
         // Peak budget at k=28: d_t2_meta_slice (cap/2 × u64 = 1040 MB) +
         // d_t2_xbits_sorted (1040 MB) + d_t2_keys_merged (1040 MB) +
@@ -3598,12 +3468,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // meta input source across the per-section_l loop and can't double
         // as the accumulator. Mirror the per-plot h_t2_mi pattern in
         // the T2-match compact path. Sized cap × T3PairingGpu (= cap × u64).
-        uint64_t* h_t3_acc_raw = s_alloc_pinned_u64(stats, cap);
-        if (!h_t3_acc_raw) {
-            throw std::runtime_error("pinned alloc for h_t3_acc failed");
-        }
-        T3PairingGpu* const h_t3_acc =
-            reinterpret_cast<T3PairingGpu*>(h_t3_acc_raw);
+        auto* const h_t3_acc = allocate_t3_accumulator();
 
         CHECK(launch_t3_match_prepare(cfg.plot_id.data(), t3p,
                                       d_t2_keys_merged, t2_count,
@@ -3697,8 +3562,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
-        // Free per-pass device buffers + T3 match inputs before the
-        // full-cap d_t3 alloc, so the H2D-back peak is just d_t3 alone.
+        // Matching is complete. Release its device storage before sorting.
         s_free(stats, d_t3_match_temp);
         s_free(stats, d_t3_stage);
         s_free(stats, d_t2_meta_slice);
@@ -3707,12 +3571,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_t2_xbits_sorted);
         s_free(stats, d_t2_keys_merged);
 
-        s_malloc(stats, d_t3, cap * sizeof(T3PairingGpu), "d_t3");
-        CHECK(cudaMemcpyAsync(d_t3, h_t3_acc,
-                              t3_count * sizeof(T3PairingGpu),
-                              cudaMemcpyHostToDevice, stream));
-        CHECK(cudaStreamSynchronize(stream));
-        s_free_pinned(stats, h_t3_acc_raw);
     } else if (t3_stage_path) {
         // Compact/minimal-streaming T3 staging. The four T3-match input
         // buffers (d_t2_meta_sorted 2080 MB + d_t2_xbits_sorted 1040 MB
@@ -3847,313 +3705,102 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // ---------- Phase T3 sort ----------
     stats.phase = "T3 sort";
+    if (host_t3_input && !host_sort) {
+        // A staged producer can independently request a complete device sort.
+        s_malloc(stats, d_t3, cap * sizeof(T3PairingGpu), "d_t3");
+        CHECK(cudaMemcpyAsync(d_t3, host_t3_input, t3_count * sizeof(T3PairingGpu), cudaMemcpyHostToDevice, stream));
+        CHECK(cudaStreamSynchronize(stream));
+        s_free_pinned(stats, host_t3_input);
+    }
     uint64_t* d_frags_in  = reinterpret_cast<uint64_t*>(d_t3);
-    uint64_t* d_frags_out = nullptr;
+    // Minimal and Tiny already merge the final tiles on the host. A batch
+    // owns its destination slot before entering the pipeline; merge there.
+    // A synchronous grouped consumer borrows the workspace until it returns.
+    uint64_t* const host_fragments = host_sort ? (pinned_dst ? pinned_dst : scratch.h_meta) : nullptr;
+    if (pinned_dst && pinned_capacity < t3_count)
+        throw std::runtime_error("run_gpu_pipeline_streaming: pinned_capacity " +
+            std::to_string(pinned_capacity) + " < t3_count " + std::to_string(t3_count));
 
-    // Phase 1.5c-b (Tiny): d_frags_out aliased onto host pinned. After
-    // the tile-sort + host-merge produces sorted fragments in
-    // scratch.h_meta, point d_frags_out at scratch.h_meta directly
-    // (or pinned_dst when caller supplied). Skips the cap-sized
-    // d_frags_out re-hydrate (-2 GB at k=28) — the dominant device
-    // floor in the Minimal T3 sort phase.
-    bool d_frags_out_on_host = false;
+    if (host_sort && t3_count) {
+        unsigned const tiles = scratch.tiny_mode ? 4 : scratch.gather_tile_count;
+        uint64_t const rows = (t3_count + tiles - 1) / tiles;
+        uint64_t* input_tile = nullptr;
+        uint64_t* alternate = nullptr;
+        void* sort_scratch = nullptr;
+        size_t bytes = 0;
+        cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
+        CHECK(cub::DeviceRadixSort::SortKeys(nullptr, bytes, probe, rows, 0, 2 * cfg.k, stream));
+        if (host_t3_input)
+            s_malloc(stats, input_tile, rows * sizeof(uint64_t), "T3 input tile");
+        s_malloc(stats, alternate, rows * sizeof(uint64_t), "T3 alternate tile");
+        s_malloc(stats, sort_scratch, bytes, "T3 tile radix scratch");
 
-    // Tiny T3 sort streaming (task #50): d_t3 is null on entry (Tiny
-    // T3 match parked fragments in scratch.h_meta instead of
-    // hydrating d_t3 full-cap). Tile-sort reads tiles from
-    // scratch.h_meta into small d_t3_tile, CUB SortKeys per tile,
-    // D2H sorted tile back into scratch.h_meta (in place — tiles
-    // don't overlap). After all tiles, std::inplace_merge on host.
-    // d_frags_out aliases scratch.h_meta — no device d_t3 ever
-    // allocated for this phase. Eliminates the 2 GB d_t3 device
-    // footprint that the Minimal/Compact paths require.
-    if (scratch.tiny_mode) {
-        constexpr int kNumT3TilesTiny = 4;
-        uint64_t const tile_cap_tiny =
-            (t3_count + uint64_t(kNumT3TilesTiny) - 1) / uint64_t(kNumT3TilesTiny);
-
-        size_t t3_sort_bytes = 0;
-        {
-            cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortKeys(
-                nullptr, t3_sort_bytes,
-                probe,
-                tile_cap_tiny, 0, 2 * cfg.k, stream));
-        }
-
-        uint64_t* d_t3_tile      = nullptr;
-        uint64_t* d_t3_tile_alt  = nullptr;
-        void*     d_sort_scratch = nullptr;
-        s_malloc(stats, d_t3_tile,      tile_cap_tiny * sizeof(uint64_t), "d_t3_tile_tiny");
-        s_malloc(stats, d_t3_tile_alt,  tile_cap_tiny * sizeof(uint64_t), "d_t3_tile_tiny_alt");
-        s_malloc(stats, d_sort_scratch, t3_sort_bytes,                    "d_sort_scratch(t3_tiny)");
-
-        std::vector<uint64_t> tile_ends_tiny(kNumT3TilesTiny + 1);
-        tile_ends_tiny[0] = 0;
-        for (int t = 0; t < kNumT3TilesTiny; ++t) {
-            uint64_t const tile_start = uint64_t(t) * tile_cap_tiny;
-            uint64_t const tile_end   = (tile_start + tile_cap_tiny < t3_count)
-                                          ? tile_start + tile_cap_tiny : t3_count;
-            tile_ends_tiny[t + 1] = tile_end;
-            uint64_t const tile_n = tile_end - tile_start;
-            if (tile_n == 0) continue;
-
-            // H2D tile from scratch.h_meta into d_t3_tile.
-            CHECK(cudaMemcpyAsync(d_t3_tile, scratch.h_meta + tile_start,
-                                  tile_n * sizeof(uint64_t),
-                                  cudaMemcpyHostToDevice, stream));
-
-            cub::DoubleBuffer<uint64_t> dk(d_t3_tile, d_t3_tile_alt);
-            CHECK(cub::DeviceRadixSort::SortKeys(
-                d_sort_scratch, t3_sort_bytes,
-                dk,
-                tile_n, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, stream));
-
-            // D2H sorted tile back into scratch.h_meta (in place).
-            CHECK(cudaMemcpyAsync(scratch.h_meta + tile_start, dk.Current(),
-                                  tile_n * sizeof(uint64_t),
-                                  cudaMemcpyDeviceToHost, stream));
+        std::vector<uint64_t> ends(tiles + 1);
+        for (unsigned t = 0; t < tiles; ++t) {
+            auto const start = ends[t];
+            auto const end = std::min(start + rows, t3_count);
+            ends[t + 1] = end;
+            if (end == start) continue;
+            uint64_t* input = input_tile;
+            if (host_t3_input)
+                CHECK(cudaMemcpyAsync(input, host_t3_input + start, (end - start) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+            else input = d_frags_in + start;
+            cub::DoubleBuffer<uint64_t> keys(input, alternate);
+            CHECK(cub::DeviceRadixSort::SortKeys(sort_scratch, bytes, keys, end - start, 0, 2 * cfg.k, stream));
+            CHECK(cudaMemcpyAsync(host_fragments + start, keys.Current(), (end - start) * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
         }
         CHECK(cudaStreamSynchronize(stream));
-
-        s_free(stats, d_sort_scratch);
-        s_free(stats, d_t3_tile_alt);
-        s_free(stats, d_t3_tile);
-
-        // Host-side N-way stable merge of the kNumT3TilesTiny sorted
-        // runs. T3PairingGpu is u64; CUB SortKeys is unstable but
-        // determines a unique order for distinct u64 fragments (which
-        // Feistel guarantees), so the merge produces a canonical
-        // sorted sequence identical to the full-array sort. Each tree
-        // level's merges cover disjoint ranges and run concurrently.
-        detail::parallel_merge_tree(cfg,
-            kNumT3TilesTiny, tile_ends_tiny,
-            [&](uint64_t left, uint64_t mid, uint64_t right) {
-                std::inplace_merge(scratch.h_meta + left,
-                                   scratch.h_meta + mid,
-                                   scratch.h_meta + right);
-            });
-
-        // d_frags_out aliases scratch.h_meta. D2H phase below detects
-        // d_frags_out_on_host=true and emits via std::memcpy.
-        d_frags_out = scratch.h_meta;
-        d_frags_out_on_host = true;
-        // Skip the Minimal/Compact tiled_t3_sort below via the
-        // `if (tiled_t3_sort && !d_frags_out_on_host)` gate.
+        s_free(stats, input_tile);
+        s_free(stats, alternate);
+        s_free(stats, sort_scratch);
+        s_free(stats, d_frags_in);
+        s_free_pinned(stats, host_t3_input);
+        detail::parallel_merge_tree(cfg, tiles, ends, [&](uint64_t left, uint64_t mid, uint64_t right) {
+            std::inplace_merge(host_fragments + left, host_fragments + mid, host_fragments + right);
+        });
+    } else if (t3_count) {
+        size_t bytes = 0;
+        cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
+        CHECK(cub::DeviceRadixSort::SortKeys(nullptr, bytes, probe, t3_count, 0, 2 * cfg.k, stream));
+        uint64_t* alternate = nullptr;
+        void* sort_scratch = nullptr;
+        s_malloc(stats, alternate, t3_count * sizeof(uint64_t), "T3 alternate output");
+        s_malloc(stats, sort_scratch, bytes, "T3 radix scratch");
+        cub::DoubleBuffer<uint64_t> keys(d_frags_in, alternate);
+        CHECK(cub::DeviceRadixSort::SortKeys(sort_scratch, bytes, keys, t3_count, 0, 2 * cfg.k, stream));
+        if (keys.Current() != d_frags_in) std::swap(d_frags_in, alternate);
+        s_free(stats, alternate);
+        s_free(stats, sort_scratch);
     }
 
-    // Cut #5 (minimal tier): tile T3 sort with N=gather_tile_count and
-    // accumulate sorted runs into scratch.h_meta on host (its T2-meta /
-    // T3-input lifetime ended at cut #3's h_t3_acc free, so the buffer
-    // is dead by T3 sort entry). Per tile: sort cap/N entries in-place
-    // in d_t3 using a small DoubleBuffer alternate buffer. After all
-    // tiles, D2H the tile-sorted runs to host, free d_t3 + alternate,
-    // do an N-way merge on host (sequential 2-way std::inplace_merge),
-    // then H2D the globally sorted result into d_frags_out. Drops T3
-    // sort peak from cap × u64 (in) + cap × u64 (out) + scratch ≈
-    // 4228 MB at k=28 down to cap × u64 (in) + cap/N × u64 (alt) +
-    // scratch ≈ 2400 MB at N=4.
-    bool const tiled_t3_sort = (scratch.gather_tile_count >= 2 &&
-                                scratch.h_meta != nullptr &&
-                                !scratch.tiny_mode);
-
-    if (tiled_t3_sort) {
-        int const N_t3 = scratch.gather_tile_count;
-        uint64_t const tile_cap_t3 = (t3_count + uint64_t(N_t3) - 1) / uint64_t(N_t3);
-
-        // CUB scratch sized for the largest tile (last tile may be
-        // shorter, but DeviceRadixSort scratch is monotonic in the
-        // input length so this is a safe upper bound).
-        size_t t3_sort_bytes = 0;
-        {
-            cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortKeys(
-                nullptr, t3_sort_bytes,
-                probe,
-                tile_cap_t3, 0, 2 * cfg.k, stream));
-        }
-
-        uint64_t* d_t3_alt      = nullptr;
-        void*     d_sort_scratch = nullptr;
-        s_malloc(stats, d_t3_alt,       tile_cap_t3 * sizeof(uint64_t), "d_t3_alt");
-        s_malloc(stats, d_sort_scratch, t3_sort_bytes,                  "d_sort_scratch(t3)");
-
-        std::vector<uint64_t> tile_ends(N_t3 + 1);
-        tile_ends[0] = 0;
-        for (int t = 0; t < N_t3; ++t) {
-            uint64_t const tile_start = uint64_t(t) * tile_cap_t3;
-            uint64_t const tile_end   = (tile_start + tile_cap_t3 < t3_count)
-                                          ? tile_start + tile_cap_t3 : t3_count;
-            tile_ends[t + 1] = tile_end;
-            uint64_t const tile_n = tile_end - tile_start;
-            if (tile_n == 0) continue;
-
-            cub::DoubleBuffer<uint64_t> dk(d_frags_in + tile_start, d_t3_alt);
-            CHECK(cub::DeviceRadixSort::SortKeys(
-                d_sort_scratch, t3_sort_bytes,
-                dk,
-                tile_n, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, stream));
-            if (dk.Current() != d_frags_in + tile_start) {
-                CHECK(cudaMemcpyAsync(d_frags_in + tile_start, dk.Current(),
-                    tile_n * sizeof(uint64_t),
-                    cudaMemcpyDeviceToDevice, stream));
-            }
-        }
-
-        // D2H all tile-sorted runs back to host pinned (scratch.h_meta
-        // is dead by now — see comment above). Free device buffers
-        // before the host-side merge so the next phase's allocs see a
-        // clean slate.
-        CHECK(cudaMemcpyAsync(scratch.h_meta, d_frags_in,
-                              t3_count * sizeof(uint64_t),
-                              cudaMemcpyDeviceToHost, stream));
-        CHECK(cudaStreamSynchronize(stream));
-        s_free(stats, d_t3);
-        s_free(stats, d_t3_alt);
-        s_free(stats, d_sort_scratch);
-
-        // Host-side N-way merge over scratch.h_meta. For N=4 this is
-        // three in-place merges:
-        //   1. merge runs 0+1 → [tile_ends[0], tile_ends[2])
-        //   2. merge runs 2+3 → [tile_ends[2], tile_ends[N])   (runs
-        //      concurrently with 1 — disjoint ranges)
-        //   3. merge halves    → [tile_ends[0], tile_ends[N])
-        // Generalises to any power-of-2 N via repeated halving. CUB's
-        // SortKeys is stable; std::inplace_merge is stable; sources
-        // come in ascending tile-index order so equal keys preserve
-        // their original (pre-sort) position the same way a single-
-        // shot CUB sort would. Result is byte-identical to non-tiled.
-        detail::parallel_merge_tree(cfg,
-            N_t3, tile_ends,
-            [&](uint64_t left, uint64_t mid, uint64_t right) {
-                std::inplace_merge(scratch.h_meta + left,
-                                   scratch.h_meta + mid,
-                                   scratch.h_meta + right);
-            });
-
-        if (scratch.tiny_mode) {
-            // Tiny: skip the d_frags_out re-hydrate. scratch.h_meta
-            // already holds the sorted fragments; the D2H phase below
-            // sees d_frags_out_on_host=true and reads from host
-            // directly (host→host std::memcpy or alias to pinned_dst).
-            // Saves cap × u64 = 2 GB at k=28 device peak.
-            d_frags_out = scratch.h_meta;  // alias — NOT device memory
-            d_frags_out_on_host = true;
-        } else {
-            s_malloc(stats, d_frags_out, cap * sizeof(uint64_t), "d_frags_out");
-            CHECK(cudaMemcpyAsync(d_frags_out, scratch.h_meta,
-                                  t3_count * sizeof(uint64_t),
-                                  cudaMemcpyHostToDevice, stream));
-            CHECK(cudaStreamSynchronize(stream));
-        }
-    } else if (!scratch.tiny_mode) {
-        size_t t3_sort_bytes = 0;
-        {
-            cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortKeys(
-                nullptr, t3_sort_bytes,
-                probe,
-                cap, 0, 2 * cfg.k, stream));
-        }
-
-        void* d_sort_scratch = nullptr;
-        s_malloc(stats, d_frags_out,    cap * sizeof(uint64_t), "d_frags_out");
-        s_malloc(stats, d_sort_scratch, t3_sort_bytes,          "d_sort_scratch(t3)");
-
-        {
-            cub::DoubleBuffer<uint64_t> dk(d_frags_in, d_frags_out);
-            CHECK(cub::DeviceRadixSort::SortKeys(
-                d_sort_scratch, t3_sort_bytes,
-                dk,
-                t3_count, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, stream));
-            if (dk.Current() != d_frags_out) {
-                CHECK(cudaMemcpyAsync(d_frags_out, dk.Current(),
-                    t3_count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
-            }
-        }
-
-        s_free(stats, d_t3);
-        s_free(stats, d_sort_scratch);
-    }
-
-    // ---------- D2H ----------
-    // Two destination modes:
-    //   caller-supplied pinned_dst (batch): copy D2H into pinned_dst and
-    //     return a BORROWING result (external_fragments_ptr). Consumer
-    //     must finish reading pinned_dst before the caller reuses it.
-    //   no pinned_dst (one-shot): alloc a temp pinned region sized to
-    //     t3_count, D2H, copy to an OWNING vector, free the temp.
     stats.phase = "D2H";
     GpuPipelineResult result;
     result.t1_count = t1_count;
     result.t2_count = t2_count;
     result.t3_count = t3_count;
-
     if (sink) {
-        if (d_frags_out_on_host)
-            sink->drain(t3_count, [&](std::span<uint64_t> tile, uint64_t offset) {
-                std::copy_n(d_frags_out + offset, tile.size(), tile.begin());
-            });
-        else drain_fragments(*sink, d_frags_out, t3_count, stream);
-    } else if (t3_count > 0) {
-        if (d_frags_out_on_host) {
-            // Tiny: d_frags_out aliases scratch.h_meta (sorted on
-            // host). Copy via std::memcpy (host→host); q.memcpy from
-            // host-pinned source would serialize through the CUDA
-            // queue / CUDA stream and is slower than a host memcpy on
-            // the same NUMA node.
-            if (pinned_dst) {
-                if (pinned_capacity < t3_count) {
-                    throw std::runtime_error(
-                        "run_gpu_pipeline_streaming: pinned_capacity " +
-                        std::to_string(pinned_capacity) +
-                        " < t3_count " + std::to_string(t3_count));
-                }
-                std::memcpy(pinned_dst, d_frags_out,
-                            sizeof(uint64_t) * t3_count);
-                result.external_fragments_ptr   = pinned_dst;
-                result.external_fragments_count = t3_count;
-            } else {
-                result.t3_fragments_storage.resize(t3_count);
-                std::memcpy(result.t3_fragments_storage.data(), d_frags_out,
-                            sizeof(uint64_t) * t3_count);
+        if (host_sort) sink->drain_host({host_fragments, size_t(t3_count)});
+        else drain_fragments(*sink, d_frags_in, t3_count, stream);
+    } else if (t3_count) {
+        if (pinned_dst) {
+            if (!host_sort) {
+                CHECK(cudaMemcpyAsync(pinned_dst, d_frags_in, t3_count * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
+                CHECK(cudaStreamSynchronize(stream));
             }
-        } else if (pinned_dst) {
-            if (pinned_capacity < t3_count) {
-                throw std::runtime_error(
-                    "run_gpu_pipeline_streaming: pinned_capacity " +
-                    std::to_string(pinned_capacity) +
-                    " < t3_count " + std::to_string(t3_count));
-            }
-            CHECK(cudaMemcpyAsync(pinned_dst, d_frags_out,
-                                  sizeof(uint64_t) * t3_count,
-                                  cudaMemcpyDeviceToHost, stream));
-            CHECK(cudaStreamSynchronize(stream));
-            result.external_fragments_ptr   = pinned_dst;
+            result.external_fragments_ptr = pinned_dst;
             result.external_fragments_count = t3_count;
+        } else if (host_sort) {
+            result.t3_fragments_storage.assign(host_fragments, host_fragments + t3_count);
         } else {
-            uint64_t* h_pinned = s_alloc_pinned_u64(stats, t3_count);
-            if (!h_pinned) {
-                throw std::runtime_error("pinned alloc for final D2H failed");
-            }
-            CHECK(cudaMemcpyAsync(h_pinned, d_frags_out,
-                                  sizeof(uint64_t) * t3_count,
-                                  cudaMemcpyDeviceToHost, stream));
+            uint64_t* pinned = s_alloc_pinned_u64(stats, t3_count);
+            if (!pinned) throw std::runtime_error("pinned alloc for final D2H failed");
+            CHECK(cudaMemcpyAsync(pinned, d_frags_in, t3_count * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream));
             CHECK(cudaStreamSynchronize(stream));
-            result.t3_fragments_storage.resize(t3_count);
-            std::memcpy(result.t3_fragments_storage.data(), h_pinned,
-                        sizeof(uint64_t) * t3_count);
-            s_free_pinned(stats, h_pinned);
+            result.t3_fragments_storage.assign(pinned, pinned + t3_count);
+            s_free_pinned(stats, pinned);
         }
     }
-
-    if (d_frags_out_on_host) {
-        // d_frags_out is a host pointer (alias to scratch.h_meta) —
-        // must NOT route through s_free's device-memory tracker.
-        d_frags_out = nullptr;
-    } else {
-        s_free(stats, d_frags_out);
-    }
+    s_free(stats, d_frags_in);
     s_free(stats, d_counter);
 
     // Regression guard. The tier floors in BatchPlotter are (expected_peak +
