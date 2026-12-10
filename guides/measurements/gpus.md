@@ -14,6 +14,7 @@ builds. Phase timing was enabled. The published files matched byte for byte.
 |---|---|---:|---:|
 | RTX 4090, automatic (persistent pool) | Median of three individual plots | 4.268 | 3.633 |
 | RTX 4090, Plain | Median of three individual plots | 5.967 | 4.008 |
+| RTX 4090, Compact | Median of the same three plots | 7.475 | 6.495 |
 | RX 6700 XT, Compact | Two individual plots | 20.8345, 19.4468 | 20.4173, 19.2021 |
 | RX 6700 XT, Minimal | The same two plots | 31.1071, 28.8993 | 30.2403, 28.2431 |
 | RTX 3070, Tiny | Two one-member groups | 53.04, 49.72 | 46.57, 45.60 |
