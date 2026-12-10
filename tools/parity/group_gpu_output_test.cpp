@@ -491,6 +491,11 @@ void xs_tile_merge()
             std::stable_sort(expected.begin(), expected.end(), [](Row a, Row b) {
                 return a.match_info < b.match_info;
             });
+            auto column_keys = keys, column_values = values;
+            pos2gpu::detail::merge_pair_tiles(cfg, ends, column_keys.data(), column_values.data());
+            for (size_t i = 0; i < expected.size(); ++i)
+                require(column_keys[i] == expected[i].match_info && column_values[i] == expected[i].x,
+                        "paired column merge changed the stable permutation");
             std::array<uint64_t, 5> starts{};
             pos2gpu::detail::merge_xs_tiles(cfg, ends, keys.data(), values.data(), rows.data(), starts);
             require(std::equal(rows.begin(), rows.end(), expected.begin(), [](Row a, Row b) {

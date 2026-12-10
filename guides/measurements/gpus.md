@@ -50,23 +50,29 @@ timing on and the exact Tiny VRAM limit, one pair finished in similar time
 and the other took longer as earlier sort stages slowed on the shared GPU.
 Peak process RAM and measured GPU memory were essentially unchanged.
 
-## Uploading the first table
+## Tiled sorting on native CUDA
 
-Native CUDA Minimal now packs the sorted rows as it merges the first table,
-then uploads the table in one contiguous transfer. Tiny uses the same merge
-to produce the rows it keeps in host RAM.
+Minimal merges sorted pieces of the first table directly into the rows it
+uploads to the GPU. In the next two tables, it merges each key and its
+position directly into the columns the next stage reads. Tiny uses the
+first-table merge and keeps those rows in host RAM.
 
-On an RTX 4090, each run below published one k28 strength-3 member to RAM.
-Phase timing was off, and the second pair reversed the order of the builds.
-All eight files matched the independent CPU reference.
+On an RTX 4090, each run used strength 3, phase timing off and a RAM-backed
+destination. The second pair reversed the order of the builds. The k28
+Minimal pairs compare the build before all three changes with the finished
+implementation. The Tiny pairs measure its first-table change. Each file
+matched the independent CPU reference.
 
-| Tier | First pair, seconds per member, before → after | Second pair, seconds per member, before → after |
+| Tier and job | First pair, seconds per completed member, before → after | Second pair, seconds per completed member, before → after |
 |---|---:|---:|
-| Minimal | 17.62 → 13.85 | 16.25 → 13.92 |
-| Tiny | 29.27 → 29.64 | 31.02 → 30.79 |
+| Minimal, one k28 member | 17.04 → 12.31 | 16.83 → 11.81 |
+| Tiny, one k28 member | 29.27 → 29.64 | 31.02 → 30.79 |
+| Tiny, two-member k26 group (test size) | 8.46 → 7.27 | 7.91 → 7.22 |
 
-Minimal finished sooner in both pairs. Tiny's time through publication was
-within 0.4 seconds of the earlier build in both directions.
+In a separate k28 Minimal trace, uploading the same 2 GiB first table took
+85 ms in one contiguous transfer. The earlier build took 2.23 seconds for
+two strided transfers. On Tiny, both two-member groups finished sooner,
+while the single-member k28 timings were within 0.4 seconds in both orders.
 
 ## Native CUDA matching
 

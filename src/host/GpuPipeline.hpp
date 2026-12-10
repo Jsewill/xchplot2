@@ -78,12 +78,11 @@ void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
     });
 }
 
-// Tiles arrive as two sorted columns. Keep the two final runs separate from
-// those columns so Minimal can reuse their storage as the packed destination.
-template<class Row>
-void merge_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& ends,
-                    uint32_t* keys, uint32_t* values, Row* packed,
-                    std::span<uint64_t> section_starts)
+// Sorted key/value tiles share the same stable merge tree. The final writer
+// may reuse both input columns because its two runs live in separate storage.
+template<class Write>
+void merge_pair_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& ends,
+                      uint32_t* keys, uint32_t* values, Write const& write_final)
 {
     int const tiles = static_cast<int>(ends.size()) - 1;
     uint64_t const count = ends.back();
@@ -121,9 +120,7 @@ void merge_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& e
         prepare(first_tile, mid_tile);
         prepare(mid_tile, last_tile);
         if (final) {
-            merge(sorted_keys.get(), sorted_values.get(), [&](uint64_t pos, uint32_t key, uint32_t x) {
-                packed[pos] = {key, x};
-            });
+            merge(sorted_keys.get(), sorted_values.get(), write_final);
         } else {
             merge(keys, values, [&](uint64_t pos, uint32_t key, uint32_t x) {
                 sorted_keys[pos] = key;
@@ -131,7 +128,27 @@ void merge_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& e
             });
         }
     });
+}
+
+inline void merge_pair_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& ends,
+                             uint32_t* keys, uint32_t* values)
+{
+    merge_pair_tiles(cfg, ends, keys, values, [&](uint64_t pos, uint32_t key, uint32_t value) {
+        keys[pos] = key;
+        values[pos] = value;
+    });
+}
+
+template<class Row>
+void merge_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& ends,
+                    uint32_t* keys, uint32_t* values, Row* packed,
+                    std::span<uint64_t> section_starts)
+{
+    merge_pair_tiles(cfg, ends, keys, values, [&](uint64_t pos, uint32_t key, uint32_t x) {
+        packed[pos] = {key, x};
+    });
     if (!section_starts.empty()) {
+        uint64_t const count = ends.back();
         // Tiny loads each section from the packed host rows for T1.
         auto const sections = section_starts.size() - 1;
         uint32_t const section_size = (uint32_t{1} << cfg.k) / sections;

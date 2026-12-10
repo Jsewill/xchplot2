@@ -2034,43 +2034,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_keys_tile);
         s_free(stats, d_t1_mi);
 
-        // Host paired merge: tree of pairwise merges with cap-sized
-        // temp buffers (allocated once, reused across levels). Stable
-        // on key — when keys are equal, the entry from the earlier
-        // tile wins (its vals are smaller positions in the unsorted
-        // input, matching CUB's stable sort behaviour). Result is
-        // byte-identical to a single-shot CUB SortPairs.
-        std::vector<uint32_t> tmp_keys(t1_count);
-        std::vector<uint32_t> tmp_vals(t1_count);
-        auto paired_merge_t1 = [&](uint64_t left, uint64_t mid, uint64_t right) {
-            uint64_t i = left, j = mid, k = left;
-            while (i < mid && j < right) {
-                if (scratch.h_keys_merged[i] <= scratch.h_keys_merged[j]) {
-                    tmp_keys[k] = scratch.h_keys_merged[i];
-                    tmp_vals[k] = scratch.h_t2_xbits[i];
-                    ++i; ++k;
-                } else {
-                    tmp_keys[k] = scratch.h_keys_merged[j];
-                    tmp_vals[k] = scratch.h_t2_xbits[j];
-                    ++j; ++k;
-                }
-            }
-            while (i < mid) {
-                tmp_keys[k] = scratch.h_keys_merged[i];
-                tmp_vals[k] = scratch.h_t2_xbits[i];
-                ++i; ++k;
-            }
-            while (j < right) {
-                tmp_keys[k] = scratch.h_keys_merged[j];
-                tmp_vals[k] = scratch.h_t2_xbits[j];
-                ++j; ++k;
-            }
-            std::memcpy(scratch.h_keys_merged + left, tmp_keys.data() + left,
-                        (k - left) * sizeof(uint32_t));
-            std::memcpy(scratch.h_t2_xbits + left, tmp_vals.data() + left,
-                        (k - left) * sizeof(uint32_t));
-        };
-        detail::parallel_merge_tree(cfg, N_t1, tile_ends_t1, paired_merge_t1);
+        detail::merge_pair_tiles(cfg, tile_ends_t1, scratch.h_keys_merged, scratch.h_t2_xbits);
 
         s_malloc(stats, d_t1_merged_vals, cap * sizeof(uint32_t), "d_t1_merged_vals");
         CHECK(cudaMemcpyAsync(d_t1_merged_vals, scratch.h_t2_xbits,
@@ -2891,37 +2855,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_keys_tile);
         s_free(stats, d_t2_mi);
 
-        std::vector<uint32_t> tmp_keys(t2_count);
-        std::vector<uint32_t> tmp_vals(t2_count);
-        auto paired_merge_t2 = [&](uint64_t left, uint64_t mid, uint64_t right) {
-            uint64_t i = left, j = mid, k = left;
-            while (i < mid && j < right) {
-                if (scratch.h_keys_merged[i] <= scratch.h_keys_merged[j]) {
-                    tmp_keys[k] = scratch.h_keys_merged[i];
-                    tmp_vals[k] = h_t2_sort_vals[i];
-                    ++i; ++k;
-                } else {
-                    tmp_keys[k] = scratch.h_keys_merged[j];
-                    tmp_vals[k] = h_t2_sort_vals[j];
-                    ++j; ++k;
-                }
-            }
-            while (i < mid) {
-                tmp_keys[k] = scratch.h_keys_merged[i];
-                tmp_vals[k] = h_t2_sort_vals[i];
-                ++i; ++k;
-            }
-            while (j < right) {
-                tmp_keys[k] = scratch.h_keys_merged[j];
-                tmp_vals[k] = h_t2_sort_vals[j];
-                ++j; ++k;
-            }
-            std::memcpy(scratch.h_keys_merged + left, tmp_keys.data() + left,
-                        (k - left) * sizeof(uint32_t));
-            std::memcpy(h_t2_sort_vals + left, tmp_vals.data() + left,
-                        (k - left) * sizeof(uint32_t));
-        };
-        detail::parallel_merge_tree(cfg, N_t2, tile_ends_t2, paired_merge_t2);
+        detail::merge_pair_tiles(cfg, tile_ends_t2, scratch.h_keys_merged, h_t2_sort_vals);
 
         s_malloc(stats, d_merged_vals, cap * sizeof(uint32_t), "d_merged_vals");
         CHECK(cudaMemcpyAsync(d_merged_vals, h_t2_sort_vals,
