@@ -449,6 +449,23 @@ void host_merge_grants()
             });
         });
         require(live.load() == 0, "failed merge retained its grant");
+
+        for (auto input : {std::vector<uint64_t>{3, 8, 2, 8, 1, 8, 7}, {4, 4, 1}, {9}}) {
+            std::vector<uint64_t> boundaries{0};
+            auto const rows = (input.size() + 3) / 4;
+            for (unsigned tile = 0; tile < 4; ++tile) {
+                auto const end = std::min(input.size(), size_t(boundaries.back()) + rows);
+                std::sort(input.begin() + boundaries.back(), input.begin() + end);
+                boundaries.push_back(end);
+            }
+            auto expected = input;
+            std::sort(expected.begin(), expected.end());
+            grants.clear();
+            pos2gpu::detail::merge_fragment_runs(cfg, input.data(), boundaries);
+            require(input == expected, "final fragment merge changed or misplaced a row");
+            auto const wanted = limit == 1 ? std::vector<unsigned>{1, 1} : std::vector<unsigned>{2};
+            require(grants == wanted && !live, "final fragment merge did not share its bounded CPU grant");
+        }
     }
 }
 

@@ -69,6 +69,39 @@ void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
         }
     }
 }
+
+inline void merge_fragment_runs(GpuPipelineConfig const& cfg, uint64_t* host_fragments,
+                                std::vector<uint64_t> const& ends)
+{
+    auto const tiles = int(ends.size() - 1);
+    auto merge = [&](uint64_t left, uint64_t mid, uint64_t right) {
+        std::inplace_merge(host_fragments + left, host_fragments + mid, host_fragments + right);
+    };
+    if (tiles != 4 || cfg.host_threads == 1) {
+        parallel_merge_tree(cfg, tiles, ends, merge);
+        return;
+    }
+    // The two disjoint first-level merges and the two pieces of the
+    // final merge share one two-lane grant. Both final temporary buffers
+    // together are at most the size of the serial merge's smaller run.
+    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(2) : nullptr;
+    auto pair = std::async(std::launch::async, merge, ends[0], ends[1], ends[2]);
+    merge(ends[2], ends[3], ends[4]);
+    pair.get();
+    auto* const middle = host_fragments + ends[2];
+    auto* const last = host_fragments + ends[4];
+    if (host_fragments == middle || middle == last) return;
+
+    // Keep equal keys from the earlier run first across the partition.
+    auto* const first_cut = host_fragments + (middle - host_fragments) / 2;
+    auto* const second_cut = std::lower_bound(middle, last, *first_cut);
+    auto* const new_middle = std::rotate(first_cut, middle, second_cut);
+    auto left = std::async(std::launch::async, [=] {
+        std::inplace_merge(host_fragments, first_cut, new_middle);
+    });
+    std::inplace_merge(new_middle, second_cut, last);
+    left.get();
+}
 } // namespace detail
 
 // T3 fragment ownership depends on which overload produced this result.

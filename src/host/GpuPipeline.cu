@@ -3755,9 +3755,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, sort_scratch);
         s_free(stats, d_frags_in);
         s_free_pinned(stats, host_t3_input);
-        detail::parallel_merge_tree(cfg, tiles, ends, [&](uint64_t left, uint64_t mid, uint64_t right) {
-            std::inplace_merge(host_fragments + left, host_fragments + mid, host_fragments + right);
-        });
+        detail::merge_fragment_runs(cfg, host_fragments, ends);
     } else if (t3_count) {
         size_t bytes = 0;
         cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
