@@ -58,11 +58,20 @@ int main() try
     task.task.kind = pool::Kind::GenerateCpu; task.task.k = 18; task.task.strength = 2; task.task.work_units = 1; task.task.resources = {1, 1, 128, 0};
     auto admit = [&](auto const& value) { require_compute_task(p, value, 512, 256, "cpu"); };
     admit(task);
+    for (auto capacity : {pool::Resources{1, 2, 64, 0}, pool::Resources{0, 2, 384, 0}})
     {
-        auto pressure = task; pressure.worker.capacity.host_bytes = 64;
+        auto pressure = task; pressure.worker.capacity = capacity;
         bool waiting = false;
         try { admit(pressure); } catch (WorkerResourcesUnavailable const&) { waiting = true; }
         check(waiting, "fresh executor pressure became a permanent reviewed-policy rejection");
+        pressure.worker.capacity = task.worker.capacity;
+        admit(pressure);
+    }
+    {
+        auto invalid = task; invalid.worker.capacity.cpu_threads = 0; invalid.worker.hardware.partition.cpu_threads = 0;
+        bool rejected = false;
+        try { admit(invalid); } catch (WorkerAdmissionRejected const&) { rejected = true; }
+        check(rejected, "an invalid configured CPU partition was treated as temporary pressure");
     }
     auto changed = task; changed.worker.identity = std::string(64, 'b'); rejects([&] { admit(changed); });
     changed = task; changed.owner_identity = std::string(64, 'b'); rejects([&] { admit(changed); });

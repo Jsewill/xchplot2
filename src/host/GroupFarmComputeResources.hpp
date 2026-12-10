@@ -130,7 +130,7 @@ inline void require_compute_task(Profile const& profile, WorkerTaskAdmission con
     reject(admitted.owner_identity == profile.native.compute_owner_identity && !admitted.owner_id.empty() &&
         (admitted.local_fallback || admitted.broker_identity == profile.native.compute_broker_identity),
         "compute task owner or broker differs from the reviewed authenticated scope");
-    reject(!status.instance.empty() && status.capacity.cpu_threads && status.capacity.slots && status.capacity.host_bytes &&
+    reject(!status.instance.empty() && status.capacity.slots && status.capacity.host_bytes &&
         status.capacity.cpu_threads <= worker.cpu_threads && status.capacity.slots <= worker.slots &&
         status.baseline_host_bytes <= worker.standing_host_bytes &&
         resource_detail::add(status.capacity.host_bytes, status.baseline_host_bytes) <= worker.host_bytes &&
