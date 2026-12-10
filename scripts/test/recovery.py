@@ -90,6 +90,11 @@ def check_public_plot_names(binary, root, farmer):
     assert all((p.stat().st_ino, p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest()) == held
                for p, held in before.items())
     run("verify", renamed, "--full", "--trials", 100, *config)
+    run("verify", original, *config, code=2, error="Plot file not found:")
+    run("verify", directory, *config, code=2, error="Expected a regular plot file:")
+    damaged = parent / "truncated.gplot"
+    damaged.write_bytes(b"PoS2")
+    run("verify", damaged, *config, code=2, error="truncated plot header/chunk layout")
     # With the seed the CLI can also reconstruct a missing private manifest.
     # The newly recorded locator may already have been renamed on disk.
     backup = manifest.rename(parent / "saved private manifest")

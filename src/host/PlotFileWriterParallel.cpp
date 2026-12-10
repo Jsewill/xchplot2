@@ -681,14 +681,23 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
 {
     VerifyResult res;
     if (n_trials == 0 || cancel_requested()) return res;
+    auto const path = plot_storage_path(filename);
+    auto const status = std::filesystem::status(path);
+    if (!std::filesystem::exists(status))
+        throw std::runtime_error("Plot file not found: " + filename);
+    if (!std::filesystem::is_regular_file(status))
+        throw std::runtime_error("Expected a regular plot file: " + filename);
     bool const grouped = valid_group_structure(filename, nullptr);
     bool const valid_structure = grouped || valid_raw_structure(filename, nullptr, true);
     if (cancel_requested()) return res;
-    if (!valid_structure)
+    if (!valid_structure) {
+        if (!std::ifstream(path, std::ios::binary))
+            throw std::runtime_error("Cannot open plot for reading: " + filename);
         throw std::runtime_error("Invalid, obsolete, or truncated plot header/chunk layout: " + filename);
+    }
     std::unique_ptr<GroupProver> group;
     std::unique_ptr<Prover> raw;
-    auto const storage = group_grow::file_io::path_text(plot_storage_path(filename));
+    auto const storage = group_grow::file_io::path_text(path);
     if (grouped) group = std::make_unique<GroupProver>(storage);
     else raw = std::make_unique<Prover>(storage);
     auto const group_params = grouped
