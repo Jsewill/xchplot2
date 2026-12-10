@@ -484,6 +484,30 @@ void test_ram_only_and_temp_space()
 
 int main()
 {
+    // The group adapter uses the RAM-only one-output floor. Every tier keeps
+    // its working tables and the complete fixed/runtime and writer allowances.
+    {
+        uint64_t const writer = (uint64_t(1) << (28 - 6)) * 32;
+        for (unsigned bytes_per_entry : {24u, 52u, 68u, 80u}) {
+            pos2gpu::HostRamSpillInputs in{};
+            in.cap_entries = kCap;
+            in.host_required = kCap * bytes_per_entry + kFixed + writer;
+            in.baseline_slots = 3;
+            in.forced_slots = true;
+            auto const retained_tables = kCap * (bytes_per_entry - 3 * sizeof(uint64_t));
+            for (int outputs : {1, 3}) {
+                in.pinned_slots = outputs;
+                in.budget = retained_tables + outputs * kTable8 + kFixed + writer;
+                auto const plan = pos2gpu::plan_host_ram_spill(in, false);
+                check_eq(plan.resident, in.budget, "fixed output count preserves tier working tables and writer");
+                check(plan.meets_budget && !plan.spilled_bytes, "group output budget never needs a disk route");
+                --in.budget;
+                check(!pos2gpu::plan_host_ram_spill(in, false).meets_budget,
+                      "group output budget refuses one byte below its complete resident floor");
+            }
+        }
+    }
+
     test_ram_only_and_temp_space();
     // At the one-worker ceiling, outside allocations shrink the physical
     // headroom first. Severe pressure may exhaust it, and can later relent.

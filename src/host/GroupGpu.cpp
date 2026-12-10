@@ -10,6 +10,7 @@
 #include "host/GpuPipeline.hpp"
 #include "host/HostGuard.hpp"
 #include "host/HostPinnedPool.hpp"
+#include "host/HostRamPolicy.hpp"
 #include "host/PoolSizing.hpp"
 #include "host/VramBudget.hpp"
 
@@ -158,12 +159,16 @@ std::string_view fitting_streaming_tier(int k, int strength, uint64_t room, uint
     return {};
 }
 
-uint64_t host_peak(int k, int strength, std::string const& tier)
+uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capacity)
 {
-    if (tier == "pool" || tier == "plain") return pos2gpu::streaming_plain_host_bytes(k);
-    if (tier == "compact") return pos2gpu::streaming_compact_host_bytes(k);
-    if (tier == "minimal") return pos2gpu::streaming_minimal_host_bytes(k, strength);
-    return pos2gpu::streaming_tiny_host_bytes(k, strength);
+    uint64_t baseline;
+    if (tier == "pool" || tier == "plain") baseline = pos2gpu::streaming_plain_host_bytes(k);
+    else if (tier == "compact") baseline = pos2gpu::streaming_compact_host_bytes(k);
+    else if (tier == "minimal") baseline = pos2gpu::streaming_minimal_host_bytes(k, strength);
+    else baseline = pos2gpu::streaming_tiny_host_bytes(k, strength);
+    // A group producer owns one output at most. Keep the tier's working
+    // tables and writer allowance when removing the two batch-only slots.
+    return pos2gpu::host_bytes_with_drain_slots(baseline, capacity, pos2gpu::GpuBufferPool::kNumPinnedBuffers, 1);
 }
 // The mandatory floor includes lazy tables and the same margin as preflight.
 // Candidate scratch can also use smaller runtime allocations below its full
@@ -560,7 +565,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     for (auto tier : {"plain", "compact", "minimal", "tiny", "pinned"})
         if (options.tier == tier || (options.tier == "auto" && std::string_view(tier) != "pinned"))
         {
-            append(tier, device_peak(k, strength, tier), std::max(host_peak(k, strength, tier), adapter_host_bytes + capacity * sizeof(uint64_t)));
+            append(tier, device_peak(k, strength, tier), std::max(host_peak(k, strength, tier, capacity), adapter_host_bytes + capacity * sizeof(uint64_t)));
             if (current && !result.empty()) break;
         }
     return result;
@@ -650,9 +655,8 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
         // the grow engine accounts for its own buffers separately.
         return planned;
     }
-    // Production host estimates include rotating drains and compression/index
-    // scratch. Keep that conservative bound for borrowed generation as well.
-    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), planned);
+    // Include the complete single-output tier model as well as any larger retained allocation.
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
@@ -664,7 +668,7 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     // The production bound also includes host-sort buffers and cached streaming
     // tables. Do not subtract them or claim the device-sort output saving for
     // the tiny/pinned host-sort paths.
-    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), retained) + window;
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity), retained) + window;
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
 uint64_t GpuProducer::locked_host_output_bytes() const
