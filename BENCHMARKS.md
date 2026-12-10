@@ -29,7 +29,7 @@ On the Ryzen 9 5950X, one thread per physical core reduced the same ten-plot ave
 
 ## Single-GPU plotting
 
-For native CUDA measurements, compare runs made with the same cipher and output format. The native matching experiments use fixed k26 identities and report publication time at two strengths. The older RTX 4090 tier comparison used k28 and the pre-1.0 raw format. [Native CUDA matching](guides/measurements/gpus.md#native-cuda-matching) · [Historical GPU tier comparison](guides/measurements/legacy-gpus.md#gpu-results)
+For native CUDA measurements, compare runs made with the same cipher and output format. The RTX 3070 comparison measures publication of a ten-member k28 group while farming. The native matching experiments use fixed k26 identities and report publication time at two strengths. The older RTX 4090 tier comparison used k28 and the pre-1.0 raw format. [RTX 3070 grouped plotting](guides/measurements/gpus.md#ten-member-groups-on-the-rtx-3070) · [Native CUDA matching](guides/measurements/gpus.md#native-cuda-matching) · [Historical GPU tier comparison](guides/measurements/legacy-gpus.md#gpu-results)
 
 ## Find a measurement
 

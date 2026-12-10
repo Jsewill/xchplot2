@@ -74,6 +74,19 @@ In a separate k28 Minimal trace, uploading the same 2 GiB first table took
 two strided transfers. On Tiny, both two-member groups finished sooner,
 while the single-member k28 timings were within 0.4 seconds in both orders.
 
+## Ten-member groups on the RTX 3070
+
+On December 10, 2026, a Linux RTX 3070 built one ten-member k28,
+strength-2 group per build while the farm was running. With the Tiny
+streaming tier, the earlier build took 53.23 seconds per newly published
+member and the updated build took 41.95 seconds. Both times include all
+ten members through durable publication of the `.gplot` file.
+
+Both runs used four CPU threads, a 24 GiB host RAM limit, incremental
+construction with compact members, and a RAM-backed destination. They
+ran with generation overlap and phase timing off and produced byte-identical
+files.
+
 ## Native CUDA matching
 
 On December 1, 2026, a shared Linux RTX 4090 built fixed-identity k26
