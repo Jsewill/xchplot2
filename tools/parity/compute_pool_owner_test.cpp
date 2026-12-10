@@ -407,7 +407,7 @@ void terminal_private_singleton(grow_controller_test::Arguments args, fs::path c
     {
         std::ostringstream report;
         std::streambuf* previous = std::cout.rdbuf(report.rdbuf());
-        ~Guard() { fixture_ready_gpu_singleton = nullptr; fixture_drives = {}; std::cout.rdbuf(previous); }
+        ~Guard() { fixture_ready_gpu_singleton = nullptr; fixture_private_resources = {}; fixture_drives = {}; std::cout.rdbuf(previous); }
     };
     enum class Paid { none, fresh, packed };
     auto const run = [&](std::string label, bool farm, std::string format, bool ready_gpu, Paid paid = Paid::none, bool prefilled = false)
@@ -416,6 +416,7 @@ void terminal_private_singleton(grow_controller_test::Arguments args, fs::path c
         options.pool_owner = "terminal-" + label; options.pool_output = std::move(format);
         options.target = root / label;
         Guard guard;
+        fixture_private_resources = pool_test::fixed_resources({1, 1, options.pool_offer_ram, 0});
         if (ready_gpu)
         {
             if (paid == Paid::packed)
@@ -464,7 +465,6 @@ void terminal_private_singleton(grow_controller_test::Arguments args, fs::path c
             options.target.replace_extension(".gplot");
             auto const requested = Keys(options).derive(0);
             auto backend = std::make_unique<Backend>();
-            backend->test_local_resources = pool_test::fixed_resources({1, 1, options.pool_offer_ram, 0});
             WorkerStats before;
             if (paid != Paid::none)
             {
@@ -479,9 +479,23 @@ void terminal_private_singleton(grow_controller_test::Arguments args, fs::path c
                 // calibration request to the eligible private test device.
                 (void)client->generate(18, 2, id, [](auto const&, uint64_t) {}, {}, {}, {}, {},
                     std::chrono::steady_clock::now() + std::chrono::seconds(5));
-                auto const capacity = client->generation_capacity(18, 2, false);
+                auto capacity = client->generation_capacity(18, 2, false);
+                auto const until = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.pool_timeout_ms);
+                while (!Backend::available_fresh_worker(capacity, 1))
+                {
+                    require(std::chrono::steady_clock::now() < until, "calibration worker did not reoffer its slot");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    capacity = client->generation_capacity(18, 2, false);
+                }
                 require(client->publication_trial_ns(18, 2, pool::GenerationOutput::Packed, 1, false, capacity).value_or(0) > 0,
                     "terminal singleton missed its authenticated Packed receipt");
+                PoolPublicationHistory::Shape const shape{18, 2, 1, {capacity.slots, capacity.roster}};
+                Producer producer{requested, nullptr, *backend, options, options.max_ram, 0};
+                std::shared_ptr<WorkerPrivateSingleton> reservation;
+                // Check the format chooser's reservation before ordinary placement can take a private fallback.
+                require(backend->prefer_terminal_packed(requested, 0, backend->single_publications, shape, {},
+                        producer.terminal_receive_bytes(0), reservation) && !reservation,
+                    "measured Packed worker lost to a terminal private reservation");
                 before = client->stats();
                 require(before.completed_generation == 1 && !before.local_tasks, "Packed calibration did not use the broker");
             }
@@ -518,7 +532,7 @@ void terminal_private_singleton(grow_controller_test::Arguments args, fs::path c
         bool const reserved_private = !prefilled && options.pool_output == "auto" && ready_gpu && paid == Paid::none;
         require(packed == unsigned(!prefilled && !expect_fresh) && packed_tasks == packed && fresh == unsigned(!prefilled && expect_fresh) &&
             fresh_tasks == fresh && fresh_requests.load() == fresh && local <= packed &&
-            (!reserved_private || local == 1) && (paid != Paid::packed || !local),
+            (!reserved_private || local == 1),
             "terminal singleton output or task count changed for " + label + " (Packed " + std::to_string(packed) +
             ", Fresh " + std::to_string(fresh) + ", Fresh requests " + std::to_string(fresh_requests.load()) +
             ", private " + std::to_string(local) + ")");
