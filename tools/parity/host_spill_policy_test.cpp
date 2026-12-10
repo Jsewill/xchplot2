@@ -70,6 +70,30 @@ pos2gpu::HostRamSpillInputs base(std::uint64_t budget, bool compact = true)
 
 int main()
 {
+    // The group adapter uses the RAM-only one-output floor. Every tier keeps
+    // its working tables and the complete fixed/runtime and writer allowances.
+    {
+        uint64_t const writer = (uint64_t(1) << (28 - 6)) * 32;
+        for (unsigned bytes_per_entry : {24u, 44u, 48u, 52u}) {
+            pos2gpu::HostRamSpillInputs in{};
+            in.cap_entries = kCap;
+            in.host_required = kCap * bytes_per_entry + (uint64_t(1300) << 20) + writer;
+            in.baseline_slots = 3;
+            in.forced_slots = true;
+            auto const retained_tables = kCap * (bytes_per_entry - 3 * sizeof(uint64_t));
+            for (int outputs : {1, 3}) {
+                in.pinned_slots = outputs;
+                in.budget = retained_tables + outputs * kTable8 + (uint64_t(1300) << 20) + writer;
+                auto const plan = pos2gpu::plan_host_ram_spill(in, false);
+                check_eq(plan.resident, in.budget, "fixed output count preserves tier working tables and writer");
+                check(plan.meets_budget && !plan.disk_extent, "group output budget never needs a disk route");
+                --in.budget;
+                check(!pos2gpu::plan_host_ram_spill(in, false).meets_budget,
+                      "group output budget refuses one byte below its complete resident floor");
+            }
+        }
+    }
+
     // Tighten the effective worker grant across both slot boundaries without disk.
     {
         auto in = base(kCompactNeed);

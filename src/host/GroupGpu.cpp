@@ -33,7 +33,10 @@ pos2gpu::StreamingTier native_tier(std::string_view name)
 
 uint64_t host_peak(int k, int strength, std::string_view tier)
 {
-    return pos2gpu::native_streaming_host_inputs(k, native_tier(tier), 1, true, strength).host_required;
+    // A group producer owns one output at most. Apply the RAM-only ring
+    // policy so the tier keeps its working tables and writer allowance.
+    auto const inputs = pos2gpu::native_streaming_host_inputs(k, native_tier(tier), 1, true, strength);
+    return pos2gpu::plan_host_ram_spill(inputs, /*allow_disk=*/false).resident;
 }
 
 int bind_device(int k, int strength, GpuProducerOptions const& options)
@@ -469,8 +472,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
         // the grow engine accounts for its own buffers separately.
         return planned;
     }
-    // Production host estimates include rotating drains and compression/index
-    // scratch. Keep that conservative bound for borrowed generation as well.
+    // Include the complete single-output tier model as well as any larger retained allocation.
     return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
