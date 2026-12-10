@@ -1,4 +1,5 @@
 #pragma once
+#include "host/GroupFarmFilterScope.hpp"
 #include "host/GroupFarmFilterReader.hpp"
 #include "host/GroupFarmFilterSchedule.hpp"
 
@@ -12,14 +13,15 @@ class FarmingLookupObserver
     uint64_t grant_ = 0;
     bool announced_ = false;
 public:
-    bool start(HarvesterAdapterOptions options, uint64_t available, bool background = true)
+    bool start(HarvesterAdapterOptions options, uint64_t available, bool background = true,
+               std::shared_ptr<FarmingFilterScope const> scope = {})
     {
         std::lock_guard lock(mutex_);
         // Reuse the existing cap for a single local farming service; leave
         // room for a mount snapshot and counts per volume and filter position.
         auto const budget = std::min(available, farming_health_memory_bytes);
         if (options.executable.empty()) options.executable = profile_detail::find_chia_executable();
-        reader_ = FarmingFilterReader::start(std::move(options), budget - budget / 16, background);
+        reader_ = FarmingFilterReader::start(std::move(options), budget - budget / 16, background, std::move(scope));
         grant_ = reader_ ? budget : 0;
         return bool(reader_);
     }
@@ -146,6 +148,108 @@ private:
     std::optional<size_t> local_reader_;
     FarmingLookupObserver lookahead_;
     std::jthread thread_;
+    using Destinations = std::map<std::filesystem::path, size_t>;
+    static std::shared_ptr<FarmingFilterScope const> automatic_scope(std::vector<StorageDevice>& scope,
+        std::vector<std::string> const& directories, Destinations const& paths, std::span<StorageDevice const> destinations,
+        uint64_t forecast_budget)
+    {
+        using Scope = FarmingFilterScope;
+        Scope::Locations allowed;
+        uint64_t room = forecast_budget - std::min(forecast_budget, Scope::initial_bytes());
+        auto admit = [&](Scope::Location const& value) {
+            auto const cost = Scope::location_bytes(value);
+            if (cost <= room && allowed.insert(value).second) room -= cost;
+        };
+        // The owner has already inspected these exact output paths. This also
+        // works on Windows without traversing drive mappings or reparse points.
+        std::set<size_t> selected;
+        for (auto const& [path, index] : paths)
+            if (std::binary_search(directories.begin(), directories.end(), file_io::path_text(path)))
+            {
+                selected.insert(index);
+#ifndef __linux__
+                admit(path.native());
+#endif
+            }
+#ifdef __linux__
+        auto generation = Scope::watch_mounts();
+        if (generation.fd >= 0 && (room || selected.size() < paths.size()) && !directories.empty())
+        {
+            // Bound temporary state within the sampler's existing parse workspace.
+            constexpr size_t limit = FarmingLogSampler::memory_bytes / 2048;
+            auto const until = Clock::now() + farming_log_poll_interval;
+            std::set<uint64_t> readers;
+            std::map<size_t, uint64_t> writers;
+            std::map<uint64_t, std::string> mounts;
+            for (auto const& [path, index] : paths)
+            {
+                if (writers.size() >= limit || Clock::now() >= until) break;
+                if (auto id = farming_cached_directory_mount(path))
+                {
+                    writers.emplace(index, *id); mounts.try_emplace(*id);
+                    if (selected.contains(index)) { readers.insert(*id); admit(*id); }
+                }
+            }
+            for (auto const& name : directories)
+            {
+                if (readers.size() >= limit || Clock::now() >= until) break;
+                if (auto id = farming_cached_directory_mount(file_io::native_path(name)))
+                { readers.insert(*id); mounts.try_emplace(*id); }
+            }
+            std::set<size_t> detected;
+            for (auto const& [index, id] : writers) if (readers.contains(id)) { detected.insert(index); admit(id); }
+            if (!readers.empty() && (room || detected.size() < paths.size()) && Clock::now() < until)
+            {
+                // Bind mounts may have different IDs for the same filesystem;
+                // separate partitions may use one disk. Inspect only kernel
+                // mount and block metadata, never the configured filesystem.
+                try {
+                    std::ifstream table("/proc/self/mountinfo");
+                    visit_farming_mounts(table, [&](auto id, auto, auto const& device, auto const&, auto const&, auto const&) {
+                        if (auto i = mounts.find(id); i != mounts.end()) i->second = device;
+                    }, [&] { require(Clock::now() < until, "automatic farm mount observation expired"); });
+                    for (auto id : readers)
+                    {
+                        if (Clock::now() >= until) break;
+                        auto const& device = mounts.at(id);
+                        if (device.empty()) continue;
+                        auto sys = std::filesystem::path("/sys/dev/block") / device;
+                        if (!storage_detail::attribute(sys / "partition").empty()) sys /= "..";
+                        auto const leaf = storage_detail::attribute(sys / "dev");
+                        auto const nqn = storage_detail::attribute(sys / ".." / "subsysnqn");
+                        auto const subsystem = nqn.empty() ? std::string{} : "nvme:" + nqn;
+                        for (auto const& [path, index] : paths)
+                        {
+                            if (Clock::now() >= until) break;
+                            auto writer = writers.find(index);
+                            auto const& drives = destinations[index].drives;
+                            if ((writer != writers.end() && mounts.at(writer->second) == device) ||
+                                std::any_of(drives.begin(), drives.end(), [&](auto const& drive) {
+                                    return !drive.empty() && (drive == leaf || drive == subsystem);
+                                }))
+                            { detected.insert(index); admit(id); }
+                        }
+                    }
+                }
+                catch (std::runtime_error const&) {} // Exact paths and confirmed mount IDs still apply.
+            }
+            if (Scope::current(generation.fd)) selected.merge(detected);
+            else allowed.clear();
+        }
+#endif
+        for (auto index : selected)
+        {
+            auto const& device = destinations[index];
+            if (std::none_of(scope.begin(), scope.end(), [&](auto const& saved)
+                { return saved.filesystem == device.filesystem && saved.drives == device.drives; })) scope.push_back(device);
+        }
+        if (allowed.empty()) return {};
+#ifdef __linux__
+        return std::make_shared<Scope>(std::move(allowed), std::move(generation));
+#else
+        return std::make_shared<Scope>(std::move(allowed));
+#endif
+    }
     LocalFarmingService(std::vector<FarmingLogSampler> samplers, uint64_t deadline_ns, std::vector<DiskIoGovernor::FarmingScope> scopes)
         : governor(std::make_shared<DiskIoGovernor>(DiskIoGovernor::sample_device, 4096,
               DiskIoGovernor::Mode::observed_farm, std::move(scopes))), samplers_(std::move(samplers)), deadline_ns_(deadline_ns) {}
@@ -185,24 +289,28 @@ public:
     bool forecasting() const { return lookahead_.memory_bytes() != 0; }
     static std::unique_ptr<LocalFarmingService> start(std::optional<std::filesystem::path> const& local_root, uint64_t deadline_ns,
         uint64_t grant, std::vector<DiskIoGovernor::FarmingScope> scopes = {}, std::span<StorageDevice const> destinations = {},
-        HarvesterAdapterOptions const* forecast_options = nullptr, bool matching_local_only = false) noexcept
+        HarvesterAdapterOptions const* forecast_options = nullptr, Destinations const* automatic = nullptr) noexcept
     {
         try
         {
-            bool const scoped = !scopes.empty() || matching_local_only;
-            if (grant < memory_bound(scopes.size() + size_t(local_root.has_value())) + DiskIoGovernor::initial_memory_bytes()) return {};
+            bool const scoped = !scopes.empty() || automatic;
+            auto const initial = memory_bound(scopes.size() + size_t(local_root.has_value())) + DiskIoGovernor::initial_memory_bytes();
+            if (grant < initial) return {};
+            std::shared_ptr<FarmingFilterScope const> inspection;
             std::optional<FarmingLogSampler> local;
             if (local_root)
             {
                 HarvesterAdapterOptions options; options.root = profile_detail::chia_root(*local_root);
                 std::vector<std::string> directories;
                 local.emplace(options, true, scoped ? &directories : nullptr);
-                if (local->path().empty() && (!scoped || matching_local_only)) return {};
+                if (local->path().empty() && (!scoped || automatic)) return {};
                 if (local && scoped)
                 {
                     auto source = std::find_if(scopes.begin(), scopes.end(), [&](auto const& s) { return s.log == local->path(); });
                     if (source == scopes.end()) source = scopes.insert(scopes.end(), {local->path(), {}});
-                    for (auto const& name : directories)
+                    if (automatic) inspection = automatic_scope(source->devices, directories, *automatic, destinations,
+                        forecast_options ? std::min(grant - initial, farming_health_memory_bytes) : 0);
+                    else for (auto const& name : directories)
                     {
                         auto path = file_io::native_path(name); std::error_code error;
                         if (!std::filesystem::is_directory(path, error)) continue;
@@ -210,14 +318,12 @@ public:
                         try { device = storage_device(path); }
                         catch (std::runtime_error const&) { continue; } // Other configured directories may still have proven coverage.
                         for (auto const& candidate : destinations)
-                            if ((matching_local_only ? (device.filesystem == candidate.filesystem ||
-                                    (!device.drives.empty() && !candidate.drives.empty() && storage_may_overlap(device, candidate))) :
-                                    DiskIoGovernor::shares_storage(device, candidate)) &&
+                            if (DiskIoGovernor::shares_storage(device, candidate) &&
                                 std::none_of(source->devices.begin(), source->devices.end(), [&](auto const& saved)
                                     { return saved.filesystem == candidate.filesystem && saved.drives == candidate.drives; }))
                                 source->devices.push_back(candidate);
                     }
-                    if (matching_local_only && source->devices.empty()) return {};
+                    if (automatic && source->devices.empty()) return {};
                 }
             }
             std::vector<FarmingLogSampler> samplers;
@@ -235,12 +341,12 @@ public:
             if (samplers.empty()) return {};
             std::unique_ptr<LocalFarmingService> result(new LocalFarmingService(std::move(samplers), deadline_ns, std::move(scopes)));
             if (result->governor->memory_bytes() > grant - result->memory_bytes()) return {};
-            if (!result->sample() && (!scoped || matching_local_only)) return {};
-            if (local_reader && forecast_options && !result->samplers_[*local_reader].path().empty())
+            if (!result->sample() && (!scoped || automatic)) return {};
+            if (local_reader && forecast_options && (!automatic || inspection) && !result->samplers_[*local_reader].path().empty())
             {
                 auto const spare = grant - result->memory_bytes() - result->governor->memory_bytes();
                 try {
-                    if (result->lookahead_.start(*forecast_options, spare)) result->local_reader_ = local_reader;
+                    if (result->lookahead_.start(*forecast_options, spare, true, std::move(inspection))) result->local_reader_ = local_reader;
                 }
                 catch (std::exception const&) {} // Ordinary log monitoring retains its own grant.
             }

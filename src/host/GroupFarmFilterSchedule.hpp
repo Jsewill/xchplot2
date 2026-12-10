@@ -1,5 +1,6 @@
 #pragma once
 #include "host/GroupFarmState.hpp" // Supplies the shared file stamp with the group build identity.
+#include "host/GroupFarmFilterScope.hpp"
 #include "host/GroupFarmSignage.hpp"
 #include "host/GroupStorage.hpp"
 #include "host/GroupFarmFile.hpp"
@@ -14,29 +15,25 @@
 
 namespace group_grow::farm
 {
-// Verify only named local directories and loaded public group headers. All
-// filesystem work runs in the optional reader; timing callbacks use this
-// immutable table. Unexamined directories provide no eligibility evidence.
+// Bind each loaded group to its own local file. Timing callbacks use the
+// immutable result; unexamined files provide no eligibility evidence.
 class FarmingFilterVolumes
 {
     struct Binding
     {
-        std::filesystem::path sample;
         file_io::Stat directory{}, file{};
         stream_state::Stamp stamp{};
-        bool current(std::filesystem::path const& path, bool cached_only) const
+        bool current(std::filesystem::path const& parent, std::filesystem::path const& path) const
         {
             file_io::Stat dir{}, named{};
-            bool const present = cached_only ? cached_stat(path, dir) && cached_stat(sample, named) :
-                !file_io::inspect_link(path, &dir) && !file_io::inspect_link(sample, &named);
-            return present && file_io::same_file(dir, directory) && file_io::same_file(named, file) && stream_state::stamp(named) == stamp;
+            return !file_io::inspect_link(parent, &dir) && !file_io::inspect_link(path, &named) &&
+                file_io::same_file(dir, directory) && file_io::same_file(named, file) && stream_state::stamp(named) == stamp;
         }
     };
     using Clock = std::chrono::steady_clock;
-    std::map<std::filesystem::path, Binding> directories_;
+    std::map<size_t, Binding> checked_headers_;
     std::vector<uint64_t> files_;
     size_t next_ = 0;
-    bool whole_directory_ = false;
     std::weak_ptr<void const> catalog_;
 #ifdef __linux__
     inventory_detail::Handle mount_changes_;
@@ -130,73 +127,74 @@ public:
     }
     static std::shared_ptr<FarmingFilterVolumes const> capture(std::shared_ptr<void const> const& catalog,
         std::span<FarmingFilterPlot const> plots, Namespace space, uint64_t budget, std::function<void()> const& check,
-        bool cached_only = false, std::shared_ptr<FarmingFilterVolumes const> const& previous = {})
+        bool cached_only = false, std::shared_ptr<FarmingFilterVolumes const> const& previous = {},
+        FarmingFilterScope const* scope = nullptr, FarmingFilterAnchor const* anchor = nullptr)
     {
         auto result = std::make_shared<FarmingFilterVolumes>(); result->catalog_ = catalog;
-        if (plots.empty() || space == Namespace::different || (cached_only && space != Namespace::shared) ||
+        if (plots.empty() || (anchor && !next_farming_index(*anchor, anchor->index)) ||
+            space == Namespace::different || (cached_only && space != Namespace::shared) ||
             plots.size() > budget / (2 * sizeof(uint64_t))) return result;
-        result->whole_directory_ = space == Namespace::shared;
         result->files_.assign(plots.size(), UINT64_MAX); budget -= plots.size() * sizeof(uint64_t);
-        bool const reuse = previous && previous->catalog_.lock() == catalog && !previous->mounts_changed() &&
-            previous->whole_directory_ == result->whole_directory_;
+        bool const reuse = previous && previous->catalog_.lock() == catalog && !previous->mounts_changed();
         result->next_ = reuse ? previous->next_ % plots.size() : 0;
         auto const start = result->next_;
 #ifdef __linux__
         result->mount_changes_ = inventory_detail::Handle(::open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC));
 #endif
-        std::set<std::filesystem::path> examined;
+        // Reserve temporary space for path components and pinned handles. Keep
+        // as many checked headers as fit; other rows can still be observed.
+        auto const cache_limit = budget / 2 / (sizeof(Binding) + 8 * sizeof(void*));
         auto const until = Clock::now() + farming_log_poll_interval;
+        std::optional<std::pair<FarmingHash, uint32_t>> last_score;
         for (size_t n = 0; n < plots.size(); ++n)
         {
             check(); if (Clock::now() >= until) break;
             size_t const i = result->next_; result->next_ = (i + 1) % plots.size();
-            auto const& plot = plots[i]; auto const parent = plot.path.parent_path();
-            if (!examined.contains(parent))
+            auto const& plot = plots[i];
+            if (anchor)
             {
-                auto const components = size_t(std::distance(plot.path.begin(), plot.path.end()));
-                uint64_t const charge = 1024 + 12 * (plot.path.native().size() * sizeof(std::filesystem::path::value_type) +
-                    components * sizeof(std::filesystem::path));
-                if (charge > budget) { if (!examined.empty()) result->next_ = i; break; }
-                budget -= charge; examined.insert(parent);
-                try
+                if (!last_score || last_score->first != plot.group_id)
+                    last_score.emplace(plot.group_id, farming_filter_score(plot.group_id, anchor->challenge));
+                if (!next_eligible_farming_index(*anchor, anchor->index, last_score->second, plot.strength, plot.collection)) continue;
+            }
+            auto const components = size_t(std::distance(plot.path.begin(), plot.path.end()));
+            auto const temporary = 1024 + 12 * (plot.path.native().size() * sizeof(std::filesystem::path::value_type) +
+                components * sizeof(std::filesystem::path));
+            if (temporary > budget - budget / 2) continue;
+            auto const parent = plot.path.parent_path();
+            if (scope && !scope->allows(parent, plot.path)) continue;
+            file_io::Stat dir{}, file{};
+            if (space == Namespace::shared && cached_stat(parent, dir) && cached_stat(plot.path, file))
+            {
+                if (file_io::is_directory(dir.st_mode) && file.st_dev == dir.st_dev && matches_plot(file, plot))
+                    result->files_[i] = uint64_t(file.st_dev);
+                continue;
+            }
+            if (cached_only) continue;
+            // Without a shared mount namespace, each group needs its own
+            // public header. A verified sibling cannot vouch for this file.
+            try
+            {
+                std::optional<Binding> binding;
+                if (reuse)
                 {
-                    std::optional<Binding> valid;
-                    if (reuse)
-                    {
-                        auto const old = previous->directories_.find(parent);
-                        if (old != previous->directories_.end() && old->second.current(parent, cached_only)) valid = old->second;
-                    }
-                    if (!valid)
-                    {
-                        file_io::Stat d{}, file{};
-                        bool const warm = result->whole_directory_ && cached_stat(parent, d) && cached_stat(plot.path, file);
-                        if (!warm)
-                        {
-                            if (cached_only) continue;
-                            inventory_detail::RootHandle dir(parent); d = inventory_detail::stat(dir.handle);
-                            inventory_detail::SourceHandle source(dir, file_io::path_text(plot.path.filename()), false, true);
-                            file = inventory_detail::stat(source.handle);
-                            if (!header_matches(source, plot, file) || stream_state::stamp(inventory_detail::stat(source.handle)) != stream_state::stamp(file)) continue;
-                        }
-                        if (!file_io::is_directory(d.st_mode) || file.st_dev != d.st_dev || !matches_plot(file, plot)) continue;
-                        valid = Binding{plot.path, d, file, stream_state::stamp(file)};
-                    }
-                    result->directories_.emplace(parent, std::move(*valid));
+                    auto const old = previous->checked_headers_.find(i);
+                    if (old != previous->checked_headers_.end() && old->second.current(parent, plot.path)) binding = old->second;
                 }
-                catch (std::exception const&) {} // An absent or replaced sample cannot identify a farm disk.
+                if (!binding)
+                {
+                    inventory_detail::RootHandle directory(parent); dir = inventory_detail::stat(directory.handle);
+                    inventory_detail::SourceHandle source(directory, file_io::path_text(plot.path.filename()), false, true);
+                    file = inventory_detail::stat(source.handle);
+                    if (file.st_dev != dir.st_dev || !matches_plot(file, plot) || !header_matches(source, plot, file)) continue;
+                    auto const stamp = stream_state::stamp(file);
+                    if (stream_state::stamp(inventory_detail::stat(source.handle)) != stamp) continue;
+                    binding = Binding{dir, file, stamp};
+                }
+                result->files_[i] = uint64_t(binding->file.st_dev);
+                if (result->checked_headers_.size() < cache_limit) result->checked_headers_.emplace(i, *binding);
             }
-            auto const binding = result->directories_.find(parent);
-            if (binding == result->directories_.end()) continue;
-            auto const& bound = binding->second;
-            if (bound.sample != plot.path)
-            {
-                // Siblings require a shared namespace and their own cached
-                // metadata. A file bind mount or missing file stays unknown.
-                file_io::Stat file{};
-                if (!result->whole_directory_ || !cached_stat(plot.path, file) ||
-                    file.st_dev != bound.directory.st_dev || !matches_plot(file, plot)) continue;
-            }
-            result->files_[i] = uint64_t(bound.directory.st_dev);
+            catch (std::exception const&) {} // An absent or replaced group cannot identify a farm disk.
         }
         if (result->next_ == start) result->next_ = (start + 1) % plots.size();
         return result;
@@ -244,7 +242,6 @@ public:
         clear();
         auto const next = next_farming_index(a, a.index);
         if (!next || a.period <= Clock::duration{}) return;
-        uint32_t const end = std::min(a.total, (*next / a.window_size + 1) * a.window_size);
         std::array<uint32_t, 256> positions{};
         FarmingHash previous{};
         uint32_t score = 0; bool have_score = false;
@@ -262,8 +259,12 @@ public:
             if (!have_score || previous != plot.group_id)
             { previous = plot.group_id; score = farming_filter_score(previous, a.challenge); have_score = true; }
             size_t n = 0;
-            for (auto i = *next; i < end; ++i)
-                if (next_farming_filter(a, i - 1, score, plot.strength, plot.collection)) positions[n++] = i % a.window_size;
+            auto current = a.index;
+            while (auto point = next_eligible_farming_index(a, current, score, plot.strength, plot.collection))
+            {
+                current = *point;
+                positions[n++] = current % a.window_size;
+            }
             if (!n) continue;
             auto it = rows_.find(*disk);
             if (it == rows_.end())

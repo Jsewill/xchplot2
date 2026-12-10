@@ -4,6 +4,7 @@
 #include "host/GroupNativeIdentity.hpp"
 #include <iostream>
 #ifdef __linux__
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #endif
 
@@ -1780,17 +1781,55 @@ void farming_log(fs::path const& directory)
     // Mix an installed local reader with another host. Only configured local
     // storage and the explicitly bound remote storage have lookup evidence.
     auto mixed_settings = settings;
+    auto names = "plot_directories:\n    - " + file_io::path_text(directory);
+#ifdef __linux__
+    auto const dormant = directory / "dormant-provider", configured_alias = directory / "configured-alias";
+    fs::create_directory(dormant); fs::create_directory_symlink(dormant, configured_alias);
+    inventory_detail::Handle events(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+    require(::inotify_add_watch(events.fd, dormant.c_str(), IN_OPEN) >= 0, "cannot observe configured-directory opens");
+    names += "\n    - " + file_io::path_text(configured_alias);
+#endif
     mixed_settings.replace(mixed_settings.find("plot_directories: []"), std::string("plot_directories: []").size(),
-        "plot_directories:\n    - " + file_io::path_text(directory));
+        names);
     { std::ofstream out(config); out << mixed_settings; }
     auto const local_storage = storage_device(directory);
     std::array<StorageDevice, 2> targets{local_storage, other_shared};
-    auto automatic = LocalFarmingService::start(directory, 8000000000, grant + 1024 * 1024, {}, targets, nullptr, true);
-    require(automatic && automatic->governor->scoped() && automatic->governor->covers(local_storage) &&
+    targets[0].drives = {"observed-array-a", "observed-array-b"};
+    std::map<fs::path, size_t> selected{{directory, 0}, {directory / "unavailable-volume", 1}};
+    require(!LocalFarmingService::start(directory, 8000000000, grant - 1, {}, targets, nullptr, &selected),
+        "automatic farm observation spent an unavailable memory grant");
+    auto forecast = options; forecast.executable = directory / "idle-adapter";
+    auto automatic = LocalFarmingService::start(directory, 8000000000, grant + 1024 * 1024, {}, targets, &forecast, &selected);
+    require(automatic && !automatic->forecasting() && automatic->governor->scoped() && automatic->governor->covers(local_storage) &&
+        automatic->governor->covers(StorageDevice{"another-volume", {"observed-array-b"}}) &&
         !automatic->governor->covers(other_shared), "automatic lookup monitoring did not select only shared farm storage");
     automatic.reset();
+    std::map<fs::path, size_t> separate{{directory / "unavailable-volume", 0}};
     require(!LocalFarmingService::start(directory, 8000000000, grant + 1024 * 1024, {},
-        std::span(targets).subspan(1), nullptr, true), "an unrelated destination started a farm observer");
+        std::span(targets).subspan(1), nullptr, &separate), "an unrelated destination started a farm observer");
+#ifdef __linux__
+    auto const sibling = directory / "job-output"; fs::create_directory(sibling);
+    if (auto id = farming_cached_directory_mount(sibling); id && farming_cached_directory_mount("/proc"))
+    {
+        FarmingFilterScope allowed({*id});
+        auto const link = log.parent_path() / "outside.gplot";
+        fs::create_symlink(log, link);
+        require(allowed.memory_bytes() > FarmingFilterScope::initial_bytes() && allowed.allows(log.parent_path(), log) &&
+            !allowed.allows(log.parent_path(), link) && !allowed.allows("/proc", "/proc/uptime") &&
+            !allowed.allows(sibling, log), "automatic plot inspection ignored the parent or leaf mount");
+        selected = {{sibling, 0}, {"/proc", 1}};
+        auto same_mount = LocalFarmingService::start(directory, 8000000000, grant + (64 << 20), {}, targets, &forecast, &selected);
+        require(same_mount && same_mount->forecasting() && same_mount->governor->covers(local_storage) && !same_mount->governor->covers(other_shared),
+            "automatic farm observation lost a shared mount or admitted another mount");
+    }
+    struct inotify_event opened{};
+    require(::read(events.fd, &opened, sizeof(opened)) < 0 && errno == EAGAIN,
+        "automatic farm observation opened an unrelated configured directory");
+#else
+    FarmingFilterScope allowed({log.parent_path().native()});
+    require(allowed.memory_bytes() > FarmingFilterScope::initial_bytes() && allowed.allows(log.parent_path(), log) &&
+        !allowed.allows(directory, directory / "other.gplot"), "automatic plot inspection escaped its known directory");
+#endif
     auto mixed = LocalFarmingService::start(directory, 8000000000, grant + 1024 * 1024, {{second, {other_shared}}}, targets);
     require(mixed && mixed->governor->farming_sources() == 2 && !mixed->governor->limits_io(), "mixed monitor failed to bind both readers");
     write(record("5.00000"));
@@ -1799,6 +1838,10 @@ void farming_log(fs::path const& directory)
     require(!mixed->governor->pressured(&other_shared) && !mixed->governor->pressured(&unbound),
         "an installed local reader spilled pressure into a remote destination");
     mixed.reset();
+#ifdef __linux__
+    require(::read(events.fd, &opened, sizeof(opened)) == sizeof(opened) && (opened.mask & IN_OPEN),
+        "explicit local scope no longer inspects its configured directory");
+#endif
     { std::ofstream out(config); out << settings; }
     require(!sampler.sample(begin, wall), "historical farming log was accepted as a current observation");
     write(record("0.25000", wall));
@@ -1943,14 +1986,45 @@ void farming_filter_locality(fs::path const& root)
         std::shared_ptr<Volumes const> const& previous = {}, bool cached_only = false) {
         return Volumes::capture(generation, plots, space, budget, [] {}, cached_only, previous);
     };
-    auto first = make_plot(root / "local/a.gplot"); auto sibling = make_plot(root / "local/b.gplot");
+    auto first = make_plot(root / "local/a.gplot"); auto sibling = make_plot(root / "local/b.gplot", 11);
     auto absent = first; absent.path = root / "absent/plot.gplot";
     auto moved = first; moved.path = root / "local/missing.gplot";
     auto wrong = make_plot(root / "mismatch/file.gplot"); wrong.group_id[1] ^= 1;
-    std::array plots{first, sibling, absent, moved, wrong};
+    auto wrong_sibling = make_plot(root / "local/c.gplot", 12); wrong_sibling.collection = 11;
+    std::array plots{first, sibling, absent, moved, wrong, wrong_sibling};
+#ifdef __linux__
+    inventory_detail::Handle events(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+    require(::inotify_add_watch(events.fd, first.path.c_str(), IN_OPEN) >= 0, "cannot observe forecast file opens");
+#endif
+    FarmingFilterScope excluded(FarmingFilterScope::Locations{});
+    auto outside = Volumes::capture(generation, plots, Space::unknown, 65536, [] {}, false, {}, &excluded);
+    require(!(*outside)(0) && !(*outside)(1), "a catalog file outside the job's storage supplied a drive forecast");
+#ifdef __linux__
+    struct inotify_event opened{};
+    require(::read(events.fd, &opened, sizeof(opened)) < 0 && errno == EAGAIN,
+        "the automatic forecast opened a file outside its storage scope");
+#endif
     auto exact = capture(plots, Space::unknown);
-    require((*exact)(0) && !(*exact)(1) && !(*exact)(2) && !(*exact)(3) && !(*exact)(4),
-        "a missing directory, sibling or wrong public header acquired a local volume");
+    require((*exact)(0) && (*exact)(1) == (*exact)(0) && !(*exact)(2) && !(*exact)(3) && !(*exact)(4) && !(*exact)(5),
+        "the observer must check each local group header when the harvester namespace is unknown");
+#ifdef __linux__
+    require(::read(events.fd, &opened, sizeof(opened)) == sizeof(opened) && (opened.mask & IN_OPEN),
+        "the public-header check did not open its permitted file");
+#endif
+    FarmingFilterAnchor filter;
+    filter.index = 14; filter.total = 64; filter.window_size = 16; filter.min_strength = filter.max_strength = 2;
+    filter.base_bits = filter.max_effective_bits = 8;
+    auto const collection = uint8_t(farming_filter_score(first.group_id, filter.challenge) ^ 15u);
+    std::array possible{make_plot(root / "window/a.gplot", collection), make_plot(root / "window/b.gplot", collection ^ 1)};
+#ifdef __linux__
+    inventory_detail::Handle ineligible(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+    require(::inotify_add_watch(ineligible.fd, possible[1].path.c_str(), IN_OPEN) >= 0, "cannot observe ineligible plot opens");
+#endif
+    auto eligible = Volumes::capture(generation, possible, Space::unknown, 65536, [] {}, false, {}, nullptr, &filter);
+    require((*eligible)(0) && !(*eligible)(1), "a group outside the remaining filter window acquired a forecast binding");
+#ifdef __linux__
+    require(::read(ineligible.fd, &opened, sizeof(opened)) < 0 && errno == EAGAIN, "forecasting opened a known ineligible plot");
+#endif
     require(!(*capture(plots, Space::different))(0) && !(*capture(plots, Space::unknown, 65536, {}, true))(0),
         "a different or unverified process namespace supplied external health-lane volume evidence");
     ++plots[4].file_size;
@@ -1965,7 +2039,14 @@ void farming_filter_locality(fs::path const& root)
     }
 #endif
     fs::remove(first.path);
-    require(!(*capture(plots, Space::unknown, 65536, exact))(0), "a removed catalog representative retained its previous binding");
+    auto surviving = capture(plots, Space::unknown, 65536, exact);
+    require(!(*surviving)(0) && (*surviving)(1) && !(*surviving)(5),
+        "removing one group changed a sibling's verified drive or retained a mismatched group");
+    auto changed = make_plot(root / "replacement-sibling.gplot", 7);
+    fs::last_write_time(changed.path, fs::last_write_time(sibling.path));
+    fs::remove(sibling.path); fs::rename(changed.path, sibling.path);
+    require(!(*capture(plots, Space::unknown, 65536, surviving))(1),
+        "replacing a group with a different header but the same size and mtime retained its previous binding");
     std::vector<FarmingFilterPlot> many;
     for (unsigned i = 0; i < 110; ++i) many.push_back(make_plot(root / ("disk-" + std::to_string(i)) / "group.gplot"));
     std::set<size_t> seen; std::shared_ptr<Volumes const> previous;
