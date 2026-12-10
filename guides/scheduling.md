@@ -4,6 +4,12 @@ Follow a member from its producing machine to durable storage. A worker helps wh
 
 Start with **Operations** for seconds per newly published member. Use **Workers** for deliveries from each pool, **Resources** for device and storage pressure, and **Plot activity** for the current wait. For the keys and views, see [Monitor a live job](dashboard.md).
 
+## What each machine contributes
+
+The plotting machine owns the destination files, private plot identities and checkpoints. A compute broker assigns work from that job. Workers generate or encode data and send their results directly to the plotting machine for assembly and publication. They can contribute without access to the farm drives, plotting keys or private plot memos.
+
+The Chia pool associated with a plot and the xchplot2 compute pool serve different purposes. Your plotting keys establish the farming identity. Your compute pool selects machines that can help produce the file. [Join a running fill](compute.md#start-the-pool-and-join-a-worker)
+
 ## Trace the time to publication
 
 The scheduler aims to minimize the time until the last file is ready for

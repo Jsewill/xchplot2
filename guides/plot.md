@@ -8,6 +8,7 @@ Create a fixed number of plot files, recover an interrupted batch, or add member
 | Put multiple members in each file | `--group-members N` |
 | Resume a saved job | `batch /path/to/job.tsv --resume` |
 | Use space across an entire drive or farm | [Fill drives](fill.md) |
+| Start a collection sequence on each HDD | [Number files in a fill](farm-layout.md#start-a-collection-sequence-on-each-drive) |
 
 Protect the private manifest named at startup. It lets you resume the same plot identities.
 
@@ -39,14 +40,13 @@ xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots
 | `-t`, `--temp-dir DIR` | Temporary storage for spill or grouped construction |
 | `-j`, `--workers N` | Shared plotting CPU budget for grouped construction |
 | `-r`, `--resume` | Recover the saved job and skip validated completed files |
-| `-i`, `--plot-index N` | Member index; must be 0 for single-member groups |
-| `-g`, `--collection N` | Collection number (default 0). |
+| `-i`, `--plot-index N` | Starting member index. Ordinary group files start at 0. |
+| `-g`, `--collection N` | Collection for every file in this `plot` command, from 0 through 255 (default 0). |
 | `-S`, `--seed HEX` | Optional 64 hex characters for reproducible identities |
 | `-v`, `--verbose` | Print additional worker and plotting details |
 
 Supply the farmer key and one of the pool key, puzzle hash, or contract
-address forms. See [plot indices and collections](#plot-indices-and-collections)
-for the grouping distinction. Full help: `xchplot2 --help`.
+address forms. Run `xchplot2 plot --help-all` for the full option list.
 Only k28 is valid for farming. Smaller sizes exercise construction, recovery
 and proof validation in tests; their output is not farmable.
 
@@ -204,7 +204,9 @@ k strength plot_index collection format group_id_hex memo_hex out_dir out_name
 
 `format` is `gplot-v2` for a single-member group (index 0), or `raw-v2`
 for a temporary member consumed by the group assembler. `group_id_hex` is
-64 hex characters; the member ID is derived from it, the index, and collection number.
+64 hex characters. The member plot ID is SHA-256 of
+`group_id || u16_be(index) || collection`, using the group ID bytes, the
+two-byte big-endian member index and the one-byte collection number.
 `memo_hex` encodes up to 255 bytes (`""` represents an empty memo).
 `plot --group-members N` and automatic shared plotting save `gplot-v2-grouped`
 rows with a tenth field, the member count. This explicit format prevents older
@@ -283,20 +285,24 @@ renamed group by its contents. A fresh `batch` uses the filename in each row.
 
 ## Plot indices and collections
 
-Every ordinary v2 group starts at member index zero. `plot -n N` writes N
-independent `.gplot` groups with fresh keys. `--group-members M` chooses
-how many members each file contains.
-`--seed` and saved-job resume preserve those identities. The collection number (u8)
-selects a challenge-isolation boundary. Every member of a group shares its
-group ID and memo; its ID is SHA-256 of `group_id || u16_be(index) || collection`.
-For `plot`, `--collection N` (`-g N`) chooses one number from 0 through 255
-for every file in that command. It defaults to 0. For a new `plan` or `fill`,
-the same option sets the first collection on each drive. Each subsequent
-file advances the number, wrapping from 255 to 0. Omit the option to let
-the planner spread collections across the farming filter. [Farming layout](farm-layout.md#size-groups-for-your-harvester)
-In planner JSON, each destination's `collection_slots` counts the collections
-available per identity family. For PoS2 plots, the `collection` field in
-inventory JSON (schema 3 and later) gives the number read from the plot header.
+To create two independent files in collection 7, add `-n 2 --collection 7` to
+your `plot` command. Each file gets its own group ID and keys. Within each file,
+member indices start at zero and `--group-members` selects the member count.
+A saved job preserves those identities. A fixed `--seed` can also reproduce
+them with the original storage owner and plotting options.
+For consecutive collections on each drive, use a [directory fill](farm-layout.md#start-a-collection-sequence-on-each-drive).
+
+To check the collection and member count of a finished file, inventory its
+directory. This also works after you rename the file.
+
+```bash
+xchplot2 plan --inventory /mnt/plots --json
+```
+
+In the `plots` array, find the file by `relative_path`. For an ordinary PoS2
+group with `header_validated` set to `true`, `collection` is the number from
+the header (inventory schema 3 and later), `members` is the member count and
+`plot_id` is the shared group ID. [How plot groups and collections fit together](plot-groups.md)
 
 The official version 2 format from
 [pos2-chip PR #118](https://github.com/Chia-Network/pos2-chip/pull/118)
@@ -307,10 +313,11 @@ retains shared-ID files with nonzero starting indices. Those files require
 the explicitly marked 0x82 reader extension, which unmodified upstream
 readers cannot read.
 
-PoS2 1.0 changes the Feistel cipher as well as the file format. Old raw plots,
-earlier experimental groups, and saved jobs require replotting; renaming or
-rewriting their headers is insufficient. `--testnet` / `-T` are rejected:
-PoS2 no longer has a separate testnet Xs hash. Both pool modes now use the
+PoS2 1.0 changed the Feistel cipher as well as the file format. Raw plots,
+experimental groups and saved jobs from before that format change require
+replotting. Renaming those files or rewriting their headers cannot convert
+them. PoS2 uses the same Xs hash on testnet and xchplot2 rejects
+`--testnet` and `-T`. Both pool modes now use the
 V2 taproot derivation in
 [chia-blockchain PR #21500](https://github.com/Chia-Network/chia-blockchain/pull/21500).
 [Farmer plot-group integration](https://github.com/Chia-Network/chia-blockchain/pull/21566)

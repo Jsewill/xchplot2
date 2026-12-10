@@ -22,7 +22,7 @@ xchplot2 finds `chia` on `PATH` or in the usual installation locations. It uses 
 
 ### Fill drives with one remote worker
 
-**On the machine with the drives**, use the directory containing your mounted plot drives. An ordinary `fill` uses free space and keeps existing plots. It plots locally and, on a fresh setup with enough RAM, starts a broker and advertises the compute pool on the LAN.
+**On the machine with the drives**, use the directory containing your mounted plot drives. An ordinary `fill` uses free space and keeps existing plots. It plots locally and, on a fresh setup with enough RAM, starts a broker and advertises the compute pool on the LAN. By default, reachable machines can join. If you want to approve workers, run `xchplot2 compute create --no-start --broker-policy approve` before starting the fill.
 
 ```bash
 xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
@@ -36,13 +36,15 @@ xchplot2 compute join
 
 Press **3** in the plotting machine’s dashboard to see which workers have delivered members. `--tui` is optional. Press **Enter** on an empty line to open or reopen the dashboard during a foreground fill. If discovery misses the broker, use `compute join --broker HOST:PORT` with the address shown on the plotting machine. [Network and firewall checks](guides/compute-network.md)
 
-The default pool admits machines that can reach its enrollment listener. To require approval, run `xchplot2 compute create --no-start --broker-policy approve` before the first ordinary fill. Add `--compute off` to a fill for local-only plotting. For a **replot** with a remote worker, run `compute create` on the plotting machine and `compute join` on the worker **before reviewing or starting** the migration. [Pool setup and limits](guides/compute.md)
+Add `--compute off` to a fill for local-only plotting. For a **replot** with a remote worker, run `compute create` on the plotting machine and `compute join` on the worker **before reviewing or starting** the migration. [Pool setup and limits](guides/compute.md)
 
 ### Preview the drives or resume later
 
 `xchplot2 plan /mnt/farm` shows the selected drives. On a new fill a parent with eligible mounted drives selects them automatically. Use `--discover-drives /mnt/farm` to require mounted drives at any depth, or `--directory-only` to use the parent itself. [Destination selection](guides/fill.md#select-destinations)
 
-The planner sizes groups for the drive and harvester. On 0.15.1 a new `fill --collection 1 --max-groups 50` numbers up to 50 files `m001` through `m050` **on each drive** when you use one directory per drive. All members in a file share its collection. Saved 0.15.0 jobs keep their recorded numbering. [Group sizing and collections](guides/farm-layout.md)
+For a first try without keys or writes to your farm, [preview a layout in an empty directory](guides/first-plan.md).
+
+The planner sizes groups for the drive and harvester. On 0.15.1 a new `fill --collection 1 --max-groups 50` numbers up to 50 files `m001` through `m050` **on each drive** when you use one directory per drive. All members in a file share its collection. Saved 0.15.0 jobs keep their recorded numbering. [How members, files and collections fit together](guides/plot-groups.md) · [Choose a group size and starting collection](guides/farm-layout.md)
 
 ### Continue a stopped or interrupted fill
 
@@ -74,7 +76,7 @@ Only k28 is intended for farming. This build uses the PoS2 1.0 format and pins p
 | <a name="plotting-jobs"></a>Plot a specific number of files, or resume a manifest | [Plot files and resume jobs](guides/plot.md) |
 | <a name="storage-planning-and-filling"></a>Check progress, deliveries or time per published member | [Monitor a live job](guides/dashboard.md) |
 | <a name="shared-compute"></a>Add a second pool or limit a worker to idle time | [Join and manage a compute pool](guides/compute.md) |
-| <a name="checks-and-performance"></a>Verify a finished file, including one you moved | [Verify a plot](guides/verify-and-bench.md#verify-a-plot) |
+| <a name="checks-and-performance"></a>Verify a finished file, including one you moved | [Check a finished plot](guides/check-a-plot.md) |
 | Choose a GPU, cap memory or offer temporary drives | [Select devices](guides/hardware.md) · [Choose RAM and scratch](guides/construction.md) |
 | Change the layout or recover a missing drive | [Manage a saved fill](guides/manage-a-fill.md) |
 

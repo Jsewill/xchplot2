@@ -10,18 +10,23 @@ On the harvester, replace FARMER_KEY with the public key from chia keys show
 and POOL_ADDRESS with the Plot NFT contract address from chia plotnft show.
 An OG pool uses -p POOL_KEY in place of -c POOL_ADDRESS.
 
-  ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
-
 On a full drive the default can delete old plots before replacements are
 ready. Add --replot-delete-ahead off to wait for replacements if space
-permits. For an optional key-free preview, run ./bin/xchplot2 plan --replot.
-Chia's configured directories are the default. Execution needs a synced
-full node with active PoS2, a connected farmer, harvester and running solver.
+permits. Chia's configured directories are the default. A replot needs a
+synced full node with active PoS2, a connected farmer, a compatible
+harvester and a running solver.
+
+  ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
+
+For an optional preview before you run that fill, use ./bin/xchplot2 plan --replot.
+The preview needs no plotting keys.
 
 Fill free space with one remote worker
 
 On the machine with the drives, give the directory containing your mounted
 plot drives. This keeps existing plots and starts a LAN pool when RAM permits.
+Reachable workers can join by default. To approve workers yourself, run
+./bin/xchplot2 compute create --no-start --broker-policy approve before the fill.
 
   ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
 
@@ -30,8 +35,7 @@ On the worker, leave this running. The worker needs no plotting keys.
   ./bin/xchplot2 compute join
 
 Press 3 on the plotting machine for worker deliveries. Press q to hide the
-dashboard or Enter on an empty line to reopen it. A new pool admits machines
-that can reach its enrollment listener. See the guide for approval policies.
+dashboard or Enter on an empty line to reopen it.
 
 Resume a saved job with ./bin/xchplot2 fill DIR on an available member drive.
 Check a finished plot with ./bin/xchplot2 verify FILE --full --trials 100.

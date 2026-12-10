@@ -12,7 +12,7 @@ Choose a command by what you want to do. Examples below use `DIR` for a plot dir
 | Inspect or continue saved work | [`status`, `fill`, `pause`, `drain`, `resume`, `retire`](guides/manage-a-fill.md) | An available member directory or the saved plan. |
 | Add a worker or another pool | [`compute`](guides/compute.md) | A reachable broker. The machine lending compute needs no plotting keys. |
 | Plot a fixed number of files | [`plot`, `batch`, `grow`](guides/plot.md) | Public plotting keys for a new job, or an existing manifest or group. |
-| Check a completed file | [`verify`](guides/verify-and-bench.md#verify-a-plot) | An existing plot. Add `--full` to validate sampled proofs. |
+| Check a completed file | [`verify`](#verification) | An existing plot. Add `--full` to validate sampled proofs. |
 | Check hardware or performance | [`devices`](guides/hardware.md), [`bench`](guides/verify-and-bench.md#benchmark-a-device) | No keys. `-o DIR` selects the benchmark destination. |
 
 [Open the dashboard](guides/dashboard.md) · [Recover a drive, worker or interrupted job](guides/troubleshooting.md) · [Installation](INSTALL.md)
@@ -119,7 +119,7 @@ Choose how multiple GPUs cooperate on one plot and check the supported strategie
 
 ## Benchmarking
 
-Use `bench` to measure synthetic plots with a chosen device and destination. It requires no farming keys. [Verify plots and measure performance](guides/verify-and-bench.md#benchmark-a-device)
+Use `bench` to measure synthetic plots with a chosen device and destination. It requires no farming keys. [Benchmark a device](guides/verify-and-bench.md#benchmark-a-device)
 
 ## Memory requirements
 
@@ -131,19 +131,39 @@ Set a host memory budget and provide scratch storage when a tier needs more memo
 
 ## Lower-level subcommands
 
-Sample full proofs from a plot, measure a device or run the developer parity checks. [Verify plots and measure performance](guides/verify-and-bench.md)
+For a plot you already have, [check a finished file](guides/check-a-plot.md). To time your hardware with synthetic plots, [benchmark a device](guides/verify-and-bench.md#benchmark-a-device).
 
 ### Single test plot
 
-Use `test` to generate a raw plot from a known group ID and memo. [Verify plots and measure performance](guides/verify-and-bench.md#single-test-plot)
+Use `test` to generate a raw plot from a known group ID and memo. [Generate a single test plot](guides/verify-and-bench.md#single-test-plot)
 
 ### Verification
 
-Use `verify FILE --full` to reconstruct and validate sampled proofs. `--verbose` shows which devices searched for candidates. [Verify plots and measure performance](guides/verify-and-bench.md#verify-a-plot)
+Use `xchplot2 verify [OPTIONS] [--] FILE` to check one plot. The file path is required. The command reads the plot and needs no farming keys.
+
+| Option | Default | Effect |
+|---|---|---|
+| `-n N`, `--trials N` | `100` | Sample this many random challenges. N must be a positive integer. |
+| `--full` | Off | Reconstruct and validate a proof for every quality chain found. With the default, only quality chains are sampled. |
+| `-d SPEC`, `--devices SPEC` | Eligible GPUs with CPU fallback for `--full` | Choose devices for the proof candidate search. `cpu` runs the entire check on the CPU. `gpu` or a specific GPU requires GPU search. `all` or a list including `cpu` permits CPU fallback. GPU selectors require `--full`. |
+| `-v`, `--verbose` | Off | Report the devices that actually searched for candidates when a chain was found. |
+| `-q`, `--quiet` | Off | Suppress the trial summary while retaining the result and errors. Choose either quiet or verbose output. |
+| `--config FILE` | Uses the normal [configuration lookup](guides/configuration.md#choose-a-configuration-file) | Load saved verification settings. Command-line options override them. |
+
+For a specific GPU, use its xchplot2 index (for example `gpu0`) or PCI address (for example `pci:0000:01:00.0`). Separate multiple selectors with commas. `xchplot2 devices -v` lists them. GPU-accelerated full verification is available from 0.15.1. The CPU completes and validates each sampled proof.
+
+| Exit status | Meaning |
+|---:|---|
+| 0 | The requested sample passed and at least one quality chain was found. |
+| 1 | An option is invalid, or the specified config file could not be read or parsed. |
+| 2 | Verification could not complete, for example because the file was unreadable, a sampled proof failed, or a required GPU was unavailable. Read the diagnostic. |
+| 4 | The sample found no chains, or verification was interrupted. The final message distinguishes the two. |
+
+[Check a finished plot and interpret the result](guides/check-a-plot.md)
 
 ### Parity checks
 
-Use `parity-check` with the test binaries from a development build. [Verify plots and measure performance](guides/verify-and-bench.md#parity-checks)
+Use `parity-check` with the test binaries from a development build. [Run the parity checks](guides/verify-and-bench.md#parity-checks)
 
 ### Shell completions
 

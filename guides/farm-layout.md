@@ -1,14 +1,14 @@
 # Choose group sizes and collections
 
-Choose a layout the harvester can farm within its lookup deadline. Member count sets the size of a group file. Its collection controls which challenges make that group eligible.
+Choose how many members to put in each file and how to number files across your drives. Both choices affect how much work the harvester must finish when a group passes the farming filter.
 
-| Setting | Default on a new job | When to change it |
+| Setting | Default for a new `plan` or `fill` | When to change it |
 |---|---|---|
 | `--group-members` | `auto` sizes files using the destination and the harvester | Supply a maximum when your harvester or drive needs a specific group size. |
 | `--collection` | The planner spreads numbers across the farming filter | Set a starting number for consecutive files on each drive. |
 | `--max-groups` | Capacity and farming limits determine the file count | Set a maximum number of files **per directory**. |
 
-[Select destinations](fill.md#select-destinations) · [Check the collection in a plot file](plot.md#plot-indices-and-collections)
+[Select destinations](fill.md#select-destinations) · [How plot groups and collections fit together](plot-groups.md) · [Check a file’s collection](plot.md#plot-indices-and-collections)
 
 [Collection numbering](#start-a-collection-sequence-on-each-drive) · [Harvester profile](#use-the-intended-harvesters-profile) · [Measure lookups](#measure-lookups-on-the-harvester)
 
@@ -30,27 +30,6 @@ shows when it extrapolates. Even a sample at a single size can inform lookup
 costs. A saved job keeps its recorded layout when you resume it.
 Use the same or a newer xchplot2 build to run a newly saved plan.
 
-### Start a collection sequence on each drive
-
-On a new job, `fill` rotates collections among files on each physical drive.
-By default the planner spreads collection numbers across the farming filter.
-To write up to 50 files per HDD, starting at `m001` on each, use one
-destination directory per drive. Supply your [public plotting keys](../README.md#quick-start).
-
-```bash
-xchplot2 fill --discover-drives /mnt/farm -f FARMER_KEY -c POOL_ADDRESS \
-  --collection 1 --max-groups 50
-```
-
-The command above numbers files on each drive `m001`, `m002`, and so on, up to `m050` if space
-and farming limits allow. All members inside one file share its collection.
-Several directories on the same physical drive share a sequence. Distinct drives
-can reuse numbers because they have separate group-ID families. After `m255`
-numbering wraps to `m000`. Saved jobs retain their recorded assignments,
-including jobs created with a fixed collection by 0.15.0.
-
-To start at `m007`, use `--collection 7`. For strength 3 and groups of up to 128 members, add `-s 3 --group-members 128`. On a standalone `plot`, `--collection N` selects the same collection for every requested file.
-
 The plotting machine's RAM, GPU speed and temporary disks determine how to construct that layout.
 The planner models the harvester using the destination's physical-resource topology and the CPU
 and cache capacities in the declared farming profile. The default preview
@@ -58,11 +37,52 @@ reports the profile's source, CPU and memory allowances and initial file counts.
 `--verbose` adds response estimates, assumptions, detected configuration,
 identity families, resource sharing and workload estimates.
 
-File sizes are estimates: compressed output can be slightly larger or smaller,
-and a small difference can decide whether one more whole member fits. Filling
+File sizes are estimates. A small difference in compressed size can decide
+whether one more whole member fits. Filling
 checks actual storage use before admitting more work. Temporary construction
 and recovery space is a separate allowance, so it can limit filling even when
 the final files would fit.
+
+### Start a collection sequence on each drive
+
+In a new 0.15.1 `plan` or `fill`, `--collection N` starts at N on each drive.
+In 0.15.0, supplying that option fixed every file at N. A saved job keeps its
+recorded assignments when resumed in 0.15.1.
+
+To request collections `m001` through `m050` on **each physical HDD**, use one
+destination directory per drive. If the drives are mounted under `/mnt/farm`,
+you can preview their layout before plotting.
+
+```bash
+xchplot2 plan --discover-drives /mnt/farm --collection 1 --max-groups 50 --json
+```
+
+Check the destinations and their projected file counts. This preview reports
+`consecutive` for `collection_order` and 1 for `collection_start`. Each
+drive advances once per file. Space and farming limits can stop it before
+50 files. If your plots go in subdirectories inside the mounts, supply their
+exact paths. [Select mounts or explicit directories](fill.md#select-mounts-or-explicit-directories)
+
+Destinations with the same `resource` share one sequence. With two directories
+on one HDD, the first files in one are `m001` and `m003`, and in the other
+they are `m002` and `m004`. `--max-groups 50` allows up to 50 files **in
+each directory**. Each independent HDD gets its own group-ID family and can
+use `m001` through `m050`.
+
+To begin at `m007`, use `--collection 7`. Numbering wraps from `m255` to
+`m000`. Omit `--collection` for automatic ordering across the farming filter.
+For strength 3 and up to 128 members per file, add `-s 3 --group-members 128`.
+Use your chosen settings for both the preview and the fill.
+
+Start the fill with your public plotting keys. [Find your farmer key and pool address](../README.md#quick-start)
+
+```bash
+xchplot2 fill --discover-drives /mnt/farm --collection 1 --max-groups 50 \
+  -f FARMER_KEY -c POOL_ADDRESS
+```
+
+All members of a file share its collection. Standalone `plot` uses one chosen
+collection for every file in the command. [Check a published file’s collection](plot.md#plot-indices-and-collections)
 
 ### Use the intended harvester’s profile
 
@@ -264,12 +284,11 @@ that guarantee. When the effective filter shrinks, some collection numbers alias
 Window scheduling also correlates neighboring signage points; a planner must
 evaluate consecutive challenges, including carried-over work.
 
-Within one shared-ID family, balance member counts across its usable collection
-slots. With one file per slot and no other eligible work on the drive, this
-minimizes the largest activation. Ordinary files start at member index zero:
-reusing both the group ID and collection number in another such file duplicates member
-identities. Exhausted collection slots require a new identity family. Assign families
-per physical storage resource, keeping that assignment stable on resume.
+Within one group-ID family, balancing member counts across collection slots
+minimizes the largest eligible group when each slot holds one file and the drive
+has no other eligible work. In `plan --json`, each destination’s
+`collection_slots` gives the number of usable collections per family. Once
+those slots are used, the planner assigns a new group ID. [How files share a group ID](plot-groups.md#why-two-drives-can-both-start-at-m001)
 
 Measure or explicitly model the actual reader. The pinned k28 C++ reader
 expands a chunk index to 32 MiB per resident group reader. The pinned C API
