@@ -46,6 +46,18 @@ improved in one pair and increased in the other. Both tiers used less RAM
 during matching, and peak process RAM over a complete run was essentially
 unchanged. Each pair produced identical plot bytes.
 
+For a ten-member group at the same test size and strength, the RTX 4090
+had a 2 GiB VRAM limit, an 8 GiB host RAM limit and four CPU threads.
+These averages include packing and publishing the group to RAM. Each build
+ran twice, in opposite order, and every group matched the CPU reference.
+
+| Tier | Earlier seconds per completed member | Direct output, seconds per completed member |
+|---|---:|---:|
+| Tiny | 7.21 | 6.88 |
+| Pinned | 7.37 | 7.22 |
+
+Tiny finished sooner in both pairs. Pinned finished sooner in one pair.
+
 ## GPU matching with limited VRAM
 
 On December 1, 2026, a Linux Radeon RX 6700 XT built the same k28 plot
