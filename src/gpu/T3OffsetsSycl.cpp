@@ -560,41 +560,10 @@ void launch_t3_match_all_buckets(
         return;
     }
 
-    constexpr size_t threads = match_threads;
-    uint32_t const blocks = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
-    using Pair = MatchPair<uint64_t>;
-    bool const compact = local_match_pairs_fit<uint64_t>(q.get_device());
-    uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
-    auto emit = [=](Pair pair, uint32_t const* tables) {
-        auto const hash = pairing_smem(keys, d_sorted_meta[pair.left], d_sorted_meta[pair.right], tables);
-        if (hash.r[3] & test_mask) return;
-        sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device>
-            count{*reinterpret_cast<unsigned long long*>(d_out_count)};
-        auto const idx = count.fetch_add(1);
-        if (idx >= out_capacity) return;
-        auto const bits = (uint64_t(d_sorted_xbits[pair.left]) << k) | d_sorted_xbits[pair.right];
-        d_out_pairings[idx].proof_fragment = feistel_encrypt(fk, bits);
-    };
-
-    submit_match_buckets(q, bucket_begin, bucket_end, blocks, [&](sycl::handler& h, uint32_t first, uint32_t count) {
-        auto find_candidates = [=](sycl::nd_item<2> it, uint32_t const* tables, auto visit) {
-            uint32_t const bucket = first + it.get_group(0);
-            uint32_t const section = bucket / num_match_keys;
-            uint32_t const key = bucket % num_match_keys;
-            uint64_t const l = d_offsets[section * num_match_keys] + it.get_global_id(1);
-            if (l >= d_offsets[(section + 1) * num_match_keys]) return;
-            auto const meta = d_sorted_meta[l];
-            auto const target = matching_target_smem(keys, 3u, key, meta, tables) & target_mask;
-            auto const r_bucket = matching_section_r(section, num_section_bits) * num_match_keys + key;
-            uint64_t const fine = (uint64_t(r_bucket) << fine_bits) | (target >> (num_match_target_bits - fine_bits));
-            auto const end = d_fine_offsets[fine + 1];
-            auto const lo = fine_bucket_lower_bound(d_sorted_mi, d_fine_offsets[fine], end, target, target_mask);
-            for (uint64_t r = lo; r < end && (d_sorted_mi[r] & target_mask) == target; ++r)
-                visit(Pair{l, r});
-        };
-        sycl::nd_range<2> grid{sycl::range<2>{count, size_t{blocks} * threads}, sycl::range<2>{1, threads}};
-        submit_match_candidates<uint64_t>(h, grid, compact, d_aes_tables, find_candidates, emit);
-    });
+    launch_t3_match_section_pair_split(keys, fk, d_sorted_meta, d_sorted_xbits, 0, d_sorted_meta,
+        d_sorted_xbits, d_sorted_mi, 0, d_offsets, d_fine_offsets, num_match_keys, num_buckets,
+        k, num_section_bits, num_match_target_bits, fine_bits, target_mask, num_test_bits,
+        d_out_pairings, d_out_count, out_capacity, l_count_max, bucket_begin, bucket_end, q);
 }
 
 void launch_t3_match_section_pair(
@@ -624,7 +593,6 @@ void launch_t3_match_section_pair(
     uint32_t bucket_end,
     sycl::queue& q)
 {
-    (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
@@ -642,94 +610,13 @@ void launch_t3_match_section_pair(
         return;
     }
 
-    constexpr size_t threads = 256;
-    uint32_t const blocks_x = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
-
-    auto* d_out_count_ull =
-        reinterpret_cast<unsigned long long*>(d_out_count);
-
-    submit_match_buckets(q, bucket_begin, bucket_end, blocks_x, [&](sycl::handler& h, uint32_t first, uint32_t count) {
-        sycl::local_accessor<uint32_t, 1> sT_local{
-            sycl::range<1>{4 * 256}, h};
-
-        h.parallel_for(
-            sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(count),
-                                blocks_x * threads },
-                sycl::range<2>{ 1, threads }
-            },
-            [=, keys_copy = keys, fk_copy = fk](sycl::nd_item<2> it) {
-                uint32_t* sT = &sT_local[0];
-                size_t local_id = it.get_local_id(1);
-                #pragma unroll 1
-                for (size_t i = local_id; i < 4 * 256; i += threads) {
-                    sT[i] = d_aes_tables[i];
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-
-                uint32_t bucket_id   = first + static_cast<uint32_t>(it.get_group(0));
-                uint32_t section_l   = bucket_id / num_match_keys;
-                uint32_t match_key_r = bucket_id % num_match_keys;
-
-                uint32_t section_r = pos2gpu::matching_section_r(section_l, num_section_bits);
-
-                uint64_t l_start = d_offsets[section_l * num_match_keys];
-                uint64_t l_end   = d_offsets[(section_l + 1) * num_match_keys];
-                uint32_t r_bucket = section_r * num_match_keys + match_key_r;
-
-                uint64_t l = l_start
-                           + it.get_group(1) * uint64_t(threads)
-                           + local_id;
-                if (l >= l_end) return;
-
-                // Sliced read: caller guarantees l ∈ [section_l_row_start, ...).
-                uint64_t meta_l = d_meta_l_slice[l - section_l_row_start];
-                uint32_t xb_l   = d_sorted_xbits[l];
-
-                uint32_t target_l = pos2gpu::matching_target_smem(
-                                        keys_copy, 3u, match_key_r, meta_l, sT, 0)
-                                  & target_mask;
-
-                uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-                uint32_t fine_key   = target_l >> fine_shift;
-                uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-                uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-                uint64_t lo         = pos2gpu::fine_bucket_lower_bound(
-                    d_sorted_mi, d_fine_offsets[fine_idx], fine_hi,
-                    target_l, target_mask);
-
-                uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
-                                                            : ((1u << num_test_bits) - 1u);
-
-                for (uint64_t r = lo; r < fine_hi; ++r) {
-                    uint32_t target_r = d_sorted_mi[r] & target_mask;
-                    if (target_r != target_l) break;
-
-                    // Sliced read: caller guarantees r ∈ [section_r_row_start, ...).
-                    uint64_t meta_r = d_meta_r_slice[r - section_r_row_start];
-                    uint32_t xb_r   = d_sorted_xbits[r];
-
-                    pos2gpu::Result128 res = pos2gpu::pairing_smem(
-                        keys_copy, meta_l, meta_r, sT, 0);
-                    uint32_t test_result = res.r[3] & test_mask;
-                    if (test_result != 0) continue;
-
-                    uint64_t all_x_bits = (uint64_t(xb_l) << k) | uint64_t(xb_r);
-                    uint64_t fragment   = pos2gpu::feistel_encrypt(fk_copy, all_x_bits);
-
-                    sycl::atomic_ref<unsigned long long,
-                                     sycl::memory_order::relaxed,
-                                     sycl::memory_scope::device>
-                        out_count_atomic{ *d_out_count_ull };
-                    unsigned long long out_idx = out_count_atomic.fetch_add(1ULL);
-                    if (out_idx >= out_capacity) return;
-
-                    T3PairingGpu p;
-                    p.proof_fragment = fragment;
-                    d_out_pairings[out_idx] = p;
-                }
-            });
-    });
+    // Metadata is already sliced; use the same row origins for the two
+    // device-resident columns when the memory-bounded matcher consumes them.
+    launch_t3_match_section_pair_split(keys, fk, d_meta_l_slice, d_sorted_xbits + section_l_row_start,
+        section_l_row_start, d_meta_r_slice, d_sorted_xbits + section_r_row_start,
+        d_sorted_mi + section_r_row_start, section_r_row_start, d_offsets, d_fine_offsets,
+        num_match_keys, num_buckets, k, num_section_bits, num_match_target_bits, fine_bits, target_mask,
+        num_test_bits, d_out_pairings, d_out_count, out_capacity, l_count_max, bucket_begin, bucket_end, q);
 }
 
 void launch_t3_match_section_pair_split(
@@ -765,101 +652,42 @@ void launch_t3_match_section_pair_split(
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
-    constexpr size_t threads = 256;
-    uint32_t const blocks_x = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
+    constexpr size_t threads = match_threads;
+    uint32_t const blocks = static_cast<uint32_t>((l_count_max + threads - 1) / threads);
+    using Pair = MatchPair<uint64_t>;
+    bool const compact = local_match_pairs_fit<uint64_t>(q.get_device());
+    uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
+    auto emit = [=](Pair pair, uint32_t const* tables) {
+        auto const hash = pairing_smem(keys, d_meta_l_slice[pair.left], d_meta_r_slice[pair.right], tables);
+        if (hash.r[3] & test_mask) return;
+        sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device>
+            count{*reinterpret_cast<unsigned long long*>(d_out_count)};
+        auto const idx = count.fetch_add(1);
+        if (idx >= out_capacity) return;
+        auto const bits = (uint64_t(d_xbits_l_slice[pair.left]) << k) | d_xbits_r_slice[pair.right];
+        d_out_pairings[idx].proof_fragment = feistel_encrypt(fk, bits);
+    };
 
-    auto* d_out_count_ull =
-        reinterpret_cast<unsigned long long*>(d_out_count);
-
-    submit_match_buckets(q, bucket_begin, bucket_end, blocks_x, [&](sycl::handler& h, uint32_t first, uint32_t count) {
-        sycl::local_accessor<uint32_t, 1> sT_local{
-            sycl::range<1>{4 * 256}, h};
-
-        h.parallel_for(
-            sycl::nd_range<2>{
-                sycl::range<2>{ static_cast<size_t>(count),
-                                blocks_x * threads },
-                sycl::range<2>{ 1, threads }
-            },
-            [=, keys_copy = keys, fk_copy = fk](sycl::nd_item<2> it) {
-                uint32_t* sT = &sT_local[0];
-                size_t local_id = it.get_local_id(1);
-                #pragma unroll 1
-                for (size_t i = local_id; i < 4 * 256; i += threads) {
-                    sT[i] = d_aes_tables[i];
-                }
-                it.barrier(sycl::access::fence_space::local_space);
-
-                uint32_t bucket_id   = first + static_cast<uint32_t>(it.get_group(0));
-                uint32_t section_l   = bucket_id / num_match_keys;
-                uint32_t match_key_r = bucket_id % num_match_keys;
-
-                uint32_t section_r = pos2gpu::matching_section_r(section_l, num_section_bits);
-
-                uint64_t l_start = d_offsets[section_l * num_match_keys];
-                uint64_t l_end   = d_offsets[(section_l + 1) * num_match_keys];
-                uint32_t r_bucket = section_r * num_match_keys + match_key_r;
-
-                uint64_t l = l_start
-                           + it.get_group(1) * uint64_t(threads)
-                           + local_id;
-                if (l >= l_end) return;
-
-                // Sliced reads (l-side): caller guarantees l ∈ [section_l_row_start, section_l_row_end).
-                uint64_t l_off  = l - section_l_row_start;
-                uint64_t meta_l = d_meta_l_slice[l_off];
-                uint32_t xb_l   = d_xbits_l_slice[l_off];
-
-                uint32_t target_l = pos2gpu::matching_target_smem(
-                                        keys_copy, 3u, match_key_r, meta_l, sT, 0)
-                                  & target_mask;
-
-                uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-                uint32_t fine_key   = target_l >> fine_shift;
-                uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-                uint64_t lo         = d_fine_offsets[fine_idx];
-                uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-                uint64_t hi         = fine_hi;
-
-                while (lo < hi) {
-                    uint64_t mid = lo + ((hi - lo) >> 1);
-                    // Sliced read (r-side): all r in [lo, fine_hi) live in section_r's row range.
-                    uint32_t target_mid = d_mi_r_slice[mid - section_r_row_start] & target_mask;
-                    if (target_mid < target_l) lo = mid + 1;
-                    else                       hi = mid;
-                }
-
-                uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
-                                                            : ((1u << num_test_bits) - 1u);
-
-                for (uint64_t r = lo; r < fine_hi; ++r) {
-                    uint64_t r_off    = r - section_r_row_start;
-                    uint32_t target_r = d_mi_r_slice[r_off] & target_mask;
-                    if (target_r != target_l) break;
-
-                    uint64_t meta_r = d_meta_r_slice[r_off];
-                    uint32_t xb_r   = d_xbits_r_slice[r_off];
-
-                    pos2gpu::Result128 res = pos2gpu::pairing_smem(
-                        keys_copy, meta_l, meta_r, sT, 0);
-                    uint32_t test_result = res.r[3] & test_mask;
-                    if (test_result != 0) continue;
-
-                    uint64_t all_x_bits = (uint64_t(xb_l) << k) | uint64_t(xb_r);
-                    uint64_t fragment   = pos2gpu::feistel_encrypt(fk_copy, all_x_bits);
-
-                    sycl::atomic_ref<unsigned long long,
-                                     sycl::memory_order::relaxed,
-                                     sycl::memory_scope::device>
-                        out_count_atomic{ *d_out_count_ull };
-                    unsigned long long out_idx = out_count_atomic.fetch_add(1ULL);
-                    if (out_idx >= out_capacity) return;
-
-                    T3PairingGpu p;
-                    p.proof_fragment = fragment;
-                    d_out_pairings[out_idx] = p;
-                }
-            });
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks, [&](sycl::handler& h, uint32_t first, uint32_t count) {
+        auto find_candidates = [=](sycl::nd_item<2> it, uint32_t const* tables, auto visit) {
+            uint32_t const bucket = first + it.get_group(0);
+            uint32_t const section = bucket / num_match_keys;
+            uint32_t const key = bucket % num_match_keys;
+            uint64_t const l = d_offsets[section * num_match_keys] + it.get_global_id(1);
+            if (l >= d_offsets[(section + 1) * num_match_keys]) return;
+            auto const left = l - section_l_row_start;
+            auto const meta = d_meta_l_slice[left];
+            auto const target = matching_target_smem(keys, 3u, key, meta, tables) & target_mask;
+            auto const r_bucket = matching_section_r(section, num_section_bits) * num_match_keys + key;
+            uint64_t const fine = (uint64_t(r_bucket) << fine_bits) | (target >> (num_match_target_bits - fine_bits));
+            auto const end = d_fine_offsets[fine + 1] - section_r_row_start;
+            auto const lo = fine_bucket_lower_bound(d_mi_r_slice, d_fine_offsets[fine] - section_r_row_start,
+                                                    end, target, target_mask);
+            for (uint64_t r = lo; r < end && (d_mi_r_slice[r] & target_mask) == target; ++r)
+                visit(Pair{left, r});
+        };
+        sycl::nd_range<2> grid{sycl::range<2>{count, size_t{blocks} * threads}, sycl::range<2>{1, threads}};
+        submit_match_candidates<uint64_t>(h, grid, compact, d_aes_tables, find_candidates, emit);
     });
 }
 

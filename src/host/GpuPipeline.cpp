@@ -369,6 +369,59 @@ inline void validate_t1_count(uint64_t t1_count, int k, sycl::queue& q)
 
 namespace {
 
+// Plain and Compact already hold both radix columns on the device. Reuse
+// them for any merges a tight scratch budget requires. Equal keys keep their
+// original row order, exactly as in the pooled sort.
+void sort_streaming_match_indices(StreamingStats& stats, sycl::queue& q,
+    uint32_t*& keys, uint32_t*& sorted_keys, uint32_t*& sorted_indices,
+    uint64_t count, int bits, size_t tier_peak)
+{
+    if (!count) {
+        sorted_keys = std::exchange(keys, nullptr);
+        return;
+    }
+
+    auto const column_bytes = count * sizeof(uint32_t);
+    uint32_t* indices = nullptr;
+    s_malloc(stats, indices, column_bytes, "d_match_indices");
+    s_malloc(stats, sorted_keys, column_bytes, "d_sorted_match_keys");
+    s_malloc(stats, sorted_indices, column_bytes, "d_sorted_match_indices");
+    launch_init_u32_identity(indices, count, q);
+
+    size_t scratch_bytes = 0;
+    uint64_t width = count;
+    for (;;) {
+        launch_sort_pairs_u32_u32(nullptr, scratch_bytes, keys, sorted_keys, indices,
+                                  sorted_indices, width, 0, bits, q);
+        // A quarter-table sort fits the existing streaming tier floors.
+        if (vram_fits(tier_peak, stats.live, scratch_bytes) || width <= (count + 3) / 4) break;
+        width = (width + 1) / 2;
+    }
+    void* sort_scratch = nullptr;
+    s_malloc(stats, sort_scratch, scratch_bytes, "d_sort_scratch(match)");
+    for (uint64_t start = 0; start < count; start += width) {
+        launch_sort_pairs_u32_u32(sort_scratch, scratch_bytes, keys + start, sorted_keys + start,
+                                  indices + start, sorted_indices + start,
+                                  std::min(width, count - start), 0, bits, q);
+    }
+    s_free(stats, sort_scratch);
+    while (width < count) {
+        for (uint64_t start = 0; start < count; start += 2 * width) {
+            auto const left = std::min(width, count - start);
+            auto const right = std::min(width, count - start - left);
+            launch_merge_pairs_stable_2way_u32_u32(
+                sorted_keys + start, sorted_indices + start, left,
+                sorted_keys + start + left, sorted_indices + start + left, right,
+                keys + start, indices + start, left + right, q);
+        }
+        std::swap(keys, sorted_keys);
+        std::swap(indices, sorted_indices);
+        width *= 2;
+    }
+    s_free(stats, keys);
+    s_free(stats, indices);
+}
+
 void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
                          bool source_on_host, GpuFragmentSink const& sink)
 {
@@ -376,10 +429,7 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
     check_gpu_output("fragment writer transfer");
     if (source_on_host)
     {
-        sink.drain(count, [&](std::span<uint64_t> tile, uint64_t offset)
-        {
-            std::memcpy(tile.data(), source + offset, tile.size_bytes());
-        });
+        sink.drain_host({source, static_cast<size_t>(count)});
         return;
     }
     // The queue is out of order. Finish the source's final sort once, then
@@ -395,6 +445,40 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
         };
         return Copy{q, q.memcpy(tile.data(), source + offset, tile.size_bytes())};
     }, [&] { sycl_backend::finish_queue(q); });
+}
+
+template<class T>
+sycl::event copy_registered_table(sycl::queue& q, T* to, T const* from, size_t count, bool compute_copy)
+{
+#ifdef __linux__
+    if (compute_copy && count)
+        return q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { to[i[0]] = from[i[0]]; });
+#else
+    (void)compute_copy;
+#endif
+    return q.memcpy(to, from, count * sizeof(T));
+}
+
+// Raw grouped and staged callers can supply a registered output slot directly.
+// Use the same adapter limits as the writer, without allocating a second slot.
+void copy_pinned_fragments(sycl::queue& q, uint64_t* dest, uint64_t const* source,
+                           uint64_t count, int k, StreamingTier tier)
+{
+    auto const window = GpuWriterWindow::bytes_for(k, tier) / sizeof(uint64_t);
+    if (!window) {
+        q.memcpy(dest, source, count * sizeof(uint64_t));
+        return;
+    }
+    sycl_backend::finish_queue(q);
+    check_gpu_output("final fragment sort");
+    bool const compute_copy = q.get_device().get_backend() == sycl::backend::hip;
+    for (uint64_t offset = 0; offset < count;) {
+        auto const n = std::min<uint64_t>(window, count - offset);
+        auto copy = copy_registered_table(q, dest + offset, source + offset, n, compute_copy);
+        sycl_backend::finish_copy(q, copy);
+        check_gpu_output("final fragment transfer to the writer");
+        offset += n;
+    }
 }
 
 GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
@@ -613,7 +697,8 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     if (sink) {
         drain_fragment_sink(q, d_frags_out, t3_count, false, *sink);
     } else {
-        if (!device_output && t3_count) q.memcpy(h_pinned_t3, d_frags_out, sizeof(uint64_t) * t3_count);
+        if (!device_output && t3_count)
+            copy_pinned_fragments(q, h_pinned_t3, d_frags_out, t3_count, cfg.k, StreamingTier::Plain);
         // The async handler records errors instead of throwing. A failed
         // copy can leave a perfectly plausible previous plot in a reused slot.
         sycl_backend::finish_queue(q);
@@ -1052,15 +1137,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
     }
 
-    // The affected HIP SDMA engine can fault on host tables during the
-    // intermediate phases as well as on the final output. Both ends of
-    // these table transfers are USM allocations accessible to the GPU.
+    // Large host-table transfers on Navi 22 can fault in the Linux SDMA
+    // engine. Grouped and staged callers use the same USM tables even when
+    // they supply their own output slot or fragment consumer.
+    bool const compute_table_copy = device.get_backend() == sycl::backend::hip &&
+        GpuWriterWindow::bytes_for(cfg.k, tier) != 0;
     auto copy_table = [&]<typename T>(T* to, T const* from, size_t count) {
-#ifdef __linux__
-        if (pageable_output && device.get_backend() == sycl::backend::hip && count)
-            return q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> i) { to[i[0]] = from[i[0]]; });
-#endif
-        return q.memcpy(to, from, count * sizeof(T));
+        return copy_registered_table(q, to, from, count, compute_table_copy);
     };
 
     // ---- per-phase wall-time profiling ----
@@ -1196,14 +1279,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         return *spill_engine;
     };
 
-    // Phase 2.2 split: device buffers that cross the Xs+T1 / T2-match
-    // scope boundary. Lifted from inner phase blocks so the if-skip
-    // wrapping Xs+T1 (when start_at_t2_match is set) doesn't break
-    // their references in T2 match / T2 sort code below. All six are
-    // trivially init'd to nullptr; non-skip paths assign as before.
-    uint32_t* d_keys_out        = nullptr;
-    uint32_t* d_vals_in         = nullptr;
-    uint32_t* d_vals_out        = nullptr;
+    // Streaming columns shared across stage handoffs.
     uint32_t* h_keys            = nullptr;
     uint32_t* h_vals            = nullptr;
     uint32_t* d_t1_keys_merged  = nullptr;
@@ -1279,7 +1355,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // skip the Xs / T1 work and feed T2 match from the caller's
     // h_meta + h_keys_merged. Variables that cross the Xs+T1 / T2 match
     // boundary (h_t1_meta, h_t1_keys_merged, d_t1_meta_sorted,
-    // d_t1_keys_merged, d_keys_out, d_vals_in, d_vals_out, h_keys,
+    // d_t1_keys_merged, h_keys,
     // h_vals) are lifted to function top so the if-skip below can
     // bypass their declarations without breaking T2 match references.
     if (scratch.start_at_t2_match) {
@@ -2146,51 +2222,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         d_t1_meta = nullptr;
     }
 
-    // ---------- Phase T1 sort (tiled, N=2) ----------
-    // Partition T1 into two halves by index, CUB-sort each with scratch
-    // sized for the larger half, then stable 2-way merge the sorted runs
-    // back into the extract-input slot (d_keys_in / d_vals_in) — that
-    // slot is free because the CUB sort has already consumed it.
-    //
-    // N=2 is the minimal case that exercises the tile + merge path; a
-    // larger N shrinks per-tile CUB scratch further but needs a multi-
-    // way merge or a tree of pairwise merges. Phase 6 can bump N once
-    // Phase 4's k=28 VRAM measurement shows how tight the budget is.
-    uint64_t const t1_tile_n0  = t1_count / 2;
-    uint64_t const t1_tile_n1  = t1_count - t1_tile_n0;
-    uint64_t const t1_tile_max = (t1_tile_n0 > t1_tile_n1) ? t1_tile_n0 : t1_tile_n1;
-
-    size_t t1_sort_bytes = 0;
-    launch_sort_pairs_u32_u32(
-        nullptr, t1_sort_bytes,
-        static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
-        static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
-        t1_tile_max, 0, cfg.k, q);
-
+    // ---------- Phase T1 sort ----------
     stats.phase = "T1 sort";
-    // With T1 SoA emission, d_t1_mi IS the CUB key input. We only need
-    // d_keys_out (CUB sort output), d_vals_in (identity) + d_vals_out
-    // (sorted vals). d_t1_mi is freed as soon as CUB consumes it.
-    //
-    // Compact / plain: full-cap d_keys_out + d_vals_in + d_vals_out
-    // (1040 MB each at k=28); plus d_t1_mi (1040, full-cap input) +
-    // scratch ≈ 4176 MB peak.
-    //
-    // Minimal: per-tile cap/2 output buffers (520 each) instead of
-    // full-cap + USM-host h_keys/h_vals to collect tile outputs +
-    // launch_merge_pairs_stable_2way_u32_u32 reading USM-host inputs.
-    // Drops T1 sort CUB peak to:
-    //   d_t1_mi (1040) + 3 × cap/2 u32 (1560) + scratch ≈ 2616 MB.
-    // d_sort_scratch: declared at function top for cross-phase reuse.
-    // d_keys_out / d_vals_in / d_vals_out / h_keys: lifted to function
-    // top (Phase 2.2 split prep) so they survive past the Xs+T1
-    // if-skip. Comment summary of original sites preserved for context:
-    //   d_keys_out — populated in compact path; minimal uses h_keys instead
-    //   d_vals_in  — T2 sort below also uses this; wider-scope intent kept
-    //   d_vals_out — populated in compact path; minimal uses h_vals instead
-    //   h_keys     — USM-host, sliced path only
-    // h_vals lifted to function top (Phase 2.2 split prep). USM-host, sliced path only.
-
     int p_t1_sort = begin_phase("T1 sort");
 
     // ------------------------------------------------------------
@@ -2339,53 +2372,22 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         goto t1_sort_done;
     }
 
-    {  // Block-scope wrapper for non-pinned T1 sort path. The goto in
-       // the pinned branch above lands at t1_sort_done; this block
-       // contains the existing CUB-sort + 2-way-merge + gather code
-       // (with its own local variable declarations) which goto must
-       // not appear to "skip past" at function scope.
-       //
-       // Tiny and Pinned never get here: both set scratch.tiny_mode, and the
-       // tiny_mode branch above ends in that unconditional goto, jumping this
-       // whole wrapper. State the invariant instead of leaving it implied —
-       // this block used to carry a full set of tiny_mode branches (an early
-       // h_merged_vals host park, a fallback park, a tiled index H2D and their
-       // frees) that had been unreachable long enough for a scoping note to
-       // still list the park as a live ~1 GiB spill candidate, and for its
-       // comment to still advertise a 264 MB saving that no tier was taking.
-       // If the goto above ever becomes conditional, this fires instead of
-       // silently resurrecting a path nothing has exercised in a long time.
+    {  // The host-partitioned path above jumps past these device sort buffers.
     if (scratch.tiny_mode)
         throw std::runtime_error(
             "internal: tiny/pinned reached the non-tiny T1 sort path");
 
+    uint32_t* d_t1_merged_vals = nullptr;
     if (!t1_match_sliced) {
-        // Compact / plain — existing full-cap path.
-        s_malloc(stats, d_keys_out,     cap * sizeof(uint32_t), "d_keys_out");
-        s_malloc(stats, d_vals_in,      cap * sizeof(uint32_t), "d_vals_in");
-        s_malloc(stats, d_vals_out,     cap * sizeof(uint32_t), "d_vals_out");
-        s_malloc(stats, d_sort_scratch, t1_sort_bytes,          "d_sort_scratch(t1)");
-
-        launch_init_u32_identity(d_vals_in, t1_count, q);
-        if (t1_tile_n0 > 0) {
-            launch_sort_pairs_u32_u32(
-                d_sort_scratch, t1_sort_bytes,
-                d_t1_mi + 0, d_keys_out + 0,
-                d_vals_in + 0, d_vals_out + 0,
-                t1_tile_n0, /*begin_bit=*/0, /*end_bit=*/cfg.k, q);
-        }
-        if (t1_tile_n1 > 0) {
-            launch_sort_pairs_u32_u32(
-                d_sort_scratch, t1_sort_bytes,
-                d_t1_mi + t1_tile_n0, d_keys_out + t1_tile_n0,
-                d_vals_in + t1_tile_n0, d_vals_out + t1_tile_n0,
-                t1_tile_n1, /*begin_bit=*/0, /*end_bit=*/cfg.k, q);
-        }
-
-        s_free(stats, d_sort_scratch);
-        s_free(stats, d_vals_in);
-        s_free(stats, d_t1_mi);
+        sort_streaming_match_indices(stats, q, d_t1_mi, d_t1_keys_merged, d_t1_merged_vals,
+                                     t1_count, cfg.k, base);
     } else {
+        uint64_t const t1_tile_n0 = t1_count / 2;
+        uint64_t const t1_tile_n1 = t1_count - t1_tile_n0;
+        uint64_t const t1_tile_max = t1_tile_n1;
+        size_t t1_sort_bytes = 0;
+        launch_sort_pairs_u32_u32(nullptr, t1_sort_bytes, nullptr, nullptr, nullptr, nullptr,
+                                  t1_tile_max, 0, cfg.k, q);
         // Sliced — per-tile cap/2 output buffers, D2H to USM-host.
         uint32_t* d_keys_out_tile = nullptr;
         uint32_t* d_vals_in_tile  = nullptr;
@@ -2428,24 +2430,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_vals_in_tile);
         s_free(stats, d_keys_out_tile);
         s_free(stats, d_t1_mi);
-    }
-
-    // 3-pass post-CUB (merge → gather meta) — same shape as T2 sort,
-    // but T1 only has one gather stream (meta) so it's 2 passes here.
-    // d_t1_keys_merged is now declared at function top (Phase 2.2 split prep).
-    uint32_t* d_t1_merged_vals  = nullptr;
-    // The permutation survives the key park and the following metadata gather.
-    s_malloc(stats, d_t1_merged_vals, cap * sizeof(uint32_t), "d_t1_merged_vals");
-    s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
-
-    if (!t1_match_sliced) {
-        launch_merge_pairs_stable_2way_u32_u32(
-            d_keys_out + 0,          d_vals_out + 0,          t1_tile_n0,
-            d_keys_out + t1_tile_n0, d_vals_out + t1_tile_n0, t1_tile_n1,
-            d_t1_keys_merged, d_t1_merged_vals, t1_count, q);
-        s_free(stats, d_keys_out);
-        s_free(stats, d_vals_out);
-    } else {
+        s_malloc(stats, d_t1_merged_vals, cap * sizeof(uint32_t), "d_t1_merged_vals");
+        s_malloc(stats, d_t1_keys_merged, cap * sizeof(uint32_t), "d_t1_keys_merged");
         // Merge the host-resident runs into device outputs. The kernel
         // waits before these input buffers can be released or reused.
         launch_merge_pairs_stable_2way_u32_u32(
@@ -3074,53 +3060,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
     }
 
-    // ---------- Phase T2 sort (tiled, N=2) ----------
-    // Mirror of T1 sort above — same tile-and-merge shape, but permute
-    // writes a meta-xbits pair (T2 match output is 16 B, split SoA for
-    // T3's L1-bound read pattern) instead of plain meta.
-    // N=4 tiling halves the CUB scratch peak (~1044 MB → ~522 MB at
-    // k=28), bringing the T2 CUB-alloc peak under 8 GB. Merge is done
-    // as a tree of three 2-way merges: (0+1)→AB, (2+3)→CD, (AB+CD)→final.
-    constexpr int kNumT2Tiles = 4;
-    uint64_t t2_tile_n  [kNumT2Tiles];
-    uint64_t t2_tile_off[kNumT2Tiles + 1];
-    uint64_t const t2_base_tile = t2_count / kNumT2Tiles;
-    uint64_t       t2_rem       = t2_count % kNumT2Tiles;
-    t2_tile_off[0] = 0;
-    for (int t = 0; t < kNumT2Tiles; ++t) {
-        t2_tile_n[t]     = t2_base_tile + (t2_rem > 0 ? 1 : 0);
-        if (t2_rem > 0) --t2_rem;
-        t2_tile_off[t+1] = t2_tile_off[t] + t2_tile_n[t];
-    }
-    uint64_t t2_tile_max = 0;
-    for (int t = 0; t < kNumT2Tiles; ++t)
-        if (t2_tile_n[t] > t2_tile_max) t2_tile_max = t2_tile_n[t];
-
-    size_t t2_sort_bytes = 0;
-    launch_sort_pairs_u32_u32(
-        nullptr, t2_sort_bytes,
-        static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
-        static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
-        t2_tile_max, 0, cfg.k, q);
-
+    // ---------- Phase T2 sort ----------
+    // Apply the sorted row indices to both the metadata and xbits columns.
     stats.phase = "T2 sort";
-    // CUB sort key input = d_t2_mi (emitted SoA by T2 match); no extract
-    // needed, so d_keys_in only needs to hold the merged sorted-MI output
-    // that downstream T3 match will consume. Allocate it AFTER the CUB
-    // tile-sort has freed d_t2_mi to keep peak narrow.
-    //
-    // Compact / plain: full-cap d_keys_out + d_vals_in + d_vals_out
-    // (~4168 MB peak with d_t2_mi during tile sort).
-    //
-    // Sliced (minimal): per-tile cap/N output buffers + USM-host
-    // accumulators, then USM-host parking of AB / CD between merge
-    // tree steps so the final merge sees only its own outputs +
-    // USM-host inputs (live device ~2080 MB at k=28). Peaks under
-    // 4 GiB at every step.
-
-    uint64_t const ab_count = t2_tile_n[0] + t2_tile_n[1];
-    uint64_t const cd_count = t2_tile_n[2] + t2_tile_n[3];
-
     int p_t2_sort = begin_phase("T2 sort");
 
     // ------------------------------------------------------------
@@ -3278,34 +3220,31 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         goto t2_sort_done;
     }
 
-    {  // Block-scope wrapper for the non-Pinned T2 sort body.
-       // Goto from the Pinned branch above lands at t2_sort_done
-       // below; this scope contains all the existing local
-       // declarations (d_AB_keys, d_t2_meta_sorted_tile, etc.)
-       // so the goto does not appear to cross any function-scope
-       // variable declaration (C++ rule).
+    {  // The host-partitioned path above jumps past these device sort buffers.
+    uint32_t* d_merged_vals = nullptr;
     if (!t1_match_sliced) {
-        // Compact / plain — existing full-cap CUB tile sort.
-        s_malloc(stats, d_keys_out,     cap * sizeof(uint32_t), "d_keys_out");
-        s_malloc(stats, d_vals_in,      cap * sizeof(uint32_t), "d_vals_in");
-        s_malloc(stats, d_vals_out,     cap * sizeof(uint32_t), "d_vals_out");
-        s_malloc(stats, d_sort_scratch, t2_sort_bytes,          "d_sort_scratch(t2)");
-
-        launch_init_u32_identity(d_vals_in, t2_count, q);
-        for (int t = 0; t < kNumT2Tiles; ++t) {
-            if (t2_tile_n[t] == 0) continue;
-            uint64_t off = t2_tile_off[t];
-            launch_sort_pairs_u32_u32(
-                d_sort_scratch, t2_sort_bytes,
-                d_t2_mi    + off, d_keys_out + off,
-                d_vals_in  + off, d_vals_out + off,
-                t2_tile_n[t], 0, cfg.k, q);
-        }
-
-        s_free(stats, d_sort_scratch);
-        s_free(stats, d_vals_in);
-        s_free(stats, d_t2_mi);
+        sort_streaming_match_indices(stats, q, d_t2_mi, d_t2_keys_merged, d_merged_vals,
+                                     t2_count, cfg.k, base);
     } else {
+        constexpr int kNumT2Tiles = 4;
+        uint64_t t2_tile_n  [kNumT2Tiles];
+        uint64_t t2_tile_off[kNumT2Tiles + 1];
+        uint64_t const t2_base_tile = t2_count / kNumT2Tiles;
+        uint64_t       t2_rem       = t2_count % kNumT2Tiles;
+        t2_tile_off[0] = 0;
+        for (int t = 0; t < kNumT2Tiles; ++t) {
+            t2_tile_n[t]     = t2_base_tile + (t2_rem > 0 ? 1 : 0);
+            if (t2_rem > 0) --t2_rem;
+            t2_tile_off[t+1] = t2_tile_off[t] + t2_tile_n[t];
+        }
+        auto const t2_tile_max = t2_tile_n[0];
+        size_t t2_sort_bytes = 0;
+        launch_sort_pairs_u32_u32(
+            nullptr, t2_sort_bytes,
+            static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+            static_cast<uint32_t*>(nullptr), static_cast<uint32_t*>(nullptr),
+            t2_tile_max, 0, cfg.k, q);
+
         // Sliced — per-tile cap/N output, D2H to USM-host h_keys/h_vals.
         uint32_t* d_keys_out_tile = nullptr;
         uint32_t* d_vals_in_tile  = nullptr;
@@ -3348,41 +3287,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_vals_in_tile);
         s_free(stats, d_keys_out_tile);
         s_free(stats, d_t2_mi);
-    }
 
-    // Tree-of-2-way-merges: (tile 0 + tile 1) → AB, (tile 2 + tile 3) → CD,
-    // then (AB + CD) → final merged stream.
-    //
-    // Compact: AB + CD live across the final merge → peak ~4160 MB.
-    // Sliced: AB and CD parked to USM-host between tree steps so the
-    // final merge sees only itself + USM-host inputs (~2080 MB peak).
-    uint32_t* d_AB_keys = nullptr;
-    uint32_t* d_AB_vals = nullptr;
-    uint32_t* d_CD_keys = nullptr;
-    uint32_t* d_CD_vals = nullptr;
-
-    if (!t1_match_sliced) {
-        s_malloc(stats, d_AB_keys, ab_count * sizeof(uint32_t), "d_t2_AB_keys");
-        s_malloc(stats, d_AB_vals, ab_count * sizeof(uint32_t), "d_t2_AB_vals");
-        s_malloc(stats, d_CD_keys, cd_count * sizeof(uint32_t), "d_t2_CD_keys");
-        s_malloc(stats, d_CD_vals, cd_count * sizeof(uint32_t), "d_t2_CD_vals");
-
-        if (ab_count > 0) {
-            launch_merge_pairs_stable_2way_u32_u32(
-                d_keys_out + t2_tile_off[0], d_vals_out + t2_tile_off[0], t2_tile_n[0],
-                d_keys_out + t2_tile_off[1], d_vals_out + t2_tile_off[1], t2_tile_n[1],
-                d_AB_keys, d_AB_vals, ab_count, q);
-        }
-        if (cd_count > 0) {
-            launch_merge_pairs_stable_2way_u32_u32(
-                d_keys_out + t2_tile_off[2], d_vals_out + t2_tile_off[2], t2_tile_n[2],
-                d_keys_out + t2_tile_off[3], d_vals_out + t2_tile_off[3], t2_tile_n[3],
-                d_CD_keys, d_CD_vals, cd_count, q);
-        }
-
-        s_free(stats, d_keys_out);
-        s_free(stats, d_vals_out);
-    } else {
+        uint64_t const ab_count = t2_tile_n[0] + t2_tile_n[1];
+        uint64_t const cd_count = t2_tile_n[2] + t2_tile_n[3];
+        uint32_t* d_AB_keys = nullptr;
+        uint32_t* d_AB_vals = nullptr;
+        uint32_t* d_CD_keys = nullptr;
+        uint32_t* d_CD_vals = nullptr;
         // Each merge finishes reading its two host tiles before returning.
         // Park its output in those consumed ranges and keep the other pair intact.
         s_malloc(stats, d_AB_keys, ab_count * sizeof(uint32_t), "d_t2_AB_keys");
@@ -3414,24 +3325,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
         s_free(stats, d_CD_vals);
         s_free(stats, d_CD_keys);
-    }
-
-    // d_t2_keys_merged: merged sorted MI for T3 (declared at function top).
-    uint32_t* d_merged_vals    = nullptr;   // merged sorted src indices.
-    // The permutation survives the key park and the following metadata gather.
-    s_malloc(stats, d_merged_vals,    cap * sizeof(uint32_t), "d_merged_vals");
-    s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
-
-    if (!t1_match_sliced) {
-        launch_merge_pairs_stable_2way_u32_u32(
-            d_AB_keys, d_AB_vals, ab_count,
-            d_CD_keys, d_CD_vals, cd_count,
-            d_t2_keys_merged, d_merged_vals, t2_count, q);
-        s_free(stats, d_AB_keys);
-        s_free(stats, d_AB_vals);
-        s_free(stats, d_CD_keys);
-        s_free(stats, d_CD_vals);
-    } else {
+        s_malloc(stats, d_merged_vals, cap * sizeof(uint32_t), "d_merged_vals");
+        s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
         launch_merge_pairs_stable_2way_u32_u32(
             h_keys, h_vals, ab_count,
             h_keys + ab_count, h_vals + ab_count, cd_count,
@@ -3768,13 +3663,12 @@ t3_match_entry:
 
     T3PairingGpu* d_t3    = nullptr;
     uint64_t      t3_count = 0;
-    // Tiny mode plumbing: when the minimal/tiny T3 match block parks
-    // its concatenated output on host pinned, tiny additionally keeps
-    // h_t3 alive across T3 sort instead of rehydrating d_t3 to full
-    // cap (saves 2080 MB at k=28). The T3 sort phase below reads the
-    // input directly from this host buffer.
-    T3PairingGpu* scratch_tiny_h_t3        = nullptr;
-    bool          scratch_tiny_h_t3_owned  = false;
+    // Staged matches leave T3 on the host or in the selected spill file.
+    // Only a full-device sort needs the whole column uploaded together.
+    bool const t3_use_full_cap = !t1_match_sliced ||
+        (scratch.t3_sort_full_cap && !scratch.tiny_mode);
+    uint64_t* host_t3_input = nullptr;
+    bool owns_host_t3_input = false;
 
     if (scratch.plain_mode) {
         // Plain: one-shot full-cap T3 match.
@@ -4136,29 +4030,8 @@ t3_match_entry:
         else if (h_t2_meta_owned) s_free_host(stats, h_t2_meta, q);
         h_t2_meta = nullptr;
 
-        // Re-hydrate full-cap d_t3 on device for T3 sort.
-        //
-        // Tiny mode: skip the rehydration. h_t3 stays alive across T3
-        // sort; the tiled-sort path below H2D's each tile directly from
-        // h_t3 into a small device buffer instead of reading from a
-        // full-cap d_t3. Saves 2080 MB of device VRAM at k=28 across
-        // T3 sort.
-        if (!scratch.tiny_mode) {
-            s_malloc(stats, d_t3, cap * sizeof(T3PairingGpu), "d_t3");
-            if (t3_spill) {
-                // Minimal: pull the spilled table back to the device in one
-                // double-buffered pass, then release its disk file.
-                t3_spill->read_to_device(d_t3, 0, t3_count);
-                t3_spill.reset();
-            } else {
-                copy_table(d_t3, h_t3, t3_count).wait();
-                if (h_t3_owned && !scratch.pool) s_free_host(stats, h_t3, q);
-            }
-        }
-        // Stash h_t3 ownership for T3 sort cleanup. d_t3 stays nullptr
-        // in tiny mode; the T3 sort phase reads h_t3 (or t3_spill) directly.
-        scratch_tiny_h_t3        = scratch.tiny_mode ? h_t3 : nullptr;
-        scratch_tiny_h_t3_owned  = (scratch.tiny_mode && h_t3_owned && !scratch.pool);
+        host_t3_input = reinterpret_cast<uint64_t*>(h_t3);
+        owns_host_t3_input = h_t3_owned && !scratch.pool && !t3_spill;
     } else {
         // Compact: N=2 half-cap staging with pinned-host h_t3 accumulator.
         uint64_t const t3_half_cap = (cap + 1) / 2;
@@ -4251,60 +4124,36 @@ t3_match_entry:
         s_free(stats, d_t2_xbits_sorted);
         s_free(stats, d_t2_keys_merged);
 
-        // Re-hydrate full-cap d_t3 on device for T3 sort.
+        host_t3_input = reinterpret_cast<uint64_t*>(h_t3);
+        owns_host_t3_input = h_t3_owned && !scratch.pool && !t3_spill;
+    }
+
+    if (!scratch.plain_mode && t3_use_full_cap) {
         s_malloc(stats, d_t3, cap * sizeof(T3PairingGpu), "d_t3");
         if (t3_spill) {
             t3_spill->read_to_device(d_t3, 0, t3_count);
             t3_spill.reset();
         } else {
-            copy_table(d_t3, h_t3, t3_count).wait();
-            if (h_t3_owned) s_free_host(stats, h_t3, q);
+            copy_table(reinterpret_cast<uint64_t*>(d_t3), host_t3_input, t3_count).wait();
+            if (owns_host_t3_input) s_free_host(stats, host_t3_input, q);
         }
     }
 
     // ---------- Phase T3 sort ----------
-    // Compact / plain: full-cap CUB sort_keys with separate keys_in
-    // (= d_t3) and keys_out (= d_frags_out) buffers — peaks at
-    // 2 × cap × u64 + scratch ≈ 4228 MB at k=28.
-    //
-    // Minimal: tile the sort in halves with a single cap/2 output
-    // buffer, D2H each tile to host pinned, std::inplace_merge on
-    // host, then H2D the merged result back into the full-cap
-    // d_frags_out the D2H phase below expects. Drops T3 sort peak to
-    // ~3152 MB at k=28 (d_t3 2080 + tile output 1040 + sort scratch
-    // sized for cap/2 ≈ 32). Adds one cap-sized PCIe round-trip per
-    // plot.
+    // Plain and Compact sort on the device. A tiled sort merges its runs
+    // on the host; keep that result at its destination through the writer.
     stats.phase = "T3 sort";
-    uint64_t* d_frags_in  = reinterpret_cast<uint64_t*>(d_t3);
+    auto* d_frags_in = reinterpret_cast<uint64_t*>(d_t3);
     uint64_t* d_frags_out = nullptr;
+    uint64_t* h_frags = nullptr;
+    uint64_t* owned_frags = nullptr;
+    std::unique_ptr<pos2gpu::TempFile> frags_spill_file;
+    bool merged_in_pageable_output = false;
 
-    // Phase 1.5c-b (revived): in Tiny tier the tile-sort + host-merge
-    // already lands the final sorted output in a host-pinned buffer
-    // (h_frags below). The original code then H2D-re-hydrates a
-    // cap-sized d_frags_out on device just so the D2H phase has
-    // something to memcpy out of. That re-hydrate sets Tiny's k=26
-    // device-peak (528 MB) — by far the largest single contributor.
-    //
-    // When the caller has supplied pinned_dst with cap-class capacity
-    // (batch mode), we can alias h_frags = pinned_dst directly: the
-    // tile sort writes its D2H'd output into pinned_dst, std::inplace_merge
-    // runs in-place there, and the D2H phase becomes a no-op (the
-    // sorted fragments already live in the caller's buffer).
-    //
-    // For the one-shot path (no pinned_dst) we still alias the temp
-    // pinned region by pre-allocating it before the tile sort and
-    // letting D2H emit it into the OWNING result vector with a host
-    // std::memcpy. Either way: no device-side d_frags_out re-hydrate.
-    bool d_frags_out_on_host = false;
-    uint64_t* h_frags_owned_oneshot = nullptr;  // freed in D2H after copy
-
-    // Phase 2.5a: t3_sort_full_cap opt-in skips the tile-merge path
-    // when caller has confirmed VRAM headroom. Forces the fast path
-    // even in minimal mode where t1_match_sliced is true. Tiny mode
-    // (input lives on host) can't take this branch — full-cap fast
-    // path needs d_t3 on device.
-    bool const t3_use_full_cap = !t1_match_sliced ||
-        (scratch.t3_sort_full_cap && !scratch.tiny_mode);
+    if (pinned_dst && pinned_capacity < t3_count) {
+        throw std::runtime_error("run_gpu_pipeline_streaming: pinned_capacity " +
+            std::to_string(pinned_capacity) + " < t3_count " + std::to_string(t3_count));
+    }
 
     if (t3_use_full_cap) {
         size_t t3_sort_bytes = 0;
@@ -4326,22 +4175,7 @@ t3_match_entry:
         s_free(stats, d_t3);
         s_free(stats, d_sort_scratch);
     } else {
-        // Tiled sort + host merge.
-        //
-        // Minimal: input lives on device (d_t3 full cap). Tile sort
-        // reads from d_frags_in (= d_t3) + offset.
-        //
-        // Tiny: input lives on host (scratch_tiny_h_t3, set by the
-        // earlier minimal/tiny T3 match block when tiny_mode is true).
-        // d_t3 is nullptr. Each tile sort H2Ds the input slice from
-        // host into the same d_frags_out_tile buffer (reused as both
-        // sort input and sort output via in-place CUB), removing the
-        // ~2080 MB d_t3 pin from the T3 sort phase.
-        // Cheap-win bump from N=2 to N=4: shrinks tile_max from cap/2
-        // to cap/4 → d_frags_out_tile (+ d_frags_in_tile in tiny mode)
-        // each drop by half. T3 sort phase peak drops from 2*(cap/2)
-        // + scratch ≈ 537 MB at k=26 to 2*(cap/4) + scratch ≈ 269 MB
-        // at k=26. Host-side merge becomes a 3-merge tree for N=4.
+        // Sort one tile at a time on the device and merge the runs on the host.
         constexpr int kT3SortTiles = 4;
         uint64_t const tile_max = (cap + uint64_t(kT3SortTiles) - 1) / uint64_t(kT3SortTiles);
         uint64_t t3_offsets[kT3SortTiles + 1];
@@ -4358,42 +4192,13 @@ t3_match_entry:
             tile_max, 0, 2 * cfg.k, q);
 
         uint64_t* d_frags_out_tile     = nullptr;
-        uint64_t* d_frags_in_tile      = nullptr;  // tiny only
+        uint64_t* d_frags_in_tile      = nullptr;
         void*     d_sort_scratch_tile  = nullptr;
         s_malloc(stats, d_frags_out_tile,    tile_max * sizeof(uint64_t), "d_frags_out_tile");
-        if (scratch.tiny_mode) {
-            // Separate input buffer for tiny since launch_sort_keys_u64
-            // requires distinct in/out buffers for CUB radix sort.
-            s_malloc(stats, d_frags_in_tile, tile_max * sizeof(uint64_t), "d_frags_in_tile");
-        }
+        s_malloc(stats, d_frags_in_tile,     tile_max * sizeof(uint64_t), "d_frags_in_tile");
         s_malloc(stats, d_sort_scratch_tile, t3_tile_sort_bytes,          "d_sort_scratch(t3_tile)");
 
-        // Tiny tier: alias h_frags onto the caller's pinned_dst when
-        // available, else pre-allocate the one-shot temp and let D2H
-        // free it after the std::memcpy to the OWNING result. Saves
-        // the d_frags_out re-hydrate AND avoids double-allocating
-        // cap-sized host pinned (one for h_frags + one for h_pinned
-        // in D2H).
-        uint64_t* h_frags = nullptr;
-        // Host-RAM disk-offload: mmap-backed home for the non-tiny h_frags
-        // when the budget policy selected it (CPU inplace_merge target, so
-        // NOT the device-staging SpillBuffer). Held here so the mapping
-        // outlives the merge + final D2H below.
-        std::unique_ptr<pos2gpu::TempFile> frags_spill_file;
-        if (scratch.tiny_mode && pageable_output) {
-            // This ring slot already has room for the complete merge. Append
-            // each sorted run through the same bounded window, then merge them
-            // in place without creating a second full-size host allocation.
-            d_frags_out_on_host = true;
-        } else if (scratch.tiny_mode && pinned_dst && pinned_capacity >= cap) {
-            h_frags = pinned_dst;
-            d_frags_out_on_host = true;
-        } else if (scratch.tiny_mode) {
-            h_frags_owned_oneshot = s_malloc_host<uint64_t>(
-                stats, cap * sizeof(uint64_t), "h_frags_oneshot", q);
-            h_frags = h_frags_owned_oneshot;
-            d_frags_out_on_host = true;
-        } else if (scratch.spill.h_frags) {
+        if (!scratch.tiny_mode && scratch.spill.h_frags) {
             // ~2 GiB pageable, file-backed merge target. Device transfers
             // use the existing spill windows; only CPU code touches the
             // mapping, whose pages remain reclaimable under pressure.
@@ -4406,19 +4211,19 @@ t3_match_entry:
                     "[spill] h_frags -> mmap %s (pageable, %.2f GiB file-backed)\n",
                     frags_spill_file->path().c_str(),
                     double(cap) * sizeof(uint64_t) / 1073741824.0);
+        } else if (pageable_output) {
+            // The writer's admitted slot can hold all sorted runs. Its
+            // bounded device-transfer window also works on affected HIP cards.
+            merged_in_pageable_output = true;
+        } else if (pinned_dst) {
+            h_frags = pinned_dst;
+        } else if (host_t3_input) {
+            // Each tile has finished uploading before its sorted run replaces it.
+            h_frags = host_t3_input;
         } else {
-            h_frags = s_malloc_host<uint64_t>(
-                stats, cap * sizeof(uint64_t), "h_frags", q);
+            owned_frags = s_malloc_host<uint64_t>(stats, cap * sizeof(uint64_t), "h_frags", q);
+            h_frags = owned_frags;
         }
-
-        // Tiny mode: source pointer is the parked host buffer; the
-        // staging variant H2Ds before each tile sort. In minimal mode
-        // d_frags_in is the device-resident d_t3 and the tile sort
-        // reads from it directly.
-        uint64_t const* h_t3_src =
-            scratch.tiny_mode
-                ? reinterpret_cast<uint64_t const*>(scratch_tiny_h_t3)
-                : nullptr;
 
         int p_t3_sort = begin_phase("T3 sort");
         for (int t = 0; t < kT3SortTiles; ++t) {
@@ -4426,23 +4231,15 @@ t3_match_entry:
             uint64_t const tile_n   = t3_offsets[t + 1] - tile_off;
             if (tile_n == 0) continue;
 
-            uint64_t const* sort_in = nullptr;
-            if (scratch.tiny_mode) {
-                if (t3_spill)
-                    // Tiny: pull this tile of the spilled h_t3 from disk,
-                    // double-buffered through the shared staging windows.
-                    t3_spill->read_to_device(d_frags_in_tile, tile_off, tile_n);
-                else
-                    copy_table(d_frags_in_tile, h_t3_src + tile_off, tile_n).wait();
-                sort_in = d_frags_in_tile;
-            } else {
-                sort_in = d_frags_in + tile_off;
-            }
+            if (t3_spill)
+                t3_spill->read_to_device(d_frags_in_tile, tile_off, tile_n);
+            else
+                copy_table(d_frags_in_tile, host_t3_input + tile_off, tile_n).wait();
             launch_sort_keys_u64(
                 d_sort_scratch_tile, t3_tile_sort_bytes,
-                const_cast<uint64_t*>(sort_in), d_frags_out_tile,
+                d_frags_in_tile, d_frags_out_tile,
                 tile_n, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, q);
-            if (scratch.tiny_mode && pageable_output)
+            if (merged_in_pageable_output)
                 drain_fragment_sink(q, d_frags_out_tile, tile_n, false, *sink);
             else if (frags_spill_file)
                 ensure_spill_engine().copy_to_mapped(
@@ -4453,22 +4250,18 @@ t3_match_entry:
         }
         end_phase(p_t3_sort);
 
-        if (scratch.tiny_mode && pageable_output) {
+        if (merged_in_pageable_output) {
             if (pageable_output->size() != t3_count)
                 throw std::runtime_error("incomplete GPU fragment runs before host merge");
             h_frags = pageable_output->data();
         }
         s_free(stats, d_frags_out_tile);
-        if (scratch.tiny_mode) s_free(stats, d_frags_in_tile);
+        s_free(stats, d_frags_in_tile);
         s_free(stats, d_sort_scratch_tile);
-        if (scratch.tiny_mode) {
-            // h_t3 was kept alive into T3 sort; free now that all tiles
-            // have been sorted + D2H'd.
-            if (t3_spill) t3_spill.reset();
-            else if (scratch_tiny_h_t3_owned) s_free_host(stats, scratch_tiny_h_t3, q);
-            scratch_tiny_h_t3 = nullptr;
-        } else {
-            s_free(stats, d_t3);
+        t3_spill.reset();
+        if (owns_host_t3_input) {
+            if (h_frags == host_t3_input) owned_frags = host_t3_input;
+            else s_free_host(stats, host_t3_input, q);
         }
 
         // Stable merge of the four sorted runs: merge adjacent pairs,
@@ -4525,90 +4318,36 @@ t3_match_entry:
         host_grant.reset();
         end_phase(p_t3_merge);
 
-        if (d_frags_out_on_host) {
-            // Tiny: h_frags already holds the sorted output in caller's
-            // pinned_dst (or in h_frags_owned_oneshot for the no-pinned
-            // path). D2H below detects d_frags_out_on_host and either
-            // no-ops or std::memcpys to the OWNING vector — no device
-            // re-hydrate, no q.memcpy roundtrip. Saves cap × u64 device
-            // bytes (= 528 MB at k=26 / ~2 GB at k=28) on the T3 sort
-            // phase peak — the dominant Tiny-tier device floor.
-            //
-            // Set d_frags_out to h_frags so the unconditional s_free
-            // below knows it's a host pointer (the alias case marks the
-            // pointer in a side-flag the s_free path checks).
-            d_frags_out = h_frags;
-        } else {
-            // Minimal/Compact/Plain: re-hydrate full-cap d_frags_out for
-            // the existing D2H phase.
-            s_malloc(stats, d_frags_out, cap * sizeof(uint64_t), "d_frags_out");
-            if (t3_count > 0) {
-                if (frags_spill_file)
-                    ensure_spill_engine().copy_from_mapped(
-                        d_frags_out, h_frags, t3_count * sizeof(uint64_t));
-                else
-                    copy_table(d_frags_out, h_frags, t3_count).wait();
-            }
-            if (frags_spill_file) frags_spill_file.reset();  // munmap + drop temp file
-            else s_free_host(stats, h_frags, q);
-        }
     }
 
-    // ---------- D2H ----------
-    // Two destination modes:
-    //   caller-supplied pinned_dst (batch): copy D2H into pinned_dst and
-    //     return a BORROWING result (external_fragments_ptr). Consumer
-    //     must finish reading pinned_dst before the caller reuses it.
-    //   no pinned_dst (one-shot): alloc a temp pinned region sized to
-    //     t3_count, D2H, copy to an OWNING vector, free the temp.
-    stats.phase = "D2H";
+    // Tiled callers may have merged directly in the writer's slot or in a
+    // file-backed mapping. Only the full-device sort still needs a D2H copy.
+    stats.phase = t3_use_full_cap ? "D2H" : "host fragment handoff";
     GpuPipelineResult result;
     result.t1_count = t1_count;
     result.t2_count = t2_count;
     result.t3_count = t3_count;
 
-    int p_d2h = begin_phase("D2H copy T3 fragments (pinned)");
+    int p_d2h = begin_phase(t3_use_full_cap ? "D2H copy T3 fragments (pinned)" : "host fragment handoff");
     if (sink) {
-        if (!(pageable_output && d_frags_out_on_host))
-            drain_fragment_sink(q, d_frags_out, t3_count, d_frags_out_on_host, *sink);
+        if (!merged_in_pageable_output) {
+            auto* source = t3_use_full_cap ? d_frags_out : h_frags;
+            drain_fragment_sink(q, source, t3_count, !t3_use_full_cap, *sink);
+        }
     } else if (t3_count > 0) {
-        if (d_frags_out_on_host) {
-            // Tiny: sorted output already lives in pinned_dst (or in
-            // h_frags_owned_oneshot). No device-to-host transfer needed.
-            if (pinned_dst) {
-                // Result aliases pinned_dst — caller owns.
-                if (pinned_capacity < t3_count) {
-                    throw std::runtime_error(
-                        "run_gpu_pipeline_streaming: pinned_capacity " +
-                        std::to_string(pinned_capacity) +
-                        " < t3_count " + std::to_string(t3_count));
-                }
-                result.external_fragments_ptr   = pinned_dst;
-                result.external_fragments_count = t3_count;
-            } else {
-                // One-shot path — copy from our temp pinned to OWNING
-                // vector using a host std::memcpy (q.memcpy would
-                // serialize through the SYCL queue, which an earlier
-                // attempt this session showed adds 1-2s wall at k=26).
-                result.t3_fragments_storage.resize(t3_count);
-                std::memcpy(result.t3_fragments_storage.data(),
-                            h_frags_owned_oneshot,
-                            sizeof(uint64_t) * t3_count);
-            }
-        } else if (pinned_dst) {
-            if (pinned_capacity < t3_count) {
-                throw std::runtime_error(
-                    "run_gpu_pipeline_streaming: pinned_capacity " +
-                    std::to_string(pinned_capacity) +
-                    " < t3_count " + std::to_string(t3_count));
-            }
-            q.memcpy(pinned_dst, d_frags_out, sizeof(uint64_t) * t3_count);
-            result.external_fragments_ptr   = pinned_dst;
+        if (pinned_dst) {
+            if (t3_use_full_cap)
+                copy_pinned_fragments(q, pinned_dst, d_frags_out, t3_count, cfg.k, tier);
+            else if (h_frags != pinned_dst)
+                std::copy_n(h_frags, t3_count, pinned_dst);
+            result.external_fragments_ptr = pinned_dst;
             result.external_fragments_count = t3_count;
+        } else if (!t3_use_full_cap) {
+            result.t3_fragments_storage.assign(h_frags, h_frags + t3_count);
         } else {
             uint64_t* h_pinned = s_malloc_host<uint64_t>(
                 stats, sizeof(uint64_t) * t3_count, "h_pinned(d2h)", q);
-            q.memcpy(h_pinned, d_frags_out, sizeof(uint64_t) * t3_count);
+            copy_pinned_fragments(q, h_pinned, d_frags_out, t3_count, cfg.k, tier);
             q.wait();
             result.t3_fragments_storage.resize(t3_count);
             std::memcpy(result.t3_fragments_storage.data(), h_pinned,
@@ -4622,15 +4361,8 @@ t3_match_entry:
     }
     end_phase(p_d2h);
 
-    if (d_frags_out_on_host) {
-        // Free the one-shot pinned (alias-to-pinned_dst path leaves the
-        // buffer for the caller). d_frags_out is a host pointer in this
-        // branch — must NOT route through s_free's device tracking.
-        if (h_frags_owned_oneshot) s_free_host(stats, h_frags_owned_oneshot, q);
-        d_frags_out = nullptr;
-    } else {
-        s_free(stats, d_frags_out);
-    }
+    if (owned_frags) s_free_host(stats, owned_frags, q);
+    s_free(stats, d_frags_out);
     s_free(stats, d_counter);
 
     if (stats.verbose) {

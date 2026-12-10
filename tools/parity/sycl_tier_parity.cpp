@@ -161,7 +161,8 @@ struct Run {
     bool     ok = false;
 };
 
-Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed)
+Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed,
+             uint64_t reference_count)
 {
     Run r;
     pos2gpu::GpuPipelineConfig cfg;
@@ -178,11 +179,14 @@ Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed)
     // The h_* scratch pointers stay null: the pipeline then allocates them
     // per-plot. Slower than the batch path, but it keeps this test free of
     // pool plumbing, and it is the same shape the one-shot `test` mode uses.
+    // The first run finds the count. Each remaining tier must also work
+    // when the caller supplies exactly as much space as the result needs.
+    uint64_t const capacity = reference_count ? reference_count : cap;
     uint64_t* pinned_dst = static_cast<uint64_t*>(
-        sycl::malloc_host(cap * sizeof(uint64_t), q));
+        sycl::malloc_host(capacity * sizeof(uint64_t), q));
     if (!pinned_dst) {
         std::printf("FAIL  tier=%-8s could not allocate %llu-entry pinned dst\n",
-                    spec.name, (unsigned long long)cap);
+                    spec.name, (unsigned long long)capacity);
         return r;
     }
 
@@ -195,7 +199,7 @@ Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed)
     scratch.spill = spec.spill;
 
     try {
-        auto res  = pos2gpu::run_gpu_pipeline_streaming(cfg, pinned_dst, cap, scratch);
+        auto res  = pos2gpu::run_gpu_pipeline_streaming(cfg, pinned_dst, capacity, scratch);
         auto span = res.fragments();
         // Copy out before freeing pinned_dst — the result BORROWS it.
         r.fragments.assign(span.begin(), span.end());
@@ -225,7 +229,7 @@ int main(int argc, char** argv)
     int failures = 0;
 
     for (auto const& spec : kTiers) {
-        Run r = run_tier(spec, k, strength, seed);
+        Run r = run_tier(spec, k, strength, seed, reference.t3);
         if (!r.ok) { ++failures; continue; }
 
         if (!ref_name) {

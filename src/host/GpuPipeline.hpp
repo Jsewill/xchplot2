@@ -18,6 +18,7 @@
 
 #include "gpu/AsyncErrorLog.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -124,6 +125,20 @@ struct GpuFragmentSink {
     {
         if (pinned_window.empty() || !pinned_window.data() || !consume)
             throw std::invalid_argument("GPU fragment sink requires a pinned window and consumer");
+    }
+
+    // A completed host merge owns these spans until the synchronous consumer
+    // returns. Keep the same tile bound without copying into a DMA window.
+    void drain_host(std::span<uint64_t const> fragments) const
+    {
+        validate();
+        auto const count = fragments.size();
+        do {
+            check_gpu_output();
+            auto const tile = fragments.first(std::min(fragments.size(), pinned_window.size()));
+            consume(context, tile, count);
+            fragments = fragments.subspan(tile.size());
+        } while (!fragments.empty());
     }
 
     // The transfer operation fills a window slice from the given source offset

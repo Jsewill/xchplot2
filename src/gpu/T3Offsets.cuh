@@ -95,20 +95,14 @@ void launch_t3_match_section_pair(
     uint32_t bucket_end,
     sycl::queue& q);
 
-// Fully-sliced variant (tiny tier). Same kernel logic as
-// launch_t3_match_section_pair, but every per-row stream is read via a
-// per-section slice instead of a full-cap device pointer:
+// Single-pass matcher for full columns (row origins zero) or for slices.
+// The supplied columns must cover all rows in the selected bucket range:
 //   meta_l   = d_meta_l_slice [l - section_l_row_start]
 //   xb_l     = d_xbits_l_slice[l - section_l_row_start]
 //   target_r = d_mi_r_slice   [r - section_r_row_start] & target_mask
 //   meta_r   = d_meta_r_slice [r - section_r_row_start]
 //   xb_r     = d_xbits_r_slice[r - section_r_row_start]
-// Caller MUST guarantee (same as section_pair) that bucket range
-// [bucket_begin, bucket_end) fits inside one section_l so every l read
-// stays in section_l's range and every r read stays in section_r's
-// range. Used by tiny tier to keep d_t2_xbits_sorted and d_t2_keys_merged
-// parked on host pinned across T3 match — drops T3 match peak from
-// ~3380 MB to ~1300 MB at k=28.
+// Tiny and Pinned transfer only the current left section and right bucket.
 void launch_t3_match_section_pair_split(
     AesHashKeys keys,
     FeistelKey fk,

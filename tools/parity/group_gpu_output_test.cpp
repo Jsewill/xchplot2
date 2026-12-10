@@ -515,6 +515,26 @@ int main()
         require(consumer.sizes == std::vector<size_t>{3, 3, 2}, "short final tile was not preserved");
         require(transfers == consumer.sizes.size(), "transfer/consume calls differ");
 
+        std::vector<std::span<uint64_t const>> host_tiles;
+        pos2gpu::GpuFragmentSink host_sink{window, &host_tiles,
+            [](void* context, std::span<uint64_t const> tile, uint64_t count)
+            {
+                require(count == (tile.empty() ? 0 : 8), "host fragment count changed");
+                static_cast<std::vector<std::span<uint64_t const>>*>(context)->push_back(tile);
+            }};
+        host_sink.drain_host(source);
+        host_sink.drain_host({});
+        require(host_tiles.size() == 4 && host_tiles[0].data() == source.data() && host_tiles[0].size() == 3 &&
+                    host_tiles[1].data() == source.data() + 3 && host_tiles[1].size() == 3 &&
+                    host_tiles[2].data() == source.data() + 6 && host_tiles[2].size() == 2 && host_tiles[3].empty(),
+                "host merge output must borrow bounded tiles directly from the source");
+        {
+            pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+            pos2gpu::record_async_error("host output failure");
+            rejects([&] { host_sink.drain_host({}); });
+            require(host_tiles.size() == 4, "failed empty host output reached its consumer");
+        }
+
         consumer.received.clear();
         consumer.sizes.clear();
         consumer.total = 0;
