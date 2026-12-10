@@ -20,7 +20,26 @@ sampled column is the change in free device memory reported by the driver.
 | Tiny | 1,321 | 1,108 |
 
 Display use, farming and other GPU workloads affect the free memory available
-to the plotter. A group producer budgets for one output slot in host RAM.
+to the plotter. A two-member Compact group on the same RTX 4090 previously
+refused a 12 GiB host RAM limit. Charging for the single output slot the
+group uses let it publish both members in 15.28 seconds at that limit. The
+1,991,581,752-byte group matched the independently generated CPU file.
+
+On this workstation, Chia farming shared the 4090 during timing. Four paired
+runs of the same Compact input took a median of 6.69 seconds per completed
+member before the changes and 6.89 seconds afterward. The new sort took
+about 25 ms on the same first table, down from 47 ms. The complete Compact
+plot showed no consistent timing advantage in these paired runs.
+
+Minimal and Tiny can also use two CPU threads for the final merge of sorted
+fragments. Each pair below changed only that merge. Both builds plotted the
+same member with phase timing off, and the second pair reversed their order.
+Times include publication to a RAM-backed destination.
+
+| Tier | First pair, seconds per member, before → after | Second pair, seconds per member, before → after |
+|---|---:|---:|
+| Minimal | 17.84 → 16.63 | 18.39 → 17.64 |
+| Tiny | 32.91 → 30.16 | 30.97 → 29.13 |
 
 ## Native CUDA matching
 
