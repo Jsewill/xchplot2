@@ -655,7 +655,7 @@ def check_retired_external_owner(run, verify, root, runtime):
     lookalike.rename(original)
     shutil.copyfile(original, lookalike)
     refused = run("grow", lookalike, "--max-members", members + 1, *external, code=2)
-    assert "external native owner changed" in refused.stderr, refused.stderr
+    assert f"cannot verify the file identity of {lookalike}" in refused.stderr, refused.stderr
     assert digest(lookalike) == digest(original) == expected
 
 
