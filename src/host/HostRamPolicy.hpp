@@ -127,6 +127,11 @@ struct HostRamSpillPlan {
     // decides what that means: an explicit --max-host-ram throws, an automatic
     // spill stands down and lets the host-RAM guard speak.
     bool meets_budget = true;
+
+    bool fits_temp_space(uint64_t bytes, bool can_map) const
+    {
+        return disk_extent <= bytes && (!reclaimable || can_map);
+    }
 };
 
 // Pure: same inputs, same plan, no environment, no allocation, no I/O.

@@ -16,6 +16,8 @@
 
 #include "host/HostRamPolicy.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 
@@ -70,6 +72,28 @@ pos2gpu::HostRamSpillInputs base(std::uint64_t budget, bool compact = true)
 
 int main()
 {
+    // Minimum admission runs one GPU, in selection order. Every table in
+    // that tier's full plan must fit, even when a partial plan would use less.
+    {
+        auto mapped = base(0, false);
+        mapped.tier_minimal = true;
+        auto const stream = base(0);
+        auto const plain = base(0, false);
+        std::array plans{pos2gpu::plan_host_ram_spill(mapped), pos2gpu::plan_host_ram_spill(stream),
+                         pos2gpu::plan_host_ram_spill(plain)};
+        auto first = [&](uint64_t bytes, bool can_map) {
+            return std::find_if(plans.begin(), plans.end(), [&](auto const& plan) {
+                return plan.fits_temp_space(bytes, can_map);
+            }) - plans.begin();
+        };
+        auto const stream_extent = plans[1].disk_extent;
+        check_eq(first(plans[0].disk_extent, true), 0, "min device: first full mapped extent fits exactly");
+        check(!plans[0].fits_temp_space(plans[0].disk_extent - 1, true), "min device: partial mapped layout cannot qualify");
+        check_eq(first(stream_extent, false), 1, "min device: stream-only scratch admits the next GPU");
+        check_eq(first(stream_extent - 1, false), 2, "min device: partial stream layout yields to the RAM-only GPU");
+        check_eq(first(0, false), 2, "min device: RAM-only GPU needs no scratch");
+    }
+
     // The group adapter uses the RAM-only one-output floor. Every tier keeps
     // its working tables and the complete fixed/runtime and writer allowances.
     {

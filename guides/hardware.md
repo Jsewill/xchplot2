@@ -236,9 +236,11 @@ Automatic spill is used only when admission would otherwise fail.
 
 A numeric `--max-host-ram` applies to the whole work queue. CPU workers share
 that budget with GPU workers. The persistent GPU pool can retain fewer drain
-slots, and streaming GPU tiers can route eligible tables to disk. A CPU-only
-job with `--max-host-ram min` runs one member at a time. On Linux, admission
-uses the headroom available inside the process's cgroup.
+slots, and streaming GPU tiers can route eligible tables to disk.
+With `--max-host-ram min`, the work queue uses one plotting worker. If a
+GPU's tier cannot use the selected scratch directory, the queue can use the
+next eligible GPU. On Linux, admission uses the headroom available inside
+the process's cgroup.
 
 A single pending plot first tries a smaller output ring when host RAM is tight.
 With `--no-auto-spill`, any batch can reduce the ring from three slots to two

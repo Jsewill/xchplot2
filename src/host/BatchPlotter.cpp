@@ -1457,18 +1457,22 @@ struct SpillDirectory {
             std::min(available, worker.gpu_temp_share);
     }
 
-    std::string problem(uint64_t need, bool mapped, LiveWorker const& worker, size_t temp_workers) const
+    std::string problem(HostRamSpillPlan const& plan, uint64_t share, bool minimum) const
     {
+        auto const need = plan.disk_extent;
+        if (!need) return {};
         if (!error.empty()) return error;
-        if (mapped && !mapping_error.empty()) return mapping_error;
+        if (plan.fits_temp_space(std::min(available, share), mapping_error.empty())) return {};
+        if (plan.reclaimable && !mapping_error.empty()) {
+            if (minimum) return mapping_error +
+                " Alternatively, use a numeric --max-host-ram to keep these tables in RAM if they fit.";
+            return mapping_error;
+        }
         if (need > available)
             return "The spill temp dir '" + path + "' needs " + fmt_alloc_bytes(need) + " of free space and has " +
                    fmt_alloc_bytes(available) + ". Set --temp-dir to a directory with more room.";
-        auto const share = worker_space(worker, temp_workers);
-        if (need > share)
-            return "The spill plan needs " + fmt_alloc_bytes(need) + " but this worker's share of '" + path +
-                   "' is " + fmt_alloc_bytes(share) + ". Set --temp-dir to a directory with more room.";
-        return {};
+        return "The spill plan needs " + fmt_alloc_bytes(need) + " but this worker's share of '" + path +
+               "' is " + fmt_alloc_bytes(share) + ". Set --temp-dir to a directory with more room.";
     }
 };
 
@@ -1821,12 +1825,12 @@ BatchResult run_batch_slice(PendingPlots entries,
             } else if (plan.disk_extent) {
                 auto const storage = inspect_spill_directory(plan.reclaimable != 0, log_prefix);
                 auto const& worker = live.workers[worker_id];
-                reason = storage.problem(plan.disk_extent, plan.reclaimable != 0, worker, live.gpu_temp_workers);
+                auto const share = storage.worker_space(worker, live.gpu_temp_workers);
+                reason = storage.problem(plan, share, opts.has_max_host_ram && !opts.max_host_ram);
                 // A numeric cap constrains the resident peak. Only "min" requests
                 // every routable table on disk even when a smaller ring could fit.
                 if (!reason.empty() && (!opts.has_max_host_ram || opts.max_host_ram)) {
-                    plan = plan_host_ram_spill(input, storage.worker_space(worker, live.gpu_temp_workers),
-                                               storage.mapping_error.empty());
+                    plan = plan_host_ram_spill(input, share, storage.mapping_error.empty());
                     if (plan.meets_budget && plan.resident <= available) {
                         reason.clear();
                     } else {
@@ -1834,8 +1838,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                                   " of host RAM.";
                         smallest_host_need = std::min(smallest_host_need, plan.floor_bytes);
                     }
-                } else if (!storage.mapping_error.empty())
-                    reason += " Alternatively, use a numeric --max-host-ram to keep these tables in RAM if they fit.";
+                }
             }
             if (!reason.empty()) {
                 reasons += std::string("\n  ") + native_tier_name(tier) + ": " + reason;
@@ -2973,6 +2976,15 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     std::map<int, HostRamSpillInputs> disk_floor_inputs;
     if (strategy == BatchStrategy::WorkQueue && !device_ids.empty() &&
         (device_ids.size() > 1 || opts.cpu_selected())) {
+        std::optional<SpillDirectory> minimum_storage;
+        bool checked_mapping = false;
+        auto minimum_spill_problem = [&](HostRamSpillPlan const& plan) {
+            if (!minimum_storage || (plan.reclaimable && !checked_mapping)) {
+                checked_mapping = plan.reclaimable != 0;
+                minimum_storage = inspect_spill_directory(checked_mapping);
+            }
+            return minimum_storage->problem(plan, UINT64_MAX, true);
+        };
         auto budget = [&](int id, StreamingTier tier) {
             bind_current_device(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
@@ -2984,16 +2996,28 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             auto const requested = requested_streaming_tier(opts, id);
             size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k, false, strength).device_bytes();
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
+            bool const strict_minimum = opts.has_max_host_ram && !opts.max_host_ram;
+            std::string spill_problem;
             auto const fit = std::find_if(native_tiers.begin(), native_tiers.end(), [&](StreamingTier t) {
-                return vram_fits(mem.free_bytes, streaming_base_peak_bytes(k, t, strength), vram_safety_margin());
+                if ((requested && *requested != t) ||
+                    !vram_fits(mem.free_bytes, streaming_base_peak_bytes(k, t, strength), vram_safety_margin())) return false;
+                // A min job runs on one GPU. Its complete layout must work
+                // before it takes that slot from another selected device.
+                if (!strict_minimum || pool_fits) return true;
+                auto const plan = plan_host_ram_spill(tier_host_inputs(k, t, strength));
+                if (!plan.disk_extent) return true;
+                auto const problem = minimum_spill_problem(plan);
+                if (spill_problem.empty()) spill_problem = problem;
+                return problem.empty();
             });
+            if (fit == native_tiers.end() && !spill_problem.empty()) throw std::runtime_error(spill_problem);
             auto const chosen = requested.value_or(pool_fits ? StreamingTier::Plain :
                 fit != native_tiers.end() ? *fit : StreamingTier::Tiny);
             auto pin = tier_host_inputs(k, chosen, strength);
             bool const allow_disk = opts.has_max_host_ram || opts.auto_host_ram_spill;
             auto const minimum = plan_host_ram_spill(pin, allow_disk);
             host_floors[id] = minimum.resident;
-            if (minimum.disk_extent && !(opts.has_max_host_ram && !opts.max_host_ram))
+            if (minimum.disk_extent && !strict_minimum)
                 disk_floor_inputs.emplace(id, pin);
             return std::pair{mem.free_bytes, pool_fits ? pool_bytes : streaming_base_peak_bytes(k, tier, strength)};
         };
