@@ -41,6 +41,15 @@ Times include publication to a RAM-backed destination.
 | Minimal | 17.84 → 16.63 | 18.39 → 17.64 |
 | Tiny | 32.91 → 30.16 | 30.97 → 29.13 |
 
+Tiny now writes third-table matches directly into its pinned host buffer.
+At k28 strength 3 this removes a 97.5 MiB temporary allocation and a host
+copy of each match. Changing only that step took the same member from
+29.63 to 28.80 seconds in one pair and from 33.66 to 27.85 seconds in
+the reverse-order pair. Both published the CPU reference bytes. With phase
+timing on and the exact Tiny VRAM limit, one pair finished in similar time
+and the other took longer as earlier sort stages slowed on the shared GPU.
+Peak process RAM and measured GPU memory were essentially unchanged.
+
 ## Native CUDA matching
 
 On December 1, 2026, a shared Linux RTX 4090 built fixed-identity k26

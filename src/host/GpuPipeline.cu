@@ -3201,8 +3201,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     //   - R (meta_r + xbits_r + mi_r) per (section_l, mk) bucket slice.
     //   - Host-side prepare offsets from scratch.h_keys_merged (no
     //     d_t2_keys_merged GPU hydration).
-    //   - d_t3_stage allocated as host-pinned (UVA-mapped writes from
-    //     the match kernel). Eliminates d_t3_stage from device peak.
+    //   - Matches go directly into the mapped host fragment accumulator.
     //   - Uses launch_t3_match_section_pair_split_range (kernel from
     //     commit cca9287).
     bool const tiny_t3_match = scratch.tiny_mode;
@@ -3217,7 +3216,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     bool const host_sort = scratch.tiny_mode || (scratch.gather_tile_count >= 2 && scratch.h_meta);
     // T2 metadata stays live during matching. Keep a separate pinned
-    // accumulator for Tiny's mapped overflow writes and for Minimal's
+    // accumulator for Tiny's mapped writes and for Minimal's
     // section transfers, then read it directly for the final sort.
     uint64_t* host_t3_input = nullptr;
     auto allocate_t3_accumulator = [&] {
@@ -3229,25 +3228,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t const num_sections_t3   = 1u << t3p.num_section_bits;
         uint32_t const num_match_keys_t3 = 1u << t3p.num_match_key_bits;
         uint32_t const t3_num_buckets    = num_sections_t3 * num_match_keys_t3;
-        uint64_t const t3_bucket_pair_cap =
-            ((cap + uint64_t(t3_num_buckets) - 1) / uint64_t(t3_num_buckets))
-            * 3ULL / 2ULL;  // 50% safety margin (T3 skews more than T2 from uniform avg)
-
         s_malloc(stats, d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
-
-        // d_t3_stage on host-pinned (Phase 1.5c-a). T3 match kernel
-        // writes via atomic-claim slot allocation = sequential-by-slot
-        // write pattern (unique out_idx per claim, no contention on
-        // adjacent addresses) — well-suited for UVA-mapped writes to
-        // host pinned memory. cudaMallocHost allocation is
-        // device-accessible via UVA on Kepler+ (cuda-only's sm_50
-        // floor). Saves ~200 MB at k=28 on T3 match phase peak.
-        // Initially deferred from #45 to isolate byte-parity bugs;
-        // re-applied here after #50 (T3 sort streaming) shifted T3
-        // match to the new floor.
-        T3PairingGpu* d_t3_stage = reinterpret_cast<T3PairingGpu*>(
-            s_alloc_pinned_u64(stats, t3_bucket_pair_cap));
-        if (!d_t3_stage) throw std::runtime_error("pinned alloc d_t3_stage failed");
 
         // Phase 1.6d (T3) — host-side prepare offsets over
         // scratch.h_keys_merged (sorted by mi from T2 sort). Eliminates
@@ -3348,7 +3329,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         // Per (section_l, mk) iteration. For each bucket_id, the kernel
         // reads L (full section) + R (one bucket) and writes matches
-        // via UVA to d_t3_stage host pinned.
+        // into the remaining mapped host output.
         for (uint32_t bucket_id = 0; bucket_id < t3_num_buckets; ++bucket_id) {
             uint32_t const section_l = bucket_id / num_match_keys_t3;
             uint32_t const section_r =
@@ -3386,20 +3367,18 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                       cudaMemcpyHostToDevice, stream));
                 CHECK(cudaStreamSynchronize(stream));
 
-                auto match = [&](bool direct, uint64_t limit) {
-                    CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
-                    CHECK(launch_t3_match_section_pair_split_range(
-                        cfg.plot_id.data(), t3p,
-                        d_t3_meta_l_slice, d_t3_xbits_l_slice, cur_l_row_start,
-                        d_t3_meta_r_bucket, d_t3_xbits_r_bucket, d_t3_mi_r_bucket, r_row_start,
-                        direct ? h_t3_acc + t3_count : d_t3_stage, d_counter, limit,
-                        d_t3_match_temp, bucket_id, bucket_id + 1, stream));
-                    return read_match_count(d_counter, stream);
-                };
-                auto copy = [&](uint64_t count) {
-                    std::memcpy(h_t3_acc + t3_count, d_t3_stage, count * sizeof(T3PairingGpu));
-                };
-                t3_count += collect_match_bucket(t3_bucket_pair_cap, cap - t3_count, match, copy);
+                uint64_t const remaining = cap - t3_count;
+                // Even at capacity, count any further matches using a valid mapped pointer.
+                auto* const output = remaining ? h_t3_acc + t3_count : h_t3_acc;
+                CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
+                CHECK(launch_t3_match_section_pair_split_range(
+                    cfg.plot_id.data(), t3p,
+                    d_t3_meta_l_slice, d_t3_xbits_l_slice, cur_l_row_start,
+                    d_t3_meta_r_bucket, d_t3_xbits_r_bucket, d_t3_mi_r_bucket, r_row_start,
+                    output, d_counter, remaining, d_t3_match_temp, bucket_id, bucket_id + 1, stream));
+                auto const count = read_match_count(d_counter, stream);
+                if (count > remaining) throw std::runtime_error("GPU match exceeds remaining plot capacity");
+                t3_count += count;
 
                 s_free(stats, d_t3_mi_r_bucket);
                 s_free(stats, d_t3_xbits_r_bucket);
@@ -3410,8 +3389,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
         s_free(stats, d_t3_match_temp);
-        // d_t3_stage is host-pinned (not device); free via cudaFreeHost.
-        s_free_pinned(stats, d_t3_stage);
 
         // d_t2_xbits_sorted may be still alive from the (Tiny-mode) T2
         // sort gather hydration above. Free it now (T3 match doesn't

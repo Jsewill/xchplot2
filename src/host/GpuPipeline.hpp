@@ -134,9 +134,8 @@ struct GpuPipelineResult {
     void* d2h_done_event = nullptr;
 };
 
-// A Tiny match bucket can exceed its device staging estimate. Its kernel
-// stops emitting at the supplied limit, so the reported count after overflow
-// is a lower bound. Retry directly into the remaining mapped host output.
+// A Tiny T2 bucket can exceed its device staging estimate. Treat an
+// overflowing count as a lower bound and retry into the remaining host output.
 template<class Match, class Copy>
 uint64_t collect_match_bucket(uint64_t staging_capacity, uint64_t remaining, Match match, Copy copy)
 {
@@ -394,8 +393,8 @@ struct StreamingPinnedScratch {
     // output staging needed when input slicing is on).
     int t3_input_slice_count = 1;
     // Tiny keeps sorted metadata on the host and loads the matching slices
-    // for each bucket. Its T3 kernel uses mapped pinned staging. Its final
-    // radix sort uploads one tile at a time and merges the runs on the host.
+    // for each bucket. T3 writes directly into its pinned host accumulator.
+    // The final radix sort uploads one tile at a time and merges the runs on the host.
     bool tiny_mode = false;
 
     // Staged plotting hands the sorted columns and their exact counts to the
