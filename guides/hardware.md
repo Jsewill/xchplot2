@@ -163,6 +163,12 @@ Minimal, and Tiny. Native CUDA has no separate Pinned tier.
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
+Plain and Compact sort a whole table on the GPU when their memory allowance
+permits. Minimal and Tiny normally sort the final table in pieces and merge the
+pieces on the host. All tiers produce the same plot for the same inputs. To
+compare tiers on your machine, use the same strength, group size and destination
+and compare seconds per published member. [Benchmark a device](verify-and-bench.md#benchmark-a-device)
+
 During grouped plotting, if free VRAM drops before a member starts, automatic
 tier selection can retry that member at a smaller tier. Its working data must
 still fit in host RAM. The progress log and dashboard show the tier change.

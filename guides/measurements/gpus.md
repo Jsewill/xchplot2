@@ -4,6 +4,24 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Streaming tiers at k28 strength 3
+
+These measurements used a Linux RTX 4090 with a software VRAM limit, the
+default buffer and a RAM-backed destination. For each tier, reducing the
+limit by one more MiB caused the plotter to decline the job before generating
+the member. The published member matched the independent CPU plot. The
+sampled column is the change in free device memory reported by the driver.
+
+| Tier | Smallest tested limit that completed, MiB | Sampled device use, MiB |
+|---|---:|---:|
+| Plain | 7,547 | 7,332 |
+| Compact | 5,457 | 5,262 |
+| Minimal | 3,897 | 3,696 |
+| Tiny | 1,321 | 1,108 |
+
+Display use, farming and other GPU workloads affect the free memory available
+to the plotter. A group producer budgets for one output slot in host RAM.
+
 ## Native CUDA matching
 
 On December 1, 2026, a shared Linux RTX 4090 built fixed-identity k26
