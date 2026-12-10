@@ -300,10 +300,11 @@ or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s T
 
 The plotter makes these adjustments in order until the budget fits.
 
-1. Spill the cold cap-sized tables largest first. Two shared 32 MiB staging
-   windows let disk I/O overlap compute. The `tiny` and `pinned` tiers can route
-   `h_t1_meta`, `h_t3`, `h_t2_meta` and `h_t2_xbits`. The `compact` and
-   `minimal` tiers can route `h_t3`, `h_frags` and `h_t2_xbits`.
+1. Move eligible tables to scratch as needed. Compact can spill T2 X-bits
+   and the first pass of T3. Minimal can spill T2 X-bits and all of T3, and
+   use a file for the final fragment merge. Tiny and Pinned can spill T1
+   and T2 metadata, T2 X-bits and T3 output. Two shared 32 MiB windows let
+   disk I/O overlap compute.
 2. Reduce the D2H drain slot count from three toward one. Fewer slots use less
    pinned host RAM and reduce producer/consumer overlap across plots.
 
@@ -313,8 +314,8 @@ Notes:
   checks that the directory is writable and disk-backed. Spilling to a
   RAM-backed directory such as a `/tmp` mounted on tmpfs consumes host memory.
   Set `--allow-ram-temp on` to allow it.
-- **Allow scratch space for each GPU worker.** For a full spill at
-  k28, allow 2.1 GiB for Compact, 5.1 GiB for Minimal, or 7.2 GiB for Tiny. Compact leaves the final table-3 pass on the GPU.
+- **Allow scratch space for each GPU worker.** For a full spill at k28,
+  allow 2.1 GiB for Compact, 5.1 GiB for Minimal, or 7.2 GiB for Tiny or Pinned.
   The batch checks the available space before plotting.
 - **Repeated sort passes increase temporary I/O.** Inspect the
   `[spill] this plot:` line for your configuration and size the drive's
