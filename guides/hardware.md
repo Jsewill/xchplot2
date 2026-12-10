@@ -259,15 +259,13 @@ For persistent settings, use `max-host-ram` or `auto-spill` in the `plot`,
 What gets routed, in order, largest first — and only as far as the
 budget requires:
 
-1. `h_meta`, the 8-byte cap-sized table. It is **three** lifetime-disjoint
-   roles (the T1 meta park, the T2 meta park, and the T3 pairing
-   accumulator), each given its own buffer, so it crosses the temp dir
-   three times per direction per plot rather than once;
-2. `h_t2_xbits`, the 4-byte table — written during T2 match, read back
-   once before the T2 sort gather;
-3. the D2H drain slots, 3 → 1, **last**. Routing a table costs disk I/O
-   per plot; a drain slot costs producer/consumer overlap across plots,
-   which is the more expensive of the two in a batch.
+1. Move metadata to scratch first. Compact writes and reads the full T1
+   and T2 metadata tables, then parks only the first pass of T3. Minimal
+   can use a single file-backed mapping for its metadata buffer.
+2. Move T2 X-bits to scratch if needed. Compact writes this 4-byte column
+   during T2 matching and reads it once for the sort. Minimal can map the column.
+3. Reduce the number of GPU-to-host output slots from three toward one.
+   A smaller ring leaves fewer slots for plotting and writing to overlap.
 
 **Tier support is not uniform**, because what a tier does to a table
 decides whether the table can leave RAM at all:
@@ -296,10 +294,8 @@ Notes:
   for another. A disk-backed `/tmp` needs no override.
   `--allow-ram-temp on` permits single-member spill to RAM-backed storage
   with a warning. The path must exist and be writable before plotting starts.
-- **Allow scratch space for each GPU worker.** For a full spill at
-  k28, allow 6.1 GiB for Compact or 3.1 GiB for Minimal. Compact
-  parks two full metadata tables, the first table-3 pass and the `xbits`
-  column. Minimal maps each of its two tables once. The batch checks the
+- **Allow scratch space for each GPU worker.** For a full spill at k28,
+  allow 6.1 GiB for Compact or 3.1 GiB for Minimal. The batch checks the
   available space before plotting.
 - **Repeated metadata passes increase temporary I/O.** Inspect the
   `[spill] this plot:` line for your configuration and size the drive's
