@@ -93,6 +93,7 @@ struct DashboardFrame
         FarmingServiceWindow window;
         std::optional<uint64_t> deadline_ns;
         std::optional<size_t> fallback_row; // Index in rows[farm], when that text row is present.
+        std::chrono::steady_clock::time_point sampled_at{}; // Owner's origin for forecast_in_ms.
     };
     static constexpr size_t farm_source_limit = 256; // Same owner-side bound as the Farm text view.
     std::vector<FarmObservation> farm_observations;
@@ -183,9 +184,26 @@ inline std::string_view dashboard_farm_status(FarmingServiceWindow const& w)
 {
     if (w.missed_deadline) return "Over deadline";
     if (w.lookup_pressure.value_or(false)) return "Slow lookups";
+    if (w.filtered_plots) return "Filter passed";
+    if (w.forecast_plots) return w.forecast_in_ms == 0 ? "Forecast due" : "Filter forecast";
     if (w.incomplete) return "Partial log";
     if (w.completions) return w.deadline_known ? "Within deadline" : "Timing observed";
     return w.log_observed ? "No completions" : "No recent data";
+}
+
+inline std::string dashboard_plot_count(uint64_t plots)
+{
+    return std::to_string(plots) + (plots == 1 ? " plot" : " plots");
+}
+
+inline std::string dashboard_filter_forecast(FarmingServiceWindow const& w)
+{
+    auto text = dashboard_plot_count(w.forecast_plots) + " at signage point " + std::to_string(w.forecast_point) + ", ";
+    if (!w.forecast_in_ms) return text + "arrival time unknown";
+    auto const ms = *w.forecast_in_ms;
+    if (!ms) return text + "due now";
+    if (ms < 1000) return text + "in " + std::to_string(ms) + " ms";
+    return text + "in " + dashboard_number(double(ms) / 1000, ms % 1000 ? 1 : 0) + " s";
 }
 
 inline bool dashboard_farm_attention(FarmingServiceWindow const& w)
@@ -201,7 +219,7 @@ inline std::string dashboard_farm_late(FarmingServiceWindow const& w)
 
 inline std::string dashboard_farm_summary(std::span<DashboardFrame::FarmObservation const> sources)
 {
-    unsigned overdue = 0, slow = 0, measured = 0, gaps = 0, unavailable = 0;
+    unsigned overdue = 0, slow = 0, measured = 0, gaps = 0, unavailable = 0, passed = 0, predicted = 0;
     for (auto const& source : sources)
     {
         auto const& w = source.window;
@@ -209,12 +227,16 @@ inline std::string dashboard_farm_summary(std::span<DashboardFrame::FarmObservat
         slow += w.lookup_pressure.value_or(false);
         measured += w.completions != 0;
         gaps += w.incomplete;
-        unavailable += !w.completions && !w.log_observed && !w.incomplete;
+        passed += w.filtered_plots != 0;
+        predicted += w.forecast_plots != 0;
+        unavailable += !w.completions && !w.log_observed && !w.incomplete && !w.filtered_plots && !w.forecast_plots;
     }
     auto count = [](unsigned n) { return std::to_string(n) + (n == 1 ? " source" : " sources"); };
     auto result = overdue ? count(overdue) + " over deadline" : slow ? count(slow) + " with slow lookups" :
-        measured ? count(measured) + " reported lookups" : unavailable == sources.size() ?
-        std::string("No recent harvester data") : std::string("No lookup completions recorded");
+        measured ? count(measured) + " reported lookups" : passed || predicted ? std::string{} :
+        unavailable == sources.size() ? std::string("No recent harvester data") : std::string("No lookup completions recorded");
+    if (passed) result += (result.empty() ? "" : " / ") + count(passed) + " with a filter pass";
+    if (predicted) result += (result.empty() ? "" : " / ") + count(predicted) + " with a PoS2 filter forecast";
     if (gaps) result += " / " + std::to_string(gaps) + (gaps == 1 ? " partial log" : " partial logs");
     if (unavailable && unavailable < sources.size()) result += " / " + std::to_string(unavailable) + " without data";
     return result;
@@ -1366,8 +1388,11 @@ class DashboardTerminal
             auto const& w = source.window;
             if (!source.scope.empty()) add("Scope", source.scope);
             add("Source status", std::string(dashboard_farm_status(w)));
+            if (w.filtered_plots) add("Observed filter pass", dashboard_plot_count(w.filtered_plots));
+            if (w.forecast_plots) add("PoS2 filter forecast", dashboard_filter_forecast(w));
             add("Window", "30 s");
-            bool const quiet_window = w.log_observed && !w.incomplete && !w.completions;
+            bool const observed_log = w.log_observed || w.filtered_plots;
+            bool const quiet_window = observed_log && !w.incomplete && !w.completions;
             add("Completed lookups", w.completions || quiet_window ? std::to_string(w.completions) : "Unobserved");
             if (w.completions)
             {
@@ -1394,10 +1419,10 @@ class DashboardTerminal
             group("Coverage");
             add("Completion records", w.incomplete ? "Partial (a gap was observed)" : w.completions ?
                 "No gap reported in the observed window" : quiet_window ? "No completions observed" : "No recent records");
-            add("Harvester log", w.log_observed ? "Observed in this window" : "No recent log observation");
+            add("Harvester log", observed_log ? "Observed in this window" : "No recent log observation");
             if (w.completions && !w.counts_known) add("Eligibility counts", "Unavailable for some completions");
             if (w.started_before_window) add("Started before window", std::to_string(w.started_before_window));
-            if (!w.log_observed && !w.completions && !w.incomplete)
+            if (!w.log_observed && !w.completions && !w.incomplete && !w.filtered_plots && !w.forecast_plots)
                 add("Next check", "Confirm the harvester is writing to this log and the plotting host can read its latest entries.");
         }
         else if (opened.pool)
@@ -2904,7 +2929,7 @@ class DashboardTerminal
                     if (!frame.farm_observations.empty() && !filtering_ && filters_[tab_].empty() && height >= 14)
                     {
                         auto summary = dashboard_farm_summary(frame.farm_observations);
-                        if (!farm_readings) summary = "Harvester lookups (30 s)   " + summary;
+                        if (!farm_readings) summary = "Harvester activity   " + summary;
                         auto const tone = std::any_of(frame.farm_observations.begin(), frame.farm_observations.end(),
                             [](auto const& s) { return dashboard_farm_attention(s.window); }) ? attention : emphasis;
                         std::vector<std::string> summary_lines;
@@ -3172,7 +3197,7 @@ class DashboardTerminal
                     auto const& w = source.window;
                     std::string description(dashboard_farm_status(w));
                     if (!source.scope.empty()) description += "   " + source.scope;
-                    if (w.completions || (w.log_observed && !w.incomplete))
+                    if (w.completions || ((w.log_observed || w.filtered_plots) && !w.incomplete))
                         description += "   " + std::to_string(w.completions) + " completed lookups in 30 s";
                     if (w.completions) description += "   95% within " + dashboard_farm_time(w.p95_ns);
                     if (source.deadline_ns) description += "   Deadline " + dashboard_farm_time(*source.deadline_ns);
@@ -3606,7 +3631,7 @@ class DashboardTerminal
                     auto const tone = !source ? heading : focused ? selected : plain;
                     auto const status = source ? dashboard_farm_status(source->window) : std::string_view{"Status"};
                     auto const status_tone = !source || focused ? tone : dashboard_farm_attention(source->window) ? attention :
-                        source->window.completions ? emphasis : muted;
+                        source->window.completions || source->window.filtered_plots || source->window.forecast_plots ? emphasis : muted;
                     auto const path = source ? std::string_view(source->source).substr(common_dir.size(),
                         source->source.size() - common_dir.size() - common_leaf.size()) : std::string_view{"Harvester log"};
                     auto const label = source ? std::string(focused ? "> " : "  ") +
@@ -3617,7 +3642,7 @@ class DashboardTerminal
                     {
                         if (count_width)
                         {
-                            count = !source ? "Lookups" : source->window.completions || (source->window.log_observed && !source->window.incomplete) ?
+                            count = !source ? "Lookups" : source->window.completions || ((source->window.log_observed || source->window.filtered_plots) && !source->window.incomplete) ?
                                 std::to_string(source->window.completions) : "-";
                             readings.push_back({first_reading, count, tone});
                         }

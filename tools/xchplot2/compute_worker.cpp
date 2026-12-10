@@ -405,8 +405,8 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
             if (lines && options.observe_farming && (healthy == UINT64_MAX || status.farming_pressure != farming_pressure))
             {
                 farming_pressure = status.farming_pressure;
-                std::cout << (!farming_pressure ? "Local lookup pressure is unknown without a recent eligible or slow completion.\n" :
-                    *farming_pressure ? "Slow local farming lookups are holding new worker tasks.\n" :
+                std::cout << (!farming_pressure ? "No recent harvester lookup evidence. Worker admission follows its other resource limits.\n" :
+                    *farming_pressure ? "Giving local farming lookups priority before accepting new worker tasks.\n" :
                     "Local farming lookups are within the target.\n") << std::flush;
             }
             if (lines && gpu_recovery != status.gpu_recovery)

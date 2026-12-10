@@ -343,7 +343,20 @@ struct FarmHeader
     uint16_t source, scope, fallback, flags;
 };
 static_assert(sizeof(FarmHeader) == 16 && sizeof(FarmFooter) == 20);
-inline size_t write_farm_observations(std::span<char> space, DashboardFrame const& frame)
+// Optional activity precedes FRM01, so its sources, latency and fallback rows
+// stay readable on older dashboards. Each index refers to a serialized source.
+struct FarmActivity
+{
+    uint64_t source, filtered, filter_ms, forecast, point, in_ms, forecast_ms;
+};
+struct FarmActivityFooter
+{
+    std::array<char, 8> id{'X','C','H','F','L','T','0','1'};
+    uint64_t count = 0;
+};
+static_assert(sizeof(FarmActivity) == 56 && sizeof(FarmActivityFooter) == 16);
+inline size_t write_farm_observations(std::span<char> space, DashboardFrame const& frame,
+                                      std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
 {
     using Section = DashboardFrame::Section;
     FarmFooter footer;
@@ -362,13 +375,29 @@ inline size_t write_farm_observations(std::span<char> space, DashboardFrame cons
         }
         first = last + 1;
     }
+    auto remaining_ms = [now](auto expires) -> uint64_t {
+        return expires > now ? std::chrono::ceil<std::chrono::milliseconds>(expires - now).count() : 0;
+    };
+    std::vector<FarmActivity> activity;
     for (auto const& o : frame.farm_observations)
     {
         if (footer.sources == DashboardFrame::farm_source_limit) break;
         auto const& w = o.window;
+        FarmActivity a{}; a.source = footer.sources;
+        if (w.filtered_plots && (a.filter_ms = remaining_ms(w.filter_expires))) a.filtered = w.filtered_plots;
+        if (w.forecast_plots && (a.forecast_ms = remaining_ms(w.forecast_expires)))
+        {
+            a.forecast = w.forecast_plots; a.point = w.forecast_point;
+            auto const age = o.sampled_at != std::chrono::steady_clock::time_point{} && now > o.sampled_at ?
+                uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - o.sampled_at).count()) : 0;
+            a.in_ms = w.forecast_in_ms ? *w.forecast_in_ms - std::min(*w.forecast_in_ms, age) : UINT64_MAX;
+        }
+        auto const records = activity.size() + bool(a.filtered || a.forecast);
+        auto const extra = records ? sizeof(FarmActivityFooter) + records * sizeof(FarmActivity) : 0;
         auto const numbers = w.completions ? farm_fields.size() * sizeof(uint64_t) : 0;
         if (o.source.empty() || o.source.size() > UINT16_MAX || o.scope.size() > UINT16_MAX ||
-            sizeof(FarmHeader) + numbers + o.source.size() + o.scope.size() > data.size()) continue;
+            sizeof(FarmHeader) + numbers + o.source.size() + o.scope.size() + extra > data.size()) continue;
+        if (a.filtered || a.forecast) activity.push_back(a);
         FarmHeader h{o.deadline_ns.value_or(0), uint16_t(o.source.size()), uint16_t(o.scope.size()),
             o.fallback_row && *o.fallback_row < rows.size() && *o.fallback_row < 256 &&
                 rows[*o.fallback_row].section == Section::lookups ? uint16_t(*o.fallback_row) : uint16_t(UINT16_MAX),
@@ -384,9 +413,15 @@ inline size_t write_farm_observations(std::span<char> space, DashboardFrame cons
     auto end = space.last(footer.bytes);
     std::memmove(end.data(), space.data(), end.size() - sizeof(footer));
     std::memcpy(end.last(sizeof(footer)).data(), &footer, sizeof(footer));
-    return footer.bytes;
+    if (activity.empty()) return footer.bytes;
+    FarmActivityFooter af; af.count = activity.size();
+    auto const bytes = activity.size() * sizeof(FarmActivity);
+    auto trailer = space.first(space.size() - footer.bytes).last(bytes + sizeof(af));
+    std::memcpy(trailer.data(), activity.data(), bytes);
+    std::memcpy(trailer.data() + bytes, &af, sizeof(af));
+    return footer.bytes + trailer.size();
 }
-inline bool read_farm_observations(std::span<char const> space, DashboardFrame& frame)
+inline bool read_farm_observations(std::span<char const> space, DashboardFrame& frame, uint64_t age_ms = 0)
 {
     using Section = DashboardFrame::Section;
     FarmFooter f;
@@ -435,6 +470,37 @@ inline bool read_farm_observations(std::span<char const> space, DashboardFrame& 
     for (auto& o : sources)
         if (o.fallback_row && (*o.fallback_row >= rows.size() || rows[*o.fallback_row].section != Section::lookups))
             o.fallback_row.reset();
+    auto prior = space.first(space.size() - f.bytes);
+    FarmActivityFooter af;
+    if (prior.size() >= sizeof(af) && !std::memcmp(prior.last(sizeof(af)).data(), af.id.data(), af.id.size()))
+    {
+        std::memcpy(&af, prior.last(sizeof(af)).data(), sizeof(af));
+        prior = prior.first(prior.size() - sizeof(af));
+        if (af.count <= sources.size() && af.count <= prior.size() / sizeof(FarmActivity))
+        {
+            auto records = prior.last(af.count * sizeof(FarmActivity));
+            std::vector<FarmActivity> activity(af.count);
+            if (!activity.empty()) std::memcpy(activity.data(), records.data(), records.size());
+            bool valid = true;
+            for (size_t i = 0; i < activity.size(); ++i)
+            {
+                auto const& a = activity[i];
+                if (a.source >= sources.size() || (i && a.source <= activity[i-1].source) ||
+                    (!a.filtered && !a.forecast) || bool(a.filtered) != bool(a.filter_ms) ||
+                    bool(a.forecast) != bool(a.forecast_ms) || (!a.forecast && (a.point || a.in_ms))) valid = false;
+            }
+            if (valid) for (auto const& a : activity)
+            {
+                auto& w = sources[a.source].window;
+                if (age_ms < a.filter_ms) w.filtered_plots = a.filtered;
+                if (age_ms < a.forecast_ms)
+                {
+                    w.forecast_plots = a.forecast; w.forecast_point = a.point;
+                    if (a.in_ms != UINT64_MAX) w.forecast_in_ms = a.in_ms - std::min(a.in_ms, age_ms);
+                }
+            }
+        }
+    }
     frame.farm_observations = std::move(sources); frame.omitted_farm_observations = f.omitted;
     return true;
 }
@@ -911,7 +977,7 @@ public:
             {
                 auto tail = std::span(page.data).first(end).last(std::min(end - page.used, end / 4));
                 auto const observations_end = dashboard_feed_detail::read_observations(tail, frame);
-                (void)dashboard_feed_detail::read_farm_observations(tail.first(tail.size() - observations_end), frame);
+                (void)dashboard_feed_detail::read_farm_observations(tail.first(tail.size() - observations_end), frame, wall - page.at_ms);
             }
             for (size_t i = 0; i < page.totals.size(); ++i) if (page.totals[i] > frame.rows[i].size())
             {

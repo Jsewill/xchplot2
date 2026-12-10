@@ -176,7 +176,7 @@ void command_help_all(std::string_view command)
         "  --checkpoint-bytes SIZE|auto  bytes between recovery checkpoints (default auto)\n"
         "  --io-overlap on|off --generation-overlap auto|on|off --cache-release on|off\n";
     if (command != "grow") std::cout <<
-        "  --harvester local|FILE    use this harvester or import its saved profile\n"
+        "  --harvester local|FILE|off  select a reader or profile, or turn off automatic local lookup monitoring\n"
         << chia_path_help <<
         "  --farming-objective energy|latency  choose layout objective\n"
         "  --farming-reader stateless|cached  final harvester reader profile\n"
@@ -333,7 +333,7 @@ void command_help(std::string_view command, bool all)
         "  --calibration-samples N   bounded quality lookups per plot, default 16\n";
 #endif
     std::cout << replot_delete_ahead_help <<
-        "  --harvester local|FILE    use this harvester or a profile from another machine\n"
+        "  --harvester local|FILE|off  select a reader or profile, or turn off automatic local lookup monitoring\n"
         << chia_path_help <<
         "  DIR                      select mounted drives beneath DIR for a new job, or DIR if it has no child mounts\n"
         "  --directory-only         use the supplied directories themselves, including a parent with mounted drives\n"

@@ -8,13 +8,15 @@
 
 namespace group_grow
 {
-// A completed signage-point lookup from one selected harvester log. Logs do
-// not enumerate arrivals, outstanding challenges or independently verify a proof.
+inline constexpr auto farming_log_poll_interval = std::chrono::milliseconds(250);
+// A selected harvester can report its filter pass before the lookup completes.
+// Neither of these observations establishes that a proof was found.
 struct FarmingServiceRecord
 {
     std::chrono::steady_clock::time_point at{};
     uint64_t response_ns = 0, eligible = 0, loaded = 0;
     bool counts_known = false, gap = false, began_before_sampling = false, log_seen = false;
+    bool filter_pass = false;
 };
 struct FarmingServiceWindow
 {
@@ -23,6 +25,11 @@ struct FarmingServiceWindow
     bool counts_known = false, deadline_known = false, incomplete = false, log_observed = false;
     std::optional<bool> lookup_pressure;
     std::chrono::steady_clock::time_point feedback_expires{};
+    uint64_t filtered_plots = 0;
+    std::chrono::steady_clock::time_point filter_expires{};
+    uint64_t forecast_plots = 0, forecast_point = 0;
+    std::optional<uint64_t> forecast_in_ms;
+    std::chrono::steady_clock::time_point forecast_expires{};
 };
 class FarmingServiceHistory
 {
@@ -32,12 +39,46 @@ class FarmingServiceHistory
     std::array<Entry, limit> recent_{};
     std::size_t next_ = 0, count_ = 0;
     Clock::time_point gap_{}, log_seen_{};
+    Clock::time_point filter_at_{}, filter_expires_{};
+    uint64_t filtered_plots_ = 0;
 public:
+    // Keep the first reservation to one observer poll. When eligible lookups
+    // have completed recently, use their observed p95 within the reader's budget.
+    std::chrono::nanoseconds lookup_reservation(Clock::time_point at, uint64_t deadline_ns) const
+    {
+        if (!deadline_ns) return {};
+        std::array<uint64_t, limit> elapsed{};
+        size_t n = 0;
+        for (size_t i = 0; i < count_; ++i)
+        {
+            auto const& r = recent_[i].record;
+            if (r.counts_known && r.eligible && r.at <= at && at - r.at <= std::chrono::seconds(30))
+                elapsed[n++] = r.response_ns;
+        }
+        uint64_t estimate = std::chrono::duration_cast<std::chrono::nanoseconds>(farming_log_poll_interval).count();
+        if (n)
+        {
+            auto rank = elapsed.begin() + (95 * n - 1) / 100;
+            std::nth_element(elapsed.begin(), rank, elapsed.begin() + n);
+            estimate = std::max(estimate, *rank);
+        }
+        return std::chrono::nanoseconds(std::min(estimate, deadline_ns / 2));
+    }
     void add(FarmingServiceRecord const& value, uint64_t deadline_ns)
     {
         if (value.log_seen) log_seen_ = std::max(value.at, log_seen_);
         if (value.gap) { gap_ = std::max(value.at, gap_); return; }
         if (value.log_seen) return;
+        if (value.filter_pass)
+        {
+            if (value.eligible && value.at > filter_at_)
+            {
+                filter_at_ = value.at;
+                filtered_plots_ = value.eligible;
+                filter_expires_ = value.at + lookup_reservation(value.at, deadline_ns);
+            }
+            return;
+        }
         if (count_ == limit) gap_ = std::max(recent_[next_].record.at, gap_);
         recent_[next_] = {value, deadline_ns}; next_ = (next_ + 1) % limit;
         count_ = std::min(count_ + 1, limit);
@@ -48,6 +89,11 @@ public:
         std::array<uint64_t, limit> elapsed{};
         FarmingServiceWindow result; result.incomplete = gap_ != Clock::time_point{} && gap_ >= first;
         result.log_observed = log_seen_ != Clock::time_point{} && log_seen_ >= first;
+        if (filter_at_ <= now && now < filter_expires_)
+        {
+            result.filtered_plots = filtered_plots_;
+            result.filter_expires = filter_expires_;
+        }
         Clock::time_point last{};
         bool counts = true, deadlines = true;
         uint64_t feedback = 0, slow = 0;

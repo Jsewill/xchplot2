@@ -286,6 +286,10 @@ that guarantee. When the effective filter shrinks, some collection numbers alias
 Window scheduling also correlates neighboring signage points; a planner must
 evaluate consecutive challenges, including carried-over work.
 
+During a fill, a local Chia reader can also identify eligible PoS2 groups at
+the next signage point and give their drives priority. The Farm view shows
+the forecast alongside measured lookup times. [Monitor the farm while plotting](dashboard.md#monitor-the-farm-while-plotting)
+
 Within one group-ID family, balancing member counts across collection slots
 minimizes the largest eligible group when each slot holds one file and the drive
 has no other eligible work. In `plan --json`, each destination’s

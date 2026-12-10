@@ -815,22 +815,26 @@ public:
             stream_state::stamp(options_.root / "config" / "config.yaml") == config_stamp_ &&
             stream_state::stamp(options_.executable) == executable_stamp_, "native farm adapter executable or configuration changed");
     }
-    Json rpc(AdapterOperation operation, uint32_t height = 0)
+    Json rpc(AdapterOperation operation, uint32_t number = 0, std::string_view request_hash = {}, uint32_t page_size = 0)
     {
         unchanged();
         char const* service = "harvester";
         switch (operation)
         {
         case AdapterOperation::full_node_version: case AdapterOperation::full_node_network: case AdapterOperation::full_node_constants:
-        case AdapterOperation::full_node_state: case AdapterOperation::full_node_block_record: case AdapterOperation::full_node_connections: service = "full_node"; break;
+        case AdapterOperation::full_node_state: case AdapterOperation::full_node_block_record: case AdapterOperation::full_node_connections:
+        case AdapterOperation::full_node_recent_signage: service = "full_node"; break;
         case AdapterOperation::farmer_version: case AdapterOperation::farmer_network: case AdapterOperation::farmer_connections:
-        case AdapterOperation::farmer_harvesters: case AdapterOperation::farmer_harvesters_summary: case AdapterOperation::farmer_pool_state: service = "farmer"; break;
+        case AdapterOperation::farmer_harvesters: case AdapterOperation::farmer_harvesters_summary: case AdapterOperation::farmer_pool_state:
+        case AdapterOperation::farmer_signage: case AdapterOperation::farmer_filter_plots: service = "farmer"; break;
         case AdapterOperation::solver_version: case AdapterOperation::solver_network: case AdapterOperation::solver_connections: case AdapterOperation::solver_state: service = "solver"; break;
         default: break;
         }
-        if (auto found = services_.find(service); found != services_.end()) return found->second->rpc(operation, height);
+        if (auto found = services_.find(service); found != services_.end()) return found->second->rpc(operation, number, request_hash, page_size);
         AdapterCommand command; command.operation = operation; command.root = options_.root; command.executable = options_.executable;
-        command.height = height;
+        if (operation == AdapterOperation::farmer_filter_plots) { command.page = number; command.page_size = page_size; }
+        else command.height = number;
+        command.request_hash = request_hash;
         command.background_health = options_.background_health;
         // DrChia's published Chia 2.2-based RPC exposes no get_version.
         // Record CLI implementation provenance honestly; get_plots supplies
@@ -917,18 +921,13 @@ inline bool matches_reviewed_reader(Session const& session, HarvesterAdapterOpti
         return session.matches_reader_identity(current->identity) && current->version == version && current->reader == name(options.kind);
     return session.matches_reader_identity(plot.reader_identity) && plot.reader_version == version && plot.reader == name(options.kind);
 }
-inline LiveNetworkProjection projection(Session& session)
+inline void read_v2_constants(Json const& constants, LiveNetworkProjection& result)
 {
-    LiveNetworkProjection result; result.source = session.source(); result.captured_at = inventory_detail::timestamp();
-    result.version = version(session.rpc(AdapterOperation::full_node_version));
-    result.reader_version = version(session.rpc(AdapterOperation::harvester_version)); result.reader_identity = session.reader_identity();
-    auto network = session.rpc(AdapterOperation::full_node_network); result.network = inventory_detail::string(network, "network_name");
-    auto response = session.rpc(AdapterOperation::full_node_constants); auto const& constants = inventory_detail::required_field(response, "constants");
     result.genesis_challenge = hex_string(inventory_detail::required_field(constants, "GENESIS_CHALLENGE"), 32);
     result.hard_fork2_height = inventory_detail::integer(constants, "HARD_FORK2_HEIGHT");
     result.min_strength = inventory_detail::integer(constants, "MIN_PLOT_STRENGTH"); result.max_strength = inventory_detail::integer(constants, "MAX_PLOT_STRENGTH");
     result.plot_size = inventory_detail::integer(constants, "PLOT_SIZE_V2");
-    require(!result.network.empty() && result.min_strength <= result.max_strength && result.max_strength <= 255 && result.plot_size >= 18 && result.plot_size <= 50,
+    require(result.min_strength <= result.max_strength && result.max_strength <= 255 && result.plot_size >= 18 && result.plot_size <= 50,
         "native network constants have unsupported v2 parameters");
     auto const* bits = profile_detail::field(constants, "NUMBER_ZERO_BITS_PLOT_FILTER_V2");
     auto const* heights = profile_detail::field(constants, "PLOT_FILTER_V2_RELATIVE_HEIGHT");
@@ -944,7 +943,27 @@ inline LiveNetworkProjection projection(Session& session)
             result.filter_reduction_heights.push_back(uint32_t(height));
         }
     }
+}
+inline LiveNetworkProjection projection(Session& session)
+{
+    LiveNetworkProjection result; result.source = session.source(); result.captured_at = inventory_detail::timestamp();
+    result.version = version(session.rpc(AdapterOperation::full_node_version));
+    result.reader_version = version(session.rpc(AdapterOperation::harvester_version)); result.reader_identity = session.reader_identity();
+    auto network = session.rpc(AdapterOperation::full_node_network); result.network = inventory_detail::string(network, "network_name");
+    auto response = session.rpc(AdapterOperation::full_node_constants);
+    require(!result.network.empty(), "native network constants have unsupported v2 parameters");
+    read_v2_constants(inventory_detail::required_field(response, "constants"), result);
     result.available = true; return result;
+}
+inline uint8_t base_plot_filter_bits(LiveNetworkProjection const& projection, uint64_t last_transaction)
+{
+    require(projection.initial_filter_bits.has_value(), "live full node did not report the PoS2 filter schedule required for replacement eligibility");
+    auto const initial = *projection.initial_filter_bits;
+    if (last_transaction <= projection.hard_fork2_height) return initial;
+    auto const relative_height = last_transaction - projection.hard_fork2_height;
+    auto const& heights = projection.filter_reduction_heights;
+    auto const reached = std::find_if(heights.begin(), heights.end(), [&](uint32_t offset) { return relative_height >= offset; });
+    return uint8_t(initial - std::min<size_t>(initial, size_t(heights.end() - reached)));
 }
 inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, LiveNetworkProjection const& projection)
 {
@@ -966,16 +985,8 @@ inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& 
     require(peak_height <= UINT32_MAX && last_transaction <= peak_height, "invalid transaction height in the live full-node peak");
     require(last_transaction >= projection.hard_fork2_height,
         "replacement PoS2 consensus is not active at the observed last transaction height");
-    require(projection.initial_filter_bits.has_value(), "live full node did not report the PoS2 filter schedule required for replacement eligibility");
     // Chia's max_plot_strength subtracts the base filter bits still in effect.
-    // Offsets are fork-relative and the first reached entry counts all remaining reductions.
-    auto const relative_height = last_transaction - projection.hard_fork2_height;
-    auto const& heights = projection.filter_reduction_heights;
-    auto const reached = relative_height == 0 ? heights.end() :
-        std::find_if(heights.begin(), heights.end(), [&](uint32_t offset) { return relative_height >= offset; });
-    int const initial = *projection.initial_filter_bits;
-    int const remaining_bits = initial - int(std::min<size_t>(initial, size_t(heights.end() - reached)));
-    int const active_max = int(projection.max_strength) - remaining_bits;
+    int const active_max = int(projection.max_strength) - base_plot_filter_bits(projection, last_transaction);
     require(int(expected.strength) <= active_max, "replacement strength " + std::to_string(expected.strength) +
         " exceeds the active maximum " + std::to_string(active_max) + " at last transaction height " + std::to_string(last_transaction));
     uint64_t timestamp = 0;
@@ -1111,6 +1122,37 @@ inline void service_network(Session& session, AdapterOperation operation, Networ
         hex_string(inventory_detail::required_field(response, "genesis_challenge"), 32) == reviewed.genesis_challenge,
         "target farmer or solver is configured for a different network");
 }
+inline std::pair<ServiceConnection, ServiceConnection> bound_service_pair(HarvesterAdapterOptions const& options,
+    std::vector<ServiceConnection> const& first, std::vector<ServiceConnection> const& second,
+    uint64_t first_role, uint64_t second_role, char const* service, bool reverse = false)
+{
+    auto found = options.services.find(service);
+    if (found == options.services.end()) return service_pair(first, second, first_role, second_role, reverse);
+    auto const& binding = found->second;
+    require(inventory_detail::hex(binding.node_id, 32) && inventory_detail::hex(binding.farmer_node_id, 32),
+        "explicit service link requires reciprocal reviewed TLS node identities");
+    return service_pair(first, second, first_role, second_role, reverse,
+        reverse ? binding.farmer_node_id : binding.node_id, reverse ? binding.node_id : binding.farmer_node_id);
+}
+struct ReceiverGeneration { std::string host; uint64_t port = 0, files = 0; long double generation = 0; };
+inline Json const& selected_harvester_receiver(Session& session, Json const& response, ServiceConnection const& peer)
+{
+    auto const& rows = inventory_detail::required_field(response, "harvesters");
+    require(rows.kind == Json::array && rows.items.size() <= session.memory_bytes() /
+        (16 * (sizeof(OtherHarvesterObservation) + sizeof(ReceiverGeneration) + 256)), "target farmer harvester observations exceed their memory grant");
+    Json const* found = nullptr;
+    for (auto const& row : rows.items)
+    {
+        session.running(); auto const& connection = inventory_detail::required_field(row, "connection");
+        if (hex_string(inventory_detail::required_field(connection, "node_id"), 32) != peer.node) continue;
+        auto const host = inventory_detail::string(connection, "host");
+        require(!found && (host == peer.host || (!loopback_peer(host).empty() && loopback_peer(host) == loopback_peer(peer.host))) &&
+            inventory_detail::integer(connection, "port") == peer.peer,
+            "target farmer receiver differs from its matched live harvester connection"); found = &row;
+    }
+    require_service_available(found, "target farmer has no synchronized receiver for the connected selected harvester");
+    return *found;
+}
 class TargetServices
 {
     Session& session_;
@@ -1118,7 +1160,6 @@ class TargetServices
     Json const* receiver_ = nullptr;
     std::array<ServiceConnection, 3> farmer_links_;
     long double generation_ = 0;
-    struct ReceiverGeneration { std::string host; uint64_t port = 0, files = 0; long double generation = 0; };
     std::map<std::string, ReceiverGeneration> other_generations_;
     std::string pool_hash_, pool_key_, farmer_version_, solver_version_, reviewed_network_;
     void pool_route()
@@ -1169,23 +1210,7 @@ class TargetServices
         pool = std::move(observed); pool_mode = pool.mode;
     }
     Json const& receiver(Json const& response) const
-    {
-        auto const& rows = inventory_detail::required_field(response, "harvesters");
-        require(rows.kind == Json::array && rows.items.size() <= session_.memory_bytes() /
-            (16 * (sizeof(OtherHarvesterObservation) + sizeof(ReceiverGeneration) + 256)), "target farmer harvester observations exceed their memory grant");
-        Json const* found = nullptr;
-        for (auto const& row : rows.items)
-        {
-            session_.running(); auto const& connection = inventory_detail::required_field(row, "connection");
-            if (hex_string(inventory_detail::required_field(connection, "node_id"), 32) != farmer_links_[0].node) continue;
-            auto const host = inventory_detail::string(connection, "host");
-            require(!found && (host == farmer_links_[0].host || (!loopback_peer(host).empty() && loopback_peer(host) == loopback_peer(farmer_links_[0].host))) &&
-                inventory_detail::integer(connection, "port") == farmer_links_[0].peer,
-                "target farmer receiver differs from its matched live harvester connection"); found = &row;
-        }
-        require_service_available(found, "target farmer has no synchronized receiver for the connected selected harvester");
-        return *found;
-    }
+    { return selected_harvester_receiver(session_, response, farmer_links_[0]); }
 public:
     std::string pool_mode;
     TargetPoolState pool;
@@ -1209,19 +1234,9 @@ public:
         auto solver = service_connections(session, AdapterOperation::solver_connections);
         // NodeType values and advertised-port semantics are from the pinned
         // Chia peer protocol. Farmer TLS identities can differ by channel.
-        auto pair = [&](auto const& first, auto const& second, uint64_t first_role, uint64_t second_role, char const* service, bool reverse = false)
-        {
-            auto found = options.services.find(service);
-            if (found == options.services.end()) return service_pair(first, second, first_role, second_role, reverse);
-            auto const& binding = found->second;
-            require(inventory_detail::hex(binding.node_id, 32) && inventory_detail::hex(binding.farmer_node_id, 32),
-                "explicit service link requires reciprocal reviewed TLS node identities");
-            return service_pair(first, second, first_role, second_role, reverse,
-                reverse ? binding.farmer_node_id : binding.node_id, reverse ? binding.node_id : binding.farmer_node_id);
-        };
-        farmer_links_[0] = pair(harvester, farmer, 2, 3, "harvester", true).second;
-        farmer_links_[1] = pair(farmer, node, 3, 1, "full_node").first;
-        farmer_links_[2] = pair(farmer, solver, 3, 8, "solver").first;
+        farmer_links_[0] = bound_service_pair(options, harvester, farmer, 2, 3, "harvester", true).second;
+        farmer_links_[1] = bound_service_pair(options, farmer, node, 3, 1, "full_node").first;
+        farmer_links_[2] = bound_service_pair(options, farmer, solver, 3, 8, "solver").first;
         {
             auto state = session.rpc(AdapterOperation::solver_state);
             require_service_available(profile_detail::boolean(inventory_detail::required_field(state, "started")), "target PoS2 solver has not completed startup");
@@ -1303,10 +1318,18 @@ public:
 } // namespace adapter_detail
 
 // Optional tuning observations from a selected reader's local or forwarded log.
-// Read newly appended complete records only. A log is not service readiness,
-// resource capacity or a deadline guarantee; absent/stale formats stay unknown.
-// The supported message is emitted after real signage-point lookups finish:
-// chia/harvester/harvester_api.py, new_signage_point_harvester().
+// Chia's full node announces the CC/RC VDF output hashes for a finished
+// signage point. The CC hash identifies the point in get_recent_signage_point_or_eos.
+struct FarmingSignagePoint
+{
+    std::chrono::steady_clock::time_point at{};
+    uint32_t index = 0, total = 0;
+    std::string sp_hash, reward_chain_sp;
+};
+
+// Read newly appended complete records only. The harvester logs the selected
+// plot count immediately after filtering and the response time after lookup.
+// The full node can supply a separate signage-point observation in a shared log.
 class FarmingLogSampler
 {
 public:
@@ -1368,9 +1391,10 @@ public:
     }
     std::optional<uint64_t> sample(Clock::time_point now = Clock::now(),
         std::chrono::system_clock::time_point wall = std::chrono::system_clock::now(),
-        std::function<void(FarmingServiceRecord const&)> const& observe = {})
+        std::function<void(FarmingServiceRecord const&)> const& observe = {},
+        std::function<void(FarmingSignagePoint const&)> const& observe_signage = {})
     {
-        if (path_.empty() || (polled_ != Clock::time_point{} && now >= polled_ && now - polled_ < std::chrono::milliseconds(250))) return {};
+        if (path_.empty() || (polled_ != Clock::time_point{} && now >= polled_ && now - polled_ < farming_log_poll_interval)) return {};
         polled_ = now;
         auto gap = [&] { if (observe) { FarmingServiceRecord record; record.at = now; record.gap = true; observe(record); } };
         auto log_seen = [&] { if (observe) { FarmingServiceRecord record; record.at = now; record.log_seen = true; observe(record); } };
@@ -1447,6 +1471,14 @@ public:
                     if (observe) observe(*value);
                 }
                 else if (line.find("plots were eligible for farming") != line.npos && line.find("harvester.harvester") != line.npos) gap();
+                else if (observe && line.find(" plots passed the plot filter") != line.npos)
+                {
+                    if (auto filtered = filter_pass(line, now, wall)) observe(*filtered);
+                }
+                else if (observe_signage && line.find("Finished signage point ") != line.npos)
+                {
+                    if (auto point = signage_point(line, now, wall)) observe_signage(*point);
+                }
                 first = end + 1;
             }
             partial_.erase(0, first);
@@ -1473,22 +1505,10 @@ public:
         long double seconds = 0; std::istringstream number{std::string(value)}; number.imbue(std::locale::classic());
         number >> seconds;
         if (!number || !number.eof() || !std::isfinite(seconds) || seconds < 0 || seconds > 3600) return {};
-        std::tm time{}; time.tm_isdst = -1;
-        std::istringstream timestamp{std::string(line.substr(0, 19))}; timestamp >> std::get_time(&time, "%Y-%m-%dT%H:%M:%S");
-        if (!timestamp || line[19] != '.' || line[23] != ' ' ||
-            line.substr(20, 3).find_first_not_of("0123456789") != line.npos) return {};
-        auto const epoch = std::mktime(&time); if (epoch < 0) return {};
-        auto const millis = (line[20] - '0') * 100 + (line[21] - '0') * 10 + (line[22] - '0');
-        auto const observed = std::chrono::system_clock::from_time_t(epoch) + std::chrono::milliseconds(millis);
-        if (observed > wall || wall - observed > std::chrono::seconds(30)) return {};
-        FarmingServiceRecord record; record.at = now - std::chrono::duration_cast<Clock::duration>(wall - observed);
+        auto const observed = log_time(line, now, wall); if (!observed) return {};
+        FarmingServiceRecord record; record.at = *observed;
         record.response_ns = uint64_t(std::llround(seconds * 1000000000.L));
         auto const eligible = line.find(" plots were eligible for farming"), total = line.find(" s. Total ", at);
-        auto number_at = [](std::string_view digits, uint64_t& out)
-        {
-            auto const parsed = std::from_chars(digits.data(), digits.data() + digits.size(), out);
-            return parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size();
-        };
         if (eligible != line.npos && total != line.npos)
         {
             auto const prefix = line.substr(0, eligible);
@@ -1502,6 +1522,75 @@ public:
         return record;
     }
 private:
+    static bool number_at(std::string_view digits, auto& out)
+    {
+        auto const parsed = std::from_chars(digits.data(), digits.data() + digits.size(), out);
+        return parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size();
+    }
+    static std::optional<Clock::time_point> log_time(std::string_view line, Clock::time_point now,
+        std::chrono::system_clock::time_point wall)
+    {
+        std::tm time{}; time.tm_isdst = -1;
+        std::istringstream timestamp{std::string(line.substr(0, 19))}; timestamp >> std::get_time(&time, "%Y-%m-%dT%H:%M:%S");
+        if (!timestamp || line[19] != '.' || line[23] != ' ' ||
+            line.substr(20, 3).find_first_not_of("0123456789") != line.npos) return {};
+        auto const original = time;
+        auto const epoch = std::mktime(&time);
+        if (epoch < 0 || original.tm_year != time.tm_year || original.tm_mon != time.tm_mon || original.tm_mday != time.tm_mday ||
+            original.tm_hour != time.tm_hour || original.tm_min != time.tm_min || original.tm_sec != time.tm_sec) return {};
+        auto const millis = (line[20] - '0') * 100 + (line[21] - '0') * 10 + (line[22] - '0');
+        auto const observed = std::chrono::system_clock::from_time_t(epoch) + std::chrono::milliseconds(millis);
+        if (observed > wall || wall - observed > std::chrono::seconds(30)) return {};
+        return now - std::chrono::duration_cast<Clock::duration>(wall - observed);
+    }
+    static std::string_view log_message(std::string_view line, std::string_view source, std::string_view level)
+    {
+        if (line.size() < 24 || line.size() > 4096) return {};
+        auto const colon = line.find(':', 24); if (colon == line.npos) return {};
+        auto const logger = profile_detail::trim(line.substr(24, colon - 24));
+        if (logger != source)
+        {
+            auto const space = logger.find(' ');
+            if (space == logger.npos || !space || space > 128 || logger.substr(space + 1) != source ||
+                logger.substr(0, space).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.+_!-") != logger.npos) return {};
+        }
+        auto const message = profile_detail::trim(line.substr(colon + 1));
+        return message.starts_with(level) ? profile_detail::trim(message.substr(level.size())) : std::string_view{};
+    }
+    static std::optional<FarmingServiceRecord> filter_pass(std::string_view line, Clock::time_point now,
+        std::chrono::system_clock::time_point wall)
+    {
+        auto message = log_message(line, "harvester chia.harvester.harvester", "DEBUG ");
+        constexpr std::string_view prefix = "new_signage_point_harvester ", suffix = " plots passed the plot filter";
+        if (!message.starts_with(prefix) || !message.ends_with(suffix) || message.size() <= prefix.size() + suffix.size()) return {};
+        uint32_t passed = 0;
+        if (!number_at(message.substr(prefix.size(), message.size() - prefix.size() - suffix.size()), passed)) return {};
+        auto const at = log_time(line, now, wall); if (!at) return {};
+        FarmingServiceRecord record; record.at = *at; record.filter_pass = true; record.eligible = passed;
+        return record;
+    }
+    static std::optional<FarmingSignagePoint> signage_point(std::string_view line, Clock::time_point now,
+        std::chrono::system_clock::time_point wall)
+    {
+        auto message = log_message(line, "full_node chia.full_node.full_node", "INFO ");
+        constexpr std::string_view timer = "\xe2\x8f\xb2\xef\xb8\x8f  ", prefix = "Finished signage point ", cc = ": CC: ", rc = " RC: ";
+        if (message.starts_with(timer)) message.remove_prefix(timer.size());
+        if (!message.starts_with(prefix)) return {};
+        message.remove_prefix(prefix.size());
+        auto const slash = message.find('/'), hashes = message.find(cc);
+        FarmingSignagePoint point;
+        if (slash == message.npos || hashes == message.npos || slash >= hashes ||
+            !number_at(message.substr(0, slash), point.index) || !number_at(message.substr(slash + 1, hashes - slash - 1), point.total) ||
+            !point.index || point.index >= point.total || point.total > UINT8_MAX) return {};
+        message.remove_prefix(hashes + cc.size());
+        if (message.size() != 64 + rc.size() + 64 || message.substr(64, rc.size()) != rc) return {};
+        auto const challenge = message.substr(0, 64), reward = message.substr(64 + rc.size());
+        constexpr std::string_view hex = "0123456789abcdef";
+        if (challenge.find_first_not_of(hex) != message.npos || reward.find_first_not_of(hex) != message.npos) return {};
+        auto const at = log_time(line, now, wall); if (!at) return {};
+        point.at = *at; point.sp_hash = challenge; point.reward_chain_sp = reward;
+        return point;
+    }
     std::filesystem::path path_, config_;
     stream_state::Stamp config_stamp_;
     std::string config_identity_, config_digest_;
@@ -1510,112 +1599,6 @@ private:
     std::string partial_;
     bool discard_line_ = false;
     Clock::time_point polled_{}, began_{};
-};
-
-// An ordinary fill owner can observe its selected reader.
-// The scheduler and every dashboard share these observations.
-class LocalFarmingService
-{
-public:
-    std::shared_ptr<DiskIoGovernor> const governor;
-private:
-    using Clock = FarmingLogSampler::Clock;
-    std::vector<FarmingLogSampler> samplers_;
-    uint64_t deadline_ns_;
-    std::jthread thread_;
-    LocalFarmingService(std::vector<FarmingLogSampler> samplers, uint64_t deadline_ns, std::vector<DiskIoGovernor::FarmingScope> scopes)
-        : governor(std::make_shared<DiskIoGovernor>(DiskIoGovernor::sample_device, 4096,
-              DiskIoGovernor::Mode::observed_farm, std::move(scopes))), samplers_(std::move(samplers)), deadline_ns_(deadline_ns) {}
-    bool sample()
-    {
-        bool seen = false;
-        std::optional<FarmingServiceRecord> slowest;
-        auto const now = Clock::now();
-        auto const wall = std::chrono::system_clock::now();
-        for (size_t i = 0; i < samplers_.size(); ++i) samplers_[i].sample(now, wall, [&](FarmingServiceRecord const& record)
-        {
-            governor->record_farming_service(record, deadline_ns_, i);
-            seen |= record.log_seen;
-            if (governor->scoped() || record.log_seen || record.gap) return;
-            // A fast zero-eligible completion cannot demonstrate spare I/O
-            // capacity for an eligible lookup. A slow response can still
-            // signal pressure, even when the reader omits the eligible count.
-            if ((record.counts_known && record.eligible) || (deadline_ns_ && record.response_ns >= deadline_ns_ / 2))
-                if (!slowest || record.response_ns >= slowest->response_ns) slowest = record;
-        });
-        if (slowest) governor->observe_farming(slowest->response_ns, deadline_ns_, false, slowest->at);
-        if (governor->scoped()) governor->refresh_farming_sources(now);
-        return seen;
-    }
-public:
-    std::filesystem::path const& local_log() const { return samplers_.front().path(); }
-    static uint64_t memory_bound(size_t readers = 1) { return FarmingLogSampler::memory_bound(readers) + sizeof(LocalFarmingService); }
-    uint64_t memory_bytes() const { return memory_bound(samplers_.size()); }
-    static std::unique_ptr<LocalFarmingService> start(std::optional<std::filesystem::path> const& local_root, uint64_t deadline_ns,
-        uint64_t grant, std::vector<DiskIoGovernor::FarmingScope> scopes = {}, std::span<StorageDevice const> destinations = {}) noexcept
-    {
-        try
-        {
-            bool const scoped = !scopes.empty();
-            if (grant < memory_bound(scopes.size() + size_t(local_root.has_value())) + DiskIoGovernor::initial_memory_bytes()) return {};
-            std::optional<FarmingLogSampler> local;
-            if (local_root)
-            {
-                HarvesterAdapterOptions options; options.root = profile_detail::chia_root(*local_root);
-                std::vector<std::string> directories;
-                local.emplace(options, true, scoped ? &directories : nullptr);
-                if (local->path().empty() && !scoped) return {};
-                if (local && scoped)
-                {
-                    auto source = std::find_if(scopes.begin(), scopes.end(), [&](auto const& s) { return s.log == local->path(); });
-                    if (source == scopes.end()) source = scopes.insert(scopes.end(), {local->path(), {}});
-                    for (auto const& name : directories)
-                    {
-                        auto path = file_io::native_path(name); std::error_code error;
-                        if (!std::filesystem::is_directory(path, error)) continue;
-                        StorageDevice device;
-                        try { device = storage_device(path); }
-                        catch (std::runtime_error const&) { continue; } // Other configured directories may still have proven coverage.
-                        for (auto const& candidate : destinations)
-                            if (DiskIoGovernor::shares_storage(device, candidate) &&
-                                std::none_of(source->devices.begin(), source->devices.end(), [&](auto const& saved)
-                                    { return saved.filesystem == candidate.filesystem && saved.drives == candidate.drives; }))
-                                source->devices.push_back(candidate);
-                    }
-                }
-            }
-            std::vector<FarmingLogSampler> samplers;
-            if (scoped)
-            {
-                samplers.reserve(scopes.size());
-                for (auto const& scope : scopes)
-                {
-                    if (local && local->path() == scope.log) samplers.push_back(std::move(*local));
-                    else samplers.emplace_back(scope.log);
-                }
-            }
-            else if (local) samplers.push_back(std::move(*local));
-            if (samplers.empty()) return {};
-            std::unique_ptr<LocalFarmingService> result(new LocalFarmingService(std::move(samplers), deadline_ns, std::move(scopes)));
-            if (result->governor->memory_bytes() > grant - result->memory_bytes()) return {};
-            if (!result->sample() && !scoped) return {};
-            result->thread_ = std::jthread([service = result.get()](std::stop_token stop)
-            {
-                try
-                {
-                    std::mutex mutex; std::condition_variable_any wake; std::unique_lock lock(mutex);
-                    while (!stop.stop_requested())
-                    {
-                        wake.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return false; });
-                        if (!stop.stop_requested()) service->sample();
-                    }
-                }
-                catch (std::exception const&) {} // A lost observer expires from the governor.
-            });
-            return result;
-        }
-        catch (std::exception const&) { return {}; }
-    }
 };
 
 // The catalog is immutable throughout an invocation. Keep its path and reader
@@ -2009,51 +1992,6 @@ inline void observe_farming_health(HarvesterAdapterOptions const& options, Netwo
     adapter_detail::TargetServices services(session, options, reviewed, observed, expected, true);
     services.finish(); session.unchanged();
 }
-class FarmingHealthMonitor
-{
-    using Clock = std::chrono::steady_clock;
-    mutable std::mutex mutex_;
-    bool healthy_ = false;
-    Clock::time_point observed_{}, slow_until_{};
-    std::jthread thread_;
-public:
-    FarmingHealthMonitor(HarvesterAdapterOptions options, NetworkProjection reviewed, uint8_t k, uint8_t strength,
-        TargetServiceExpectation expected)
-    {
-        options.retirement = nullptr; options.revalidation = nullptr;
-        // Health has its own CPU reservation. Leave the first inherited lane to foreground RPCs.
-        options.background_health = true;
-        options.limits.memory_bytes = farming_health_memory_bytes;
-        options.limits.max_output_bytes = options.limits.memory_bytes / 64;
-        thread_ = std::jthread([this, options = std::move(options), reviewed = std::move(reviewed), k, strength,
-            expected = std::move(expected)](std::stop_token stop) mutable
-        {
-            auto const cancelled = options.limits.cancelled;
-            options.limits.cancelled = [stop, cancelled] { return stop.stop_requested() || (cancelled && cancelled()); };
-            while (!options.limits.cancelled())
-            {
-                bool healthy = false;
-                try { observe_farming_health(options, reviewed, k, strength, expected); healthy = true; }
-                catch (std::exception const&) {}
-                { std::lock_guard lock(mutex_); healthy_ = healthy; observed_ = Clock::now(); }
-                auto const next = Clock::now() + std::chrono::seconds(5);
-                while (!options.limits.cancelled() && Clock::now() < next) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-        });
-    }
-    void observe_latency(uint64_t elapsed_ns, uint64_t deadline_ns)
-    {
-        if (!deadline_ns || elapsed_ns < deadline_ns / 2) return;
-        std::lock_guard lock(mutex_); slow_until_ = Clock::now() + std::chrono::seconds(30);
-    }
-    std::string reason() const
-    {
-        std::lock_guard lock(mutex_); auto const now = Clock::now();
-        if (!healthy_ || now < observed_ || now - observed_ > std::chrono::seconds(40)) return "unavailable-farming-health";
-        if (now < slow_until_) return "degraded-farming-response";
-        return {};
-    }
-};
 namespace adapter_detail
 {
 inline void observe_inventory(FarmInventory& inventory, HarvesterAdapterOptions const& options, Session& session,

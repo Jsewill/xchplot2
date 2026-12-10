@@ -38,6 +38,8 @@ Press **3** in the plotting machine’s dashboard to see which workers have deli
 
 Add `--compute off` to a fill for local-only plotting. For a **replot** with a remote worker, run `compute create` on the plotting machine and `compute join` on the worker **before reviewing or starting** the migration. [Pool setup and limits](guides/compute.md)
 
+If this machine also farms the drives, open **Farm** to see recent lookup times. With a compatible local PoS2 harvester, `fill` can predict which drives have plots eligible for the next lookup. It briefly yields those drives to farming while other drives can keep plotting. [Monitor the farm while plotting](guides/dashboard.md#monitor-the-farm-while-plotting)
+
 ### Preview the drives or resume later
 
 `xchplot2 plan /mnt/farm` shows the selected drives. On a new fill a parent with eligible mounted drives selects them automatically. Use `--discover-drives /mnt/farm` to require mounted drives at any depth, or `--directory-only` to use the parent itself. [Destination selection](guides/fill.md#select-destinations)

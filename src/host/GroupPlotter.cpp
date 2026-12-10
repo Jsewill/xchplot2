@@ -29,6 +29,7 @@
 #include "host/GroupOutputIndex.hpp"
 #include "host/GroupFarmResources.hpp"
 #include "host/GroupFarmAdapters.hpp"
+#include "host/GroupLocalFarmingService.hpp"
 #include "host/GroupFarmRetirement.hpp"
 #include "host/GroupFarmReplotResources.hpp"
 #include "host/GroupWriter.hpp"
@@ -345,7 +346,7 @@ public:
 #endif
 
 void dashboard_lookup(group_grow::DashboardFrame& frame, std::string source, std::string scope,
-                      group_grow::FarmingServiceWindow window, uint64_t deadline)
+                      group_grow::FarmingServiceWindow window, uint64_t deadline, std::chrono::steady_clock::time_point sampled_at)
 {
     using Frame = group_grow::DashboardFrame;
     if (frame.farm_observations.size() == Frame::farm_source_limit) { ++frame.omitted_farm_observations; return; }
@@ -368,16 +369,21 @@ void dashboard_lookup(group_grow::DashboardFrame& frame, std::string source, std
         detail += !window.lookup_pressure ? " Lookup pressure unknown." :
             *window.lookup_pressure ? " Recent completions indicate lookup pressure." : " No lookup pressure observed.";
     }
-    else detail = window.log_observed ? "Log observed. No recorded lookup completions in the last 30 s." :
+    else detail = window.log_observed || window.filtered_plots ? "Log observed. No recorded lookup completions in the last 30 s." :
         "No recent harvester log evidence.";
+    if (window.filtered_plots)
+        detail += " " + group_grow::dashboard_plot_count(window.filtered_plots) + " passed the harvester filter.";
+    if (window.forecast_plots)
+        detail += " The PoS2 filter forecast at capture was " + group_grow::dashboard_filter_forecast(window) + ".";
     if (window.incomplete) detail += " Partial log coverage.";
     auto const row = frame.rows[Frame::farm].size();
     frame.add(Frame::farm, source, detail + " " + scope, Frame::Section::lookups);
-    // The expiry is a private absolute monotonic time used by the local governor.
+    // The feedback expiry is private to the governor. The feed transmits
+    // only remaining lifetimes for filter observations and forecasts.
     window.feedback_expires = {};
     frame.farm_observations.push_back({std::move(source), std::move(scope), window,
         deadline ? std::optional{deadline} : std::nullopt,
-        row < frame.rows[Frame::farm].size() ? std::optional{row} : std::nullopt});
+        row < frame.rows[Frame::farm].size() ? std::optional{row} : std::nullopt, sampled_at});
 }
 
 void dashboard_farm_io(group_grow::DashboardFrame& frame, Arguments const& args,
@@ -395,15 +401,17 @@ void dashboard_farm_io(group_grow::DashboardFrame& frame, Arguments const& args,
     else if (governor->limits_io(now))
         io_detail = std::to_string(io.active) + " active permits, limit " + std::to_string(io.limit) + ".";
     else io_detail = "Ordinary disk concurrency.";
+    if (io.lookup_priority) io_detail += " Eligible PoS2 plots have I/O priority on their drives.";
     io_detail += io.farming_known ? " Recent lookup feedback is available." : " Current lookup pressure is unknown.";
     frame.add(Frame::farm, "Plotting disk I/O", std::move(io_detail), Frame::Section::farm_io);
     if (migration_readers) return;
     if (!governor->scoped())
     {
         auto const window = governor->farming_service(now);
-        if (!unscoped_log.empty() || window.completions || window.log_observed || window.incomplete)
+        if (!unscoped_log.empty() || window.completions || window.log_observed || window.incomplete ||
+            window.filtered_plots || window.forecast_plots)
             dashboard_lookup(frame, unscoped_log.empty() ? "Harvester log" : unscoped_log,
-                "Plotting I/O managed by this owner.", window, deadline);
+                "Plotting I/O managed by this owner.", window, deadline, now);
         return;
     }
     auto const count = std::min(governor->farming_sources(), Frame::farm_source_limit);
@@ -423,7 +431,7 @@ void dashboard_farm_io(group_grow::DashboardFrame& frame, Arguments const& args,
             scope += ".";
         }
         dashboard_lookup(frame, source.log.empty() ? "Local harvester" : file_io::path_text(source.log),
-            std::move(scope), governor->farming_service(now, i), deadline);
+            std::move(scope), governor->farming_service(now, i), deadline, now);
     }
     frame.omitted_farm_observations += governor->farming_sources() - count;
     frame.omitted[Frame::farm] += governor->farming_sources() - count;
@@ -596,13 +604,15 @@ public:
                     }
                     catch (std::exception const&) { frame.add(Frame::resources,"Local hardware","Sample unavailable"); }
                     auto const deadline = farm_deadline_.load(std::memory_order_relaxed);
-                    dashboard_farm_io(frame, args_, now, deadline, unscoped_log_, !reader_histories_.empty(), selected_destinations_);
+                    auto const farm_now = std::chrono::steady_clock::now();
+                    dashboard_farm_io(frame, args_, farm_now, deadline, unscoped_log_, !reader_histories_.empty(), selected_destinations_);
                     for (size_t i = 0; i < reader_histories_.size(); ++i)
                     {
                         group_grow::FarmingServiceWindow window;
-                        { std::lock_guard source_lock(reader_mutex_); window = reader_histories_[i].window(now); }
+                        { std::lock_guard source_lock(reader_mutex_); window = reader_histories_[i].window(farm_now); }
+                        if (args_.disk_io) args_.disk_io->include_farming_forecast(window, i, farm_now);
                         dashboard_lookup(frame, file_io::path_text(migration_logs_[i].path()),
-                            "Reviewed migration. Plotting I/O uses combined source and target feedback.", window, deadline);
+                            "Reviewed migration. Plotting I/O uses combined source and target feedback.", window, deadline, farm_now);
                     }
                     frame.omitted_farm_observations += omitted_readers_;
                     frame.omitted[Frame::farm] += omitted_readers_;
@@ -611,9 +621,10 @@ public:
                         std::string detail = "Live harvester feedback is unavailable for this job.";
                         if (args_.command == "fill" && args_.directory_farm && !args_.replot)
                         {
-                            if (args_.farming_detect_local) detail += " Check the selected local Chia root and its harvester log.";
+                            if (args_.farming_observation_off && args_.harvester_logs.empty()) detail = "Local lookup monitoring was turned off for this run.";
+                            else if (args_.farming_detect_local) detail += " Check the selected local Chia root and its harvester log.";
                             else if (!args_.harvester_logs.empty()) detail += " Check that the selected log files can be read on the plotting host.";
-                            else detail += " On the fill command, use --harvester local for a local Chia reader or --harvester-log DIR FILE for a forwarded log.";
+                            else detail += " Automatic monitoring looks for a local Chia plot directory on the same storage. Use --harvester local to select a reader or --harvester-log DIR FILE for a forwarded log.";
                         }
                         frame.add(Frame::farm, "Harvester lookups", std::move(detail), Frame::Section::farm_status);
                     }
@@ -19701,6 +19712,9 @@ thread_local std::span<FixtureDrive const> fixture_drives;
 int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* farm = nullptr,
                           std::span<NamedGroup const> named = {}, std::string unscoped_log = {})
 {
+    auto require_host_ram = [](bool fits, auto const& message) {
+        if (!fits) throw group_grow::FarmingResourceError(message, true);
+    };
     bool const recovery_only = farm && farm->recovery_only();
     if (farm && farm->state.capacity_fill && farm->all_replicas)
     {
@@ -19798,7 +19812,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     uint64_t metadata = sum(sum(farm ? farm->metadata : product(paths.size(), mib), path_metadata(args.temporary)),
         product(paths.size(), 64 * sizeof(group_grow::ConstructionRun)));
     metadata = sum(metadata, path_metadata(publication_directories));
-    require(metadata < args.max_ram, "destination metadata exceeds --max-host-ram");
+    require_host_ram(metadata < args.max_ram, "destination metadata exceeds --max-host-ram");
     group_grow::StorageProbeCache probes;
     std::vector<group_grow::StorageDevice> devices; devices.reserve(paths.size());
     std::vector<std::optional<Output>> guards; guards.reserve(paths.size());
@@ -19889,7 +19903,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         {
             require(guards[i].has_value() && args.resume, "external construction requires its destination and --resume");
             metadata = sum(metadata, external_metadata(*inspections[i]));
-            require(metadata < args.max_ram, "saved destination metadata exceeds --max-host-ram");
+            require_host_ram(metadata < args.max_ram, "saved destination metadata exceeds --max-host-ram");
             if (args.temporary.empty() || args.temporary_from_policy)
                 for (auto const& grant : inspections[i]->external.scratch)
                     if (std::find(roots.begin(), roots.end(), file_io::native_path(grant.directory)) == roots.end())
@@ -19912,7 +19926,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         next->metadata_bytes = sum(external_metadata(*next->recovery), sum(sizeof(GroupSuccessor),
             sum(next->path.native().capacity() + 1, next->requested.memo.capacity())));
         metadata = sum(metadata, next->metadata_bytes);
-        require(metadata < args.max_ram, "saved farming successor metadata exceeds --max-host-ram");
+        require_host_ram(metadata < args.max_ram, "saved farming successor metadata exceeds --max-host-ram");
         spaces[devices[i].filesystem].allocated = sum(spaces[devices[i].filesystem].allocated,
             sum(next->guard.allocated, next->guard.auxiliary_allocated));
         if (args.temporary.empty() || args.temporary_from_policy) for (auto const& grant : next->recovery->external.scratch)
@@ -19921,7 +19935,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         saved_successors[i] = std::move(next);
     }
     metadata = sum(metadata, path_metadata(roots));
-    require(metadata < args.max_ram, "destination metadata exceeds --max-host-ram");
+    require_host_ram(metadata < args.max_ram, "destination metadata exceeds --max-host-ram");
     std::unique_ptr<group_grow::ScratchPool> scratch_pool;
     std::vector<uint64_t> minimum_peaks(paths.size(), 0);
     std::map<std::string, uint64_t> output_room;
@@ -19986,7 +20000,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     if (track_generation)
         metadata = sum(metadata, product(paths.size(), sizeof(group_grow::WorkerGenerationProgress) + 64));
 #endif
-    require(metadata < args.max_ram, "destination and storage topology metadata exceed --max-host-ram");
+    require_host_ram(metadata < args.max_ram, "destination and storage topology metadata exceed --max-host-ram");
     enum class Work { append, recover, prepare_finish, finish, recover_finish, fallback_input };
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     struct SharedFreshAttempt
@@ -20209,7 +20223,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     unsigned const workers = args.workers ? unsigned(args.workers) : std::max(1u, group_grow::profile_detail::logical_cpus());
     uint64_t const scheduler_memory = group_grow::CodecScheduler::memory_bytes(workers);
     metadata = sum(metadata, scheduler_memory); fixed = sum(fixed, scheduler_memory);
-    require(fixed < args.max_ram, "codec scheduler metadata exceeds --max-host-ram");
+    require_host_ram(fixed < args.max_ram, "codec scheduler metadata exceeds --max-host-ram");
     auto cpu_scheduler = std::make_shared<group_grow::CodecScheduler>(workers);
     backend->cpu_scheduler = cpu_scheduler;
     backend->configure_network(args);
@@ -20402,7 +20416,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 (!farm || !farm->state.capacity_fill || farm->lanes[i].ordinal < farm->state.directories[i].sealed_files);
             audit_peak = std::max(audit_peak, sum(fixed, audit.memory_bytes(
                 std::max(uint16_t(1), uint16_t(d.saved.target_members - d.saved.old_members)), args.member_storage == "compact")));
-            require(audit_peak <= args.max_ram, "saved destination workspace exceeds --max-host-ram");
+            require_host_ram(audit_peak <= args.max_ram, "saved destination workspace exceeds --max-host-ram");
             static_cast<group_grow::Stats&>(d.metrics) = audit.stats();
         }
         if (recovery_only)
@@ -21155,11 +21169,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool const tune_destination = d.destination_publications && individual_formats && supply.slots &&
             (try_format || d.destination_publications->observed(pool_shape));
         bool farming_pressure = false;
-        if (auto const& governor = args.disk_io; (pooled_hdd || tune_destination) && governor && governor->covers(devices[d.owner]))
-        {
-            auto const status = governor->status();
-            farming_pressure = status.farming_known && status.pressured;
-        }
+        if (auto const& governor = args.disk_io; (pooled_hdd || tune_destination) && governor)
+            farming_pressure = governor->farming_pressured(devices[d.owner]);
         uint64_t remaining_pool_members = 0;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         std::optional<bool> finite_output;
@@ -22135,7 +22146,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         uint64_t const engine_bytes = sum(engine->memory_bytes(batch, args.member_storage == "compact"), input_bytes);
         uint64_t const actual = sum(engine_bytes, batch_metadata(batch));
         uint64_t const peak = std::max(generation_peak(actual), transfer_peak(actual));
-        require(peak <= args.max_ram,
+        require_host_ram(peak <= args.max_ram,
             "active destination workspace exceeds --max-host-ram");
         require(fits_fallback(actual), "active destination consumed compact-input fallback headroom");
         // A published prefix can already fill its grant while the farm still
@@ -22614,7 +22625,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         else
         {
             uint64_t const extra = d.prefunded_rows ? 0 : sizeof(Output) * 4;
-            require(sum(sum(sum(fixed, extra), retained()), backend->retained()) <= args.max_ram,
+            require_host_ram(sum(sum(sum(fixed, extra), retained()), backend->retained()) <= args.max_ram,
                 "farming output metadata and retained buffers exceed --max-host-ram");
             if (d.prefunded_rows) --d.prefunded_rows;
             lane.outputs.push_back(output); metadata = sum(metadata, extra); fixed = sum(fixed, extra);
@@ -23712,7 +23723,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         total.generation_overlap_members = sum(total.generation_overlap_members, producer.overlap_members);
         total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, producer.peak);
         total.record_generation(backend->mode, producer.generation_peak);
-        require(sum(sum(fixed, retained()), backend->retained()) <= args.max_ram,
+        require_host_ram(sum(sum(fixed, retained()), backend->retained()) <= args.max_ram,
             "prefetched members exceed shared memory admission");
         return generated != 0;
     };
@@ -25211,11 +25222,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 }, !d.engine->external);
             task.fill_stop = wanted ? producer.fill_stop : Producer::FillStop::requested;
             require(!wanted || !task.members.empty(), "destination producer returned an empty batch");
-            require(!d.needs_resume || task.members.size() == wanted, "saved destination batch exceeds --max-host-ram");
+            require_host_ram(!d.needs_resume || task.members.size() == wanted, "saved destination batch exceeds --max-host-ram");
             producer.admit_engine(task.members);
             total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, producer.peak);
             total.peak_modeled_bytes = std::max(total.peak_modeled_bytes, sum(sum(fixed, retained()), backend->retained()));
-            require(total.peak_modeled_bytes <= args.max_ram, "queued destination buffers exceed --max-host-ram");
+            require_host_ram(total.peak_modeled_bytes <= args.max_ram, "queued destination buffers exceed --max-host-ram");
             total.generation_overlap_members = sum(total.generation_overlap_members, producer.overlap_members);
             total.record_generation(backend->mode, producer.generation_peak);
             if (writing && wanted) ++total.drive_overlap_batches;
@@ -27593,18 +27604,22 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     });
     if (!effective.disk_io) effective.disk_io = std::make_shared<DiskIoGovernor>();
     std::vector<FarmingLogSampler> farming_samples;
-    auto add_sampler = [&](HarvesterAdapterOptions const& route)
+    auto add_sampler = [&](HarvesterAdapterOptions const& route) -> std::optional<size_t>
     {
         FarmingLogSampler sampler(route);
-        if (sampler.path().empty()) return;
-        if (std::none_of(farming_samples.begin(), farming_samples.end(), [&](auto const& old)
+        if (sampler.path().empty()) return {};
+        auto const found = std::find_if(farming_samples.begin(), farming_samples.end(), [&](auto const& old)
         {
             std::error_code error;
             return old.path() == sampler.path() || fs::equivalent(old.path(), sampler.path(), error);
-        })) farming_samples.push_back(std::move(sampler));
+        });
+        if (found != farming_samples.end()) return size_t(found - farming_samples.begin());
+        farming_samples.push_back(std::move(sampler));
+        return farming_samples.size() - 1;
     };
     for (auto const* route : source_routes) add_sampler(*route);
-    add_sampler(target_options);
+    auto const target_reader = add_sampler(target_options);
+    FarmingLookupObserver lookahead;
     uint64_t farming_deadline_ns = 0;
     for (auto const& workload : replot_resources(inputs).workloads) if (product(workload.deadline_us, 1000) && (!farming_deadline_ns || product(workload.deadline_us, 1000) < farming_deadline_ns))
         farming_deadline_ns = product(workload.deadline_us, 1000);
@@ -27618,13 +27633,30 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     auto const status_review = startup_journal.authority ? startup_journal.authority->metadata->path / "grow-replot.review" : args.from_plan;
     ProgressReporter migration_progress(monitor_args, review.farm.job_id, farming_deadline_ns, {}, farming_samples,
         fill_status_command(monitor_args, status_review, "--from-plan"));
+    auto const farming_io = effective.disk_io;
     auto sample_farming = [&](size_t reader)
     {
-        return farming_samples[reader].sample(FarmingLogSampler::Clock::now(), std::chrono::system_clock::now(),
-            [&](FarmingServiceRecord const& record) {
-                effective.disk_io->record_farming_service(record, farming_deadline_ns);
-                migration_progress.sample_reader(reader, record, farming_deadline_ns);
-            });
+        auto const now = FarmingLogSampler::Clock::now();
+        bool const forecasting = reader == target_reader && lookahead.memory_bytes();
+        auto receive = [&](FarmingServiceRecord const& record) {
+            if (record.filter_pass && args.farming_observation_off) return;
+            farming_io->record_farming_service(record, farming_deadline_ns);
+            migration_progress.sample_reader(reader, record, farming_deadline_ns);
+            if (forecasting && record.gap) lookahead.invalidate();
+        };
+        auto const wall = std::chrono::system_clock::now();
+        if (reader != target_reader) return farming_samples[reader].sample(now, wall, receive);
+        auto elapsed = forecasting ? farming_samples[reader].sample(now, wall, receive,
+            [&](auto const& point) { lookahead.observe(point); }) : farming_samples[reader].sample(now, wall, receive);
+        lookahead.apply(*farming_io, reader, farming_deadline_ns, now);
+        return elapsed;
+    };
+    auto sample_readers = [&](FarmingHealthMonitor* health) {
+        for (size_t i = 0; i < farming_samples.size(); ++i) if (auto const elapsed = sample_farming(i))
+        {
+            farming_io->observe_farming(*elapsed, farming_deadline_ns);
+            if (health) health->observe_latency(*elapsed, farming_deadline_ns);
+        }
     };
     for (size_t i = 0; i < farming_samples.size(); ++i) (void)sample_farming(i);
     effective.parent_progress = migration_progress.state;
@@ -27988,10 +28020,17 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     std::unique_ptr<FarmingHealthMonitor> farming_health;
     if (replot_resources(inputs).adaptive)
     {
-        farming_health = std::make_unique<FarmingHealthMonitor>(target_options, inventory.network, keys.k, keys.strength, service);
-        gate.farming_health([&] { return farming_health->reason(); });
+        if (target_reader && !args.farming_observation_off)
+        {
+            try { lookahead.start(target_options, farming_health_memory_bytes, false); }
+            catch (std::exception const&) {} // Required migration supervision can run on its own.
+        }
         farming_deadline_ns = uint64_t(review.farm.config.deadline_seconds * 1000000000);
         migration_progress.farming_deadline(farming_deadline_ns);
+        // This existing supervised lane continues sampling during verification, publication and waits.
+        farming_health = std::make_unique<FarmingHealthMonitor>(target_options, inventory.network, keys.k, keys.strength, service,
+            lookahead.memory_bytes() ? &lookahead : nullptr, [&](FarmingHealthMonitor& health) { sample_readers(&health); });
+        gate.farming_health([&] { return farming_health->reason(); });
     }
     auto require_historical_destinations = [&]
     {
@@ -28305,6 +28344,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     auto control_policy = replot_control_policy(journal.state.farm);
     refresh_controls = [&]
     {
+        if (!farming_health) sample_readers(nullptr);
         FarmingUpdateMailbox mailbox(control_policy, legacy_metadata, false, args.max_ram, destinations, {}, true, journal.authority ? file_io::native_path(journal.state.authority_directory) : fs::path{});
         controls = farming_control_view(control_policy, mailbox.records(), mailbox.control_state());
         for (auto const& owner : migration_owners) if (owner) owner->activity(activity, controls.digest);
@@ -29460,11 +29500,6 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                         refresh_controls();
                         if (controls.effective(size_t(plan.lane)) == "paused")
                         { pause_reason = "ordinary-pause"; resource_pause.store(true, std::memory_order_release); return; }
-                        for (size_t i = 0; i < farming_samples.size(); ++i) if (auto const elapsed = sample_farming(i))
-                        {
-                            effective.disk_io->observe_farming(*elapsed, farming_deadline_ns);
-                            if (farming_health) farming_health->observe_latency(*elapsed, farming_deadline_ns);
-                        }
                         auto admission = gate.poll_active(current);
                         if (admission.allowed) admission = gate.poll_active(future);
                         effective.disk_io->observe_pressure(!admission.allowed);
@@ -30644,6 +30679,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
 {
     auto const cancelled = args.cancelled;
     bool use_selected_compute = false, try_other_compute = false;
+    bool release_forecast_ram = false, release_automatic_log_ram = false;
 #ifdef XCHPLOT2_GROUP_COMMANDS
     bool create_fill_pool = args.create_fill_pool && args.command == "fill" && !args.plan_only;
     std::optional<fs::file_time_type> checked_pool_selection;
@@ -31298,7 +31334,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         farm->select_available();
         bool const work = std::any_of(farm->lanes.begin(), farm->lanes.end(), [&](auto const& lane)
             { return farm->maximum(args, size_t(&lane - farm->lanes.data())) != 0; });
-        int result = 0; bool interrupted = false;
+        int result = 0; bool interrupted = false, borrowed_forecast_ram = false, borrowed_automatic_log_ram = false;
         auto execution = args;
 #ifdef XCHPLOT2_GROUP_COMMANDS
         auto const local_budget = std::tuple{watched->revision, sum(execution.max_ram, execution.compute_reserved_ram), shapes};
@@ -31394,20 +31430,37 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             std::unique_ptr<LocalFarmingService> monitor;
             if (work && !args.protected_resources && !args.disk_io)
             {
-                auto const deadline = uint64_t(farm->state.config.deadline_seconds * 1e9L), grant = (execution.max_ram - farm->metadata) / 8;
-                if (args.farming_detect_local || !args.harvester_logs.empty())
+                auto const deadline = uint64_t(farm->state.config.deadline_seconds * 1e9L);
+                auto grant = (execution.max_ram - std::min(execution.max_ram, farm->metadata)) / 8;
+                auto const local_reader = replot_adapter(args);
+                std::error_code local_error;
+                bool const auto_local = !release_automatic_log_ram && !args.farming_observation_off && !args.farming_profile_set && !args.farming_profile && args.harvester_logs.empty() &&
+                    fs::is_regular_file(local_reader.root / "config/config.yaml", local_error);
+                if (auto_local || args.farming_detect_local || !args.harvester_logs.empty())
                 {
+                    bool forecast = !release_forecast_ram;
+                    if (forecast && !execution.automatic_compute && (auto_local || args.farming_detect_local)) try
+                    {
+                        auto price = execution; price.compute_mode = "off";
+                        if (auto const minimum = farm->minimum_construction_ram(price))
+                            grant = std::min(grant, minimum->budget - std::min(minimum->minimum, minimum->budget));
+                    }
+                    catch (std::exception const&) { forecast = false; } // The normal constructor still owns admission.
                     std::vector<group_grow::DiskIoGovernor::FarmingScope> scopes;
                     std::vector<group_grow::StorageDevice> destinations;
-                    if (!reader_destinations.empty())
+                    if (auto_local || !reader_destinations.empty())
                     {
                         std::map<fs::path, size_t> available_devices;
                         for (size_t lane = 0; lane < farm->lanes.size(); ++lane)
                         {
                             if (!farm->available[lane] || !group_grow::farming_member(farm->state.directories[lane])) continue;
                             auto const path = farm->directory_path(lane);
-                            available_devices.emplace(path, destinations.size());
-                            destinations.push_back(group_grow::storage_device(path));
+                            try {
+                                auto device = group_grow::storage_device(path);
+                                available_devices.emplace(path, destinations.size());
+                                destinations.push_back(std::move(device));
+                            }
+                            catch (std::runtime_error const&) { if (!auto_local) throw; }
                         }
                         for (auto const& [log, selected] : reader_destinations)
                         {
@@ -31417,8 +31470,10 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                                     source.devices.push_back(destinations[at->second]);
                         }
                     }
-                    monitor = LocalFarmingService::start(args.farming_detect_local ? std::optional{args.chia_root} : std::nullopt,
-                        deadline, grant, std::move(scopes), destinations);
+                    monitor = LocalFarmingService::start(auto_local || args.farming_detect_local ? std::optional{local_reader.root} : std::nullopt,
+                        deadline, grant, std::move(scopes), destinations, forecast ? &local_reader : nullptr, auto_local);
+                    borrowed_forecast_ram = monitor && monitor->forecasting();
+                    borrowed_automatic_log_ram = monitor && auto_local;
                 }
             }
             if (monitor)
@@ -31440,10 +31495,21 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
 #endif
         catch (std::exception const& error)
         {
-#ifdef XCHPLOT2_GROUP_COMMANDS
             auto const* budget = dynamic_cast<group_grow::FarmingResourceError const*>(&error);
-            if (!use_selected_compute && !execution.automatic_compute && fill_broker && execution.compute_session == fill_broker &&
-                ((budget && budget->memory_budget) || dynamic_cast<std::bad_alloc const*>(&error)))
+            bool const insufficient_ram = (budget && budget->memory_budget) || dynamic_cast<std::bad_alloc const*>(&error);
+            if (insufficient_ram && (borrowed_forecast_ram || borrowed_automatic_log_ram))
+            {
+                // An exact recovered workspace or GPU partition may exceed the CPU preflight.
+                // Reload the committed job with its original construction allowance.
+                if (borrowed_forecast_ram) release_forecast_ram = true;
+                else release_automatic_log_ram = true;
+                if (args.dashboard_job) args.dashboard_job->decision("Returning optional farm monitoring RAM to plotting", error.what());
+                if (!args.quiet && (!args.dashboard || !args.dashboard->active()))
+                    std::cerr << "[fill] returning optional farm monitoring RAM to plotting: " << error.what() << '\n';
+            }
+            else
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            if (!use_selected_compute && !execution.automatic_compute && fill_broker && execution.compute_session == fill_broker && insufficient_ram)
             {
                 // A GPU or an exact recovered shape can require more than the CPU
                 // preflight could price. Give the original local allowance one attempt.

@@ -7,6 +7,7 @@
 #include "host/GroupStorageTopology.hpp"
 #include "host/Utf8.hpp"
 #include <atomic>
+#include <charconv>
 #include <cstring>
 #include <condition_variable>
 #include <cwctype>
@@ -235,6 +236,7 @@ public:
         size_t drives = 0, active = 0, limit = 1;
         bool farming_known = false, pressured = false;
         uint64_t completed_bytes = 0, waits = 0;
+        bool lookup_priority = false;
     };
     enum class Mode { protected_farm, observed_farm };
     struct FarmingScope { std::filesystem::path log; std::vector<StorageDevice> devices; };
@@ -268,9 +270,9 @@ public:
         for (auto& source : sources_)
         {
             auto const window = source.history.window(now);
-            source.known_until = window.feedback_expires;
-            source.pressure_until = !source.scope.devices.empty() && window.lookup_pressure.value_or(false) ?
-                window.feedback_expires : Clock::time_point{};
+            source.known_until = std::max(window.feedback_expires, window.filter_expires);
+            source.pressure_until = source.scope.devices.empty() ? Clock::time_point{} :
+                std::max(window.filter_expires, window.lookup_pressure.value_or(false) ? window.feedback_expires : Clock::time_point{});
             latest = std::max(latest, source.pressure_until);
         }
         observed_limit_until_.store(latest.time_since_epoch().count(), std::memory_order_relaxed);
@@ -283,7 +285,9 @@ public:
     bool limits_io(Clock::time_point now = Clock::now()) const
     {
         if (mode_ == Mode::protected_farm) return true;
-        return now.time_since_epoch().count() < observed_limit_until_.load(std::memory_order_relaxed);
+        auto const ticks = now.time_since_epoch().count();
+        return ticks < observed_limit_until_.load(std::memory_order_relaxed) ||
+            ticks < filter_until_.load(std::memory_order_relaxed) || forecast_may_apply(now);
     }
 
     void register_device(StorageDevice const& device, std::optional<uint64_t> filesystem = {})
@@ -471,10 +475,11 @@ public:
     };
     Permit acquire(StorageDevice const& device, size_t requested, std::function<void()> const& check_running = {})
     {
-        if (device.nonrotating && !device.drives.empty()) return Permit(nullptr, &device, requested);
+        if (device.nonrotating && !device.drives.empty() && !forecast_may_apply(Clock::now())) return Permit(nullptr, &device, requested);
         register_device(device);
         std::unique_lock lock(mutex_);
-        if (scoped() && !scoped_pressure(device, Clock::now())) return Permit(this, &device, requested, false);
+        if (auto const now = Clock::now(); !forecast_covers(device, now) && !regular_limit(device, now))
+            return Permit(this, &device, requested, false);
         require(pending_.size() < 4096, "too many queued disk operations");
         uint64_t const ticket = ++ticket_; pending_.push_back({ticket, &device});
         try
@@ -500,9 +505,9 @@ public:
     }
     std::optional<Permit> try_acquire(StorageDevice const& device, size_t requested, Clock::time_point now = Clock::now())
     {
-        if (device.nonrotating && !device.drives.empty()) return Permit(nullptr, &device, requested);
+        if (device.nonrotating && !device.drives.empty() && !forecast_may_apply(now)) return Permit(nullptr, &device, requested);
         register_device(device); std::lock_guard lock(mutex_); poll_locked(now);
-        if (scoped() && !scoped_pressure(device, now)) return Permit(this, &device, requested, false);
+        if (!forecast_covers(device, now) && !regular_limit(device, now)) return Permit(this, &device, requested, false);
         if (!pending_.empty() && (!scoped() || !queued_turn(0, device, now))) return {};
         return try_acquire_locked(device, requested, now);
     }
@@ -524,17 +529,38 @@ public:
         {
             size_t pressured = 0; bool known = false;
             for (auto const& source : sources_) { pressured += now < source.pressure_until; known |= now < source.known_until; }
-            return {drives_.size(), active_, pressured, known, pressured != 0, completed_bytes_, waits_};
+            return {drives_.size(), active_, pressured, known, pressured != 0, completed_bytes_, waits_, forecast_may_apply(now)};
         }
-        return {drives_.size(), active_, limit_, farming_known(now), now < pressure_until_ && limits_io(now), completed_bytes_, waits_};
+        bool const filter = now.time_since_epoch().count() < filter_until_.load(std::memory_order_relaxed);
+        return {drives_.size(), active_, filter ? 1 : limit_, farming_known(now) || filter,
+            (now < pressure_until_ && observed_limiting(now)) || filter, completed_bytes_, waits_, forecast_may_apply(now)};
     }
     // A job-wide planning decision can only use an unscoped local observer.
     bool pressured(StorageDevice const* device = nullptr) const
     {
         auto const now = Clock::now();
+        if (device && forecast_may_apply(now))
+        {
+            std::lock_guard lock(mutex_);
+            if (forecast_covers(*device, now)) return true;
+        }
         if (!scoped()) return status(now).pressured;
         std::lock_guard lock(mutex_); return device && !(device->nonrotating && !device->drives.empty()) && scoped_pressure(*device, now);
     }
+    bool farming_pressured(StorageDevice const& device, Clock::time_point now = Clock::now()) const
+    {
+        std::lock_guard lock(mutex_);
+        if (forecast_covers(device, now)) return true;
+        if (scoped()) return !(device.nonrotating && !device.drives.empty()) && scoped_pressure(device, now);
+        return now.time_since_epoch().count() < filter_until_.load(std::memory_order_relaxed) ||
+            (farming_known(now) && now < pressure_until_ && observed_limiting(now));
+    }
+    bool lookup_due(StorageDevice const& device, Clock::time_point now) const
+    {
+        if (!forecast_may_apply(now)) return false;
+        std::lock_guard lock(mutex_); return forecast_covers(device, now);
+    }
+    bool lookup_due(Clock::time_point now) const { return forecast_may_apply(now); }
     // Show the controller's existing bulk-service estimate without polling or
     // changing the feedback that governs construction.
     std::optional<std::pair<long double, long double>> observed_bulk_bandwidth(std::string const& leaf,
@@ -548,12 +574,90 @@ public:
         return std::pair{rate, rate * (1 - drive.occupied_fraction(now))};
     }
     void record_farming_service(FarmingServiceRecord const& record, uint64_t deadline_ns, size_t source = 0)
-    { std::lock_guard lock(mutex_); (scoped() ? sources_.at(source).history : farming_service_).add(record, deadline_ns); }
+    {
+        std::lock_guard lock(mutex_);
+        auto& history = scoped() ? sources_.at(source).history : farming_service_;
+        history.add(record, deadline_ns);
+        if (!scoped() && record.filter_pass && record.eligible)
+        {
+            auto const until = history.window(record.at).filter_expires.time_since_epoch().count();
+            if (until > filter_until_.load(std::memory_order_relaxed)) filter_until_.store(until, std::memory_order_relaxed);
+        }
+    }
+    // This hint belongs only to the locally bound reader and known filesystems.
+    // The regular governor continues to protect other observed farming activity.
+    void begin_farming_point(size_t source, unsigned index, Clock::time_point at, uint64_t deadline_ns)
+    {
+        std::lock_guard lock(mutex_);
+        if (source != forecast_source_ || index != forecast_point_ || forecast_volumes_.empty() || at <= forecast_at_ ||
+            at - forecast_at_ > 2 * forecast_period_) return;
+        auto const& history = scoped() ? sources_.at(source).history : farming_service_;
+        auto const spacing = forecast_due_ ? *forecast_due_ - forecast_at_ : forecast_period_;
+        auto const hold = std::min<Clock::duration>(spacing / 2, history.lookup_reservation(at, deadline_ns));
+        active_volumes_.swap(forecast_volumes_);
+        active_begin_.store(at.time_since_epoch().count(), std::memory_order_relaxed);
+        active_until_.store((at + hold).time_since_epoch().count(), std::memory_order_relaxed);
+        changed_.notify_all();
+    }
+    void forecast_farming(size_t source, Clock::time_point at, unsigned index, Clock::duration period,
+                          uint64_t deadline_ns, uint64_t plots, std::span<uint64_t const> filesystems,
+                          std::optional<Clock::duration> spacing, Clock::duration jitter = {})
+    {
+        std::lock_guard lock(mutex_);
+        forecast_source_ = source;
+        forecast_volumes_.assign(filesystems.begin(), filesystems.end());
+        forecast_at_ = at; forecast_point_ = index; forecast_plots_ = plots;
+        forecast_period_ = period; forecast_due_.reset(); forecast_end_ = {};
+        Clock::time_point begin{}, end{};
+        if (plots && !filesystems.empty() && period > Clock::duration{})
+        {
+            // Eligibility lasts through the reader's freshness bound even when
+            // there is no reliable arrival estimate to schedule a hold against.
+            forecast_end_ = at + 2 * period;
+            if (spacing)
+            {
+                forecast_due_ = at + *spacing;
+                auto const& history = scoped() ? sources_.at(source).history : farming_service_;
+                auto const reserve = std::min<Clock::duration>(*spacing / 4, history.lookup_reservation(at, deadline_ns) + jitter);
+                auto const lead = std::min(reserve, std::max<Clock::duration>(jitter, farming_log_poll_interval));
+                begin = *forecast_due_ - lead; end = *forecast_due_ + reserve; forecast_end_ = end;
+            }
+        }
+        forecast_begin_.store(begin.time_since_epoch().count(), std::memory_order_relaxed);
+        forecast_until_.store(end.time_since_epoch().count(), std::memory_order_relaxed);
+        changed_.notify_all();
+    }
+    void clear_farming_forecast(size_t source)
+    {
+        std::lock_guard lock(mutex_);
+        if (source != forecast_source_) return;
+        forecast_at_ = forecast_end_ = {}; forecast_plots_ = 0;
+        forecast_volumes_ = {}; active_volumes_ = {};
+        forecast_until_.store(0, std::memory_order_relaxed); active_until_.store(0, std::memory_order_relaxed);
+        changed_.notify_all();
+    }
+    void include_farming_forecast(FarmingServiceWindow& result, size_t source, Clock::time_point now) const
+    {
+        std::lock_guard lock(mutex_);
+        if (source == forecast_source_ && now >= forecast_at_ && now < forecast_end_)
+        {
+            result.forecast_plots = forecast_plots_; result.forecast_point = forecast_point_;
+            if (forecast_due_) result.forecast_in_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::max(Clock::duration{}, *forecast_due_ - now)).count();
+            result.forecast_expires = forecast_end_;
+        }
+    }
     FarmingServiceWindow farming_service(Clock::time_point now = Clock::now(), size_t source = 0) const
-    { std::lock_guard lock(mutex_); return (scoped() ? sources_.at(source).history : farming_service_).window(now); }
+    {
+        FarmingServiceWindow result;
+        { std::lock_guard lock(mutex_); result = (scoped() ? sources_.at(source).history : farming_service_).window(now); }
+        include_farming_forecast(result, source, now);
+        return result;
+    }
     uint64_t memory_bytes() const
     {
-        std::lock_guard lock(mutex_); uint64_t bytes = initial_memory_bytes(pending_.capacity());
+        std::lock_guard lock(mutex_); uint64_t bytes = initial_memory_bytes(pending_.capacity()) +
+            (forecast_volumes_.capacity() + active_volumes_.capacity()) * sizeof(uint64_t);
         for (auto const& [key, value] : writes_)
             bytes += sizeof(key) + key.capacity() + 1 + sizeof(value) + 4 * sizeof(void*);
         bytes += sources_.capacity() * sizeof(Source);
@@ -651,6 +755,14 @@ private:
     std::vector<Pending> pending_;
     Clock::time_point sampled_{}, window_{}, pressure_until_{}, trial_after_{}, farming_at_{};
     std::atomic<Clock::duration::rep> observed_limit_until_{0};
+    std::atomic<Clock::duration::rep> filter_until_{0}, forecast_begin_{0}, forecast_until_{0}, active_begin_{0}, active_until_{0};
+    Clock::time_point forecast_at_{}, forecast_end_{};
+    std::optional<Clock::time_point> forecast_due_;
+    Clock::duration forecast_period_{};
+    size_t forecast_source_ = 0;
+    unsigned forecast_point_ = 0;
+    uint64_t forecast_plots_ = 0;
+    std::vector<uint64_t> forecast_volumes_, active_volumes_;
     size_t active_ = 0, limit_ = 1;
     uint64_t completed_bytes_ = 0, window_bytes_ = 0, waits_ = 0, selection_ = 0, ticket_ = 0;
     uint64_t farming_response_ = 0, farming_deadline_ = 0;
@@ -663,6 +775,7 @@ private:
     { return scoped() && !device.filesystem.empty() ? "filesystem " + device.filesystem : unknown_drive; }
     template<class Operation> void for_drives(StorageDevice const& device, Operation operation)
     {
+        if (device.nonrotating && !device.drives.empty()) return; // SSD forecast waits need no rotational pacing state.
         if (device.drives.empty()) operation(drives_.at(unresolved(device)));
         else for (auto const& name : device.drives) operation(drives_.at(name));
     }
@@ -670,15 +783,55 @@ private:
     { pending_.erase(std::find_if(pending_.begin(), pending_.end(), [&](Pending const& p) { return p.ticket == ticket; })); }
     bool scoped_pressure(StorageDevice const& device, Clock::time_point now) const
     { return std::any_of(sources_.begin(), sources_.end(), [&](auto const& s) { return now < s.pressure_until && s.covers(device); }); }
+    bool forecast_may_apply(Clock::time_point now) const
+    {
+        auto const ticks = now.time_since_epoch().count();
+        return (ticks < forecast_until_.load(std::memory_order_relaxed) && ticks >= forecast_begin_.load(std::memory_order_relaxed)) ||
+            (ticks < active_until_.load(std::memory_order_relaxed) && ticks >= active_begin_.load(std::memory_order_relaxed));
+    }
+    bool forecast_covers(StorageDevice const& device, Clock::time_point now) const
+    {
+        if (!forecast_may_apply(now)) return false;
+        uint64_t device_id = 0;
+        auto const end = device.filesystem.data() + device.filesystem.size();
+        auto const parsed = std::from_chars(device.filesystem.data(), end, device_id);
+        bool const numbered = parsed.ec == std::errc{} && parsed.ptr == end;
+        auto matches = [&](uint64_t id)
+        {
+            if (numbered && device_id == id) return true;
+            if (auto at = filesystems_.find(id); at != filesystems_.end())
+            {
+                auto const& target = at->second;
+                if (device.filesystem == target.filesystem || (!device.drives.empty() && !target.drives.empty() &&
+                        storage_may_overlap(device, target))) return true;
+            }
+            return false;
+        };
+        auto const ticks = now.time_since_epoch().count();
+        return (ticks < forecast_until_.load(std::memory_order_relaxed) && ticks >= forecast_begin_.load(std::memory_order_relaxed) &&
+                std::any_of(forecast_volumes_.begin(), forecast_volumes_.end(), matches)) ||
+            (ticks < active_until_.load(std::memory_order_relaxed) && ticks >= active_begin_.load(std::memory_order_relaxed) &&
+                std::any_of(active_volumes_.begin(), active_volumes_.end(), matches));
+    }
+    bool regular_limit(StorageDevice const& device, Clock::time_point now) const
+    {
+        if (device.nonrotating && !device.drives.empty()) return false;
+        if (scoped()) return scoped_pressure(device, now);
+        auto const ticks = now.time_since_epoch().count();
+        return observed_limiting(now) || ticks < filter_until_.load(std::memory_order_relaxed);
+    }
+    bool observed_limiting(Clock::time_point now) const
+    { return mode_ == Mode::protected_farm || now.time_since_epoch().count() < observed_limit_until_.load(std::memory_order_relaxed); }
     bool at_limit(StorageDevice const& device, Clock::time_point now) const
     {
-        if (!scoped()) return active_ >= limit_;
+        if (!scoped()) return active_ >= (now.time_since_epoch().count() < filter_until_.load(std::memory_order_relaxed) ? 1 : limit_);
         return std::any_of(sources_.begin(), sources_.end(), [&](auto const& s)
             { return s.active && now < s.pressure_until && s.covers(device); });
     }
     bool ready(StorageDevice const& device, Clock::time_point now)
     {
-        if (scoped() && !scoped_pressure(device, now)) return true;
+        if (forecast_covers(device, now)) return false;
+        if (!regular_limit(device, now)) return true;
         bool blocked = at_limit(device, now);
         for_drives(device, [&](Drive& drive) { blocked = blocked || drive.active || now < drive.next; });
         return !blocked;
@@ -699,7 +852,8 @@ private:
     }
     std::optional<Permit> try_acquire_locked(StorageDevice const& device, size_t requested, Clock::time_point now)
     {
-        if (scoped() && !scoped_pressure(device, now)) return Permit(this, &device, requested, false);
+        if (forecast_covers(device, now)) { ++waits_; return {}; }
+        if (!regular_limit(device, now)) return Permit(this, &device, requested, false);
         bool local = false, foreign = false;
         for_drives(device, [&](Drive& drive)
         { local = local || drive.active || now < drive.next; foreign = foreign || now < drive.foreign_until; });

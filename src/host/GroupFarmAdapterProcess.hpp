@@ -13,7 +13,7 @@ namespace group_grow::farm
 enum class AdapterOperation { reader_cli_version, harvester_version, harvester_plots, harvester_network,
     harvester_connections, full_node_version, full_node_network, full_node_constants, full_node_state, full_node_block_record, full_node_connections,
     farmer_version, farmer_network, farmer_connections, farmer_harvesters, farmer_harvesters_summary, farmer_pool_state,
-    solver_version, solver_network, solver_connections, solver_state };
+    solver_version, solver_network, solver_connections, solver_state, full_node_recent_signage, farmer_signage, farmer_filter_plots };
 struct AdapterCommand
 {
     AdapterOperation operation = AdapterOperation::harvester_version;
@@ -21,6 +21,8 @@ struct AdapterCommand
     unsigned threads = 1;
     uint32_t height = 0;
     bool background_health = false;
+    std::string request_hash;
+    uint32_t page = 0, page_size = 0;
 };
 struct AdapterResult
 {
@@ -56,6 +58,9 @@ inline std::vector<std::string> arguments(AdapterCommand const& command)
     case AdapterOperation::full_node_state: endpoint = "get_blockchain_state"; break;
     case AdapterOperation::full_node_block_record: endpoint = "get_block_record_by_height"; break;
     case AdapterOperation::full_node_connections: endpoint = "get_connections"; break;
+    case AdapterOperation::full_node_recent_signage: service = "full_node"; endpoint = "get_recent_signage_point_or_eos"; break;
+    case AdapterOperation::farmer_signage: service = "farmer"; endpoint = "get_signage_point"; break;
+    case AdapterOperation::farmer_filter_plots: service = "farmer"; endpoint = "get_harvester_plots_valid"; break;
     case AdapterOperation::farmer_version: service = "farmer"; endpoint = "get_version"; break;
     case AdapterOperation::farmer_network: service = "farmer"; endpoint = "get_network_info"; break;
     case AdapterOperation::farmer_connections: service = "farmer"; endpoint = "get_connections"; break;
@@ -73,6 +78,19 @@ inline std::vector<std::string> arguments(AdapterCommand const& command)
         command.operation == AdapterOperation::full_node_block_record || command.operation == AdapterOperation::full_node_connections) service = "full_node";
     result.insert(result.end(), {"--root-path", file_io::path_text(command.root), "rpc", service, endpoint});
     if (command.operation == AdapterOperation::full_node_block_record) result.push_back("{\"height\":" + std::to_string(command.height) + '}');
+    if (command.operation == AdapterOperation::full_node_recent_signage || command.operation == AdapterOperation::farmer_signage)
+    {
+        check(command.request_hash.size() == 64 && command.request_hash.find_first_not_of("0123456789abcdef") == command.request_hash.npos,
+            "native signage point requires a 32-byte hash");
+        result.push_back("{\"sp_hash\":\"" + command.request_hash + "\"}");
+    }
+    if (command.operation == AdapterOperation::farmer_filter_plots)
+    {
+        check(command.request_hash.size() == 64 && command.request_hash.find_first_not_of("0123456789abcdef") == command.request_hash.npos &&
+            command.page_size && command.page_size <= 1024, "invalid bounded farmer plot page");
+        result.push_back("{\"node_id\":\"" + command.request_hash + "\",\"page\":" + std::to_string(command.page) +
+            ",\"page_size\":" + std::to_string(command.page_size) + ",\"filter\":[{\"key\":\"size\",\"value\":null}],\"sort_key\":\"filename\"}");
+    }
     return result;
 }
 } // namespace adapter_process_detail

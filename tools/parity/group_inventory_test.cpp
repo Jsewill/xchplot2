@@ -1,10 +1,20 @@
 #include "host/GroupFarmAdapters.hpp"
+#include "host/GroupFarmFilterReader.hpp"
+#include "host/GroupLocalFarmingService.hpp"
 #include "host/GroupNativeIdentity.hpp"
 #include <iostream>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 using namespace group_grow;
 using namespace group_grow::farm;
 namespace fs = std::filesystem;
+std::string log_timestamp(std::chrono::system_clock::time_point when)
+{
+    auto const epoch = std::chrono::system_clock::to_time_t(when); auto time = *std::localtime(&epoch);
+    std::ostringstream out; out << std::put_time(&time, "%Y-%m-%dT%H:%M:%S") << ".000"; return out.str();
+}
 template<class Error = std::exception, class F> void rejects(F operation, char const* message)
 { bool failed = false; try { operation(); } catch (Error const&) { failed = true; } require(failed, message); }
 void append(std::vector<uint8_t>& out, uint64_t value, size_t bytes, bool little = false)
@@ -409,7 +419,8 @@ int fake_adapter(int argc, char** argv)
         if (endpoint == "get_harvesters" && flag("summary-only")) return 1;
         std::ifstream in(root / (flag("farmer-override") ? "farmer-plots.json" : "plots.json"));
         std::string raw = in ? std::string(std::istreambuf_iterator<char>(in), {}) : "{\"plots\":[]}";
-        auto parsed = profile_detail::JsonReader(raw, 16 * 1024 * 1024).read(); auto const count = inventory_detail::required_field(parsed, "plots").items.size();
+        auto parsed = profile_detail::JsonReader(raw, 16 * 1024 * 1024).read(); uint64_t count = inventory_detail::required_field(parsed, "plots").items.size();
+        if (std::ifstream n{root / "forecast-receiver-count"}) n >> count;
         auto const start = raw.find('['), end = raw.rfind(']'); require(start != raw.npos && end != raw.npos, "bad fake farmer registry");
         std::cout << "{\"success\":true,\"harvesters\":[{\"connection\":{\"node_id\":\"" << std::string(64, flag("farmer-mismatch") ? '6' : '3')
             << "\",\"host\":\"" << (flag("remote-peers") ? "10.0.0.1" : "127.0.0.1") << "\",\"port\":61934},\"syncing\":" << (flag("farmer-syncing") ? "{}" : "null")
@@ -430,6 +441,29 @@ int fake_adapter(int argc, char** argv)
         }
         std::cout << "]}";
     }
+    else if (endpoint == "get_harvester_plots_valid")
+    {
+        if (service != "farmer" || argc != 7 || !flag("forecast")) return 2;
+        auto request = profile_detail::JsonReader(argv[6], 65536).read();
+        auto const page = inventory_detail::integer(request, "page"), size = inventory_detail::integer(request, "page_size");
+        auto const& filter = inventory_detail::required_field(request, "filter");
+        if (!size || size > 1024 || inventory_detail::string(request, "node_id") != std::string(64, '3') || inventory_detail::string(request, "sort_key") != "filename" ||
+            filter.kind != profile_detail::Json::array || filter.items.size() != 1 || inventory_detail::string(filter.items[0], "key") != "size" ||
+            inventory_detail::required_field(filter.items[0], "value").kind != profile_detail::Json::null) return 2;
+        uint64_t count = 0; std::ifstream(root / "forecast-v2-count") >> count;
+        std::ofstream(root / "forecast-pages", std::ios::app) << page << '\n';
+        std::cout << "{\"success\":true,\"node_id\":\"" << std::string(64, flag("forecast-wrong-receiver") ? '4' : '3')
+            << "\",\"page\":" << page << ",\"page_count\":" << std::max<uint64_t>(1, (count + size - 1) / size) << ",\"total_count\":" << count << ",\"plots\":[";
+        for (uint64_t i = page * size; i < std::min(count, (page + 1) * size); ++i)
+        {
+            if (i != page * size) std::cout << ',';
+            auto const file = root / ("loaded-" + std::to_string(flag("forecast-duplicates") ? 0 : i) + ".gplot");
+            std::cout << "{\"filename\":"; profile_detail::quote(std::cout, file_io::path_text(file));
+            std::cout << ",\"size\":null,\"plot_id\":null,\"compression_level\":null,\"group_plot_id\":\"" << std::string(64, 'e')
+                << "\",\"strength\":2,\"meta_group\":19,\"group_size\":3,\"file_size\":1024,\"time_modified\":1}";
+        }
+        std::cout << "]}";
+    }
     else if (endpoint == "get_constants")
     {
         std::cout << "{\"success\":true,\"constants\":{\"GENESIS_CHALLENGE\":\"" << std::string(64, 'a')
@@ -437,7 +471,24 @@ int fake_adapter(int argc, char** argv)
         if (!flag("missing-filter-schedule"))
             std::cout << ",\"NUMBER_ZERO_BITS_PLOT_FILTER_V2\":9,\"PLOT_FILTER_V2_RELATIVE_HEIGHT\":[90,80,70,60,50,40,30,20,"
                 << (flag("zero-offset") ? 0 : 10) << ']';
+        if (flag("forecast")) std::cout << ",\"NUM_SPS_SUB_SLOT\":64,\"FILTER_WINDOW_SIZE\":16,\"SUB_SLOT_TIME_TARGET\":600,"
+            "\"MAX_EFFECTIVE_PLOT_FILTER_BITS\":15,\"MAX_SUB_SLOT_BLOCKS\":128";
         std::cout << "}}";
+    }
+    else if (endpoint == "get_signage_point" || endpoint == "get_recent_signage_point_or_eos")
+    {
+        std::string const cc(64, 'a'), rc(64, 'b'), slot(64, 'c'), filter(64, 'd');
+        if (!flag("forecast") || argc != 7 || argv[6] != "{\"sp_hash\":\"" + cc + "\"}") return 2;
+        std::ofstream(root / "forecast-points", std::ios::app) << endpoint << '\n';
+        if (endpoint == "get_signage_point" && service == "farmer")
+            std::cout << "{\"success\":true,\"signage_point\":{\"challenge_chain_sp\":\"" << cc << "\",\"reward_chain_sp\":\"" << rc
+                << "\",\"challenge_hash\":\"" << slot << "\",\"signage_point_index\":5}}";
+        else if (endpoint == "get_recent_signage_point_or_eos" && service == "full_node")
+            std::cout << "{\"success\":true,\"signage_point\":{\"cc_vdf\":{\"challenge\":\"" << (flag("forecast-fork") ? cc : slot)
+                << "\"},\"rc_vdf\":{\"challenge\":\"" << std::string(64, 'e') << "\"}},\"reverted\":" << (flag("forecast-reverted") ? "true" : "false")
+                << ",\"signage_point_index\":5,\"filter_challenge\":\""
+                << filter << "\",\"time_received\":" << std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) - (flag("forecast-stale") ? 60 : 0) << '}';
+        else return 2;
     }
     else if (endpoint == "get_plots")
     {
@@ -457,6 +508,13 @@ int fake_adapter(int argc, char** argv)
         auto const timestamp = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
         if (endpoint == "get_block_record_by_height")
         {
+            if (flag("forecast") && transaction && argc == 7 && argv[6] == "{\"height\":" + std::to_string(transaction - 1) + '}')
+            {
+                std::cout << "{\"success\":true,\"block_record\":{\"height\":" << transaction - 1 << ",\"timestamp\":" << timestamp
+                    << ",\"header_hash\":\"" << std::string(64, flag("forecast-wrong-parent") ? '8' : '7')
+                    << "\",\"reward_infusion_new_challenge\":\"" << std::string(64, flag("forecast-distant-slot") ? 'f' : 'e')
+                    << "\",\"finished_challenge_slot_hashes\":null}}"; return 0;
+            }
             if (argc != 7 || argv[6] != "{\"height\":" + std::to_string(transaction) + '}') return 2;
             std::cout << "{\"success\":true,\"block_record\":{\"height\":" << transaction
                 << ",\"timestamp\":" << (flag("stale-transaction") ? 0 : timestamp) << "}}";
@@ -467,7 +525,13 @@ int fake_adapter(int argc, char** argv)
             std::cout << "{\"success\":true,\"blockchain_state\":{\"sync\":{\"synced\":" << (flag("unsynced") ? "false" : "true")
                 << ",\"sync_mode\":false},\"peak\":{\"height\":" << (nontransaction ? transaction + 2 : transaction)
                 << ",\"prev_transaction_block_height\":" << (nontransaction ? transaction : transaction - 1)
-                << ",\"timestamp\":" << (nontransaction ? "null" : std::to_string(timestamp)) << "}}}";
+                << ",\"timestamp\":" << (nontransaction ? "null" : std::to_string(timestamp));
+            if (flag("forecast"))
+                std::cout << ",\"prev_hash\":\"" << std::string(64, '7') << "\",\"reward_infusion_new_challenge\":\""
+                    << std::string(64, flag("forecast-parent") || flag("forecast-distant-slot") || flag("forecast-wrong-parent") ||
+                        flag("forecast-start-slot") ? 'f' : 'e') << "\",\"finished_challenge_slot_hashes\":"
+                    << (flag("forecast-start-slot") ? "[\"" + std::string(64, 'c') + "\"]" : "null");
+            std::cout << "}}}";
         }
     }
     else return 2;
@@ -810,7 +874,19 @@ void adapters(fs::path const& directory)
     { std::ofstream flag(root / "summary-only"); flag << '1'; }
     observe_farming_health(options, projection, 28, 2, service);
     {
-        FarmingHealthMonitor monitor(options, projection, 28, 2, service);
+        auto const log = root / "verification-harvester.log";
+        { std::ofstream file(log); }
+        FarmingLogSampler sampler(log);
+        (void)sampler.sample();
+        DiskIoGovernor governor;
+        std::atomic<uint64_t> filtered = 0;
+        auto sample = [&](FarmingHealthMonitor&) {
+            sampler.sample(std::chrono::steady_clock::now(), std::chrono::system_clock::now(), [&](auto const& record) {
+                governor.record_farming_service(record, 8000000000);
+                if (record.filter_pass) filtered.store(governor.farming_service(record.at).filtered_plots);
+            });
+        };
+        FarmingHealthMonitor monitor(options, projection, 28, 2, service, nullptr, sample);
         auto await_reason = [&](std::string_view reason, char const* message)
         {
             // The monitor waits five seconds between complete RPC snapshots.
@@ -822,6 +898,13 @@ void adapters(fs::path const& directory)
             }
         };
         await_reason({}, "live health monitor did not recover after a fresh healthy observation");
+        { std::ofstream file(log, std::ios::app);
+          file << log_timestamp(std::chrono::system_clock::now()) << " harvester chia.harvester.harvester : DEBUG    "
+               << "new_signage_point_harvester 7 plots passed the plot filter\n"; }
+        auto const expires = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (filtered.load() != 7 && std::chrono::steady_clock::now() < expires)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        require(filtered.load() == 7, "verification without a construction worker stopped observing lookup demand");
         { std::ofstream flag(root / "farmer-unavailable"); flag << '1'; }
         await_reason("unavailable-farming-health", "live health monitor retained a healthy observation after service loss");
         fs::remove(root / "farmer-unavailable");
@@ -1610,8 +1693,8 @@ void farming_log(fs::path const& directory)
     auto const wall = system_clock::now(); auto const begin = FarmingLogSampler::Clock::now();
     auto record = [&](std::string_view elapsed, system_clock::time_point when = system_clock::now())
     {
-        auto const epoch = system_clock::to_time_t(when); auto time = *std::localtime(&epoch); std::ostringstream out;
-        out << std::put_time(&time, "%Y-%m-%dT%H:%M:%S") << ".000 2.5.5 harvester chia.harvester.harvester: INFO     "
+        std::ostringstream out;
+        out << log_timestamp(when) << " 2.5.5 harvester chia.harvester.harvester: INFO     "
             << "challenge_hash: 0123456789 ...3 plots were eligible for farming challengeFound 0 V1 proofs and 0 V2 qualities. Time: "
             << elapsed << " s. Total 500 plots\n";
         return out.str();
@@ -1702,6 +1785,12 @@ void farming_log(fs::path const& directory)
     { std::ofstream out(config); out << mixed_settings; }
     auto const local_storage = storage_device(directory);
     std::array<StorageDevice, 2> targets{local_storage, other_shared};
+    auto automatic = LocalFarmingService::start(directory, 8000000000, grant + 1024 * 1024, {}, targets, nullptr, true);
+    require(automatic && automatic->governor->scoped() && automatic->governor->covers(local_storage) &&
+        !automatic->governor->covers(other_shared), "automatic lookup monitoring did not select only shared farm storage");
+    automatic.reset();
+    require(!LocalFarmingService::start(directory, 8000000000, grant + 1024 * 1024, {},
+        std::span(targets).subspan(1), nullptr, true), "an unrelated destination started a farm observer");
     auto mixed = LocalFarmingService::start(directory, 8000000000, grant + 1024 * 1024, {{second, {other_shared}}}, targets);
     require(mixed && mixed->governor->farming_sources() == 2 && !mixed->governor->limits_io(), "mixed monitor failed to bind both readers");
     write(record("5.00000"));
@@ -1779,12 +1868,229 @@ void farming_log(fs::path const& directory)
         write("noise" + newline + lookup + std::string(65536 - lookup.size() - newline.size(), 'x') + newline);
         require(sample() == 8000000000, "the first complete lookup at the bounded tail's start was lost");
     }
+    {
+        auto const stamp = record("0", wall).substr(0, 24);
+        std::string const harvester = "2.5.5 harvester chia.harvester.harvester : DEBUG    ";
+        std::string const node = "full_node chia.full_node.full_node   : INFO     ";
+        std::string const cc(64, 'a'), rc(64, 'b');
+        auto filtered = [&](std::string count) { return "new_signage_point_harvester " + count + " plots passed the plot filter"; };
+        auto const filter = stamp + harvester + filtered("12") + "\n";
+        auto const point = "Finished signage point 5/64: CC: " + cc + " RC: " + rc;
+        auto const announced = stamp + node + "\xe2\x8f\xb2\xef\xb8\x8f  " + point + " \r\n";
+        write(filter + announced);
+        FarmingLogSampler signals(log);
+        std::vector<FarmingServiceRecord> records;
+        std::vector<FarmingSignagePoint> points;
+        auto events = [&](FarmingServiceRecord const& value) { if (!value.gap && !value.log_seen) records.push_back(value); };
+        auto signage = [&](FarmingSignagePoint const& value) { points.push_back(value); };
+        auto poll = [&] { tick += seconds(1); return signals.sample(tick, wall, events, signage); };
+        require(!poll() && records.empty() && points.empty(), "subscribing to farming signals replayed previous points");
+        write(filter + stamp + harvester + filtered("0") + "\n" + announced.substr(0, announced.size() - 1));
+        require(!poll() && records.size() == 2 && records[0].filter_pass && records[0].eligible == 12 && records[1].filter_pass &&
+            records[1].eligible == 0 && !records[0].response_ns && !records[0].counts_known && points.empty(),
+            "filter counts or an incomplete full-node point became a completed lookup");
+        write("\n" + stamp + node + point + "\n" + fast);
+        require(poll() == 125000000 && points.size() == 2 && points[0].index == 5 && points[0].total == 64 &&
+            points[0].sp_hash == cc && points[0].reward_chain_sp == rc && points[0].at <= tick && points[1].sp_hash == cc &&
+            records.size() == 3 && !records.back().filter_pass && records.back().response_ns == 125000000,
+            "a full-node signage point was misidentified or changed the harvester completion");
+        auto const old = record("0", wall - minutes(2)).substr(0, 24), future = record("0", wall + minutes(2)).substr(0, 24);
+        write(old + harvester + filtered("12") + "\n" + future + node + point + "\n" +
+            stamp + node + filtered("12") + "\n" + stamp + harvester + point + "\n" +
+            stamp + harvester + filtered("4294967296") + "\n" + stamp + harvester + filtered("-1") + "\n" +
+            stamp + node + "Finished signage point 64/64: CC: " + cc + " RC: " + rc + "\n" +
+            stamp + node + "Finished signage point 0/64: CC: " + cc + " RC: " + rc + "\n" +
+            stamp + node + "Finished signage point 5/64: CC: " + cc + " RC: " + rc.substr(1) + "\n" +
+            stamp + node + "Finished signage point 5/64: CC: x" + cc.substr(1) + " RC: " + rc + "\n" +
+            stamp + node + point + " extra\n" + stamp + "wallet other: INFO " + node + point + "\n");
+        require(!poll() && points.size() == 2 && records.size() == 3,
+            "a stale, future, malformed or unrelated log line supplied a signal");
+        write(announced);
+        tick += seconds(1);
+        require(!signals.sample(tick, wall, events) && !poll() && points.size() == 2 && records.size() == 3,
+            "an unrequested signage point became a completion or replayed on a later poll");
+    }
     fs::remove_all(directory);
+}
+void farming_filter_locality(fs::path const& root)
+{
+    using Volumes = FarmingFilterVolumes; using Space = Volumes::Namespace;
+    fs::create_directories(root);
+#ifdef __linux__
+    fs::create_directory(root / "run");
+    std::ofstream(root / "run/chia_harvester.pid") << ::getpid() << '\n';
+    {
+        struct ProcessTitle { char name[16]{}; ~ProcessTitle() { ::prctl(PR_SET_NAME, name); } } original;
+        require(::prctl(PR_GET_NAME, original.name) == 0 && ::prctl(PR_SET_NAME, "chia_harvester") == 0, "cannot set test service title");
+        require(Volumes::reader_namespace(root) == Space::unknown, "a PID and name without the selected service lock established locality");
+        inventory_detail::Handle lock(::open((root / "run/harvester.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600));
+        require(!::flock(lock.fd, LOCK_EX | LOCK_NB) && Volumes::reader_namespace(root) == Space::shared,
+            "the selected harvester's native launch lock and mount namespace were not recognized");
+    }
+#endif
+    auto make_plot = [&](fs::path path, uint8_t collection = 3) {
+        fs::create_directories(path.parent_path());
+        PlotGroupFile::Header h{}; h.magic = PlotGroupFile::MAGIC; h.version = PlotGroupFile::FORMAT_VERSION;
+        h.k = 28; h.strength = 2; h.meta_group = collection; h.group_size = 1; h.chunk_index_offset = sizeof(h) + 112; h.memo_length = 112;
+        h.group_id = PlotGroupId::from_hex_str(std::string(64, 'a'));
+        { std::ofstream file(path, std::ios::binary); file.write(reinterpret_cast<char const*>(&h), sizeof(h)); file.seekp(1023); file.put('\0'); }
+        FarmingFilterPlot plot; plot.path = std::move(path); plot.group_id.fill(0xaa); plot.strength = 2; plot.collection = collection;
+        auto const stamp = stream_state::stamp(plot.path); plot.file_size = stamp.bytes; plot.time_modified = uint64_t(stamp.mtime);
+        return plot;
+    };
+    auto generation = std::make_shared<int>(1);
+    auto capture = [&](auto const& plots, Space space, uint64_t budget = (1 << 20),
+        std::shared_ptr<Volumes const> const& previous = {}, bool cached_only = false) {
+        return Volumes::capture(generation, plots, space, budget, [] {}, cached_only, previous);
+    };
+    auto first = make_plot(root / "local/a.gplot"); auto sibling = make_plot(root / "local/b.gplot");
+    auto absent = first; absent.path = root / "absent/plot.gplot";
+    auto moved = first; moved.path = root / "local/missing.gplot";
+    auto wrong = make_plot(root / "mismatch/file.gplot"); wrong.group_id[1] ^= 1;
+    std::array plots{first, sibling, absent, moved, wrong};
+    auto exact = capture(plots, Space::unknown);
+    require((*exact)(0) && !(*exact)(1) && !(*exact)(2) && !(*exact)(3) && !(*exact)(4),
+        "a missing directory, sibling or wrong public header acquired a local volume");
+    require(!(*capture(plots, Space::different))(0) && !(*capture(plots, Space::unknown, 65536, {}, true))(0),
+        "a different or unverified process namespace supplied external health-lane volume evidence");
+    ++plots[4].file_size;
+    auto shared = capture(plots, Space::shared);
+    require((*shared)(0) && !(*shared)(2) && !(*shared)(3) && !(*shared)(4), "a missing path fell through to its mount ancestor");
+#if defined(__linux__) && defined(RESOLVE_CACHED) && defined(SYS_openat2) && defined(SYS_statx)
+    struct open_how warm{}; warm.flags = O_PATH | O_CLOEXEC; warm.resolve = RESOLVE_CACHED | RESOLVE_NO_SYMLINKS;
+    if (int fd = int(::syscall(SYS_openat2, AT_FDCWD, first.path.c_str(), &warm, sizeof(warm))); fd >= 0)
+    {
+        inventory_detail::Handle handle(fd); auto cached = capture(plots, Space::shared, 65536, {}, true);
+        require((*cached)(0) && !(*cached)(2) && !(*cached)(3), "cached health-lane metadata gave an absent plot a local disk or lost a present one");
+    }
+#endif
+    fs::remove(first.path);
+    require(!(*capture(plots, Space::unknown, 65536, exact))(0), "a removed catalog representative retained its previous binding");
+    std::vector<FarmingFilterPlot> many;
+    for (unsigned i = 0; i < 110; ++i) many.push_back(make_plot(root / ("disk-" + std::to_string(i)) / "group.gplot"));
+    std::set<size_t> seen; std::shared_ptr<Volumes const> previous;
+    for (size_t round = 0; round < 2 * many.size() && seen.size() < many.size(); ++round)
+    {
+        previous = capture(many, Space::unknown, 16384, previous);
+        for (size_t i = 0; i < many.size(); ++i) if ((*previous)(i)) seen.insert(i);
+    }
+    require(seen.size() == many.size(), "a tight binding allowance repeated only the first farm directories");
+    auto replacement = make_plot(root / "replacement/group.gplot", 29);
+    fs::remove(replacement.path);
+    std::array one{replacement}; auto missing = capture(one, Space::unknown);
+    require(!(*missing)(0), "an absent local group supplied an eligibility signal");
+    one[0] = make_plot(replacement.path, 29);
+    require((*capture(one, Space::unknown, 65536, missing))(0).has_value(), "a now-accessible group remained permanently unknown");
+    auto new_generation = std::make_shared<int>(2); auto old = capture(one, Space::unknown);
+    DiskIoGovernor governor({}, 8, DiskIoGovernor::Mode::observed_farm); FarmingFilterSchedule schedule;
+    FarmingFilterAnchor a; a.at = std::chrono::steady_clock::now(); a.index = 2; a.total = 64; a.window_size = 16;
+    a.period = std::chrono::seconds(1); a.min_strength = a.max_strength = 2;
+    schedule.update(governor, 0, 4000000000, a, one, 65536, old);
+    require(governor.farming_service(a.at).forecast_plots == 1, "a verified local group did not supply a positive drive forecast");
+    one[0].group_id[0] ^= 1;
+    auto refreshed = Volumes::capture(new_generation, one, Space::unknown, 65536, [] {}, false, old);
+    require(!(*refreshed)(0), "a replaced receiver generation inherited the prior public group identity");
+    schedule.update(governor, 0, 4000000000, a, one, 65536, refreshed);
+    require(!governor.farming_service(a.at).forecast_plots, "same-index catalog replacement retained the preceding drive forecast");
+}
+void farming_filter_reader(fs::path const& root)
+{
+    using namespace std::chrono;
+    fs::create_directories(root / "config");
+    std::ofstream(root / "config/config.yaml") << "self_hostname: localhost\nharvester:\n  num_threads: 1\n";
+    std::ofstream(root / "forecast").put('\n');
+    std::ofstream(root / "last-transaction-height") << 2048;
+    std::ofstream(root / "forecast-receiver-count") << 100000;
+    std::ofstream(root / "forecast-v2-count") << 3;
+    auto count = [&](char const* name) {
+        std::ifstream in(root / name); return std::count(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>(), '\n');
+    };
+    HarvesterAdapterOptions options; options.root = root; options.executable = calibration_process::executable();
+    options.limits.max_output_bytes = 8192; // Two filtered entries per page.
+    FarmingSignagePoint point{steady_clock::now(), 5, 64, std::string(64, 'a'), std::string(64, 'b')};
+    std::shared_ptr<filter_reader_detail::Catalog const> cache;
+    auto read = [&] { point.at = steady_clock::now(); return filter_reader_detail::read(options, point, cache); };
+    auto first = read(); auto const& a = first.anchor;
+    require(a.index == 5 && a.total == 64 && a.window_size == 16 && a.period == milliseconds(9375) && a.challenge.front() == 0xdd &&
+        !a.base_bits && a.min_strength == 2 && a.max_strength == 17 && a.max_effective_bits == 15 && first.expires > a.at &&
+        cache->plots.size() == 3 && cache->plots[1].path == root / "loaded-1.gplot" && cache->plots[1].group_id.back() == 0xee &&
+        cache->plots[1].strength == 2 && cache->plots[1].collection == 19 && count("forecast-pages") == 2 && !fs::exists(root / "registry-count"),
+        "filtered local catalog, chain challenge or live filter schedule did not match the selected point");
+    require(read().catalog == first.catalog && count("forecast-pages") == 2, "unchanged receiver replayed the paged inventory");
+    for (auto marker : {"forecast-parent", "forecast-start-slot"})
+    {
+        std::ofstream(root / marker).put('\n'); require(read().anchor.window_size, "known parent infusion or finished sub-slot was lost");
+        fs::remove(root / marker);
+    }
+    for (auto marker : {"forecast-reverted", "forecast-fork", "forecast-stale", "unsynced", "forecast-distant-slot", "forecast-wrong-parent"})
+    {
+        std::ofstream(root / marker).put('\n'); rejects(read, "a reverted, stale, mismatched or unsynced signage point was trusted");
+        fs::remove(root / marker);
+    }
+    std::ofstream(root / "last-transaction-height") << 101;
+    rejects(read, "an unknown pre-signage transaction height near the fork activated a forecast");
+    std::ofstream(root / "last-transaction-height") << 2048;
+    std::ofstream(root / "sync-churn").put('\n'); std::ofstream(root / "forecast-v2-count") << 0;
+    auto const point_calls = count("forecast-points");
+    auto empty = read();
+    require(empty.catalog != first.catalog && empty.catalog->plots.empty() && !empty.anchor.window_size &&
+        read().catalog == empty.catalog && count("forecast-points") == point_calls && count("forecast-pages") == 3,
+        "an unchanged V1-only farm repeated inventory or requested a future challenge");
+    fs::remove(root / "sync-churn"); std::ofstream(root / "forecast-v2-count") << 3;
+    options.limits.max_files = 2;
+    auto oversized = read();
+    require(!oversized.anchor.window_size && oversized.catalog->plots.empty() && read().catalog == oversized.catalog &&
+        count("forecast-pages") == 4, "an oversized catalog retained old rows or repeatedly paged the same generation");
+    options.limits.max_files = 100; cache.reset();
+    for (auto marker : {"forecast-wrong-receiver", "forecast-duplicates", "remote-peers", "farmer-syncing"})
+    {
+        std::ofstream(root / marker).put('\n'); rejects(read, "ambiguous or incomplete receiver supplied local farming plots");
+        fs::remove(root / marker);
+    }
+    options.host = profile_detail::host_name(); options.rpc_host = "localhost";
+    auto& binding = options.services["harvester"];
+    binding.root = root; binding.host = options.host; binding.rpc_host = options.rpc_host;
+    binding.node_id = std::string(64, '8'); binding.farmer_node_id = std::string(64, '1');
+    rejects(read, "an explicit mismatched harvester TLS identity supplied a catalog");
+    binding.node_id = std::string(64, '3');
+    auto& full_node = options.services["full_node"]; full_node = binding;
+    full_node.node_id = std::string(64, '4'); full_node.farmer_node_id = std::string(64, '8');
+    rejects(read, "an explicit mismatched farmer/full-node link supplied a challenge");
+    full_node.farmer_node_id = std::string(64, '2');
+    require(read().anchor.window_size, "a compatible set of explicit local TLS bindings lost its anchor");
+    options.services.clear(); options.rpc_host.clear(); options.host.clear();
+    constexpr uint64_t grant = 512ull << 20;
+    auto reader = FarmingFilterReader::start(options, grant, false);
+    auto visit = [&](uint32_t expected, steady_clock::time_point now = steady_clock::now()) {
+        return reader->visit([&](auto const& observed, auto plots) {
+            require(observed.index == expected && plots.size() == 3, "a cached filter window published the wrong point or group");
+        }, now);
+    };
+    require(reader && !FarmingFilterReader::start(options, 16 << 20, false), "optional observer ignored its process grant");
+    auto const before = count("forecast-points");
+    point.at = steady_clock::now(); reader->observe(point);
+    require(!visit(5) && count("forecast-points") == before, "external mode ran RPC outside its serialized health lane");
+    std::stop_source cancelled; cancelled.request_stop(); reader->refresh_pending(cancelled.get_token());
+    require(!visit(5) && count("forecast-points") == before, "cancelled external poll launched RPC");
+    size_t polls = 0;
+    reader->refresh_pending({}, [&] { ++polls; });
+    require(polls && visit(5) && !visit(5, point.at + seconds(30)), "serialized poll or confirmed point was unavailable, or a stale point survived");
+    auto const after = count("forecast-points"); point.index = 6; point.at = steady_clock::now(); reader->observe(point);
+    reader->refresh_pending({});
+    require(visit(6) && count("forecast-points") == after && after == before + 2, "a consecutive point launched another native process");
+    reader->observe(point); require(!visit(6), "duplicate signage point retained its forecast");
+    reader = FarmingFilterReader::start(options, grant, false);
+    point.index = 5; point.at = steady_clock::now(); reader->observe(point); reader->refresh_pending({});
+    require(visit(5), "a second confirmed window was unavailable");
+    std::ofstream(root / "config/config.yaml", std::ios::app) << "# changed binding\n";
+    require(!visit(5), "a changed service configuration retained previously confirmed eligibility");
+    auto remote = options; remote.host = "unrelated-host";
+    require(!FarmingFilterReader::start(remote, grant, false), "remote filenames supplied local drive forecasts");
 }
 int main(int argc, char** argv)
 {
     if (argc > 1 && std::string_view(argv[1]) == "--root-path") return fake_adapter(argc, argv);
     auto root = fs::temp_directory_path() / ("xchplot2-inventory-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); migration_inventory(root / "migration"); inventory(root); large_catalog(root); many_inventory_roots(root / "many-roots"); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
+    try { fs::create_directory(root); durable_native_identity(root / "durable-native"); migration_inventory(root / "migration"); inventory(root); large_catalog(root); many_inventory_roots(root / "many-roots"); adapters(root); retirement_configuration(root); routes(root); retired_workload_batches(root / "retired-batches"); farming_log(root / "farming-log"); farming_filter_locality(root / "farming-locality"); farming_filter_reader(root / "farming-filter"); fs::remove_all(root); std::cout << "farm inventory tests passed\n"; return 0; }
     catch (std::exception const& error) { fs::remove_all(root); std::cerr << error.what() << '\n'; return 1; }
 }
