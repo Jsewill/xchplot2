@@ -339,6 +339,22 @@ inline void grow_failpoint(std::string const& name)
     if (hits.fetch_add(1, std::memory_order_relaxed) + 1 == target) std::_Exit(86);
 }
 
+// Only a midpoint interruption needs two writes for the same payload window.
+template<class Write>
+inline void write_direct_window(uint64_t length, Write const& write)
+{
+    char const* value = std::getenv("XCHPLOT2_GROW_FAILPOINT");
+    std::string_view const setting(value ? value : "");
+    uint64_t begin = 0;
+    if (setting.substr(0, setting.find(':')) == "direct-target-partial")
+    {
+        begin = length / 2;
+        write(0, begin);
+        grow_failpoint("direct-target-partial");
+    }
+    write(begin, length - begin);
+}
+
 // A second farm writer may be interrupted while the first one checkpoints.
 // Install the complete zero-member identity before exposing its working name.
 inline constexpr uint8_t incremental_bootstrap_version = 0xf0;
@@ -2113,10 +2129,10 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
                     "fresh encoding exceeded its admitted bound");
             offset += size;
         }
-        uint64_t const length = offset - next.new_frontier, partial = length / 2;
+        uint64_t const length = offset - next.new_frontier;
 #ifdef _WIN32
         // Windows writes and waits on each span. Gather a fresh codec window
-        // into the admitted output buffer before the two midpoint writes.
+        // into the admitted output buffer for a single write.
         if (window->blocks.size() > 1 && length <= config_.window_bytes)
         {
             if (!output) output.reset(new uint8_t[size_t(config_.window_bytes)]);
@@ -2128,9 +2144,10 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
 #endif
         auto const before_write = stats_.write_ns;
         if (first_payload) writes.first_write = ConstructionTiming::now();
-        write_blocks(next.new_frontier, window->blocks, 0, partial);
-        grow_failpoint("direct-target-partial");
-        write_blocks(next.new_frontier + partial, window->blocks, partial, length - partial);
+        write_direct_window(length, [&](uint64_t begin, uint64_t size)
+        {
+            write_blocks(next.new_frontier + begin, window->blocks, begin, size);
+        });
         // A two-window file has no steady window to measure before the last
         // write. Keep its conservative first-write signal. Longer files can
         // wait for one sample after the encoder and pipeline have warmed.
@@ -2536,10 +2553,10 @@ inline void Engine::rewrite(Plan const& plan, Members members, Record& record)
         check_cow_space(output_bytes, false);
         check_path();
         std::span<uint8_t const> const bytes{output.get() + size_t(config_.window_bytes - output_bytes), size_t(output_bytes)};
-        size_t const partial = bytes.size() / 2;
-        write_at(output_begin, bytes.first(partial));
-        grow_failpoint("direct-target-partial");
-        write_at(output_begin + partial, bytes.subspan(partial));
+        write_direct_window(bytes.size(), [&](uint64_t begin, uint64_t size)
+        {
+            write_at(output_begin + begin, bytes.subspan(size_t(begin), size_t(size)));
+        });
         output_bytes = 0;
     };
     auto write_direct = [&](uint64_t offset, std::span<EncodedBlock const> blocks, uint64_t length)
@@ -2549,10 +2566,10 @@ inline void Engine::rewrite(Plan const& plan, Members members, Record& record)
             flush_output();
             check_cow_space(length, false);
             check_path();
-            uint64_t const partial = length / 2;
-            write_blocks(offset, blocks, 0, partial);
-            grow_failpoint("direct-target-partial");
-            write_blocks(offset + partial, blocks, partial, length - partial);
+            write_direct_window(length, [&](uint64_t begin, uint64_t size)
+            {
+                write_blocks(offset + begin, blocks, begin, size);
+            });
             return;
         }
         if (output_bytes && (length > config_.window_bytes - output_bytes || grow_add(offset, length) != output_begin))

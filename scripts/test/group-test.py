@@ -618,7 +618,7 @@ def main():
     parser.add_argument("grow", type=Path)
     parser.add_argument("plotter", type=Path, help="normal CLI with the unmodified upstream verifier")
     parser.add_argument("fixture_dir", type=Path, help="group.inputs, native.gplot and reference.gplot")
-    parser.add_argument("--max-host-ram", type=int, default=14000000000)
+    parser.add_argument("--max-host-ram", dest="max_ram", type=int, default=14000000000)
     parser.add_argument("--cpu", action="store_true", help="also regenerate the fixture entirely in RAM")
     parser.add_argument("--recovery", action="store_true", help="repeat all fault boundaries on a k18 fixture")
     parser.add_argument("--modes", action="store_true",
