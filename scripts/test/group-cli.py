@@ -2416,6 +2416,32 @@ def check_grouped_failure_recovery(binary, run, verify, root, keys):
     assert scratch.read_bytes() == b"occupied" and not target.exists()
     scratch.unlink()
     scratch.mkdir()
+    run("batch", job, "--resume", *runtime, "--batch-members", 1, point="external-run-after-checkpoint", code=86)
+    partial = Path(str(target) + ".partial")
+    checkpoint = Path(str(target) + ".external") / "checkpoint"
+    held = partial.rename(root / "original partial")
+    shutil.copyfile(held, partial)
+    protected = {path: digest(path) for path in (job, checkpoint, held, partial)}
+
+    def manifest_row(name, output):
+        manifest = root / name
+        fields = [*row[:7], json.dumps(str(output), ensure_ascii=False), json.dumps(row[8], ensure_ascii=False), row[9]]
+        manifest.write_text(" ".join(fields) + "\n", encoding="utf-8")
+        return manifest
+
+    relative = manifest_row("relative.tsv", directory.name)
+    for command in (("batch", relative), (*plot, "--collection", 7, "--manifest", job)):
+        failure = run(*command, "--resume", *runtime, cwd=root, code=2)
+        assert str(partial) in failure.stderr and "after a remount" in failure.stderr, failure
+        assert "new private manifest" in failure.stderr and "without --resume" in failure.stderr, failure
+        assert "return to the original working directory and run " in failure.stderr, failure
+        assert "To resume this job, run " not in failure.stderr, failure
+    fresh = root / "new destination"
+    fresh.mkdir()
+    run("batch", manifest_row("restart.tsv", fresh.resolve()), *local)
+    assert {path: digest(path) for path in protected} == protected
+    partial.unlink()
+    held.rename(partial)
     for failure in (failed_plot, failed_batch):
         assert str(scratch) in failure.stderr, failure
         args = retry(failure)
@@ -2424,6 +2450,7 @@ def check_grouped_failure_recovery(binary, run, verify, root, keys):
             assert args[args.index(key) + 1] == value, args
         subprocess.run(args, check=True, capture_output=True, timeout=180)
     assert set(directory.glob("*.gplot")) == {previous, target} and job.read_bytes() == saved
+    assert digest(fresh / target.name) == digest(target)
     assert (digest(previous), previous.stat().st_mtime_ns) == before
     group, _, _, members, collection, memo = header(target)
     assert (group, members, collection, memo) == (row[5], 2, 7, row[6])

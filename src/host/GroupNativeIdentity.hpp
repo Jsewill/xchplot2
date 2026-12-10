@@ -5,6 +5,7 @@
 #include "host/GroupFile.hpp"
 #include <array>
 #include <span>
+#include <stdexcept>
 #ifdef __linux__
 #include <linux/btrfs.h>
 #include <linux/fs.h>
@@ -15,6 +16,15 @@
 
 namespace group_grow::file_io
 {
+class CheckpointIdentityError : public std::runtime_error
+{
+public:
+    explicit CheckpointIdentityError(std::string const& path) : std::runtime_error(
+        "The external checkpoint cannot verify the file identity of " + path +
+        ". Some filesystems, including SSHFS, can report different file or device IDs after a remount. "
+        "Keep the partial plot, checkpoint and scratch files. Recovery requires their original identities.") {}
+};
+
 #ifdef __linux__
 // Linux UAPI include/uapi/linux/fs.h: FS_IOC_GETFSUUID is available on newer
 // kernels than some supported build sysroots. Unsupported kernels fail ioctl.

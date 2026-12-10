@@ -282,6 +282,18 @@ do not move or edit them during recovery. The completed output name appears only
 after finalization. Press Ctrl-C and wait for the command to exit, then repeat the
 owning command with `--resume` (`grow` resumes implicitly). Completed output
 paths appear on stdout after publication or a successful resume audit.
+
+External construction checks the file identities of its partial plot, checkpoint
+and scratch files. A filesystem such as SSHFS may assign different file or device
+IDs after a remount at the same path. If the checkpoint reports an identity
+mismatch, preserve these files. Resume requires a filesystem view that still
+reports their original identities. Run the resume command from the original
+working directory if the manifest uses relative output paths. For a `plot` or
+`batch` job, you can regenerate
+the affected group by copying its row to a new private manifest. Set its output
+directory to the absolute path of a new empty directory, keep the other fields,
+and run `xchplot2 batch NEW.tsv` with your plotting options.
+
 A running `fill` can reload its job when a drive returns or its policy
 changes. It reports an unchanged group once per invocation. If the drive
 returns at a different mount path, it reports the group's new path.
