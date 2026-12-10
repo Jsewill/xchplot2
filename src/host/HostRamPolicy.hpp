@@ -132,14 +132,19 @@ struct HostRamSpillPlan {
 // Pure: same inputs, same plan, no environment, no allocation, no I/O.
 // With disk disabled, only the automatic drain depth can change.
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_disk = true);
+// Each selected table must fit its full extent within the worker's usable scratch.
+HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp_space, bool can_map);
 // Smallest worker grant supportable by the normal spill order or a RAM-only ring.
 uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map = true);
 
 struct SpillSpaceRequest {
     uint64_t bytes;
     bool required;  // The current host grant cannot support a RAM-only ring.
+    HostRamSpillInputs host{};  // The initial per-worker host grant.
 };
-// Allocate the common temp directory to required plans before optional writer overlap.
-std::vector<uint64_t> share_spill_space(std::vector<SpillSpaceRequest> const& requests, uint64_t available);
+// Prefer required spill to optional overlap. Rebalance scratch if that keeps
+// all the selected devices within the original aggregate host grant.
+std::vector<uint64_t> share_spill_space(std::vector<SpillSpaceRequest> const& requests, uint64_t available,
+                                        bool can_map = true);
 
 } // namespace pos2gpu

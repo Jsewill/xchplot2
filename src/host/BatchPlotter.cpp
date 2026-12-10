@@ -1450,6 +1450,13 @@ struct SpillDirectory {
     std::string path, error, mapping_error;
     uint64_t available = 0;
 
+    uint64_t worker_space(LiveWorker const& worker, size_t temp_workers) const
+    {
+        // A new spill after placement cannot preempt its peers.
+        return worker.gpu_temp_share == UINT64_MAX ? available / temp_workers :
+            std::min(available, worker.gpu_temp_share);
+    }
+
     std::string problem(uint64_t need, bool mapped, LiveWorker const& worker, size_t temp_workers) const
     {
         if (!error.empty()) return error;
@@ -1457,9 +1464,7 @@ struct SpillDirectory {
         if (need > available)
             return "The spill temp dir '" + path + "' needs " + fmt_alloc_bytes(need) + " of free space and has " +
                    fmt_alloc_bytes(available) + ". Set --temp-dir to a directory with more room.";
-        // If live pressure first calls for disk after placement, each GPU may use
-        // an equal portion of the directory without preempting its peers.
-        auto const share = worker.gpu_temp_share == UINT64_MAX ? available / temp_workers : worker.gpu_temp_share;
+        auto const share = worker_space(worker, temp_workers);
         if (need > share)
             return "The spill plan needs " + fmt_alloc_bytes(need) + " but this worker's share of '" + path +
                    "' is " + fmt_alloc_bytes(share) + ". Set --temp-dir to a directory with more room.";
@@ -1815,19 +1820,22 @@ BatchResult run_batch_slice(PendingPlots entries,
                 smallest_host_need = std::min(smallest_host_need, plan.resident);
             } else if (plan.disk_extent) {
                 auto const storage = inspect_spill_directory(plan.reclaimable != 0, log_prefix);
-                reason = storage.problem(plan.disk_extent, plan.reclaimable != 0, live.workers[worker_id], live.gpu_temp_workers);
+                auto const& worker = live.workers[worker_id];
+                reason = storage.problem(plan.disk_extent, plan.reclaimable != 0, worker, live.gpu_temp_workers);
                 // A numeric cap constrains the resident peak. Only "min" requests
                 // every routable table on disk even when a smaller ring could fit.
                 if (!reason.empty() && (!opts.has_max_host_ram || opts.max_host_ram)) {
-                    if (ram_only.meets_budget && ram_only.resident <= available) {
-                        plan = ram_only;
+                    plan = plan_host_ram_spill(input, storage.worker_space(worker, live.gpu_temp_workers),
+                                               storage.mapping_error.empty());
+                    if (plan.meets_budget && plan.resident <= available) {
                         reason.clear();
                     } else {
-                        reason += " Without disk, this tier needs " + fmt_alloc_bytes(ram_only.floor_bytes) +
+                        reason += " With this scratch allowance, this tier needs at least " + fmt_alloc_bytes(plan.floor_bytes) +
                                   " of host RAM.";
-                        smallest_host_need = std::min(smallest_host_need, ram_only.floor_bytes);
+                        smallest_host_need = std::min(smallest_host_need, plan.floor_bytes);
                     }
-                }
+                } else if (!storage.mapping_error.empty())
+                    reason += " Alternatively, use a numeric --max-host-ram to keep these tables in RAM if they fit.";
             }
             if (!reason.empty()) {
                 reasons += std::string("\n  ") + native_tier_name(tier) + ": " + reason;
@@ -3052,7 +3060,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
         auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_count * cpu_worker_peak_bytes(k, strength)));
         std::vector<int> users;
         std::vector<SpillSpaceRequest> requests;
-        std::vector<bool> mapped;
+        bool check_mapping = false;
         bool needs_disk = false;
         for (int id : device_ids) {
             auto const found = disk_floor_inputs.find(id);
@@ -3063,16 +3071,19 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             bool const required = memory.floor_bytes > input.budget;
             auto const plan = opts.has_max_host_ram || multiple_rows || required ? plan_host_ram_spill(input) : memory;
             users.push_back(id);
-            requests.push_back({plan.disk_extent, required});
-            mapped.push_back(plan.reclaimable != 0);
+            requests.push_back({plan.disk_extent, required, input});
+            // Rebalancing can make a mapped table useful even if the first grant did not need it.
+            check_mapping |= plan_host_ram_spill(found->second).reclaimable != 0;
             needs_disk |= required || (gpus.floors.size() > 1 && plan.disk_extent);
         }
         if (needs_disk) {
-            auto const storage = inspect_spill_directory(std::find(mapped.begin(), mapped.end(), true) != mapped.end());
+            auto const storage = inspect_spill_directory(check_mapping);
             bool const can_map = storage.mapping_error.empty();
-            for (size_t i = 0; i < users.size(); ++i)
-                if (mapped[i] && !can_map) requests[i].bytes = 0;
-            auto const limits = share_spill_space(requests, storage.available);
+            for (auto& request : requests) {
+                if (request.bytes && (!can_map || request.bytes > storage.available))
+                    request.bytes = plan_host_ram_spill(request.host, storage.available, can_map).disk_extent;
+            }
+            auto const limits = share_spill_space(requests, storage.available, can_map);
             // A GPU that missed initial placement may later replace one whose
             // scratch is unavailable. Its host floor must be feasible without it.
             for (auto& [id, limit] : temp_limits) limit = 0;

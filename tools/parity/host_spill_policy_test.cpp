@@ -126,10 +126,10 @@ int main()
         auto const space = disk.disk_extent - 1;
         auto const floor = pos2gpu::minimum_host_ram_for_temp_space(in, space);
         in.budget = floor;
-        auto partial = pos2gpu::plan_host_ram_spill(in);
+        auto partial = pos2gpu::plan_host_ram_spill(in, space, true);
         check(ram().meets_budget || (partial.meets_budget && partial.disk_extent <= space), "limited scratch: admitted floor fits");
         --in.budget;
-        partial = pos2gpu::plan_host_ram_spill(in);
+        partial = pos2gpu::plan_host_ram_spill(in, space, true);
         check(!ram().meets_budget && (!partial.meets_budget || partial.disk_extent > space), "limited scratch: a smaller grant cannot fit");
 
         in.forced_slots = true;
@@ -259,6 +259,68 @@ int main()
                  "traffic: reads: two full meta parks, half T3 and all xbits");
         check_eq(p.spilled_bytes, kTable8 + kTable4,
                  "spilled_bytes counts each table's extent once, not per pass");
+    }
+
+    // A Compact metadata buffer saves 64 host bytes but reserves 160 disk
+    // bytes for its three roles. A 64-byte share can still stream X-bits.
+    {
+        auto in = base(352);
+        in.host_required = 512;
+        in.cap_entries = 8;
+        auto const floor = pos2gpu::minimum_host_ram_for_temp_space(in, 64, false);
+        auto const small = plan_host_ram_spill(in, 64, false);
+        check_eq(floor, in.budget, "constrained Compact grant includes X-bits and a single drain");
+        check(small.meets_budget && !small.tables.h_meta && small.tables.h_t2_xbits && small.pinned_slots == 1,
+              "worker skips all three metadata extents and streams X-bits");
+        check_eq(small.disk_extent, 32, "worker reserves the complete X-bits extent");
+        --in.budget;
+        check(!plan_host_ram_spill(in, 64, false).meets_budget, "worker refuses one byte below its constrained floor");
+        in.budget = 448;
+        check(plan_host_ram_spill(in, 160, false).tables.h_meta, "worker prefers metadata when every role fits");
+        in.tier_compact = false;
+        in.tier_minimal = true;
+        in.budget = 352;
+        auto const mapped = plan_host_ram_spill(in, 32, true);
+        check(mapped.meets_budget && !mapped.mmap_h_meta && mapped.mmap_h_t2_xbits,
+              "native Minimal can map just X-bits with a small backed extent");
+        check(!plan_host_ram_spill(in, 32, false).meets_budget, "native Minimal needs writable mappings for either table");
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(in, 32, false), 384,
+                 "native Minimal admission keeps both tables in RAM without writable mappings");
+    }
+
+    // The device-order preference can give five X-bits extents to the first
+    // Compact metadata buffer, dropping a GPU even though all workers fit.
+    {
+        auto compact = base(320);
+        compact.cap_entries = 8;
+        compact.host_required = 512;
+        auto minimal = compact;
+        minimal.host_required = 544;
+        minimal.budget = 352;
+        minimal.tier_compact = false;
+        minimal.tier_minimal = true;
+        auto request = [](auto const& in, uint64_t space) {
+            return pos2gpu::SpillSpaceRequest{plan_host_ram_spill(in, space, true).disk_extent, true, in};
+        };
+        auto const shares = pos2gpu::share_spill_space({request(compact, 160), request(minimal, 160)}, 160);
+        check(shares == std::vector<uint64_t>{64, 96}, "mixed workers retain separate quotas for Compact X-bits and both Minimal mappings");
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(compact, shares[0]) +
+                 pos2gpu::minimum_host_ram_for_temp_space(minimal, shares[1]), compact.budget + minimal.budget,
+                 "both GPUs fit the host budget after ordinary floor redistribution");
+        compact.budget = 288;
+        minimal.budget = 416;
+        auto optional = request(minimal, 160);
+        optional.required = false;
+        auto const mixed = pos2gpu::share_spill_space({request(compact, 160), optional}, 160);
+        check_eq(pos2gpu::minimum_host_ram_for_temp_space(compact, mixed[0]) +
+                 pos2gpu::minimum_host_ram_for_temp_space(minimal, mixed[1]), compact.budget + minimal.budget,
+                 "a cheaper optional Minimal spill frees host RAM for a required Compact worker");
+        compact.budget = 352;
+        auto const one = request(compact, 160);
+        auto const three = pos2gpu::share_spill_space({one, one, one}, 160, false);
+        check(three == std::vector<uint64_t>{96, 32, 32}, "all three Compact workers retain X-bits while preserving device order for spare scratch");
+        for (auto space : three)
+            check(plan_host_ram_spill(compact, space, false).meets_budget, "each Compact worker meets its original grant");
     }
 
     // ---- disk_extent: what the temp dir must HOLD, not what RAM got back ----
