@@ -286,10 +286,13 @@ owning command with `--resume` (`grow` resumes implicitly). Completed output
 paths appear on stdout after publication or a successful resume audit.
 
 External construction checks the file identities of its partial plot, checkpoint
-and scratch files. A filesystem such as SSHFS may assign different file or device
-IDs after a remount at the same path. If the checkpoint reports an identity
-mismatch, preserve these files. Resume requires a filesystem view that still
-reports their original identities. Run the resume command from the original
+and scratch files. On Linux, the running writer pins FUSE lookup identities
+when the kernel provides inotify. SSHFS may otherwise assign a new inode when
+its lookup cache expires. Mounting SSHFS with `-o noforget` keeps its lookup
+IDs for the lifetime of that mount, including between an interruption and a
+resume. A remount can change file and device IDs. If the checkpoint reports
+an identity mismatch, preserve these files. Resume requires a filesystem view
+that still reports their original identities. Run the resume command from the original
 working directory if the manifest uses relative output paths. For a `plot` or
 `batch` job, you can regenerate
 the affected group by copying its row to a new private manifest. Set its output

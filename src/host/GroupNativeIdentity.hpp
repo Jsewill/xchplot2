@@ -10,6 +10,7 @@
 #include <linux/btrfs.h>
 #include <linux/fs.h>
 #include <linux/magic.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/vfs.h>
 #endif
@@ -21,7 +22,7 @@ class CheckpointIdentityError : public std::runtime_error
 public:
     explicit CheckpointIdentityError(std::string const& path) : std::runtime_error(
         "The external checkpoint cannot verify the file identity of " + path +
-        ". Some filesystems, including SSHFS, can report different file or device IDs after a remount. "
+        ". Filesystems such as SSHFS can change file IDs when their lookup cache is cleared or after a remount. "
         "Keep the partial plot, checkpoint and scratch files. Recovery requires their original identities.") {}
 };
 
@@ -36,6 +37,48 @@ static_assert(sizeof(DurableFilesystemUuid) == sizeof(struct fsuuid2));
 static_assert(durable_filesystem_uuid_ioctl == FS_IOC_GETFSUUID);
 #endif
 #endif
+// FUSE can forget a lookup and allocate a different inode number for the
+// next lookup even on the same mount. An inotify mark holds the original
+// inode until unlink or instance close, using one descriptor for the job.
+// Marks carry no recovery authority: every named owner must still match.
+class LiveIdentityPins
+{
+public:
+    LiveIdentityPins() = default;
+    LiveIdentityPins(LiveIdentityPins const&) = delete;
+    LiveIdentityPins& operator=(LiveIdentityPins const&) = delete;
+    ~LiveIdentityPins()
+    {
+#ifdef __linux__
+        if (watches_ >= 0) ::close(watches_);
+#endif
+    }
+    void keep(int fd)
+    {
+#ifdef __linux__
+        struct statfs filesystem{};
+        if (::fstatfs(fd, &filesystem) || uint32_t(filesystem.f_type) != fuse_magic) return;
+        std::lock_guard lock(mutex_);
+        if (watches_ < 0) watches_ = ::inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        if (watches_ < 0) return;
+        // Follow the already verified descriptor, never a second path lookup.
+        // A host without inotify keeps the normal strict identity checks.
+        auto const owner = "/proc/self/fd/" + std::to_string(fd);
+        (void)::inotify_add_watch(watches_, owner.c_str(), IN_DELETE_SELF);
+        // Removed extents and superseded checkpoints drop their marks
+        // automatically. Discard their events so a long job stays bounded.
+        alignas(inotify_event) char events[4096];
+        while (::read(watches_, events, sizeof(events)) > 0) {}
+#else
+        (void)fd;
+#endif
+    }
+private:
+#ifdef __linux__
+    std::mutex mutex_;
+    int watches_ = -1;
+#endif
+};
 struct DurableIdentity
 {
     enum class Scheme : uint8_t { none, linux_handle, windows_file_id };
