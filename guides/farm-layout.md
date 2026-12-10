@@ -10,7 +10,7 @@ Choose how many members to put in each file and how to number files across your 
 
 [Select destinations](fill.md#select-destinations) · [How plot groups and collections fit together](plot-groups.md) · [Check a file’s collection](plot.md#plot-indices-and-collections)
 
-[Collection numbering](#start-a-collection-sequence-on-each-drive) · [Harvester profile](#use-the-intended-harvesters-profile) · [Measure lookups](#measure-lookups-on-the-harvester)
+[Collection numbering](#start-a-collection-sequence-on-each-drive) · [Harvester profile](#use-a-profile-from-your-harvester) · [Measure lookups](#measure-lookups-on-the-harvester)
 
 ## Size groups for your harvester
 
@@ -84,7 +84,9 @@ xchplot2 fill --discover-drives /mnt/farm --collection 1 --max-groups 50 \
 All members of a file share its collection. Standalone `plot` uses one chosen
 collection for every file in the command. [Check a published file’s collection](plot.md#plot-indices-and-collections)
 
-### Use the intended harvester’s profile
+### Use a profile from your harvester
+
+<a name="use-the-intended-harvesters-profile"></a>
 
 Use `--harvester local` when plotting on the intended harvester, or
 `--harvester FILE` to use a profile from another machine. To transfer a profile,

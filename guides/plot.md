@@ -51,7 +51,7 @@ Only k28 is valid for farming. Smaller sizes exercise construction, recovery
 and proof validation in tests; their output is not farmable.
 
 On a host that is short of RAM for the tier its GPU lands on, add
-`--temp-dir <path>` to choose where the automatic disk-offload writes
+`--temp-dir DIR` to choose where the automatic disk-offload writes
 (`--max-host-ram` to bound it explicitly, `--no-auto-spill` to turn it
 off) — see [Host RAM and disk-offload](hardware.md#use-host-ram-and-disk-spill).
 
