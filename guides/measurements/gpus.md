@@ -50,6 +50,24 @@ timing on and the exact Tiny VRAM limit, one pair finished in similar time
 and the other took longer as earlier sort stages slowed on the shared GPU.
 Peak process RAM and measured GPU memory were essentially unchanged.
 
+## Uploading the first table
+
+Native CUDA Minimal now packs the sorted rows as it merges the first table,
+then uploads the table in one contiguous transfer. Tiny uses the same merge
+to produce the rows it keeps in host RAM.
+
+On an RTX 4090, each run below published one k28 strength-3 member to RAM.
+Phase timing was off, and the second pair reversed the order of the builds.
+All eight files matched the independent CPU reference.
+
+| Tier | First pair, seconds per member, before → after | Second pair, seconds per member, before → after |
+|---|---:|---:|
+| Minimal | 17.62 → 13.85 | 16.25 → 13.92 |
+| Tiny | 29.27 → 29.64 | 31.02 → 30.79 |
+
+Minimal finished sooner in both pairs. Tiny's time through publication was
+within 0.4 seconds of the earlier build in both directions.
+
 ## Native CUDA matching
 
 On December 1, 2026, a shared Linux RTX 4090 built fixed-identity k26

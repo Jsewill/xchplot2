@@ -1302,12 +1302,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // to a 2-cap u32 host accumulator (carved out of scratch.h_meta —
     // its T1-meta-park lifetime starts later in T1 match cut #4, so
     // it's dead through Xs). After all tiles, free the device buffers,
-    // host-merge with the cut #5-style paired merge, and pack the
-    // (keys, vals) host pair directly into d_xs's match_info / x
-    // fields via two strided cudaMemcpy2DAsync calls. Drops Xs phase
-    // peak from 4136 → ~2600 MB at k=28 (2 cap gen + 2 cap/N sort alt
-    // + scratch ≈ 2.5 cap at N=4). Final d_xs alloc is the post-merge
-    // peak at ~2 cap = 2080 MB.
+    // merge and pack the rows on the host. Minimal uploads the packed
+    // array once; Tiny keeps it pinned for T1.
     bool const tiled_xs = (scratch.gather_tile_count >= 2 &&
                            scratch.h_meta != nullptr);
 
@@ -1376,7 +1372,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         std::vector<uint64_t> tile_ends_xs(N_xs + 1);
         tile_ends_xs[0] = 0;
         for (int t = 0; t < N_xs; ++t) {
-            uint64_t const tile_start = uint64_t(t) * tile_cap_xs;
+            uint64_t const tile_start = tile_ends_xs[t];
             uint64_t const tile_end   = (tile_start + tile_cap_xs < total_xs)
                                           ? tile_start + tile_cap_xs : total_xs;
             tile_ends_xs[t + 1] = tile_end;
@@ -1423,99 +1419,20 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             s_free(stats, d_xs_keys_full);
         }
 
-        // Host paired merge — same shape as cut #5. Scratch writes are
-        // range-local (offset `left`) so merges within a tree level can
-        // run concurrently via parallel_merge_tree.
-        std::vector<uint32_t> tmp_keys(total_xs);
-        std::vector<uint32_t> tmp_vals(total_xs);
-        auto paired_merge_xs = [&](uint64_t left, uint64_t mid, uint64_t right) {
-            uint64_t i = left, j = mid, k = left;
-            while (i < mid && j < right) {
-                if (h_xs_keys[i] <= h_xs_keys[j]) {
-                    tmp_keys[k] = h_xs_keys[i];
-                    tmp_vals[k] = h_xs_vals[i];
-                    ++i; ++k;
-                } else {
-                    tmp_keys[k] = h_xs_keys[j];
-                    tmp_vals[k] = h_xs_vals[j];
-                    ++j; ++k;
-                }
-            }
-            while (i < mid) {
-                tmp_keys[k] = h_xs_keys[i];
-                tmp_vals[k] = h_xs_vals[i];
-                ++i; ++k;
-            }
-            while (j < right) {
-                tmp_keys[k] = h_xs_keys[j];
-                tmp_vals[k] = h_xs_vals[j];
-                ++j; ++k;
-            }
-            std::memcpy(h_xs_keys + left, tmp_keys.data() + left,
-                        (k - left) * sizeof(uint32_t));
-            std::memcpy(h_xs_vals + left, tmp_vals.data() + left,
-                        (k - left) * sizeof(uint32_t));
-        };
-        detail::parallel_merge_tree(cfg, N_xs, tile_ends_xs, paired_merge_xs);
-
-        // Pack (h_xs_keys, h_xs_vals) → d_xs.
-        //
-        // Two paths:
-        //   tiny_mode:  CPU pack into host-pinned h_xs_pinned + build
-        //               h_xs_section_starts. No d_xs allocation. The
-        //               Tiny T1 match below H2Ds per-section-pair tiles
-        //               from h_xs_pinned, avoiding the 2 GB d_xs pin
-        //               across T1 match. (Phase 1.4a/b.)
-        //   non-tiny:   existing cudaMemcpy2D pack into device d_xs.
+        // Tiny keeps the packed rows separate while T1 overwrites h_meta.
+        // Minimal can overwrite its tile input and finish the H2D before T1.
+        auto* packed = reinterpret_cast<XsCandidateGpu*>(scratch.h_meta);
         if (scratch.tiny_mode) {
-            // Allocate h_xs_pinned (cap × XsCandidateGpu = total_xs × 8 B)
-            // via cudaMallocHost — the T1 match per-section-pair path needs
-            // device-accessible host memory for the H2D into d_xs_tile.
             h_xs_pinned = stats.pinned<XsCandidateGpu>(total_xs);
-
-            uint32_t const xs_num_sections = 1u << num_section_bits;
-            int      const xs_section_shift = cfg.k - num_section_bits;
-            std::vector<uint64_t> section_count(xs_num_sections, 0);
-
-            // CPU pack + section count in one pass over the already-
-            // merged (h_xs_keys, h_xs_vals) host arrays.
-            for (uint64_t i = 0; i < total_xs; ++i) {
-                XsCandidateGpu c{};
-                c.match_info = h_xs_keys[i];
-                c.x          = h_xs_vals[i];
-                h_xs_pinned[i] = c;
-                ++section_count[h_xs_keys[i] >> xs_section_shift];
-            }
-
-            // Prefix-sum into h_xs_section_starts (size num_sections + 1).
-            h_xs_section_starts.assign(xs_num_sections + 1, 0);
-            for (uint32_t s = 0; s < xs_num_sections; ++s) {
-                h_xs_section_starts[s + 1] =
-                    h_xs_section_starts[s] + section_count[s];
-            }
-            // d_xs stays nullptr. T1 match path below routes Tiny
-            // through the new h_xs_pinned-driven sub-section loop.
-        } else {
+            packed = h_xs_pinned;
+            h_xs_section_starts.resize((1u << num_section_bits) + 1);
+        }
+        detail::merge_xs_tiles(cfg, tile_ends_xs, h_xs_keys, h_xs_vals, packed, h_xs_section_starts);
+        if (!scratch.tiny_mode) {
             s_malloc(stats, d_xs, total_xs * sizeof(XsCandidateGpu), "d_xs");
-            XsCandidateGpu sentinel{};
-            size_t const struct_stride = sizeof(XsCandidateGpu);
-            size_t const field_bytes   = sizeof(uint32_t);
-            // match_info field (offset 0)
-            CHECK(cudaMemcpy2DAsync(
-                reinterpret_cast<char*>(d_xs) + offsetof(XsCandidateGpu, match_info),
-                struct_stride,
-                h_xs_keys, field_bytes,
-                field_bytes, total_xs,
-                cudaMemcpyHostToDevice, /*stream=*/0));
-            // x field (offset offsetof(.,x))
-            CHECK(cudaMemcpy2DAsync(
-                reinterpret_cast<char*>(d_xs) + offsetof(XsCandidateGpu, x),
-                struct_stride,
-                h_xs_vals, field_bytes,
-                field_bytes, total_xs,
-                cudaMemcpyHostToDevice, /*stream=*/0));
-            CHECK(cudaStreamSynchronize(0));
-            (void)sentinel;
+            CHECK(cudaMemcpyAsync(d_xs, packed, total_xs * sizeof(XsCandidateGpu),
+                                  cudaMemcpyHostToDevice, stream));
+            CHECK(cudaStreamSynchronize(stream));
         }
     } else {
         uint32_t* d_xs_keys_a = nullptr;
@@ -2084,7 +2001,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         std::vector<uint64_t> tile_ends_t1(N_t1 + 1);
         tile_ends_t1[0] = 0;
         for (int t = 0; t < N_t1; ++t) {
-            uint64_t const tile_start = uint64_t(t) * tile_cap_t1_sort;
+            uint64_t const tile_start = tile_ends_t1[t];
             uint64_t const tile_end   = (tile_start + tile_cap_t1_sort < t1_count)
                                           ? tile_start + tile_cap_t1_sort : t1_count;
             tile_ends_t1[t + 1] = tile_end;
@@ -2941,7 +2858,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         std::vector<uint64_t> tile_ends_t2(N_t2 + 1);
         tile_ends_t2[0] = 0;
         for (int t = 0; t < N_t2; ++t) {
-            uint64_t const tile_start = uint64_t(t) * tile_cap_t2_sort;
+            uint64_t const tile_start = tile_ends_t2[t];
             uint64_t const tile_end   = (tile_start + tile_cap_t2_sort < t2_count)
                                           ? tile_start + tile_cap_t2_sort : t2_count;
             tile_ends_t2[t + 1] = tile_end;

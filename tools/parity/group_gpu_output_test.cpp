@@ -469,6 +469,41 @@ void host_merge_grants()
     }
 }
 
+void xs_tile_merge()
+{
+    struct Row { uint32_t match_info, x; };
+    pos2gpu::GpuPipelineConfig cfg{};
+    cfg.k = 18;
+    uint32_t const boundary = 1u << (cfg.k - 2);
+    for (unsigned lanes : {1u, 2u}) {
+        cfg.host_threads = lanes;
+        for (auto const& ends : std::vector<std::vector<uint64_t>>{
+                 {0, 2, 4, 6, 8}, {0, 2, 4, 6, 8, 8}, {0, 2, 4, 6, 8, 8, 8, 8, 8}, {0, 0, 0, 1}}) {
+            std::vector<uint32_t> keys(ends.back()), values(ends.back());
+            std::vector<Row> rows(ends.back()), expected;
+            for (size_t t = 1; t < ends.size(); ++t) {
+                for (auto i = ends[t - 1]; i < ends[t]; ++i) {
+                    keys[i] = i == ends[t - 1] ? boundary : 3 * boundary;
+                    values[i] = static_cast<uint32_t>(i);
+                    expected.push_back({keys[i], values[i]});
+                }
+            }
+            std::stable_sort(expected.begin(), expected.end(), [](Row a, Row b) {
+                return a.match_info < b.match_info;
+            });
+            std::array<uint64_t, 5> starts{};
+            pos2gpu::detail::merge_xs_tiles(cfg, ends, keys.data(), values.data(), rows.data(), starts);
+            require(std::equal(rows.begin(), rows.end(), expected.begin(), [](Row a, Row b) {
+                return a.match_info == b.match_info && a.x == b.x;
+            }), "Xs merge changed the order of equal keys");
+            std::array<uint64_t, 5> expected_starts{};
+            for (auto const& row : expected) ++expected_starts[1 + row.match_info / boundary];
+            for (size_t i = 1; i < expected_starts.size(); ++i) expected_starts[i] += expected_starts[i - 1];
+            require(starts == expected_starts, "Xs merge misplaced an empty or nonempty T1 section");
+        }
+    }
+}
+
 void compact_transfer_layout()
 {
     using group_grow::detail::PackedTransferLayout;
@@ -571,6 +606,7 @@ int main()
         pos2gpu::GpuFragmentSink no_consumer{window, &consumer, nullptr};
         rejects([&] { no_consumer.drain(source.size(), transfer); });
         host_merge_grants();
+        xs_tile_merge();
         compact_transfer_layout();
         overlapped_output(source);
         member_output(source);

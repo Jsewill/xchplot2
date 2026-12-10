@@ -49,8 +49,7 @@ namespace detail {
 // caller participates in the grant and every spawned merge finishes before
 // any callback error or permit release can expose its buffers to another job.
 template<class Merge>
-void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
-                         std::vector<uint64_t> const& ends, Merge const& merge)
+void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles, Merge const& merge)
 {
     for (int width = 1; width < n_tiles; width *= 2) {
         unsigned const runs = unsigned((n_tiles - 1 + width) / (2 * width));
@@ -58,7 +57,7 @@ void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
         auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
         auto run = [&](unsigned i) {
             int const left = int(i) * 2 * width;
-            merge(ends[left], ends[left + width], ends[std::min(left + 2 * width, n_tiles)]);
+            merge(left, left + width, std::min(left + 2 * width, n_tiles));
         };
         for (unsigned first = 0; first < runs; first += lanes) {
             std::vector<std::future<void>> workers;
@@ -67,6 +66,82 @@ void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
             run(first);
             for (auto& worker : workers) worker.get();
         }
+    }
+}
+
+template<class Merge>
+void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles,
+                         std::vector<uint64_t> const& ends, Merge const& merge)
+{
+    parallel_merge_tree(cfg, n_tiles, [&](int first, int mid, int last) {
+        merge(ends[first], ends[mid], ends[last]);
+    });
+}
+
+// Tiles arrive as two sorted columns. Keep the two final runs separate from
+// those columns so Minimal can reuse their storage as the packed destination.
+template<class Row>
+void merge_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& ends,
+                    uint32_t* keys, uint32_t* values, Row* packed,
+                    std::span<uint64_t> section_starts)
+{
+    int const tiles = static_cast<int>(ends.size()) - 1;
+    uint64_t const count = ends.back();
+    auto sorted_keys = std::make_unique_for_overwrite<uint32_t[]>(count);
+    auto sorted_values = std::make_unique_for_overwrite<uint32_t[]>(count);
+    parallel_merge_tree(cfg, tiles, [&](int first_tile, int mid_tile, int last_tile) {
+        bool const final = first_tile == 0 && last_tile == tiles;
+        auto merge = [&](uint32_t const* in_keys, uint32_t const* in_values, auto write) {
+            uint64_t left = ends[first_tile], right = ends[mid_tile], pos = left;
+            while (left < ends[mid_tile] && right < ends[last_tile]) {
+                uint64_t const from = in_keys[left] <= in_keys[right] ? left++ : right++;
+                write(pos++, in_keys[from], in_values[from]);
+            }
+            while (left < ends[mid_tile]) {
+                write(pos++, in_keys[left], in_values[left]);
+                ++left;
+            }
+            while (right < ends[last_tile]) {
+                write(pos++, in_keys[right], in_values[right]);
+                ++right;
+            }
+        };
+        // A single tile lives in the input columns. A merged run lives in
+        // the temporary columns. Four tiles need no intermediate copies.
+        auto prepare = [&](int begin, int end) {
+            auto const first = ends[begin], last = ends[end];
+            if (final && end - begin == 1) {
+                std::copy(keys + first, keys + last, sorted_keys.get() + first);
+                std::copy(values + first, values + last, sorted_values.get() + first);
+            } else if (!final && end - begin > 1) {
+                std::copy(sorted_keys.get() + first, sorted_keys.get() + last, keys + first);
+                std::copy(sorted_values.get() + first, sorted_values.get() + last, values + first);
+            }
+        };
+        prepare(first_tile, mid_tile);
+        prepare(mid_tile, last_tile);
+        if (final) {
+            merge(sorted_keys.get(), sorted_values.get(), [&](uint64_t pos, uint32_t key, uint32_t x) {
+                packed[pos] = {key, x};
+            });
+        } else {
+            merge(keys, values, [&](uint64_t pos, uint32_t key, uint32_t x) {
+                sorted_keys[pos] = key;
+                sorted_values[pos] = x;
+            });
+        }
+    });
+    if (!section_starts.empty()) {
+        // Tiny loads each section from the packed host rows for T1.
+        auto const sections = section_starts.size() - 1;
+        uint32_t const section_size = (uint32_t{1} << cfg.k) / sections;
+        section_starts.front() = 0;
+        for (size_t s = 1; s < sections; ++s) {
+            auto const* first = std::lower_bound(packed, packed + count, s * section_size,
+                [](Row const& xs, uint32_t key) { return xs.match_info < key; });
+            section_starts[s] = first - packed;
+        }
+        section_starts.back() = count;
     }
 }
 
