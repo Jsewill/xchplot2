@@ -88,7 +88,7 @@ void launch_t2_match_all_buckets(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr);
 
 // Single-pass matcher for full columns (row origins zero) or for slices.
 // The supplied columns must cover all rows in the selected bucket range:

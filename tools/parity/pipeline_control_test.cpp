@@ -29,6 +29,43 @@ bool deny_host_reserve = false;
 bool device_boundary = false;
 bool consumer_tiny = false, consumer_full_sort = false;
 
+struct MatchClock {
+    static inline int ticks = 0;
+    static int now() { return ticks; }
+};
+
+void pooled_match_routes()
+{
+    using namespace pos2gpu;
+    for (int split_cost : {1, 3}) {
+        MatchRoute choice = MatchRoute::unmeasured;
+        for (int allowed : {0, 1, 20, 0, 20}) {
+            unsigned next = 5, fused_calls = 0, split_calls = 0;
+            auto visit = [&](unsigned first, unsigned end, int cost) {
+                assert(first == next && first < end && end <= 101);
+                next = end;
+                MatchClock::ticks += cost * int(end - first);
+            };
+            bool const calibrated = choice != MatchRoute::unmeasured;
+            dispatch_match_routes<MatchClock>(&choice, next, 101,
+                [&](unsigned first, unsigned end) {
+                    if (int(split_calls++) >= allowed) return false;
+                    visit(first, end, split_cost);
+                    return true;
+                },
+                [&](unsigned first, unsigned end) {
+                    ++fused_calls;
+                    visit(first, end, 2);
+                });
+            assert(next == 101);
+            if (!calibrated && allowed < 2) assert(choice == MatchRoute::unmeasured);
+            else assert(choice == (split_cost < 2 ? MatchRoute::two_phase : MatchRoute::fused));
+            if (calibrated && split_cost > 2) assert(split_calls == 0 && fused_calls == 1);
+            if (calibrated && split_cost < 2) assert(split_calls == 1 && fused_calls == (allowed == 0));
+        }
+    }
+}
+
 void match_dispatches()
 {
     using namespace pos2gpu;
@@ -261,6 +298,7 @@ int main(int argc, char** argv)
         std::_Exit(1);
     }).detach();
     match_dispatches();
+    pooled_match_routes();
     failed_native_frees();
     optional_scratch_failures();
     shard_pool_failures();

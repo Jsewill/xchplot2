@@ -2,6 +2,7 @@
 #include "host/GroupGpu.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/PoolSizing.hpp"
+#include "host/StreamingHostSort.hpp"
 #include "host/VramBudget.hpp"
 
 #include <algorithm>
@@ -260,6 +261,40 @@ void overlapped_output(std::span<uint64_t const> source)
                         [](auto const& copy) { return copy.ready; }), "cleanup error left a pending transfer");
 }
 
+void sorted_device_output()
+{
+    std::array<uint64_t, 7> window{};
+    std::array<uint64_t, 9> storage{1, 2, 3, 4, 5, 6};
+    std::array<uint64_t, 6> alternate{};
+    struct Context { uint64_t* scratch; size_t count; bool fail = false; unsigned calls = 0; }
+        context{alternate.data(), 6};
+    pos2gpu::GpuFragmentSink sink{window, &context};
+    sink.consume_device = [](void* opaque, std::span<uint64_t const> sorted, std::span<uint64_t> scratch)
+    {
+        auto& state = *static_cast<Context*>(opaque);
+        require(sorted.size() == state.count && scratch.size() == 4 && scratch.data() == state.scratch,
+                "device consumer did not borrow a bounded radix workspace");
+        std::fill(scratch.begin(), scratch.end(), UINT64_MAX);
+        for (size_t i = 0; i < sorted.size(); ++i)
+            require(sorted[i] == i + 1, "device packing workspace overwrote live sorted fragments");
+        ++state.calls;
+        if (state.fail) throw std::runtime_error("device consumer failed");
+    };
+    sink.drain_device(storage, context.count, alternate);
+    // Native CUB may finish in its full input, leaving a very short alternate.
+    context.count = 2; context.scratch = storage.data() + context.count;
+    sink.drain_device(storage, context.count, std::span(alternate).first(context.count));
+    context.count = 0; context.scratch = storage.data();
+    sink.drain_device(storage, 0, {});
+    rejects([&] { sink.drain_device(std::span(storage).first(2), 2, {}); });
+    rejects([&] { sink.drain_device(storage, storage.size() + 1, alternate); });
+    rejects([&] { sink.drain_host({}); });
+    require(context.calls == 3, "invalid device handoff reached its consumer");
+    context.fail = true;
+    rejects([&] { sink.drain_device(storage, 0, {}); });
+    require(context.calls == 4, "device consumer exception was lost");
+}
+
 void member_output(std::span<uint64_t const> source)
 {
     group_grow::detail::OutputHandoff handoff;
@@ -390,6 +425,80 @@ void member_output(std::span<uint64_t const> source)
     pos2gpu::GpuDeviceFragmentOutput empty_output{nullptr,
         [](void*, uint64_t) { return std::span<uint64_t>{}; }};
     rejects([&] { empty_output.destination(0); });
+}
+
+void streaming_host_sorts()
+{
+    pos2gpu::GpuPipelineConfig cfg{};
+    cfg.k = 28;
+    uint32_t const section = 1u << (cfg.k - 2);
+    unsigned grant = 0;
+    cfg.reserve_host_threads = [&](unsigned lanes) {
+        require(!grant && lanes && lanes <= cfg.host_threads, "host sort exceeded its CPU grant");
+        grant = lanes;
+        return std::shared_ptr<void>(nullptr, [&](void*) { grant = 0; });
+    };
+    for (unsigned limit : {1u, 3u, 4u}) {
+        cfg.host_threads = limit;
+        for (std::array<uint64_t, 5> ends : {std::array<uint64_t, 5>{0, 5, 9, 9, 9}, {0, 2, 5, 7, 9}}) {
+            std::array<uint32_t, 9> keys{}, values{};
+            std::array<pos2gpu::XsCandidateGpu, 9> packed{}, expected{};
+            for (size_t t = 1; t < ends.size(); ++t) {
+                for (auto i = ends[t - 1]; i < ends[t]; ++i) {
+                    keys[i] = i + 1 == ends[t] ? 3 * section : section;
+                    values[i] = uint32_t(i);
+                    expected[i] = {keys[i], values[i]};
+                }
+            }
+            std::stable_sort(expected.begin(), expected.end(), [](auto a, auto b) { return a.match_info < b.match_info; });
+            std::array<uint64_t, 5> starts{};
+            pos2gpu::detail::merge_xs_tiles(cfg, ends, keys.data(), values.data(), packed.data(), starts);
+            require(std::equal(expected.begin(), expected.end(), packed.begin(), [](auto a, auto b) {
+                return a.match_info == b.match_info && a.x == b.x;
+            }), "Xs merge changed equal-key row order");
+            for (size_t s = 0; s < starts.size(); ++s)
+                require(starts[s] == size_t(std::count_if(expected.begin(), expected.end(),
+                    [&](auto row) { return row.match_info < s * section; })), "Xs section starts changed");
+            require(!grant, "Xs merge kept its CPU grant");
+        }
+
+        // Refill the same windows before each tile, as the spill engine does.
+        // Adjacent equal keys carry distinct metadata in input order.
+        std::array<uint32_t, 11> const keys{49, 16, 17, 49, 0, 16, 3, 3, 48, 18, 17};
+        for (uint64_t tile_rows : {uint64_t(keys.size()), uint64_t(5), uint64_t(1)})
+            for (bool with_xbits : {false, true}) {
+                std::array<uint32_t, 5> starts{};
+                std::array<uint32_t, keys.size()> part_keys{}, part_xbits{}, xbits{};
+                std::array<uint64_t, keys.size()> part_meta{}, meta{};
+                auto load = [&](uint64_t offset, uint64_t rows) {
+                    require(grant == std::min<uint64_t>(limit, tile_rows), "partition tile read outside its CPU grant");
+                    for (uint64_t i = 0; i < rows; ++i) {
+                        meta[i] = (uint64_t{1} << 40) + offset + i;
+                        xbits[i] = uint32_t(31 - offset - i);
+                    }
+                    return std::pair{meta.data(), with_xbits ? xbits.data() : nullptr};
+                };
+                pos2gpu::detail::partition_match_rows(cfg, keys, part_keys.data(), part_meta.data(),
+                    with_xbits ? part_xbits.data() : nullptr, starts, 4, tile_rows, load);
+                size_t out = 0;
+                for (size_t b = 0; b + 1 < starts.size(); ++b) {
+                    require(starts[b] == out, "partition misplaced a bucket boundary");
+                    for (size_t i = 0; i < keys.size(); ++i) {
+                        if ((keys[i] >> 4) != b) continue;
+                        require(part_keys[out] == keys[i] && part_meta[out] == (uint64_t{1} << 40) + i &&
+                            (!with_xbits || part_xbits[out] == 31 - i), "partition changed a row or its bucket order");
+                        ++out;
+                    }
+                }
+                require(starts.back() == out && !grant, "partition lost rows or kept its CPU grant");
+            }
+        std::array<uint32_t, 5> starts{};
+        auto fail_read = [](uint64_t, uint64_t) -> std::pair<uint64_t*, uint32_t*> {
+            throw std::runtime_error("spill read failed");
+        };
+        rejects([&] { pos2gpu::detail::partition_match_rows(cfg, keys, nullptr, nullptr, nullptr, starts, 4, 5, fail_read); });
+        require(!grant, "failed spill read kept its CPU grant");
+    }
 }
 
 void automatic_overlap()
@@ -569,7 +678,9 @@ int main()
         rejects([&] { no_consumer.drain(source.size(), transfer); });
         match_readback();
         overlapped_output(source);
+        sorted_device_output();
         member_output(source);
+        streaming_host_sorts();
         automatic_overlap();
         output_destruction();
         std::cout << "bounded GPU output handoff checks passed\n";

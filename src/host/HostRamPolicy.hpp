@@ -49,10 +49,8 @@ struct HostRamSpillInputs {
     bool tier_tiny    = false;   // Tiny or Pinned
     bool tier_streams = false;   // anything but Plain
 
-    // Minimal or Tiny — the tiers whose T2 sort gathers in tiles. Needed
-    // only for the disk-traffic estimate: the tiled gather re-reads and
-    // rewrites h_t2_xbits, which Compact's single-shot gather does not, and
-    // that is a 6-vs-4 difference in passes over a ~1 GiB table.
+    // Minimal/Tiny gather in tiles and park all T3 results on the host.
+    // Compact uses a flat gather and parks only its first T3 pass.
     bool tier_tiled_gather = false;
 
     // D2H drain slots to start from, and whether the user pinned that

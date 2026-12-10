@@ -1,4 +1,5 @@
 #include "host/HostRamPolicy.hpp"
+#include "host/PoolSizing.hpp"
 
 #include <algorithm>
 
@@ -30,8 +31,7 @@ namespace {
 //   T3 match, whose L and R slices are the third read.
 //
 // h_t3 (Compact, Minimal, Tiny)                                1 W + 1 R = 2
-//   W  T3 match, append per pass
-//   R  T3 sort, whole table back (tiled in Tiny, same total bytes)
+//   Compact parks only its first pass. Minimal/Tiny park the whole table.
 //
 // These are the ONLY numbers here that can go stale silently, because they
 // mirror control flow in another translation unit rather than deriving from
@@ -42,7 +42,7 @@ namespace {
 // reading the call sites; the measured line disagreed within hours. Against
 // the measured k=28 figures (--max-host-ram min) the corrected table is:
 //
-//   compact   modelled  6.09 GiB   measured  6.00 GiB
+//   compact   formerly  6.09 GiB   measured  6.00 GiB with both T3 passes parked
 //   minimal   modelled  8.13 GiB   measured  8.00 GiB
 //   tiny      modelled 29.45 GiB   measured 29.00 GiB
 //
@@ -124,11 +124,13 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_di
     // documented at the call site in BatchPlotter::run().
     consider(table8, in.tier_tiny,                        out.tables.h_t1_meta,
              kT1MetaPasses);
-    consider(table8, in.tier_streams,                     out.tables.h_t3,
+    bool const compact = in.tier_streams && !in.tier_tiled_gather && !in.tier_tiny;
+    uint64_t const t3_bytes = compact ? compact_t3_park_entries(in.cap_entries) * sizeof(uint64_t) : table8;
+    consider(t3_bytes, in.tier_streams,                   out.tables.h_t3,
              kT3Passes);
     consider(table8, in.tier_tiny,                        out.tables.h_t2_meta,
              kT2MetaPasses);
-    consider(table8, in.tier_streams && !in.tier_tiny,    out.tables.h_frags,
+    consider(table8, in.tier_streams && !in.tier_tiny && !compact, out.tables.h_frags,
              Passes{0, 0}, /*mmap_class=*/true);
     consider(table4, in.tier_streams,                     out.tables.h_t2_xbits,
              xbits_passes);

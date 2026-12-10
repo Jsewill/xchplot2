@@ -170,6 +170,11 @@ uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capaci
     // tables and writer allowance when removing the two batch-only slots.
     return pos2gpu::host_bytes_with_drain_slots(baseline, capacity, pos2gpu::GpuBufferPool::kNumPinnedBuffers, 1);
 }
+bool packed_window_fits(int k, uint64_t capacity, uint64_t window)
+{
+    return capacity <= UINT32_MAX && detail::PackedTransferLayout(k, capacity).metadata_words <= window / 2;
+}
+
 // The mandatory floor includes lazy tables and the same margin as preflight.
 // Candidate scratch can also use smaller runtime allocations below its full
 // threshold. apply_device_budget always bounds that allocation exactly.
@@ -188,11 +193,11 @@ unsigned device_modes(int k, int strength, uint64_t capacity, bool pool, uint64_
     if (pool && overlap && fits(capacity * sizeof(uint64_t)))
     {
         modes |= overlap_output; spare -= capacity * sizeof(uint64_t);
-        if (compact && capacity <= UINT32_MAX)
+        if (compact)
         {
             auto const window = std::min(capacity, transfer_window_bytes / sizeof(uint64_t));
             auto const packed = ((window + 1) / 2) * sizeof(uint64_t);
-            if (packed && detail::PackedTransferLayout(k, capacity).metadata_words <= window / 2 && fits(packed))
+            if (packed_window_fits(k, capacity, window) && fits(packed))
             { modes |= compact_output; spare -= packed; }
         }
     }
@@ -239,7 +244,7 @@ struct GpuProducer::Impl
             throw std::invalid_argument("GPU device index is outside the available GPU inventory");
         pos2gpu::bind_current_device(options.device_id);
         capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
-        for (auto* buffer : {&output, &meta, &t3, &t2_meta}) buffer->get_deleter().bytes = capacity * sizeof(uint64_t);
+        for (auto* buffer : {&output, &meta, &t2_meta}) buffer->get_deleter().bytes = capacity * sizeof(uint64_t);
         transfer.get_deleter().bytes = transfer_capacity() * sizeof(uint64_t);
         for (auto* buffer : {&keys, &xbits}) buffer->get_deleter().bytes = capacity * sizeof(uint32_t);
         queue = &pos2gpu::sycl_backend::queue();
@@ -428,6 +433,88 @@ struct GpuProducer::Impl
         return std::min(capacity, transfer_window_bytes / sizeof(uint64_t));
     }
 
+    void drain_packed(std::span<uint64_t const> fragments, std::span<uint64_t> scratch,
+                      std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed,
+                      sycl::queue& queue, OutputWallTimings& wall)
+    {
+        auto const count = fragments.size();
+        if (count > capacity) throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
+        bool const profile_events = wall.enabled && queue.has_property<sycl::property::queue::enable_profiling>();
+        try
+        {
+            detail::PackedTransferLayout const layout(k, count);
+            if (layout.metadata_words > scratch.size() ||
+                layout.metadata_words > transfer_capacity() / 2)
+                throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
+            auto validated = detail::launch_validate_packed_fragments(k, fragments.data(), count,
+                scratch.data(), queue);
+            TimedCopyEvent metadata{queue, queue.memcpy(transfer.get(), scratch.data(),
+                layout.metadata_words * sizeof(uint64_t), validated), wall, profile_events};
+            wall.bytes += layout.metadata_words * sizeof(uint64_t);
+            metadata.wait_and_throw();
+            pos2gpu::check_gpu_output();
+            PackedMemberValidation validation;
+            auto const* summaries = reinterpret_cast<PackedMemberValidation const*>(
+                transfer.get() + layout.boundary_words);
+            for (uint64_t group = 0; group < layout.validation_groups; ++group)
+            {
+                uint64_t const expected = std::min(detail::packed_values_per_group,
+                    count - group * detail::packed_values_per_group);
+                auto const summary = summaries[group];
+                if (summary.checked_count != expected || (summary.flags & ~PackedMemberValidation::known_flags))
+                    throw std::runtime_error("GPU compact validation coverage or flags differ");
+                validation.checked_count += summary.checked_count;
+                validation.flags |= summary.flags;
+            }
+            if (validation.checked_count != count ||
+                (validation.flags & (PackedMemberValidation::out_of_range | PackedMemberValidation::unsorted)))
+                throw std::runtime_error("GPU compact fragments are unsorted or out of range");
+            if (pos2gpu::async_error_count())
+                throw std::runtime_error("GPU compact validation reported an asynchronous backend error: " +
+                                         pos2gpu::first_async_error());
+            {
+                AddWallTime const timing(wall.consume_ns, wall.enabled);
+                consume_packed({{reinterpret_cast<uint32_t const*>(transfer.get()),
+                    size_t(layout.boundary_count)}, {}, validation}, count);
+            }
+            struct Context
+            {
+                std::function<void(PackedFragmentTile const&, uint64_t)> const& consume;
+                uint64_t count;
+                OutputWallTimings& wall;
+            } context{consume_packed, count, wall};
+            pos2gpu::GpuFragmentSink sink;
+            sink.pinned_window = {transfer.get(), transfer_capacity()};
+            sink.context = &context;
+            sink.consume = [](void* opaque, std::span<uint64_t const> words, uint64_t)
+            {
+                auto const& context = *static_cast<Context const*>(opaque);
+                if (words.empty()) return; // Empty members completed in the prelude.
+                AddWallTime const timing(context.wall.consume_ns, context.wall.enabled);
+                context.consume({{}, words, {}}, context.count);
+            };
+            sink.drain_overlapped(layout.payload_words, [&](std::span<uint64_t> tile, uint64_t offset)
+            {
+                if (tile.size() > scratch.size())
+                    throw std::logic_error("GPU compact payload exceeds the admitted device tile");
+                auto packed = detail::launch_pack_fragment_words(k, fragments.data(), count, offset,
+                    tile.size(), scratch.data(), queue);
+                AddWallTime const timing(wall.submit_ns, wall.enabled);
+                auto event = queue.memcpy(tile.data(), scratch.data(), tile.size_bytes(), packed);
+                wall.bytes += tile.size_bytes();
+                return TimedCopyEvent{queue, std::move(event), wall, profile_events};
+            }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
+            if (pos2gpu::async_error_count())
+                throw std::runtime_error("GPU compact output reported an asynchronous backend error: " +
+                                         pos2gpu::first_async_error());
+        }
+        catch (...)
+        {
+            try { pos2gpu::sycl_backend::finish_queue(queue); } catch (...) {}
+            throw;
+        }
+    }
+
     void release_full_output()
     {
         if (pool) pool->release_pinned(0);
@@ -475,7 +562,11 @@ struct GpuProducer::Impl
             if (!meta) meta.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
             if (!keys) keys.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
             if (!xbits) xbits.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
-            if (!t3) t3.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
+            if (!t3) {
+                auto const entries = selected == "compact" ? pos2gpu::compact_t3_park_entries(capacity) : capacity;
+                t3.get_deleter().bytes = entries * sizeof(uint64_t);
+                t3.reset(pos2gpu::streaming_alloc_pinned_uint64(entries));
+            }
             if (result.tiny_mode && !t2_meta)
                 t2_meta.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
             if (!meta || !keys || !xbits || !t3 || (result.tiny_mode && !t2_meta))
@@ -512,8 +603,8 @@ struct GpuProducer::Impl
     {
         uint64_t bytes = runtime_host_bytes + sizeof(Impl) + host_pool.live_bytes();
         if (pool && pool->h_pinned_t3[0]) bytes += pool->pinned_bytes;
-        for (bool allocated : {bool(output), bool(meta), bool(t3), bool(t2_meta)})
-            if (allocated) bytes += capacity * sizeof(uint64_t);
+        for (auto const* buffer : {&output, &meta, &t3, &t2_meta})
+            if (*buffer) bytes += buffer->get_deleter().bytes;
         for (bool allocated : {bool(keys), bool(xbits)})
             if (allocated) bytes += capacity * sizeof(uint32_t);
         if (transfer) bytes += transfer_capacity() * sizeof(uint64_t);
@@ -665,10 +756,12 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
-    // The production bound also includes host-sort buffers and cached streaming
-    // tables. Do not subtract them or claim the device-sort output saving for
-    // the tiny/pinned host-sort paths.
-    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity), retained) + window;
+    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity);
+    // Plain and Compact leave the final sort on the GPU. Replace their
+    // modeled raw output slot with this window, retaining all working tables.
+    if (impl_->selected == "plain" || impl_->selected == "compact")
+        peak -= impl_->capacity * sizeof(uint64_t);
+    return std::max(peak, retained) + window;
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
 uint64_t GpuProducer::locked_host_output_bytes() const
@@ -828,25 +921,55 @@ uint64_t GpuProducer::generate_into(std::array<uint8_t, 32> const& plot_id,
 {
     impl_->check_generation();
     if (!consume) throw std::invalid_argument("GPU producer requires an output consumer");
-    OutputWallTimings wall(impl_->profile, "generation-tiled", impl_->next_profile_member());
+    return generate_tiled_output(plot_id, consume, {});
+}
+uint64_t GpuProducer::generate_packed_into(std::array<uint8_t, 32> const& plot_id,
+    std::function<void(PackedFragmentTile const&, uint64_t)> const& consume)
+{
+    impl_->check_generation();
+    if (!consume) throw std::invalid_argument("GPU producer requires a packed output consumer");
+    if (!compact_transfer_available()) throw std::logic_error("GPU producer compact transfer is unavailable");
+    return generate_tiled_output(plot_id, {}, consume);
+}
+uint64_t GpuProducer::generate_tiled_output(std::array<uint8_t, 32> const& plot_id,
+    std::function<void(std::span<uint64_t const>, uint64_t)> const& consume,
+    std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed)
+{
+    OutputWallTimings wall(impl_->profile, consume_packed ? "generation-packed" : "generation-tiled", impl_->next_profile_member());
+    wall.observes_copy_wait = bool(consume_packed);
     wall.slot_wait_ns += impl_->finish_output(wall.member);
     BorrowedFragments const lease({}, impl_->handoff.borrowed());
     impl_->prepare_tiled_output();
-    using Consumer = std::function<void(std::span<uint64_t const>, uint64_t)>;
-    struct Context { Consumer const& consume; uint64_t capacity; OutputWallTimings& wall; }
-        context{consume, impl_->capacity, wall};
+    struct Context
+    {
+        Impl& impl;
+        std::function<void(std::span<uint64_t const>, uint64_t)> const& raw;
+        std::function<void(PackedFragmentTile const&, uint64_t)> const& packed;
+        OutputWallTimings& wall;
+    } context{*impl_, consume, consume_packed, wall};
     pos2gpu::GpuFragmentSink sink;
     sink.pinned_window = {impl_->transfer.get(), impl_->transfer_capacity()};
     sink.context = &context;
-    sink.consume = [](void* opaque, std::span<uint64_t const> tile, uint64_t total)
+    if (consume_packed)
     {
-        auto const& context = *static_cast<Context const*>(opaque);
-        if (total > context.capacity)
-            throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
-        AddWallTime const timing(context.wall.consume_ns, context.wall.enabled);
-        context.wall.bytes += tile.size_bytes();
-        context.consume(tile, total);
-    };
+        sink.consume_device = [](void* opaque, std::span<uint64_t const> sorted, std::span<uint64_t> scratch)
+        {
+            auto& context = *static_cast<Context*>(opaque);
+            context.impl.drain_packed(sorted, scratch, context.packed, *context.impl.queue, context.wall);
+        };
+    }
+    else
+    {
+        sink.consume = [](void* opaque, std::span<uint64_t const> tile, uint64_t total)
+        {
+            auto const& context = *static_cast<Context const*>(opaque);
+            if (total > context.impl.capacity)
+                throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
+            AddWallTime const timing(context.wall.consume_ns, context.wall.enabled);
+            context.wall.bytes += tile.size_bytes();
+            context.raw(tile, total);
+        };
+    }
     auto const config = impl_->config(plot_id);
     auto const result = impl_->pool ? pos2gpu::run_gpu_pipeline(config, *impl_->pool, sink) :
         pos2gpu::run_gpu_pipeline_streaming(config, sink, impl_->scratch(false));
@@ -866,14 +989,19 @@ std::shared_future<uint64_t> GpuProducer::generate_into_async(
     if (!consume) throw std::invalid_argument("GPU producer requires an output consumer");
     return generate_output_async(plot_id, std::move(consume), {});
 }
-bool GpuProducer::compact_transfer_available() const { return impl_->device_packed != nullptr; }
+bool GpuProducer::compact_transfer_available() const
+{
+    return impl_->options.compact_transfer && (impl_->pool || impl_->selected == "plain" || impl_->selected == "compact") &&
+        packed_window_fits(impl_->k, impl_->capacity, impl_->transfer_capacity());
+}
+bool GpuProducer::packed_overlap_available() const { return impl_->device_packed != nullptr; }
 std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(
     std::array<uint8_t, 32> const& plot_id,
     std::function<void(PackedFragmentTile const&, uint64_t)> consume)
 {
     impl_->check_generation();
     if (!consume) throw std::invalid_argument("GPU producer requires a packed output consumer");
-    if (!compact_transfer_available()) throw std::logic_error("GPU producer compact transfer is unavailable");
+    if (!packed_overlap_available()) throw std::logic_error("GPU producer packed overlap is unavailable");
     return generate_output_async(plot_id, {}, std::move(consume));
 }
 std::shared_future<uint64_t> GpuProducer::generate_output_async(
@@ -918,81 +1046,10 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
             auto& queue = *impl->copy_queue;
             if (consume_packed)
             {
-                try
-                {
-                    detail::PackedTransferLayout const layout(impl->k, count);
-                    if (layout.metadata_words > impl->packed_scratch_words ||
-                        layout.metadata_words > impl->transfer_capacity() / 2)
-                        throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
-                    (void)detail::launch_validate_packed_fragments(impl->k, impl->device_output, count,
-                                                                  impl->device_packed, queue);
-                    TimedCopyEvent metadata{queue, queue.memcpy(impl->transfer.get(), impl->device_packed,
-                        layout.metadata_words * sizeof(uint64_t)), wall, impl->copy_event_profiling};
-                    wall.bytes += layout.metadata_words * sizeof(uint64_t);
-                    metadata.wait_and_throw();
-                    pos2gpu::check_gpu_output();
-                    PackedMemberValidation validation;
-                    auto const* summaries = reinterpret_cast<PackedMemberValidation const*>(
-                        impl->transfer.get() + layout.boundary_words);
-                    for (uint64_t group = 0; group < layout.validation_groups; ++group)
-                    {
-                        uint64_t const expected = std::min(detail::packed_values_per_group,
-                            count - group * detail::packed_values_per_group);
-                        auto const summary = summaries[group];
-                        if (summary.checked_count != expected || (summary.flags & ~PackedMemberValidation::known_flags))
-                            throw std::runtime_error("GPU compact validation coverage or flags differ");
-                        validation.checked_count += summary.checked_count;
-                        validation.flags |= summary.flags;
-                    }
-                    if (validation.checked_count != count ||
-                        (validation.flags & (PackedMemberValidation::out_of_range | PackedMemberValidation::unsorted)))
-                        throw std::runtime_error("GPU compact fragments are unsorted or out of range");
-                    if (pos2gpu::async_error_count())
-                        throw std::runtime_error("GPU compact validation reported an asynchronous backend error: " +
-                                                 pos2gpu::first_async_error());
-                    {
-                        AddWallTime const timing(wall.consume_ns, wall.enabled);
-                        consume_packed({{reinterpret_cast<uint32_t const*>(impl->transfer.get()),
-                            size_t(layout.boundary_count)}, {}, validation}, count);
-                    }
-                    struct Context
-                    {
-                        std::function<void(PackedFragmentTile const&, uint64_t)> const& consume;
-                        uint64_t count;
-                        OutputWallTimings& wall;
-                    } context{consume_packed, count, wall};
-                    pos2gpu::GpuFragmentSink sink;
-                    sink.pinned_window = {impl->transfer.get(), impl->transfer_capacity()};
-                    sink.context = &context;
-                    sink.consume = [](void* opaque, std::span<uint64_t const> words, uint64_t)
-                    {
-                        auto const& context = *static_cast<Context const*>(opaque);
-                        if (words.empty()) return; // Empty members completed in the prelude.
-                        AddWallTime const timing(context.wall.consume_ns, context.wall.enabled);
-                        context.consume({{}, words, {}}, context.count);
-                    };
-                    sink.drain_overlapped(layout.payload_words, [&](std::span<uint64_t> tile, uint64_t offset)
-                    {
-                        if (tile.size() > impl->packed_scratch_words)
-                            throw std::logic_error("GPU compact payload exceeds the admitted device tile");
-                        (void)detail::launch_pack_fragment_words(impl->k, impl->device_output, count, offset,
-                                                               tile.size(), impl->device_packed, queue);
-                        AddWallTime const timing(wall.submit_ns, wall.enabled);
-                        auto event = queue.memcpy(tile.data(), impl->device_packed, tile.size_bytes());
-                        wall.bytes += tile.size_bytes();
-                        return TimedCopyEvent{queue, std::move(event), wall, impl->copy_event_profiling};
-                    }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
-                    if (pos2gpu::async_error_count())
-                        throw std::runtime_error("GPU compact output reported an asynchronous backend error: " +
-                                                 pos2gpu::first_async_error());
-                    wall.complete = true;
-                    return count;
-                }
-                catch (...)
-                {
-                    try { pos2gpu::sycl_backend::finish_queue(queue); } catch (...) {}
-                    throw;
-                }
+                impl->drain_packed({impl->device_output, count}, {impl->device_packed, impl->packed_scratch_words},
+                                   consume_packed, queue, wall);
+                wall.complete = true;
+                return count;
             }
             using Consumer = std::function<void(std::span<uint64_t const>, uint64_t)>;
             struct Context { Consumer const& consume; OutputWallTimings& wall; } context{consume, wall};

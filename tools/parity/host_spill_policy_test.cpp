@@ -63,6 +63,7 @@ pos2gpu::HostRamSpillInputs tiny_at(uint64_t budget)
     in.budget         = budget;
     in.tier_tiny      = true;
     in.tier_streams   = true;
+    in.tier_tiled_gather = true;
     in.pinned_slots   = kSlots;
     in.baseline_slots = kSlots;
     return in;
@@ -101,7 +102,7 @@ void test_tier_gating()
     check_eq(p.floor_bytes, kPlainNeed - 2 * kTable8,
              "plain: floor is drain slots only");
 
-    // Compact/Minimal: h_t3 + h_frags + h_t2_xbits. NOT h_t1_meta, and NOT
+    // Minimal: h_t3 + h_frags + h_t2_xbits. NOT h_t1_meta, and NOT
     // h_t2_meta — there it ALIASES h_meta, so routing it strands the alias.
     auto const m = pos2gpu::plan_host_ram_spill(minimal_at(0));
     check(!m.tables.h_t1_meta, "minimal: h_t1_meta stays (tiny-only buffer)");
@@ -412,8 +413,9 @@ void test_traffic_estimate()
     auto cmp_in = minimal_at(0);
     cmp_in.tier_tiled_gather = false;
     auto const c = pos2gpu::plan_host_ram_spill(cmp_in);
-    check_eq(c.traffic_written, 1 * kTable8 + 1 * kTable4,
-             "traffic: compact writes h_t3 once + xbits once");
+    check(!c.tables.h_frags, "compact sorts its fragments on the device");
+    check_eq(c.traffic_written, 2 * kTable4, "traffic: compact parks half of T3 and all xbits");
+    check_eq(c.traffic_read, c.traffic_written, "traffic: compact reloads the two parked columns");
     check(c.traffic_read < m.traffic_read,
           "traffic: compact's flat gather reads less than minimal's tiled one");
 

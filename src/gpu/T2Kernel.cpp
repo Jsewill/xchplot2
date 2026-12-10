@@ -130,7 +130,7 @@ void launch_t2_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q)
+    sycl::queue& q, MatchRoute* pooled_route)
 {
     (void)t1_count;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
@@ -170,7 +170,7 @@ void launch_t2_match_range(
         d_out_meta, d_out_mi, d_out_xbits, d_out_count,
         capacity, d.l_count_max,
         bucket_begin, bucket_end,
-        q);
+        q, pooled_route);
 }
 
 void launch_t2_match_section_pair_split_range(
@@ -243,7 +243,7 @@ void launch_t2_match(
     uint64_t capacity,
     void* d_temp_storage,
     size_t* temp_bytes,
-    sycl::queue& q)
+    sycl::queue& q, MatchRoute* pooled_route)
 {
     // Single-shot wrapper: prepare + one full-range match. Preserves the
     // original API for test-mode, the pool path, and parity-test callers.
@@ -258,7 +258,7 @@ void launch_t2_match(
         d_sorted_meta, d_sorted_mi, t1_count,
         d_out_meta, d_out_mi, d_out_xbits, d_out_count,
         capacity, d_temp_storage,
-        /*bucket_begin=*/0, /*bucket_end=*/d.num_buckets, q);
+        /*bucket_begin=*/0, /*bucket_end=*/d.num_buckets, q, pooled_route);
 }
 
 } // namespace pos2gpu

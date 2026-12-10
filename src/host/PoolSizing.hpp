@@ -41,6 +41,12 @@ inline constexpr std::uint64_t match_index_bytes(std::uint64_t buckets, int fine
     return (buckets + (buckets << fine_bits) + 2) * sizeof(std::uint64_t);
 }
 
+// Compact parks the first of two T3 passes. The other stays on the device.
+inline constexpr std::uint64_t compact_t3_park_entries(std::uint64_t capacity)
+{
+    return capacity / 2 + capacity % 2;
+}
+
 inline constexpr std::uint64_t match_index_budget = 8u << 20;
 
 inline constexpr int match_index_bits(std::uint64_t buckets, int desired, std::uint64_t budget)

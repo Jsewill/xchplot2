@@ -41,8 +41,8 @@ struct GpuPipelineConfig {
     int strength = 2;
     bool testnet = false;
     bool profile = false;   // print per-phase cudaEvent timing breakdown to stderr
-    // Optional application host-compute cap for streaming fragment merges.
-    // Zero retains the existing parallel merge policy.
+    // Optional application host-compute cap for streaming host sorts.
+    // Zero uses the phase's default parallelism.
     unsigned host_threads = 0;
     // Group construction shares these permits with active destination writers.
     std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
@@ -121,10 +121,30 @@ struct GpuFragmentSink {
     void (*consume)(void* context, std::span<uint64_t const> tile,
                     uint64_t total_count) = nullptr;
 
-    void validate() const
+    // A synchronous consumer of a complete device sort may use the retired
+    // radix buffer as scratch. Source and scratch are valid until it returns.
+    void (*consume_device)(void* context, std::span<uint64_t const> sorted,
+                           std::span<uint64_t> scratch) = nullptr;
+
+    void validate(bool allow_device_consumer = false) const
     {
-        if (pinned_window.empty() || !pinned_window.data() || !consume)
+        if (pinned_window.empty() || !pinned_window.data() || (!consume && !(allow_device_consumer && consume_device)))
             throw std::invalid_argument("GPU fragment sink requires a pinned window and consumer");
+    }
+
+    void drain_device(std::span<uint64_t> sorted, size_t count, std::span<uint64_t> alternate) const
+    {
+        validate(true);
+        if (!consume_device || count > sorted.size())
+            throw std::logic_error("invalid sorted device fragment handoff");
+        auto const words = (pinned_window.size() + 1) / 2;
+        // Native radix may finish in the full-capacity input with a short
+        // alternate. Its unused tail then covers the same bounded workspace.
+        if (alternate.size() < words) alternate = sorted.subspan(count);
+        if (alternate.size() < words)
+            throw std::logic_error("GPU compact workspace exceeds the retired sort storage");
+        check_gpu_output();
+        consume_device(context, sorted.first(count), alternate.first(words));
     }
 
     // A completed host merge owns these spans until the synchronous consumer
@@ -304,7 +324,7 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
 //   h_meta        (cap × u64): Minimal Xs pack → T1 meta park → T2 meta park
 //   h_keys_merged (cap × u32): T1 keys_merged park → T2 keys_merged park
 //   h_t2_xbits    (cap × u32): T2 xbits park (distinct)
-//   h_t3          (cap × T3PairingGpu = u64): T3 staging (distinct)
+//   h_t3          (u64): T3 staging, half-cap in Compact and full-cap in Minimal/Tiny
 //
 // Any field left nullptr makes the streaming pipeline allocate-on-
 // demand for that buffer (one-shot `test` mode). A fully-populated
@@ -521,10 +541,10 @@ struct StreamingPinnedScratch {
     // it stays un-routable there — spilling it would strand the alias.
     struct SpillPlan {
         bool h_t1_meta  = false;  // ~cap·8 B, tiny tier only            (DMA)
-        bool h_t3       = false;  // ~cap·8 B, compact / minimal / tiny  (DMA)
+        bool h_t3       = false;  // ~cap·4 B in Compact, cap·8 B in Minimal/Tiny
         bool h_t2_xbits = false;  // ~cap·4 B, compact / minimal / tiny  (DMA)
         bool h_t2_meta  = false;  // ~cap·8 B, tiny tier only            (DMA)
-        bool h_frags    = false;  // ~cap·8 B, compact / minimal only    (mmap)
+        bool h_frags    = false;  // ~cap·8 B, Minimal only (mmap)
         bool any() const {
             return h_t1_meta || h_t3 || h_t2_xbits || h_t2_meta || h_frags;
         }

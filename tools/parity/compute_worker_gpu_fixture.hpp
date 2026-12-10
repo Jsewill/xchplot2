@@ -11,7 +11,7 @@ inline bool shared_load = false;
 inline uint64_t extra_host_bytes(int strength) { return strength == 3 ? 8ull << 20 : 0; }
 inline std::atomic<int> usable_mib{32}, resident_mib{0}, probes{0}, setups{0};
 inline std::string active_tier;
-inline std::atomic<bool> fast_buffers{false}, fail_trim{false};
+inline std::atomic<bool> fast_buffers{false}, fail_trim{false}, test_packed{false};
 inline std::atomic<uint64_t> scratch_limit{0};
 inline std::atomic<int> tier_queries{0};
 inline std::atomic<bool> entered{false}, release{false};
@@ -161,7 +161,8 @@ uint64_t GpuProducer::retained_host_bytes() const { return runtime_host_allowanc
 uint64_t GpuProducer::locked_host_output_bytes() const { return 0; }
 void GpuProducer::release_host_output() {}
 std::string const& GpuProducer::tier() const { static std::string const value = "pool"; return worker_gpu_test::shared_load ? worker_gpu_test::active_tier : value; }
-bool GpuProducer::compact_transfer_available() const { return false; }
+bool GpuProducer::compact_transfer_available() const { return worker_gpu_test::test_packed; }
+bool GpuProducer::packed_overlap_available() const { return false; }
 void GpuProducer::wait_for_output() {}
 std::string GpuProducer::device_loss(std::exception_ptr, std::string_view) { return {}; } // fixture injects real async records
 GpuProducer::BorrowedFragments::BorrowedFragments(std::span<uint64_t const> words,std::atomic<bool>& held)
@@ -202,6 +203,17 @@ GpuProducer::BorrowedFragments GpuProducer::generate_borrowed(std::array<uint8_t
 void GpuProducer::generate_borrowed_into(std::array<uint8_t,32> const& id,
     std::function<void(std::span<uint64_t const>)> sink, std::function<void()> const& before)
 { auto result = generate(id); before(); sink(result); }
+uint64_t GpuProducer::generate_packed_into(std::array<uint8_t,32> const& id,
+    std::function<void(PackedFragmentTile const&,uint64_t)> const& consume)
+{
+    group_tools::require(worker_gpu_test::test_packed && tier() == "plain", "unexpected synchronous device packing");
+    std::vector<uint32_t> boundaries(PlotGroupFile::getChunkCountForK(impl_->k) + 1, 1);
+    boundaries.front() = 0;
+    uint64_t word = id.front();
+    consume({boundaries, {}, {1, 0}}, 1);
+    consume({{}, {&word, 1}, {}}, 1);
+    return 1;
+}
 std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(std::array<uint8_t,32> const&,
     std::function<void(PackedFragmentTile const&,uint64_t)>)
 { throw std::logic_error("synthetic device has no packed output"); }
@@ -464,6 +476,31 @@ inline void shared_capacity()
     ::setenv("XCHPLOT2_TEST_GPU_STATE", path.c_str(), 1);
 #endif
     std::ofstream(directory.path / "allow-probe").put('1');
+    {
+        // The only CPU permit must be released before the inline tile consumer
+        // frames its output. An extra GPU output slot cannot be used here.
+        auto serial = config();
+        serial.backend = "gpu"; serial.tier = "plain";
+        serial.capacity.cpu_threads = serial.generation_threads = 1;
+        default_worker_resources(serial);
+        serial.available_resources = pool_test::fixed_resources(serial.capacity);
+        serial.cpu_scheduler = std::make_shared<CodecScheduler>(1);
+        WorkerService worker(serial);
+        std::array<uint8_t, 32> id{}; id.front() = 42;
+        std::optional<CompactMemberReceiver> receiver;
+        test_packed = true;
+        worker.generate_local(18, 2, id, [&](PackedFragmentTile const& tile, uint64_t count)
+        {
+            auto const deadline = Clock::now() + std::chrono::seconds(5);
+            CodecScheduler::Lease compute(serial.cpu_scheduler.get(), 1, [&]
+            { require(Clock::now() < deadline, "synchronous GPU output kept its CPU permit"); });
+            if (!receiver) receiver.emplace(18, size_t(count));
+            receiver->append(tile);
+        }, {}, pool::Kind::GenerateGpu);
+        test_packed = false;
+        require(receiver && unpack(receiver->finish()) == std::vector<uint64_t>{id.front()},
+                "one-permit worker failed to deliver synchronous packed tiles");
+    }
     auto ca = pool_test::issue(directory.path, "shared-ca");
     auto node = pool_test::issue(directory.path, "shared-worker", &ca);
     auto owner = pool_test::issue(directory.path, "shared-owner", &ca);

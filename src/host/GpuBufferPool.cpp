@@ -1010,7 +1010,12 @@ size_t streaming_host_bytes(int k, unsigned bytes_per_entry)
 }  // namespace
 
 size_t streaming_plain_host_bytes(int k)   { return streaming_host_bytes(k, 24); }
-size_t streaming_compact_host_bytes(int k) { return streaming_host_bytes(k, 52); }
+size_t streaming_compact_host_bytes(int k)
+{
+    // The original 52 B/entry measurement parked all of T3 in pinned memory.
+    auto const cap = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    return streaming_host_bytes(k, 52) - (cap - compact_t3_park_entries(cap)) * sizeof(uint64_t);
+}
 size_t streaming_minimal_host_bytes(int k, int strength)
 {
     // Minimal copies the coarse T3 offsets to the host for section transfers.

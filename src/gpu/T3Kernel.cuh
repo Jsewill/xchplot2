@@ -49,7 +49,7 @@ void launch_t3_match(
     uint64_t capacity,
     void* d_temp_storage,
     size_t* temp_bytes,
-    sycl::queue& q);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr);
 
 // Two-step entry point for callers that want to run T3 match in multiple
 // bucket-range passes (stage 4d — parallel to the T2 prepare/range split).
@@ -89,7 +89,7 @@ void launch_t3_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr);
 
 // Sliced-meta variant of launch_t3_match_range (minimal tier). Caller
 // must ensure that all bucket ids in [bucket_begin, bucket_end) share

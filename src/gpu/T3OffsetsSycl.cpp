@@ -83,10 +83,10 @@ namespace {
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
+    uint64_t cand_cap,
     uint32_t* d_aes_tables,
     sycl::queue& q)
 {
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
     constexpr size_t threads = 256;
     size_t const blocks_x = static_cast<size_t>(
         (l_count_max + threads - 1) / threads);
@@ -97,7 +97,6 @@ namespace {
     // passes one in num_match_keys candidates. Shared sizing keeps headroom
     // above that ratio at every strength. T2 and T3 reuse the same per-queue
     // allocation; overflow still selects the allocation-free fallback.
-    uint64_t const cand_cap = twophase_candidate_capacity(out_capacity, num_buckets_in_range, num_match_keys);
     auto* scratch_p = sycl_backend::acquire_twophase_scratch(q, cand_cap);
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
@@ -536,34 +535,31 @@ void launch_t3_match_all_buckets(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q)
+    sycl::queue& q, MatchRoute* pooled_route)
 {
-    (void)num_buckets;  // only the [begin, end) sub-range is iterated
     if (bucket_end <= bucket_begin) return;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
-    // Two-phase split, on by default (see run_t3_match_twophase). The
-    // candidate scratch stores row indices as u32, so the path is only
-    // valid while the stream capacity fits in 32 bits (true for k <= 31;
-    // at k = 32 the cap is ~2^32 + 2^28 and indices would wrap, gathering
-    // wrong rows in Phase B). Fall through to the single-kernel path
-    // beyond that — and on candidate-scratch overflow (skewed buckets),
-    // rewind the output counter and redo the range single-kernel.
-    if (out_capacity <= UINT32_MAX && run_t3_match_twophase(
+    // Sampling smaller bucket ranges leaves their per-bucket scratch size and
+    // the shared output capacity unchanged. An overflow rewinds only that range.
+    uint64_t const cand_cap = twophase_candidate_capacity(out_capacity, bucket_end - bucket_begin, num_match_keys);
+    auto split = [&](uint32_t first, uint32_t last) {
+        return out_capacity <= UINT32_MAX && run_t3_match_twophase(
             keys, fk, d_sorted_meta, d_sorted_xbits, d_sorted_mi,
             d_offsets, d_fine_offsets, num_match_keys,
             k, num_section_bits, num_match_target_bits, fine_bits,
             target_mask, num_test_bits,
             d_out_pairings, d_out_count, out_capacity, l_count_max,
-            bucket_begin, bucket_end, d_aes_tables, q)) {
-        return;
-    }
-
-    launch_t3_match_section_pair_split(keys, fk, d_sorted_meta, d_sorted_xbits, 0, d_sorted_meta,
-        d_sorted_xbits, d_sorted_mi, 0, d_offsets, d_fine_offsets, num_match_keys, num_buckets,
-        k, num_section_bits, num_match_target_bits, fine_bits, target_mask, num_test_bits,
-        d_out_pairings, d_out_count, out_capacity, l_count_max, bucket_begin, bucket_end, q);
+            first, last, cand_cap, d_aes_tables, q);
+    };
+    auto fused = [&](uint32_t first, uint32_t last) {
+        launch_t3_match_section_pair_split(keys, fk, d_sorted_meta, d_sorted_xbits, 0, d_sorted_meta,
+            d_sorted_xbits, d_sorted_mi, 0, d_offsets, d_fine_offsets, num_match_keys, num_buckets,
+            k, num_section_bits, num_match_target_bits, fine_bits, target_mask, num_test_bits,
+            d_out_pairings, d_out_count, out_capacity, l_count_max, first, last, q);
+    };
+    dispatch_match_routes(pooled_route, bucket_begin, bucket_end, split, fused);
 }
 
 void launch_t3_match_section_pair(

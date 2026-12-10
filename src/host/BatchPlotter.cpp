@@ -16,6 +16,7 @@
 #include "host/HostCgroup.hpp"
 #include "host/HostPinnedPool.hpp"
 #include "host/PlotParameters.hpp"
+#include "host/PoolSizing.hpp"
 #include "host/HostRamPolicy.hpp"  // plan_host_ram_spill — the spill budget policy
 #include "host/MultiGpuPlotPipeline.hpp"        // --shard-plot path (Phase 2.2+)
 #include "host/MultiGpuPipelineParallel.hpp"   // --pipeline-plot path (Phase 2.1d)
@@ -2072,9 +2073,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                 // is implemented AND safe for the tier are listed (see
                 // GpuPipeline.cpp):
                 //   h_t1_meta  (8 B, Tiny only,            DMA/SpillBuffer)
-                //   h_t3       (8 B, Compact/Minimal/Tiny, DMA/SpillBuffer)
+                //   h_t3       (4 B in Compact, 8 B in Minimal/Tiny, DMA)
                 //   h_t2_meta  (8 B, Tiny only,            DMA/SpillBuffer)
-                //   h_frags    (8 B, Compact/Minimal only, mmap/pageable)
+                //   h_frags    (8 B, Minimal only, mmap/pageable)
                 //   h_t2_xbits (4 B, Compact/Minimal/Tiny, DMA/SpillBuffer)
                 //
                 // Deliberately NOT routable (device KERNELS read/write them
@@ -2307,8 +2308,7 @@ BatchResult run_batch_slice(PendingPlots entries,
         // analysis (see StreamingPinnedScratch doc) lets four shared
         // buffers cover all six internal park/staging roles. At k=28:
         // h_meta 2080 MB + h_keys_merged 1040 MB + h_t2_xbits 1040 MB
-        // + h_t3 2080 MB = ~6.24 GB of pinned host, paid ONCE for the
-        // whole batch.
+        // + h_t3 1040 MiB, retained across the batch.
         //
         // Plain tier does not park anything, so these pinned-host
         // scratch buffers are not needed.
@@ -2344,7 +2344,9 @@ BatchResult run_batch_slice(PendingPlots entries,
                 stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(stream_pinned_cap);
             }
             if (!spill_t3) {
-                stream_scratch.h_t3      = streaming_alloc_pinned_uint64(stream_pinned_cap);
+                auto const entries = stream_scratch.gather_tile_count > 1 || stream_scratch.tiny_mode
+                    ? stream_pinned_cap : compact_t3_park_entries(stream_pinned_cap);
+                stream_scratch.h_t3 = streaming_alloc_pinned_uint64(entries);
             }
             // Tiny tier needs a separate h_t2_meta to avoid the
             // h_t1_meta/h_t2_meta buffer-reuse race in T2 match's

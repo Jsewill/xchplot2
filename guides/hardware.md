@@ -233,6 +233,11 @@ scratch and Minimal up to 1,170 MiB. The grant uses memory left after the
 base peak, backend adjustment, and buffer; it shrinks on a tighter card.
 A roomy card's measured use is therefore not a required tier floor.
 
+For k28 in the Pool tier, xchplot2 times two ways to match rows in tables
+2 and 3 while producing the first member. Each table keeps its faster method
+for that GPU and strength. When scratch is tight, the matcher can process
+the rows directly. Use `--phase-timing on` to see each table's preference.
+
 With `--verbose`, the `vram:` line shows the sampled decrease in free GPU
 memory and the modeled allowance. An over-budget sample produces a warning
 in ordinary plotting and throughput benchmarks. A benchmark still reports
@@ -308,18 +313,15 @@ Notes:
   checks that the directory is writable and disk-backed. Spilling to a
   RAM-backed directory such as a `/tmp` mounted on tmpfs consumes host memory.
   Set `--allow-ram-temp on` to allow it.
-- **Budget ~7.1 GiB of free space** for tiny at k=28, ~5.1 GiB for
-  compact or minimal — the latter two route `h_frags` as well, a full
-  2.03 GiB table even though it makes no engine I/O. This is checked
-  against the temp dir before the batch starts, and it is per *worker*:
-  each GPU in a multi-GPU run spills into its own files, so size the dir
-  for the number of cards you are plotting with.
+- **Allow scratch space for each GPU worker.** For a full spill at
+  k28, allow 2.1 GiB for Compact, 5.1 GiB for Minimal, or 7.2 GiB for Tiny. Compact leaves the final table-3 pass on the GPU.
+  The batch checks the available space before plotting.
 - **Repeated sort passes increase temporary I/O.** Inspect the
   `[spill] this plot:` line for your configuration and size the drive's
   endurance from its write volume.
 - **`--max-host-ram` bounds the unswappable class** — pinned plus
   anonymous, the class that gets a process OOM-killed. One table
-  (`h_frags`, on compact/minimal) is spilled as a file-backed mapping
+  (`h_frags`, on Minimal) is spilled as a file-backed mapping
   instead: those bytes leave the dangerous class but stay resident
   until the kernel needs them back, so they still show in RSS. Where
   the two differ, the log reports both.

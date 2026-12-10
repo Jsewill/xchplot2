@@ -1491,6 +1491,79 @@ std::optional<std::chrono::nanoseconds> (*fixture_ready_gpu_singleton)() = nullp
 thread_local std::function<group_grow::pool::Resources(uint32_t)> fixture_private_resources;
 #endif
 
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+struct GpuCompactOutput
+{
+    uint8_t k;
+    uint16_t index;
+    bool profile;
+    uint64_t count_bound, storage_bound, received = 0;
+    group_grow::MemberBatchHash* hash;
+    std::shared_ptr<group_grow::CodecScheduler> cpu_scheduler;
+    std::optional<group_grow::CompactMemberBuilder> builder;
+    std::optional<group_grow::CompactMemberReceiver> receiver;
+    uint64_t packed_received = 0, packed_count = 0;
+    std::optional<group_grow::Member> member;
+    std::shared_future<uint64_t> ready;
+    group_grow::CpuTime compact_cpu;
+
+    GpuCompactOutput(Identity const& identity, uint16_t index_, bool profile_,
+                     group_grow::MemberBatchHash* hash_, std::shared_ptr<group_grow::CodecScheduler> scheduler)
+        : k(uint8_t(identity.params.get_k())), index(index_), profile(profile_),
+          count_bound(fragment_bound(identity.params) / sizeof(uint64_t)),
+          storage_bound(group_grow::Member::compact_bytes(k, size_t(count_bound))), hash(hash_),
+          cpu_scheduler(std::move(scheduler)) {}
+    ~GpuCompactOutput() { if (ready.valid()) ready.wait(); }
+    void consume(std::span<uint64_t const> tile, uint64_t total)
+    {
+        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
+        std::optional<group_grow::ThreadCpuTimer> timing;
+        if (profile) timing.emplace(compact_cpu);
+        require(!member && !receiver && total <= count_bound, "GPU member count exceeds admitted compact bound");
+        if (!builder) builder.emplace(k, size_t(total), hash);
+        builder->append(tile);
+        received = sum(received, tile.size());
+        if (received == total)
+        {
+            // Commit the hash on the consumer thread before the device
+            // slot is released to the next member's consumer.
+            member.emplace(builder->finish());
+            builder.reset();
+        }
+    }
+    void consume_packed(group_grow::PackedFragmentTile const& tile, uint64_t total)
+    {
+        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
+        std::optional<group_grow::ThreadCpuTimer> timing;
+        if (profile) timing.emplace(compact_cpu);
+        require(!builder && !member && total <= count_bound,
+                "GPU packed member count exceeds admitted compact bound");
+        if (!receiver)
+        {
+            receiver.emplace(k, size_t(total), true, hash);
+            packed_count = total;
+        }
+        require(total == packed_count, "GPU packed member count changed during transfer");
+        receiver->append(tile);
+        packed_received = sum(packed_received, tile.words.size());
+        uint64_t const words = (total * (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS) + 63) / 64;
+        if (packed_received == words)
+        {
+            member.emplace(receiver->finish());
+            receiver.reset();
+            received = total;
+        }
+    }
+    group_grow::Member take(uint64_t count)
+    {
+        require(count == received && member.has_value(), "GPU producer did not deliver its member");
+        require(member->storage_bytes() <= storage_bound, "GPU compact allocation exceeds admitted bound");
+        return std::move(*member);
+    }
+};
+static_assert(2 * sizeof(GpuCompactOutput) < mib); // Existing controller reserve.
+#endif
+
 struct Backend
 {
     std::weak_ptr<ProgressRegistry> progress;
@@ -2397,7 +2470,7 @@ struct Backend
             { return std::make_shared<group_grow::CodecScheduler::Lease>(cpu_scheduler.get(), threads); };
             options.member_overlap = args.generation_overlap && args.member_storage == "compact";
             options.preserve_match_scratch = args.generation_overlap_auto;
-            options.compact_transfer = options.member_overlap;
+            options.compact_transfer = args.member_storage == "compact";
             gpu = std::make_unique<group_grow::GpuProducer>(identity.params.get_k(),
                 identity.params.get_strength(), options);
             auto const available = available_host_bytes();
@@ -2498,27 +2571,12 @@ struct Backend
             auto const plot_id = identity.params.get_plot_params_for_index(index).get_plot_id().data();
             if (args.member_storage == "compact")
             {
-                group_grow::CpuTime cpu;
-                std::optional<group_grow::CompactMemberBuilder> builder;
-                auto const bound = fragment_bound(identity.params) / sizeof(uint64_t);
-                gpu->generate_into(plot_id, [&](std::span<uint64_t const> tile, uint64_t total)
-                {
-                    group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
-                    std::optional<group_grow::ThreadCpuTimer> timing;
-                    if (gpu->profile_enabled()) timing.emplace(cpu);
-                    require(total <= bound, "GPU member count exceeds admitted compact bound");
-                    if (!builder) builder.emplace(uint8_t(identity.params.get_k()), size_t(total), hash);
-                    builder->append(tile);
-                });
-                require(builder.has_value(), "GPU producer did not deliver its member");
-                group_grow::Member member;
-                {
-                    group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
-                    std::optional<group_grow::ThreadCpuTimer> timing;
-                    if (gpu->profile_enabled()) timing.emplace(cpu);
-                    member = builder->finish();
-                }
-                report_compact_cpu(index, cpu, gpu->profile_enabled());
+                GpuCompactOutput output(identity, index, gpu->profile_enabled(), hash, cpu_scheduler);
+                auto const count = gpu->compact_transfer_available() ?
+                    gpu->generate_packed_into(plot_id, [&](auto const& tile, uint64_t total) { output.consume_packed(tile, total); }) :
+                    gpu->generate_into(plot_id, [&](auto tile, uint64_t total) { output.consume(tile, total); });
+                auto member = output.take(count);
+                report_compact_cpu(index, output.compact_cpu, output.profile);
                 return member;
             }
             if (lease)
@@ -3273,90 +3331,17 @@ struct Producer
 #endif
 
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-    struct PendingMember
-    {
-        uint8_t k;
-        uint16_t index;
-        bool profile;
-        uint64_t count_bound, storage_bound, received = 0;
-        group_grow::MemberBatchHash* hash;
-        std::shared_ptr<group_grow::CodecScheduler> cpu_scheduler;
-        std::optional<group_grow::CompactMemberBuilder> builder;
-        std::optional<group_grow::CompactMemberReceiver> receiver;
-        uint64_t packed_received = 0, packed_count = 0;
-        std::optional<group_grow::Member> member;
-        std::shared_future<uint64_t> ready;
-        group_grow::CpuTime compact_cpu;
-
-        ~PendingMember() { if (ready.valid()) ready.wait(); }
-        void consume(std::span<uint64_t const> tile, uint64_t total)
-        {
-            group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
-            std::optional<group_grow::ThreadCpuTimer> timing;
-            if (profile) timing.emplace(compact_cpu);
-            require(!member && !receiver && total <= count_bound, "GPU member count exceeds admitted compact bound");
-            if (!builder) builder.emplace(k, size_t(total), hash);
-            builder->append(tile);
-            received = sum(received, tile.size());
-            if (received == total)
-            {
-                // Commit the hash on the consumer thread before the device
-                // slot is released to the next member's consumer.
-                member.emplace(builder->finish());
-                builder.reset();
-            }
-        }
-        void consume_packed(group_grow::PackedFragmentTile const& tile, uint64_t total)
-        {
-            group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
-            std::optional<group_grow::ThreadCpuTimer> timing;
-            if (profile) timing.emplace(compact_cpu);
-            require(!builder && !member && total <= count_bound,
-                    "GPU packed member count exceeds admitted compact bound");
-            if (!receiver)
-            {
-                receiver.emplace(k, size_t(total), true, hash);
-                packed_count = total;
-            }
-            require(total == packed_count, "GPU packed member count changed during transfer");
-            receiver->append(tile);
-            packed_received = sum(packed_received, tile.words.size());
-            uint64_t const words = (total * (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS) + 63) / 64;
-            if (packed_received == words)
-            {
-                member.emplace(receiver->finish());
-                receiver.reset();
-                received = total;
-            }
-        }
-        group_grow::Member take()
-        {
-            require(ready.get() == received && member.has_value(), "GPU producer did not deliver its member");
-            require(member->storage_bytes() <= storage_bound, "GPU compact allocation exceeds admitted bound");
-            return std::move(*member);
-        }
-    };
-    static_assert(2 * sizeof(PendingMember) < mib); // Existing controller reserve.
-    std::unique_ptr<PendingMember> generate_pending(uint16_t index, uint64_t retained,
+    std::unique_ptr<GpuCompactOutput> generate_pending(uint16_t index, uint64_t retained,
                                                    group_grow::MemberBatchHash* hash, bool borrowed_output)
     {
         require(fits(index, retained), "member producer exceeds --max-host-ram or available host memory");
-        uint64_t const count = fragment_bound(identity.params) / sizeof(uint64_t);
-        auto const k = uint8_t(identity.params.get_k());
-        auto pending = std::make_unique<PendingMember>();
-        pending->k = k;
-        pending->index = index;
-        pending->profile = backend.gpu->profile_enabled();
-        pending->count_bound = count;
-        pending->storage_bound = group_grow::Member::compact_bytes(k, size_t(count));
-        pending->hash = hash;
-        pending->cpu_scheduler = backend.cpu_scheduler;
+        auto pending = std::make_unique<GpuCompactOutput>(identity, index, backend.gpu->profile_enabled(), hash, backend.cpu_scheduler);
         auto const plot_id = identity.params.get_plot_params_for_index(index).get_plot_id().data();
         auto* const state = pending.get();
         if (borrowed_output)
             pending->ready = backend.gpu->generate_borrowed_into_async(plot_id,
                 [state](std::span<uint64_t const> fragments) { state->consume(fragments, fragments.size()); }, [] {});
-        else if (backend.gpu->compact_transfer_available())
+        else if (backend.gpu->packed_overlap_available())
             pending->ready = backend.gpu->generate_packed_into_async(plot_id,
                 [state](group_grow::PackedFragmentTile const& tile, uint64_t total) { state->consume_packed(tile, total); });
         else
@@ -3439,7 +3424,7 @@ struct Producer
                 try { release(); } catch (...) {}
             }
         } borrowed;
-        std::unique_ptr<PendingMember> pending;
+        std::unique_ptr<GpuCompactOutput> pending;
         bool considered_borrowed = false;
         auto admit_borrowed = [&](size_t remaining, uint64_t retained, uint64_t pending_allocation)
         {
@@ -3461,7 +3446,7 @@ struct Producer
         {
             if (pending)
             {
-                values.push_back(pending->take());
+                values.push_back(pending->take(pending->ready.get()));
                 progress_generated(backend.progress);
                 Backend::report_compact_cpu(pending->index, pending->compact_cpu, pending->profile);
                 pending.reset();
@@ -3648,7 +3633,7 @@ struct Producer
                     // are serialized even while the next match stage overlaps.
                     bool const overlaps = pending.ready.valid() &&
                         pending.ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-                    auto ready = backend.gpu->compact_transfer_available() ?
+                    auto ready = backend.gpu->packed_overlap_available() ?
                         backend.gpu->generate_packed_into_async(plot_id,
                             [sink](group_grow::PackedFragmentTile const& tile, uint64_t total) { sink->packed(tile, total); }) :
                         backend.gpu->generate_into_async(plot_id,
@@ -3660,8 +3645,12 @@ struct Producer
                 else
                 {
                     if (!generate_at_current_tier(index, [&] {
-                        backend.gpu->generate_into(plot_id,
-                            [sink](std::span<uint64_t const> tile, uint64_t total) { sink->raw(tile, total); });
+                        if (backend.gpu->compact_transfer_available())
+                            backend.gpu->generate_packed_into(plot_id,
+                                [sink](group_grow::PackedFragmentTile const& tile, uint64_t total) { sink->packed(tile, total); });
+                        else
+                            backend.gpu->generate_into(plot_id,
+                                [sink](std::span<uint64_t const> tile, uint64_t total) { sink->raw(tile, total); });
                     })) continue;
                     progress_generated(backend.progress);
                 }
@@ -16022,7 +16011,7 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
         group_grow::GpuProducerOptions options; options.device_id = int(effective.device); options.tier = effective.tier;
         options.max_vram_bytes = native.max_gpu_bytes; options.host_threads = unsigned(effective.workers ? effective.workers : native.max_cpu_threads);
         options.member_overlap = effective.generation_overlap && effective.member_storage == "compact";
-        options.preserve_match_scratch = effective.generation_overlap_auto; options.compact_transfer = options.member_overlap;
+        options.preserve_match_scratch = effective.generation_overlap_auto; options.compact_transfer = effective.member_storage == "compact";
         auto const preflight = [&]
         {
             try { return group_grow::GpuProducer::preflight(inputs.review.farm.config.k, inputs.review.farm.config.strength, options); }

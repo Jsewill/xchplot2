@@ -1,9 +1,51 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 
 namespace pos2gpu {
+
+enum class MatchRoute { unmeasured, two_phase, fused };
+
+// Compare equal ranges of real buckets once per pooled table. Both matchers
+// append into the same output and complete before returning. Warm each one
+// before timing it, so first-use compilation and scratch allocation do not
+// decide the rest of a farming job. A failed split restores its input cursor.
+template<class Clock = std::chrono::steady_clock, class Split, class Fused>
+void dispatch_match_routes(MatchRoute* choice, uint32_t first, uint32_t end,
+                           Split split, Fused fused)
+{
+    if (first >= end) return;
+    if (choice && *choice == MatchRoute::fused) {
+        fused(first, end);
+        return;
+    }
+    if (choice && *choice == MatchRoute::unmeasured && end - first >= 8) {
+        uint32_t const width = std::clamp((end - first) / 32, 1u, 4u);
+        if (!split(first, first + width)) {
+            fused(first, end);
+            return;
+        }
+        first += width;
+        fused(first, first + width);
+        first += width;
+
+        auto const start = Clock::now();
+        fused(first, first + width);
+        auto const middle = Clock::now();
+        first += width;
+        if (!split(first, first + width)) {
+            fused(first, end);
+            return;
+        }
+        auto const finish = Clock::now();
+        first += width;
+        *choice = (finish - middle <= middle - start) ? MatchRoute::two_phase : MatchRoute::fused;
+    }
+    if ((!choice || *choice != MatchRoute::fused) && split(first, end)) return;
+    fused(first, end);
+}
 
 struct MatchDispatchLimits {
     uint32_t buckets;

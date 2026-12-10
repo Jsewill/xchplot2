@@ -145,10 +145,10 @@ namespace {
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
+    uint64_t cand_cap,
     uint32_t* d_aes_tables,
     sycl::queue& q)
 {
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
     constexpr size_t threads = 256;
     size_t const blocks_x = static_cast<size_t>(
         (l_count_max + threads - 1) / threads);
@@ -159,7 +159,6 @@ namespace {
     // one in num_match_keys candidates. Shared sizing keeps headroom above
     // that ratio at every strength; overflow still rewinds and retries the
     // allocation-free path. T2 and T3 reuse the same per-queue allocation.
-    uint64_t const cand_cap = twophase_candidate_capacity(out_capacity, num_buckets_in_range, num_match_keys);
     auto* scratch_p = sycl_backend::acquire_twophase_scratch(q, cand_cap);
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
@@ -376,30 +375,30 @@ void launch_t2_match_all_buckets(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q)
+    sycl::queue& q, MatchRoute* pooled_route)
 {
     if (bucket_end <= bucket_begin) return;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
-    // Two-phase split, on by default (see run_t2_match_twophase).
-    // Gated on out_capacity <= UINT32_MAX: the candidate scratch stores
-    // row indices as u32, which wraps at k = 32 stream capacities. On
-    // candidate-scratch overflow (skewed buckets), rewind the output
-    // counter and redo the range through the single-kernel path.
-    if (out_capacity <= UINT32_MAX && run_t2_match_twophase(
+    // Sampling smaller bucket ranges leaves their per-bucket scratch size and
+    // the shared output capacity unchanged. An overflow rewinds only that range.
+    uint64_t const cand_cap = twophase_candidate_capacity(out_capacity, bucket_end - bucket_begin, num_match_keys);
+    auto split = [&](uint32_t first, uint32_t last) {
+        return out_capacity <= UINT32_MAX && run_t2_match_twophase(
             keys, d_sorted_meta, d_sorted_mi, d_offsets, d_fine_offsets,
             num_match_keys, k, num_section_bits, num_match_target_bits,
             fine_bits, target_mask, num_test_bits, num_match_info_bits, half_k,
             d_out_meta, d_out_mi, d_out_xbits, d_out_count, out_capacity,
-            l_count_max, bucket_begin, bucket_end, d_aes_tables, q)) {
-        return;
-    }
-
-    launch_t2_match_section_pair_split(keys, d_sorted_meta, 0, d_sorted_meta, d_sorted_mi, 0,
-        d_offsets, d_fine_offsets, num_match_keys, num_buckets, k, num_section_bits, num_match_target_bits,
-        fine_bits, target_mask, num_test_bits, num_match_info_bits, half_k, d_out_meta, d_out_mi,
-        d_out_xbits, d_out_count, out_capacity, l_count_max, bucket_begin, bucket_end, q);
+            l_count_max, first, last, cand_cap, d_aes_tables, q);
+    };
+    auto fused = [&](uint32_t first, uint32_t last) {
+        launch_t2_match_section_pair_split(keys, d_sorted_meta, 0, d_sorted_meta, d_sorted_mi, 0,
+            d_offsets, d_fine_offsets, num_match_keys, num_buckets, k, num_section_bits, num_match_target_bits,
+            fine_bits, target_mask, num_test_bits, num_match_info_bits, half_k, d_out_meta, d_out_mi,
+            d_out_xbits, d_out_count, out_capacity, l_count_max, first, last, q);
+    };
+    dispatch_match_routes(pooled_route, bucket_begin, bucket_end, split, fused);
 }
 
 void launch_t2_match_section_pair_split(

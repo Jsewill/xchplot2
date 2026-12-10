@@ -8,6 +8,7 @@
 
 #include "gpu/AesHashGpu.cuh"
 #include "gpu/T1Kernel.cuh"
+#include "gpu/MatchDispatch.hpp"
 
 #include "gpu/CudaHalfShim.hpp"
 #include <sycl/sycl.hpp>
@@ -67,7 +68,7 @@ void launch_t2_match(
     uint64_t capacity,
     void* d_temp_storage,
     size_t* temp_bytes,
-    sycl::queue& q);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr);
 
 // Two-step entry point for callers that want to run the match kernel
 // in multiple bucket-range passes (e.g. the streaming pipeline's N=2
@@ -108,7 +109,7 @@ void launch_t2_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr);
 
 // Fully-sliced T2 match range (tiny tier). Same range constraint as
 // launch_t2_match_range but the input streams are read via per-section

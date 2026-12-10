@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include "gpu/MatchDispatch.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -88,6 +90,8 @@ struct GpuBufferPool {
     int  k = 0;
     int  strength = 0;
     bool testnet = false;
+    MatchRoute t2_route = MatchRoute::unmeasured;
+    MatchRoute t3_route = MatchRoute::unmeasured;
 
     // Derived sizes (for diagnostics / assertions).
     uint64_t total_xs           = 0;
