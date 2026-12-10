@@ -19,6 +19,7 @@
 #include "host/TempFile.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/GroupFile.hpp"
+#include "host/GroupNativeIdentity.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/WindowsFile.hpp"
 #include "group_commands.hpp"
@@ -846,7 +847,7 @@ struct PlotJobRecovery
         return {};
     }
 
-    void print(bool gpu_unavailable = false) const
+    void print(bool gpu_unavailable = false, std::exception const* failure = nullptr) const
     {
         if (manifest.empty()) return;
         bool const grouped = !collections.empty();
@@ -854,8 +855,15 @@ struct PlotJobRecovery
         for (auto const& [collection, count] : collections)
             std::cerr << '[' << command << "] Collection " << collection << ": confirmed " << count.confirmed << " of "
                       << count.requested << " requested group file" << (count.requested == 1 ? "" : "s") << " complete in this run.\n";
-        std::cerr << '[' << command << "] " << (cpu ? "To resume this job on the CPU, run " : "To resume this job, run ")
-                  << pos2gpu::shell_program(program) << " batch --resume";
+        if (dynamic_cast<group_grow::file_io::CheckpointIdentityError const*>(failure)) {
+            std::cerr << '[' << command << "] To regenerate the affected group, copy its row from " << pos2gpu::shell_path(manifest)
+                      << " to a new private manifest. Set its output directory to the absolute path of a new empty directory, keep the other fields, "
+                         "and run batch on that manifest without --resume.\n";
+            std::cerr << '[' << command << "] If the original file identities are available again, return to the original working directory and run ";
+        } else {
+            std::cerr << '[' << command << "] " << (cpu ? "To resume this job on the CPU, run " : "To resume this job, run ");
+        }
+        std::cerr << pos2gpu::shell_program(program) << " batch --resume";
         if (cpu) std::cerr << " --devices cpu";
         else if (!devices.empty()) std::cerr << " --devices " << pos2gpu::shell_argument(devices);
         if (cpu && !opts.cpu_workers) std::cerr << " --cpu-workers auto";
@@ -2390,7 +2398,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             return 4;
         } catch (std::exception const& e) {
             std::cerr << "[batch] FAILED: " << e.what() << "\n";
-            recovery.print(pos2gpu::batch_gpu_unavailable(e));
+            recovery.print(pos2gpu::batch_gpu_unavailable(e), &e);
             return 2;
         }
     }
@@ -3163,7 +3171,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         } catch (std::exception const& e) {
             if (opts.dashboard) opts.dashboard->suspend();
             std::cerr << "[plot] FAILED: " << e.what() << "\n";
-            recovery.print(pos2gpu::batch_gpu_unavailable(e));
+            recovery.print(pos2gpu::batch_gpu_unavailable(e), &e);
             return 2;
         }
     }

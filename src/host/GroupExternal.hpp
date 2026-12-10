@@ -893,7 +893,8 @@ inline ExternalEngine::FileIdentity ExternalEngine::bind_identity(std::string co
     require(file_io::valid_durable_identity(identity), "invalid external owner native evidence");
     auto const current = file_identity(path, directory);
     bool const durable = file_io::has_durable_identity(identity);
-    require(current.inode == saved.inode && (current.device == saved.device || durable), "external native owner changed");
+    if (current.inode != saved.inode || (current.device != saved.device && !durable))
+        throw file_io::CheckpointIdentityError(path);
     external_detail::Descriptor file(file_io::open_file(path, file_io::read_only | file_io::no_follow | file_io::close_on_exec | (directory ? file_io::directory : 0)));
     file_io::Stat value{};
     require(!file_io::inspect_fd(file.fd, &value) && FileIdentity{uint64_t(value.st_dev), uint64_t(value.st_ino)} == current &&
