@@ -748,6 +748,22 @@ def check_farm_guided_plans(run, command, verify, root):
     assert "--max-host-ram" in result.stderr and not list(blocked_fill.rglob("grow-farm.plan*"))
     run("fill", *raw, "-M", "512M", "--quiet")
     verify(next(blocked_fill.glob("*.gplot")))
+    # A loaded local reader on the destination must not take the RAM that
+    # admits the only available CPU producer. The idle log needs no RPC.
+    monitored = root / "tight monitored fill"
+    reader = root / "tight fill reader"
+    installed = reader / "bin"
+    monitored.mkdir(); installed.mkdir(parents=True)
+    (reader / "config").mkdir(); (reader / "log").mkdir()
+    (reader / "log/debug.log").touch()
+    (reader / "config/config.yaml").write_text(
+        "self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n  - " +
+        json.dumps(str(monitored)) + "\n  logging:\n    log_filename: log/debug.log\n", encoding="utf-8")
+    shutil.copy2(sys.executable, installed / ("chia.exe" if os.name == "nt" else "chia"))
+    environment = {"CHIA_ROOT": str(reader), "PATH": str(installed) + os.pathsep + os.environ["PATH"]}
+    run("fill", monitored, *admission[1:], "-k", 24, "-M", "784M", "--capacity-bytes", "256M",
+        "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "--quiet", environment=environment)
+    verify(next(monitored.glob("*.gplot")))
     check_farm_scratch_recovery(run, verify, root, runtime)
     fresh = root / "fresh resource limits"
     fresh.mkdir()

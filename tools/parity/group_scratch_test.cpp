@@ -1,4 +1,5 @@
 #include "host/GroupScratch.hpp"
+#include "host/GroupFarmFilterSchedule.hpp"
 #include "host/GroupPolicy.hpp"
 #include <iostream>
 #include <random>
@@ -1055,6 +1056,125 @@ void rotating_bandwidth(fs::path const& directory)
     require(writeback > 0 && competing.bandwidth(pair[1], begin + seconds(4)) < writeback / 5,
         "deferred own writeback or its flush hid a subsequent outside writer");
 }
+void signage_lookup_priority()
+{
+    using namespace std::chrono;
+    using namespace group_grow::farm;
+    auto const start = DiskIoGovernor::Clock::now();
+    FarmingFilterAnchor a;
+    a.at = start; a.period = seconds(1); a.total = 64; a.window_size = 16; a.index = 2;
+    a.min_strength = 2; a.max_strength = 8; a.max_effective_bits = 8; a.base_bits = 4;
+    FarmingHash id{};
+    auto const score = farming_filter_score(id, a.challenge);
+    require(score == 0xf5a5fd42 && next_farming_filter(a, 2, score, 2, 1) &&
+        !next_farming_filter(a, 2, score, 2, 2) && !next_farming_filter(a, 2, score, 1, 1) &&
+        !next_farming_index(a, 15) && !next_farming_index(a, 63), "PoS2 filter score, collection, strength or window differs");
+    a.base_bits = 0; a.max_effective_bits = 0;
+    require(next_farming_filter(a, 2, score, 8, 201), "zero-bit filter must admit every collection");
+    a.base_bits = 32; a.max_effective_bits = 32;
+    require(next_farming_filter(a, 2, 2, 2, 1) && !next_farming_filter(a, 2, 0x80000002, 2, 1),
+        "full-width plot filter lost a high bit");
+    a.base_bits = 4; a.max_effective_bits = 8;
+    DiskIoGovernor g({}, 16, DiskIoGovernor::Mode::observed_farm);
+    StorageDevice first{"42", {"spindle"}}, alias{"another partition", {"spindle"}}, independent{"43", {"ssd"}, true};
+    g.register_device(first, 42); g.register_device(independent, 43);
+    FarmingFilterSchedule schedule;
+    std::array<FarmingFilterPlot, 3> plots{{{"first", id, 2, 6}, {"second", id, 2, 7}, {"unknown", id, 2, 6}}};
+    schedule.prepare(a, plots, 4096, [](fs::path const& path) -> std::optional<uint64_t> {
+        if (path == "first") return 42;
+        if (path == "second") return 43;
+        return {};
+    });
+    ++a.index; a.at += seconds(1);
+    schedule.update(g, 0, 4000000000, a, plots, 4096);
+    auto const during = a.at + milliseconds(900), after = a.at + milliseconds(1251);
+    auto const observed = g.farming_service(a.at);
+    require(observed.forecast_plots == 1 && observed.forecast_point == 4 && observed.forecast_in_ms == 1000 &&
+        !observed.completions && !observed.lookup_pressure && !g.limits_io(a.at) && g.limits_io(during) &&
+        !g.farming_pressured(independent, during) && g.farming_pressured(alias, during) && !g.farming_pressured(alias, after),
+        "predicted eligibility escaped its time, volume or measured-latency scope");
+    require(!g.try_acquire(alias, 4096, during) && g.try_acquire(independent, 4096, during) &&
+        g.try_acquire(alias, 4096, after) && !g.farming_service(after).forecast_plots,
+        "bulk plotting did not yield and resume on the specific predicted disk");
+    ++a.index; a.at += seconds(1);
+    schedule.update(g, 0, 4000000000, a, plots, 4096);
+    require(!g.try_acquire(first, 4096, a.at + milliseconds(50)) && g.try_acquire(independent, 4096, a.at + milliseconds(50)) &&
+        !g.try_acquire(independent, 4096, a.at + milliseconds(900)) && g.try_acquire(first, 4096, a.at + milliseconds(900)),
+        "SSD priority did not follow the new eligible collection");
+    g.clear_farming_forecast(0);
+    require(!g.limits_io(a.at + milliseconds(900)), "an invalidated forecast kept throttling the farm");
+    std::array<uint64_t, 1> ssd{43};
+    g.forecast_farming(0, DiskIoGovernor::Clock::now() - seconds(1), 4, seconds(1), 4000000000, 1, ssd, seconds(1));
+    unsigned checks = 0;
+    auto permit = g.acquire(independent, 4096, [&] { if (++checks == 2) g.clear_farming_forecast(0); });
+    require(checks >= 2 && permit.bytes() == 4096, "blocking SSD I/O did not resume after its lookup reservation");
+    permit.complete(4096, 100);
+
+    FarmingFilterSchedule adaptive;
+    a.base_bits = a.max_effective_bits = 0; a.window_size = 32; a.index = 1; a.at = start;
+    adaptive.prepare(a, std::span(plots).first(1), 4096, [](fs::path const&) { return std::optional<uint64_t>{42}; });
+    auto advance = [&](milliseconds gap) {
+        ++a.index; a.at += gap;
+        adaptive.update(g, 0, 4000000000, a, std::span(plots).first(1), 4096);
+    };
+    for (unsigned i = 0; i < 5; ++i) advance(milliseconds(1200));
+    require(g.farming_service(a.at).forecast_in_ms == 1200 && g.farming_service(a.at + milliseconds(700)).forecast_in_ms == 500,
+        "upcoming point ignored the recently observed signage cadence");
+    auto uncertain = [&] {
+        auto const w = g.farming_service(a.at);
+        require(w.forecast_plots == 1 && w.forecast_point == a.index + 1 && !w.forecast_in_ms &&
+            !g.farming_service(a.at + seconds(2)).forecast_plots, "erratic timing lost or overstated known next-point eligibility");
+        require(!g.try_acquire(alias, 4096, a.at + milliseconds(50)) && g.try_acquire(independent, 4096, a.at + milliseconds(50)),
+            "the observed point did not give its matching disk lookup priority");
+        for (auto ms : {251, 650, 900, 1200, 1450, 1800})
+            require(!g.lookup_due(a.at + milliseconds(ms)) && g.try_acquire(alias, 4096, a.at + milliseconds(ms)),
+                "erratic timing scheduled a speculative disk hold");
+    };
+    advance(milliseconds(1550)); uncertain(); // A single change after four stable samples.
+    advance(milliseconds(100)); uncertain();
+    for (auto ms : {650, 1350, 650, 1350, 650}) { advance(milliseconds(ms)); uncertain(); }
+    for (unsigned i = 0; i < 5; ++i) advance(milliseconds(650));
+    require(g.farming_service(a.at).forecast_in_ms == 650, "consistent signage gaps did not restore the countdown");
+    advance(milliseconds(1700)); uncertain(); // Late relative to the measured pace, still a fresh observed point.
+    ++a.index; advance(seconds(1)); // One log poll delivered multiple points before the scheduler ran.
+    auto const skipped = g.farming_service(a.at);
+    require(skipped.forecast_plots == 1 && skipped.forecast_point == a.index + 1 && !skipped.forecast_in_ms &&
+        !g.lookup_due(a.at + milliseconds(900)), "coalesced point observations invented a fresh cadence");
+    a.index = 31; a.at += seconds(9);
+    adaptive.update(g, 0, 4000000000, a, std::span(plots).first(1), 4096);
+    require(!g.farming_service(a.at).forecast_plots, "lookahead extrapolated across a new filter window");
+
+    auto confirmed_hold = [&](milliseconds lookup, seconds deadline, milliseconds expected, bool timed) {
+        DiskIoGovernor service({}, 16, DiskIoGovernor::Mode::observed_farm);
+        service.register_device(first, 42); service.register_device(independent, 43);
+        auto const deadline_ns = uint64_t(duration_cast<nanoseconds>(deadline).count());
+        service.record_farming_service({start, uint64_t(duration_cast<nanoseconds>(lookup).count()), 1, 10, true}, deadline_ns);
+        auto const period = milliseconds(9400), lead = farming_log_poll_interval;
+        auto const at = start + period;
+        std::array<uint64_t, 1> filesystem{42};
+        service.forecast_farming(0, start, 8, period, deadline_ns, 1, filesystem, timed ? std::optional(period) : std::nullopt);
+        require(!service.lookup_due(first, at - lead - milliseconds(1)) && service.lookup_due(first, at - lead) == timed &&
+            !service.lookup_due(first, at + period / 4), "speculative lookup hold escaped its bounds");
+        service.begin_farming_point(0, 8, at, deadline_ns);
+        require(service.lookup_due(first, at + expected - milliseconds(1)) && !service.lookup_due(first, at + expected) &&
+            !service.lookup_due(independent, at + milliseconds(1)), "confirmed lookup ignored its drive, service time or deadline bounds");
+    };
+    confirmed_hold(milliseconds(3640), seconds(8), milliseconds(3640), true);
+    confirmed_hold(milliseconds(6000), seconds(18), milliseconds(4700), false);
+    confirmed_hold(milliseconds(3640), seconds(6), milliseconds(3000), true);
+
+    FarmingServiceHistory history;
+    FarmingServiceRecord pass; pass.at = start; pass.eligible = 3; pass.filter_pass = true;
+    history.add(pass, 4000000000);
+    require(history.window(start).filtered_plots == 3 && !history.window(start).completions &&
+        !history.window(start).lookup_pressure && !history.window(start + milliseconds(251)).filtered_plots,
+        "an observed filter pass became a slow completion or an indefinite hold");
+    FarmingServiceRecord done; done.at = start; done.eligible = 1; done.counts_known = true; done.response_ns = 600000000;
+    history.add(done, 4000000000); pass.at += seconds(1); history.add(pass, 4000000000);
+    require(history.window(pass.at + milliseconds(550)).filtered_plots == 3 &&
+        !history.window(pass.at + milliseconds(601)).filtered_plots, "recent eligible completions did not bound the lookup reservation");
+}
+
 void disk_feedback(fs::path const& directory)
 {
     using Clock = DiskIoGovernor::Clock;
@@ -1481,7 +1601,7 @@ void windows_disk_identity()
 #endif
 int main() try
 {
-    nvme_topology(); storage_paths();
+    nvme_topology(); storage_paths(); signage_lookup_priority();
 #ifdef _WIN32
     windows_disk_identity();
     fs::path directory;

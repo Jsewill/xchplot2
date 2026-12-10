@@ -1643,6 +1643,8 @@ int main(int argc, char** argv)
     assert(cli({"fill", dir.string(), "--config", config.string(), "--plan-only", "--harvester", "local",
         "--harvester-log", dir.string(), forwarded.string()}) == 0);
     assert(last_group_options.plan_only && last_group_options.farming_detect_local && last_group_options.harvester_logs.size() == 1);
+    assert(cli({"fill", dir.string(), "--config", config.string(), "--harvester", "off", "--plan-only"}) == 0);
+    assert(last_group_options.farming_observation_off && !last_group_options.farming_detect_local && last_group_options.farming_profile_path.empty());
     auto const argfile = dir / "group.args";
     put(argfile, "--group-members 3\n--max-host-ram 768M\n");
     assert(cli({"plan", dir.string(), "--config", config.string(), "@" + argfile.string()}) == 0);

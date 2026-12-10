@@ -651,10 +651,11 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--calibration-memory-bytes") result.calibration_memory_bytes = number(value.c_str(), argv[i - 1]);
             else if (key == "--harvester")
             {
-                require(!value.empty(), "--harvester requires local or a profile file");
+                require(!value.empty(), "--harvester requires local, off, or a profile file");
                 result.farming_detect_local = value == "local";
-                result.farming_profile_path = result.farming_detect_local ? fs::path{} : path(value);
-                result.farming_profile_set = true;
+                result.farming_observation_off = value == "off";
+                result.farming_profile_path = result.farming_detect_local || result.farming_observation_off ? fs::path{} : path(value);
+                result.farming_profile_set = !result.farming_observation_off;
             }
             else if (key == "--harvester-log")
             {
@@ -1007,7 +1008,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         (!result.replot || result.save_plan.empty()) && result.from_plan.empty() && result.manifest.empty() &&
         result.relocations.empty() && !result.resume && !result.extend && !result.update && !result.allow_missing),
         "export a harvester profile with plan --save-profile FILE, without an existing job; migration setup cannot also save a reviewed plan");
-    require((!result.farming_detect_local && result.farming_profile_path.empty() &&
+    require((!result.farming_detect_local && !result.farming_observation_off && result.farming_profile_path.empty() &&
         result.chia_root.empty() && result.chia_executable.empty()) || farm_command,
         "harvester profiles require plan or fill");
     require(result.batch > 0 && result.batch <= 65535 && result.max_members > 0 &&

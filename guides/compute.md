@@ -268,6 +268,9 @@ On a worker that also farms, run `xchplot2 compute join --harvester local`.
 `--chia-root DIR` selects its local Chia configuration. The worker holds new
 tasks while its recent lookup p95 reaches half the farming deadline. The
 default deadline is eight seconds and `--farming-deadline-ms N` sets another.
+If Chia logs a positive filter count before lookup completes, the worker also
+briefly holds new admissions. The initial hold is at most one 250 ms log poll.
+Recent eligible lookup times guide subsequent holds.
 If the configuration or log appears after startup, monitoring begins at the
 current end of the log. Changes to the selected root's configuration can move
 monitoring to a new local log during the same run.

@@ -963,7 +963,7 @@ ComputeInspection inspect_group_compute(GroupOptions const& args, std::chrono::s
                 if (!result.next_action.empty()) result.next_action += ' ';
                 result.next_action += action;
             };
-            describe(WorkerHold::Farming, "A worker reports slow farming lookups.", "Let farming lookups recover. This hold clears automatically as slow observations recover or expire.");
+            describe(WorkerHold::Farming, "A worker is giving local farming lookups priority.", "The worker accepts new tasks when its lookup reservation or recent pressure clears.");
             describe(WorkerHold::Idle, "A worker is waiting for its host to become idle.", "Idle lending resumes automatically when the host is quiet.");
             describe(WorkerHold::Resources, "A worker is waiting for available resources.", "Check the worker's available CPUs and resource limits.");
             describe(WorkerHold::Leaving, "A worker is leaving the pool.", "Connect an available worker.");

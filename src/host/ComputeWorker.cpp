@@ -409,7 +409,9 @@ public:
         }
         reader.log.sample(now, std::chrono::system_clock::now(),
             [&](FarmingServiceRecord const& record) { reader.history.add(record, reader.deadline_ns); });
-        return reader.history.window(now).lookup_pressure;
+        auto const window = reader.history.window(now);
+        if (window.filtered_plots) return true; // Let a reported local lookup start before accepting another member.
+        return window.lookup_pressure;
     }
     pool::Resources sample(uint32_t active_cpu)
     {

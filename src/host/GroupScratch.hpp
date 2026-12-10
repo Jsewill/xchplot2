@@ -351,6 +351,12 @@ public:
             }
             std::stable_sort(rotating.begin(), rotating.end(), [&](size_t a, size_t b) { return costs[a] < costs[b]; });
             for (size_t i = 0; i < positions.size(); ++i) order[positions[i]] = rotating[i];
+            // Prefer another eligible root during a positively identified lookup,
+            // including an SSD. The existing ranking resumes after this point.
+            auto const now = DiskIoGovernor::Clock::now();
+            if (io_governor_->lookup_due(now)) std::stable_partition(order.begin(), order.end(), [&](size_t i) {
+                return !io_governor_->lookup_due(roots_[i].value.device, now);
+            });
         }
         uint64_t const extent = std::min(segment_bytes, read_buffer_bytes ? std::max(uint64_t(1), read_buffer_bytes / 8) : segment_bytes);
         size_t const width = std::min<uint64_t>(parallel_roots, std::max<uint64_t>(1, desired / extent));

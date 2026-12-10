@@ -2793,6 +2793,77 @@ bool matching_dashboard_lookups(DashboardFrame const& frame)
         a[3].window.completions == 2 && !a[3].window.counts_known && !a[3].window.deadline_known && !a[3].window.lookup_pressure &&
         rows[5].detail.find("Overrun count unknown.") != std::string::npos;
 }
+void dashboard_filter_activity(DashboardFeed& feed, std::string const& job, FarmingOwnerHealth const& owner)
+{
+    using namespace std::chrono_literals;
+    using grow_controller_test::dashboard_lookup;
+    auto const now = std::chrono::steady_clock::now();
+    DashboardFrame frame; frame.title = "Harvester activity";
+    FarmingServiceWindow w;
+    w.filtered_plots = 2; w.filter_expires = now + 4s;
+    w.forecast_plots = 3; w.forecast_point = 11; w.forecast_in_ms = 1800; w.forecast_expires = now + 3s;
+    dashboard_lookup(frame, "reader", "first disk", w, 0, now);
+    FarmingServiceWindow measured; measured.completions = 1; measured.missed_deadline = 1;
+    measured.p50_ns = measured.p95_ns = measured.max_ns = 1100000000;
+    dashboard_lookup(frame, "reader", "second disk", measured, 1000000000, now);
+    FarmingServiceWindow untimed; untimed.forecast_plots = 1; untimed.forecast_point = 12; untimed.forecast_expires = now + 3s;
+    dashboard_lookup(frame, "reader", "third disk", untimed, 0, now);
+    auto const& fallback = frame.rows[DashboardFrame::farm].front().detail;
+    auto const pending = "1 plot at signage point 12, arrival time unknown";
+    require(dashboard_filter_forecast(w) == "3 plots at signage point 11, in 1.8 s" &&
+        dashboard_filter_forecast(untimed) == pending && dashboard_farm_status(untimed) == "Filter forecast" &&
+        frame.rows[DashboardFrame::farm].back().detail.find(pending) != fallback.npos,
+        "owner view lost a known point or invented an arrival time");
+    require(fallback.find("2 plots passed the harvester filter") != fallback.npos &&
+        fallback.find("3 plots at signage point 11") != fallback.npos && fallback.find("Median") == fallback.npos &&
+        dashboard_farm_status(w) == "Filter passed" && dashboard_farm_summary(frame.farm_observations).starts_with("1 source over deadline"),
+        "filter activity hid late lookups, fabricated latency or lost the older monitor's text");
+    w.lookup_pressure = true; require(dashboard_farm_status(w) == "Slow lookups", "filter activity hid slow lookups");
+    w.missed_deadline = 1; require(dashboard_farm_status(w) == "Over deadline", "filter activity hid an overrun");
+
+    feed.publish(frame);
+    auto attached = DashboardFeed::read(job, owner);
+    require(attached && attached->farm_observations.size() == 3, "attached filter sources missing");
+    auto const& live = attached->farm_observations.front().window;
+    require(live.filtered_plots == 2 && live.forecast_plots == 3 && live.forecast_point == 11 &&
+        live.forecast_in_ms && *live.forecast_in_ms <= 1800 && !live.completions && !live.lookup_pressure &&
+        live.forecast_expires == decltype(now){} && live.filter_expires == decltype(now){} &&
+        dashboard_filter_forecast(attached->farm_observations[2].window) == pending &&
+        attached->farm_observations[1].window.missed_deadline == 1 && !attached->farm_observations[1].window.filtered_plots,
+        "detached view mixed source evidence, timings or clocks");
+
+    std::array<char, 1024> page{};
+    auto const count = dashboard_feed_detail::write_farm_observations(page, frame, now + 900ms);
+    auto view = frame;
+    auto read = [&](auto input, uint64_t age) -> FarmingServiceWindow const& {
+        require(dashboard_feed_detail::read_farm_observations(input, view, age), "lookup record rejected");
+        return view.farm_observations.at(0).window;
+    };
+    auto const& soon = read(std::span(page).last(count), 300);
+    require(soon.filtered_plots == 2 && soon.forecast_in_ms == 600 && dashboard_filter_forecast(soon).ends_with("in 600 ms") &&
+        dashboard_filter_forecast(view.farm_observations[2].window) == pending, "attached forecast lost its timing evidence");
+    auto const& due = read(page, 1000);
+    require(due.forecast_plots == 3 && due.forecast_in_ms == 0 && dashboard_filter_forecast(due).ends_with("due now") &&
+        dashboard_farm_status(view.farm_observations[2].window) == "Filter forecast",
+        "a due positive forecast disappeared during its live reservation");
+    auto const& later = read(page, 2100);
+    require(later.filtered_plots == 2 && !later.forecast_plots && !later.forecast_point &&
+        !view.farm_observations[2].window.forecast_plots && !view.farm_observations[2].window.forecast_in_ms,
+        "an expired forecast outlived its reservation or removed an observed filter pass");
+    require(!read(page, 3100).filtered_plots, "an expired filter pass survived in an attached view");
+
+    dashboard_feed_detail::FarmFooter legacy;
+    std::memcpy(&legacy, std::span(page).last(sizeof(legacy)).data(), sizeof(legacy));
+    auto const& old = read(std::span(page).last(legacy.bytes), 0);
+    require(!old.filtered_plots && !old.forecast_plots && view.farm_observations[1].window.p95_ns == measured.p95_ns &&
+        view.rows[DashboardFrame::farm].front().detail == fallback,
+        "the original lookup attachment lost latency or invented new activity");
+    auto malformed = page;
+    auto const start = malformed.size() - count;
+    uint64_t bad = 99; std::memcpy(malformed.data() + start, &bad, sizeof(bad));
+    require(!read(malformed, 0).filtered_plots && view.farm_observations[1].window.missed_deadline == 1,
+        "malformed optional activity corrupted valid lookup observations");
+}
 void dashboard_many_lookups(DashboardFeed& feed, std::string const& job, FarmingOwnerHealth const& owner)
 {
     using namespace grow_controller_test;
@@ -3412,6 +3483,7 @@ void owner_dashboard_feed()
     require(dashboard_feed_detail::read_farm_observations(limited, decoded) && !decoded.farm_observations[0].fallback_row &&
         !dashboard_feed_detail::read_farm_observations(std::span(limited).last(farm_bytes - 1), decoded),
         "a missing text row or an incomplete lookup attachment created a fallback link");
+    dashboard_filter_activity(feed, job, owner);
     dashboard_many_lookups(feed, job, owner);
     // Readers or writer may deliberately skip a busy frame.
     while (std::chrono::steady_clock::now() < until)

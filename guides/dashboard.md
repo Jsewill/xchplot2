@@ -84,8 +84,11 @@ harvester log connected, each source has its own 30-second window. **95%
 within** shows the time by which 95% of its recorded lookups finished.
 **Late** counts completions over their deadline. A dash means the reading
 is unavailable. A quiet log with no completions and a log with no recent
-data have distinct statuses. Enter shows the full source and storage scope,
-sample counts, timing and any gaps in log coverage. The plotting terminal can
+data have distinct statuses. **Filter passed** shows that the harvester logged
+a positive plot-filter count. **Filter forecast** shows a positive PoS2
+prediction. Press Enter to see the observed count or the predicted plot count,
+signage point and estimated arrival time, when available. The detail view also
+shows the source, storage scope, completed lookup times and any gaps in log coverage. The plotting terminal can
 show 256 log sources. If an attached view runs out of room in its snapshot,
 it reports how many sources are outside the lookup table. Other sections show
 plotting I/O, reader readiness or calibration, and plan settings when available.
@@ -149,11 +152,30 @@ window leaves lookup latency unknown.
 
 ### Monitor the farm while plotting
 
-With `--harvester local`, an ordinary fill can use fresh completions from
-the selected local reader to reduce new HDD work when lookups approach the
-configured deadline. This operates with the dashboard open or closed.
-The Farm view shows when normal disk concurrency is available and when the
-controller is limiting I/O.
+An ordinary `fill` automatically watches the local Chia log when a configured
+plot directory shares a filesystem or physical disk with a fill destination.
+Use `--harvester local` to also use that reader's profile for planning.
+Add `--chia-root DIR` for another Chia installation, or use
+`--harvester off` to turn off optional local lookup monitoring for this run.
+A replot still checks the farming services and verifies each replacement.
+Monitoring works with the dashboard open or closed. If plotting needs the
+RAM reserved for a forecast, `fill` returns it to the job. It can continue
+using the harvester log on a smaller memory budget.
+
+When the selected local full node, farmer and harvester supply a fresh PoS2
+filter challenge and a loaded plot catalog, **Farm observations** shows how
+many groups on known local drives pass the filter for the next signage point.
+Near its estimated arrival, plotting prefers other scratch drives and briefly
+yields bulk I/O on drives with eligible plots, including SSDs.
+If signage points arrive irregularly, the view shows the next eligible point
+without a countdown. Its drives receive priority when the point arrives.
+A filter pass means the harvester may need a lookup. The harvester determines
+proof quality during that lookup. The next filter window needs a fresh observation. [Chia's PoS2 filter](https://github.com/Chia-Network/chia-blockchain/blob/main/chia/types/blockchain_format/proof_of_space.py)
+
+PoS1 plots use the actual signage point. For mixed farms, missing RPC data
+or a harvester on another machine, fresh harvester log entries still report
+lookup activity. Chia's DEBUG filter count can give the disks a head start.
+Completed lookup times show whether the reader is approaching its deadline.
 
 When another host farms a disk shared with the fill owner, forward that
 reader's Chia log to a regular file readable on the owner. Bind it to the
@@ -163,8 +185,7 @@ messages with timestamps in the owner's local time. The Farm view shows a
 separate 30-second lookup window for each file. A slow reader can defer
 new work on its bound destinations and pace external-construction HDD I/O
 on those filesystems and their known physical aliases.
-Independent readers can continue work on separate drives. Known SSD
-transfers keep their ordinary concurrency.
+Independent readers can continue work on separate drives.
 
 Combine these bindings with `--harvester local` when the owner also farms.
 The local reader covers fill storage that shares a filesystem or physical
