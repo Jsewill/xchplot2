@@ -40,6 +40,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <cstdint>
@@ -60,6 +61,7 @@ struct TierSpec {
     int         gather_tile_count;
     pos2gpu::StreamingPinnedScratch::SpillPlan spill;
     bool        pinned = false;
+    bool        caller_t3 = false;
 };
 
 // Mirrors BatchPlotter's tier configuration (BatchPlotter.cpp ~2298). Keep in
@@ -88,6 +90,7 @@ constexpr TierSpec kTiers[] = {
     {"minimal",     false, false, 8, 4, {}},
     {"tiny",        false, true,  8, 4, {}},
     {"pinned",      false, true,  8, 4, {}, true},
+    {"tiny+caller", false, true,  8, 4, {}, false, true},
     {"compact+dsk", false, false, 2, 1, tiled_spill},
     {"minimal+dsk", false, false, 8, 4, tiled_spill},
     {"tiny+disk",   false, true,  8, 4, tiny_spill},
@@ -176,9 +179,7 @@ Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed,
         pos2gpu::max_pairs_per_section(k, num_section_bits) *
         (1ULL << num_section_bits);
 
-    // The h_* scratch pointers stay null: the pipeline then allocates them
-    // per-plot. Slower than the batch path, but it keeps this test free of
-    // pool plumbing, and it is the same shape the one-shot `test` mode uses.
+    // Unprovided scratch uses the one-shot path's per-plot allocations.
     // The first run finds the count. Each remaining tier must also work
     // when the caller supplies exactly as much space as the result needs.
     uint64_t const capacity = reference_count ? reference_count : cap;
@@ -197,8 +198,18 @@ Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed,
     scratch.t2_tile_count     = spec.t2_tile_count;
     scratch.gather_tile_count = spec.gather_tile_count;
     scratch.spill = spec.spill;
-
+    uint64_t* caller_t3 = nullptr;
     try {
+        if (spec.caller_t3) {
+            // Shared USM exercises the staged copy and remains a registered
+            // input for backends that upload the T3 sort tiles with a kernel.
+            auto const kind = q.get_device().has(sycl::aspect::usm_shared_allocations)
+                ? sycl::usm::alloc::shared : sycl::usm::alloc::host;
+            caller_t3 = sycl::malloc<uint64_t>(cap + 2, q, kind);
+            if (!caller_t3) throw std::runtime_error("could not allocate caller T3 scratch");
+            std::fill_n(caller_t3, cap + 2, UINT64_MAX);
+            scratch.h_t3 = caller_t3 + 1;
+        }
         auto res  = pos2gpu::run_gpu_pipeline_streaming(cfg, pinned_dst, capacity, scratch);
         auto span = res.fragments();
         // Copy out before freeing pinned_dst — the result BORROWS it.
@@ -206,10 +217,12 @@ Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed,
         r.t1 = res.t1_count;
         r.t2 = res.t2_count;
         r.t3 = res.t3_count;
-        r.ok = true;
+        r.ok = !caller_t3 || (caller_t3[0] == UINT64_MAX && caller_t3[cap + 1] == UINT64_MAX);
+        if (!r.ok) std::printf("FAIL  tier=%-8s caller T3 boundary overwritten\n", spec.name);
     } catch (std::exception const& e) {
         std::printf("FAIL  tier=%-8s threw: %s\n", spec.name, e.what());
     }
+    if (caller_t3) sycl::free(caller_t3, q);
     sycl::free(pinned_dst, q);
     return r;
 }

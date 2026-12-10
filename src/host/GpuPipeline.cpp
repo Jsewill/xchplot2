@@ -3720,18 +3720,11 @@ t3_match_entry:
         uint64_t const t3_section_cap =
             ((cap + num_sections - 1) / num_sections) * 3ULL / 2ULL;
 
-        // Tiny and Pinned have the match kernel write its output into host
-        // USM. The completed count read makes that pass available to the CPU.
-        T3PairingGpu* d_t3_stage      = nullptr;
-        void*         d_t3_match_temp = nullptr;
-        if (scratch.tiny_mode) {
-            d_t3_stage = s_malloc_host<T3PairingGpu>(
-                stats, t3_section_cap * sizeof(T3PairingGpu),
-                "d_t3_stage(pinned T3)", q);
-        } else {
+        T3PairingGpu* d_t3_stage = nullptr;
+        void* d_t3_match_temp = nullptr;
+        if (!scratch.tiny_mode)
             s_malloc(stats, d_t3_stage, t3_section_cap * sizeof(T3PairingGpu), "d_t3_stage");
-        }
-        s_malloc(stats, d_t3_match_temp, t3_temp_bytes,                          "d_t3_match_temp");
+        s_malloc(stats, d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
 
         bool const h_t3_owned   = (scratch.h_t3 == nullptr);
         // Host-RAM disk-offload: when the budget policy selected h_t3 and we
@@ -3757,6 +3750,15 @@ t3_match_entry:
             h_t3 = reinterpret_cast<T3PairingGpu*>(scratch.h_t3);
         }
         if (!h_t3 && !t3_spill) throw std::runtime_error("sycl::malloc_host(h_t3) failed");
+
+        // Tiny and Pinned can append to the accumulator when this queue can
+        // write its host USM. Spill and other caller buffers need the host stage.
+        bool const direct_t3 = scratch.tiny_mode && h_t3 && device.has(sycl::aspect::usm_host_allocations) &&
+            sycl::get_pointer_type(h_t3, q.get_context()) == sycl::usm::alloc::host;
+        if (scratch.tiny_mode && !direct_t3) {
+            d_t3_stage = s_malloc_host<T3PairingGpu>(
+                stats, t3_section_cap * sizeof(T3PairingGpu), "d_t3_stage(pinned T3)", q);
+        }
 
         std::vector<uint64_t> h_t3_offsets;
         if (scratch.tiny_mode) {
@@ -3890,11 +3892,14 @@ t3_match_entry:
                         copy_table(d_xbits_r_slice, h_t2_xbits + r_row_start, r_count).wait();
                     copy_table(d_mi_r_slice, h_t2_keys_merged + r_row_start, r_count).wait();
 
+                    uint64_t const remaining = cap - host_offset;
+                    // A full accumulator still needs a valid address for a count-only launch.
+                    auto* const output = direct_t3 ? h_t3 + (remaining ? host_offset : 0) : d_t3_stage;
                     launch_t3_match_section_pair_split_range(
                         cfg.plot_id.data(), t3p,
                         d_meta_l_slice, d_xbits_l_slice, cur_l_row_start,
                         d_meta_r_slice, d_xbits_r_slice, d_mi_r_slice, r_row_start,
-                        d_t3_stage, d_counter, t3_section_cap,
+                        output, d_counter, std::min(t3_section_cap, remaining),
                         d_t3_match_temp, bucket_id, bucket_id + 1, q);
 
                     uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
@@ -3903,14 +3908,14 @@ t3_match_entry:
                             "T3 match (sub-section) bucket_id=" +
                             std::to_string(bucket_id) +
                             " produced " + std::to_string(pass_count) +
-                            " pairs, staging holds " + std::to_string(t3_section_cap));
+                            " pairs, bucket limit is " + std::to_string(t3_section_cap));
                     }
-                    if (host_offset + pass_count > cap) {
-                        throw std::runtime_error("T3 overflow (staged accumulation)");
+                    if (pass_count > remaining) {
+                        throw std::runtime_error("T3 overflow (sub-section accumulation)");
                     }
                     if (t3_spill)
                         t3_spill->write_from_host(d_t3_stage, host_offset, pass_count);
-                    else
+                    else if (!direct_t3)
                         std::copy_n(d_t3_stage, pass_count, h_t3 + host_offset);
                     host_offset += pass_count;
                     q.memset(d_counter, 0, sizeof(uint64_t)).wait();

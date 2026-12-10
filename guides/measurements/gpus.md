@@ -31,6 +31,21 @@ host RAM limit because its estimate included three output slots. With one
 slot charged it published in 21.39 seconds at that limit. Peak memory for the
 processes and RAM-backed files together was 10.04 GiB.
 
+## Host RAM in Tiny and Pinned
+
+The SYCL Tiny and Pinned tiers append third-table matches directly to host
+RAM when the table uses a registered host allocation the GPU can write. At
+k28 this removes a 780 MiB temporary buffer during matching. The planner
+keeps its existing host RAM allowance because other stages can determine
+the peak for the job.
+
+On an RTX 4090 at k26 strength 3, two paired runs of the same Pinned member
+took 8.65 → 7.11 and 7.52 → 6.59 seconds through publication to RAM.
+The second pair reversed the order of the builds. Tiny's complete-member time
+improved in one pair and increased in the other. Both tiers used less RAM
+during matching, and peak process RAM over a complete run was essentially
+unchanged. Each pair produced identical plot bytes.
+
 ## GPU matching with limited VRAM
 
 On December 1, 2026, a Linux Radeon RX 6700 XT built the same k28 plot
