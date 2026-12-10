@@ -153,6 +153,8 @@ void backing_capacity(fs::path const& directory)
     ScratchPool pool({a, b}, 0);
     require(pool.try_reserve_output(0, a, 65 * unit) && !pool.try_reserve_output(1, b, 26 * unit) &&
         pool.try_reserve_output(1, b, 25 * unit), "scratch and output reservations exceeded shared physical capacity");
+    require(pool.try_reserve_output_up_to(1, b, unit, 80 * unit) == 25 * unit,
+        "bounded output overbooked a different filesystem sharing the same backing");
     pool.seal_recovery();
     pool.cancel(1); pool.cancel(0);
     require(pool.available_for_output(2, b) == 90 * unit, "released storage failed to return to the shared pool");
@@ -219,6 +221,36 @@ void output_adjustment(fs::path const& directory)
     (void)pool.available_for_output(1, sibling); pool.release_scratch_after_cleanup(0);
     require(pool.available_for_output(1, sibling) == 40 * unit,
         "later directory discovery charged the job's own growth a second time");
+}
+void bounded_output(fs::path const& directory)
+{
+    auto a = root(directory / "a", "shared", {"one"});
+    auto b = root(directory / "b", "shared", {"one"});
+    ScratchPool pool({a, b}, 10 * unit);
+    require(pool.try_reserve_output(0, a, 15 * unit, 5 * unit) &&
+        pool.try_reserve_output(1, b, 20 * unit, 0, true), "could not reserve existing output");
+    ExternalConfig scratch{{{b.directory, 10 * unit}}, unit, 2};
+    std::array<uint64_t, 1> occupied{4 * unit};
+    pool.restore(1, scratch, occupied);
+    auto const earlier = pool.available_for_output(0, a);
+    a.available_bytes -= unit;
+    require(earlier == 69 * unit && !pool.try_reserve_output(0, a, earlier),
+        "exact reservation ignored a newer free-space observation");
+    require(pool.try_reserve_output_up_to(0, a, 15 * unit, earlier) == earlier - unit,
+        "bounded output lost physical credit, headroom, sibling space, or saved scratch");
+    a.available_bytes -= 2 * unit;
+    require(!pool.try_reserve_output_up_to(0, a, earlier - unit, earlier) &&
+        pool.try_reserve_output_up_to(0, a, 15 * unit, earlier) == earlier - 3 * unit,
+        "bounded output did not absorb a decline below its previous flexible grant");
+    require(!pool.try_reserve_output_up_to(0, a, 15 * unit, 14 * unit) &&
+        !pool.try_reserve_output_up_to(1, b, 0, 19 * unit) &&
+        !pool.try_reserve_output_up_to(0, a, 0, 5 * unit - 1) &&
+        pool.try_reserve_output_up_to(1, b, 20 * unit, UINT64_MAX) == 20 * unit,
+        "a failed bounded grant reduced a saved peak, lost allocated blocks, or changed another lease");
+    pool.seal_recovery();
+    ScratchPool empty({a}, a.available_bytes);
+    require(empty.try_reserve_output_up_to(0, a, 0, UINT64_MAX) == 0 &&
+        !empty.try_reserve_output_up_to(0, a, 1, UINT64_MAX), "zero room did not honor the requested minimum");
 }
 void saved_capacity(fs::path const& directory)
 {
@@ -1469,7 +1501,7 @@ int main() try
     for (std::string const name : {"a", "b", "c", "d", "e", "f"}) fs::create_directory(directory / name);
     fs::create_directory_symlink(directory / "a", directory / "alias-a");
     backing_capacity(directory); whole_file_placement(directory);
-    shared_capacity(directory); output_adjustment(directory); saved_capacity(directory); saved_only_roots(directory); saved_aliases(directory);
+    shared_capacity(directory); output_adjustment(directory); bounded_output(directory); saved_capacity(directory); saved_only_roots(directory); saved_aliases(directory);
     topology(directory, true, false); topology(directory, false, false); topology(directory, true, true);
     staged_topology(directory, true, false); staged_topology(directory, false, false); staged_topology(directory, true, true);
     staged_aliases(directory); saved_staging(directory); staged_distributed(directory);
