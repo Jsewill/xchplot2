@@ -13,6 +13,7 @@
 #include "host/BatchPlotter.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/HostPinnedPool.hpp"
+#include "host/HostRamPolicy.hpp"
 #include "host/MultiGpuPipelineParallel.hpp"
 #include "host/PoolSizing.hpp"
 
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string_view>
 #include <vector>
 
@@ -341,27 +343,47 @@ static bool check_strategy_picker()
     return ok;
 }
 
-// A pinned k=20 worker costs more host RAM than Plain even after all
-// routable tables spill. Probe the actual device, as mixed dispatch does.
-static bool check_pinned_host_admission(int device)
+// Plain fits at a lower host cap than Pinned. With no spill storage, a mixed
+// CPU/Pinned grant must cover the complete resident GPU floor.
+static bool check_pinned_host_admission(int device, char const* executable)
 {
     using namespace pos2gpu;
+    constexpr int k = 20, strength = 2;
     auto& tuning = plot_runtime_options();
     auto const saved = tuning;
     tuning.max_vram = 1ULL << 30;
+    // A child of the test executable cannot serve as a spill directory.
+    tuning.temp_directory = (std::filesystem::path(executable) / "spill").string();
     BatchOptions opts;
     opts.devices_specified = opts.use_all_cpu_nodes = opts.has_max_host_ram = true;
     opts.device_ids = {device};
     opts.cpu_workers = 1;
     opts.per_device_tier[device] = "pinned";
-    opts.max_host_ram = 1330ULL << 20;
-    auto const cpu = resolve_batch_devices(opts, 20, 2);
-    opts.max_host_ram = (1350ULL << 20) + cpu_worker_peak_bytes(20, 2);
-    auto const both = resolve_batch_devices(opts, 20, 2);
+
+    auto resident_floor = [&](StreamingTier tier, uint64_t host_bytes) {
+        return host_bytes_with_drain_slots(host_bytes + GpuWriterWindow::bytes_for(k, tier),
+            match_phase_capacity(k, 2), GpuBufferPool::kNumPinnedBuffers, tuning.drain_slots ? tuning.drain_slots : 1);
+    };
+    auto const plain = resident_floor(StreamingTier::Plain, streaming_plain_host_bytes(k));
+    auto const pinned = resident_floor(StreamingTier::Pinned, streaming_tiny_host_bytes(k, strength));
+    auto const joint = pinned + cpu_worker_peak_bytes(k, strength);
+    auto check = [&](uint64_t budget, bool want_gpu, bool want_cpu) {
+        opts.max_host_ram = budget;
+        auto const devices = resolve_batch_devices(opts, k, strength);
+        bool const gpu = std::find(devices.begin(), devices.end(), device) != devices.end();
+        bool const cpu = std::any_of(devices.begin(), devices.end(), is_cpu_device);
+        if (gpu == want_gpu && cpu == want_cpu) return true;
+        std::printf("  budget=%llu Plain=%llu Pinned=%llu joint=%llu bytes expected GPU=%d CPU=%d selected:",
+                    static_cast<unsigned long long>(budget), static_cast<unsigned long long>(plain),
+                    static_cast<unsigned long long>(pinned), static_cast<unsigned long long>(joint), want_gpu, want_cpu);
+        for (auto const& label : worker_labels(devices)) std::printf(" %s", label.c_str());
+        std::printf("\n");
+        return false;
+    };
+    bool ok = check(plain, false, true);
+    ok = check(joint - 1, true, false) && ok;
+    ok = check(joint, true, true) && ok;
     tuning = saved;
-    bool const ok = !cpu.empty() && std::all_of(cpu.begin(), cpu.end(), is_cpu_device) &&
-        std::find(both.begin(), both.end(), device) != both.end() &&
-        std::any_of(both.begin(), both.end(), is_cpu_device);
     std::printf("%s mixed pinned-tier host admission\n", ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -405,7 +427,7 @@ int main(int argc, char** argv)
         }
     }
 
-    bool all_ok = check_pinned_host_admission(dev_first);
+    bool all_ok = check_pinned_host_admission(dev_first, argv[0]);
     if (batch_only) {
         if (three_stage) {
             all_ok = run_batch_3stage(single_k >= 0 ? single_k : 22,
