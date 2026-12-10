@@ -50,9 +50,11 @@ admission and the resources it holds. Use `--construction incremental`,
 `staged`, `merged` or `external` to select a specific method.
 A fresh `--construction external` job needs `--temp-dir PATH` or permission
 to use destination scratch. Both `plan` and `fill --plan-only` check that choice.
-Incremental growth and external construction can reserve space with ordinary file
-writes when a filesystem lacks native preallocation. The additional writes can
-increase plotting time. If a forced merge cannot reserve its workspace, use
+On filesystems without native preallocation, incremental growth and external
+construction reserve new space with sequential writes. These writes use storage
+bandwidth and respond to cancellation between blocks. On a network mount the
+storage server controls how much space is available for later writes.
+If a forced merge cannot reserve its workspace, use
 `--construction incremental`.
 `--batch-members N` bounds construction batches independently of the
 final file membership. `--member-storage compact|raw` selects retained

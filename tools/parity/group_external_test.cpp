@@ -6,7 +6,6 @@ using namespace group_grow;
 namespace fs = std::filesystem;
 #ifdef GROW_TEST_WRAP_PWRITE
 std::atomic<bool> reject_native_reservation{false};
-std::atomic<bool> reject_posix_reservation{false};
 std::atomic<int> extent_error{0};
 std::atomic<bool> low_copy_space{false}, queried_existing_extents{false};
 extern "C" int __real_ioctl(int, unsigned long, void*);
@@ -31,11 +30,6 @@ extern "C" int __wrap_fstatvfs(int fd, struct statvfs* space)
     int const result = __real_fstatvfs(fd, space);
     if (!result && low_copy_space && queried_existing_extents) space->f_bavail = 1;
     return result;
-}
-extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t bytes);
-extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t bytes)
-{
-    return reject_posix_reservation ? EOPNOTSUPP : __real_posix_fallocate(fd, offset, bytes);
 }
 extern "C" int __real_fallocate(int fd, int mode, off_t offset, off_t bytes);
 extern "C" int __wrap_fallocate(int fd, int mode, off_t offset, off_t bytes)
@@ -3112,13 +3106,27 @@ try
         auto const data = contents(segment);
         require(data.size() == 8192 && std::equal(header.begin(), header.end(), data.begin()),
             "external reservation fallback lost the segment header or extent");
-        reject_posix_reservation = true;
         auto cancelled = config(); cancelled.cancelled = [] { return true; };
         bool interrupted = false;
         try { external_detail::reserve_file(file.fd, 16384, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
         catch (ConstructionInterrupted const&) { interrupted = true; }
         require(interrupted && contents(segment) == data, "cancelled reservation changed its segment or lost its interruption");
-        reject_posix_reservation = false;
+        // Interrupt after the first extension write. A libc-emulated
+        // allocation would bypass both the application callback and its limit.
+        cancelled.cancelled = [&] { return fs::file_size(segment) > data.size(); };
+        interrupted = false;
+        auto const requested = data.size() + (2u << 20);
+        try { external_detail::reserve_file(file.fd, requested, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
+        catch (ConstructionInterrupted const&) { interrupted = true; }
+        auto const partial = contents(segment);
+        require(interrupted && partial.size() > data.size() && partial.size() < requested &&
+                std::equal(data.begin(), data.end(), partial.begin()),
+            "interruption between reservation writes lost the prefix or consumed the full allowance");
+        external_detail::reserve_file(file.fd, requested);
+        auto const complete = contents(segment);
+        require(complete.size() == requested && std::equal(data.begin(), data.end(), complete.begin()) &&
+                std::all_of(complete.begin() + data.size(), complete.end(), [](auto byte) { return byte == 0; }),
+            "retry did not preserve existing bytes and complete the zero-filled extension");
         reject_native_reservation = false;
     }
     if (reservation_only)

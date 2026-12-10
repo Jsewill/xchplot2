@@ -2,6 +2,7 @@
 // Linux wrappers preserve the syscall boundaries exercised by fault tests.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
@@ -11,7 +12,9 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <string_view>
 #include <unordered_map>
 #ifdef _WIN32
@@ -30,16 +33,56 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/falloc.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #endif
 #endif
 
 namespace group_grow::file_io
 {
 namespace fs = std::filesystem;
+inline uint64_t add_offset(uint64_t a, uint64_t b)
+{
+    if (b > uint64_t(INT64_MAX) || a > uint64_t(INT64_MAX) - b)
+        throw std::runtime_error("group file offset overflow");
+    return a + b;
+}
 #ifdef __linux__
 // Older Linux headers omit names for some stable statfs type values.
 inline constexpr uint32_t exfat_magic = 0x2011bab0;
 inline constexpr uint32_t fuse_magic = 0x65735546;
+
+inline bool extent_map_unavailable(int error)
+{ return error == EINVAL || error == EOPNOTSUPP || error == ENOTTY || error == ENOSYS; }
+
+template<class Observe>
+inline bool inspect_file_extents(int fd, uint64_t bytes, uint32_t flags, Observe observe, char const* unavailable)
+{
+    alignas(struct fiemap) std::array<uint8_t, sizeof(struct fiemap) + sizeof(struct fiemap_extent) * 64> data{};
+    for (uint64_t position = 0; position < bytes;)
+    {
+        data.fill(0);
+        auto* map = reinterpret_cast<struct fiemap*>(data.data());
+        map->fm_start = position; map->fm_length = bytes - position;
+        map->fm_flags = flags; map->fm_extent_count = 64;
+        if (::ioctl(fd, FS_IOC_FIEMAP, map))
+        {
+            int const error = errno;
+            if (!extent_map_unavailable(error)) throw std::system_error(error, std::generic_category(), unavailable);
+            return false;
+        }
+        if (!map->fm_mapped_extents) break;
+        auto const* extents = reinterpret_cast<struct fiemap_extent*>(data.data() + sizeof(struct fiemap));
+        for (uint32_t i = 0; i < map->fm_mapped_extents; ++i) observe(extents[i]);
+        auto const& last = extents[map->fm_mapped_extents - 1];
+        uint64_t const next = add_offset(last.fe_logical, last.fe_length);
+        if (next <= position) throw std::runtime_error("invalid construction extent map");
+        position = next;
+        if (last.fe_flags & FIEMAP_EXTENT_LAST) break;
+    }
+    return true;
+}
 #endif
 // Ordinary plots retain full Windows file IDs. Existing group checkpoints
 // also require identities representable by their persisted 64-bit fields.

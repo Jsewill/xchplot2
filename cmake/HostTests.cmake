@@ -11,7 +11,7 @@ target_include_directories(temp_file_test PRIVATE src)
 target_compile_features(temp_file_test PRIVATE cxx_std_20)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_definitions(temp_file_test PRIVATE TEMP_FILE_TEST_WRAP_ALLOCATION=1)
-    target_link_options(temp_file_test PRIVATE "-Wl,--wrap=fallocate" "-Wl,--wrap=posix_fallocate" "-Wl,--wrap=mmap")
+    target_link_options(temp_file_test PRIVATE "-Wl,--wrap=fallocate" "-Wl,--wrap=mmap")
 endif()
 set_target_properties(temp_file_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
