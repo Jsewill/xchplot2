@@ -2,6 +2,7 @@
 
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/BatchOutputSlots.hpp"
 #include "host/BatchGpuSelection.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
@@ -1234,14 +1235,8 @@ std::size_t record_plot_completion(BatchResult& res,
 
 // Bounded SPSC queue + end-of-stream signal.
 //
-// Depth = num_pinned_slots - 1 (floored at 1) so the producer never
-// overtakes the consumer by more than (N - 1) plots, where N is the run's
-// slot count — kNumPinnedBuffers normally, 1 under a --max-host-ram budget
-// (see resolve_drain_slots). The pinned slot the producer writes is
-// slot (i % N); with depth (N-1) the consumer is guaranteed to have popped
-// plot (i - N) before the producer overwrites its slot. At N = 1 the depth
-// floor makes that guarantee vacuous, which is fine: the SlotGate below,
-// not the depth, is what actually makes reuse safe.
+// The queue bounds completed plots waiting for the writer. BatchOutputSlots
+// owns the separate acknowledgment that allows their storage to be reused.
 class Channel {
 public:
     explicit Channel(std::size_t capacity) : capacity_(capacity) {}
@@ -1283,50 +1278,6 @@ private:
     std::queue<WorkItem>      q_;
     std::size_t               capacity_;
     bool                      closed_ = false;
-};
-
-// Consumption acknowledgment for the rotating pinned slots.
-//
-// The Channel's depth alone is NOT enough to make slot reuse safe: a
-// depth of (num_pinned_slots - 1) only guarantees the consumer has
-// POPPED plot (i - N) before the producer starts plot i — the consumer
-// may still be reading that slot's fragments inside
-// write_plot_file_parallel (FSE compression + disk write borrow the
-// pinned memory via external_fragments_ptr). Whenever the file write
-// is slower than one GPU pass (slow disk, NFS), the producer's D2H
-// for plot i would land on top of the in-flight read and silently
-// corrupt the written plot.
-//
-// The consumer therefore signals here after it has FINISHED with each
-// item (write complete or failed — either way the slot is no longer
-// read), and the producer waits until the previous occupant of its
-// target slot has been signalled before running the GPU pipeline into
-// that slot.
-class SlotGate {
-public:
-    // Consumer: item fully processed; its pinned slot is reusable.
-    void signal_consumed() {
-        { std::lock_guard<std::mutex> lock(mu_); ++consumed_; }
-        cv_.notify_all();
-    }
-    // Consumer failed: wake any waiting producer so it can observe the
-    // failure instead of blocking forever on an ack that never comes.
-    void abort() {
-        { std::lock_guard<std::mutex> lock(mu_); aborted_ = true; }
-        cv_.notify_all();
-    }
-    // Producer: block until at least `need` items have been consumed
-    // (or the consumer aborted). Returns false on abort.
-    bool wait_consumed(std::size_t need) {
-        std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [&]{ return consumed_ >= need || aborted_; });
-        return !aborted_;
-    }
-private:
-    std::mutex              mu_;
-    std::condition_variable cv_;
-    std::size_t             consumed_ = 0;
-    bool                    aborted_  = false;
 };
 
 } // namespace
@@ -1797,8 +1748,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     if (!requested && ring.meets_budget && ring.resident <= available &&
         vram_fits(device.free_bytes, GpuBufferPool::sizing(k, testnet, strength).device_bytes(), margin)) {
         try {
-            pool_ptr = std::make_unique<GpuBufferPool>(k, strength, testnet,
-                                                       device.free_bytes, ring.pinned_slots);
+            // Keep the first host slot mandatory during admission; additional
+            // automatic slots are allocated only if the writer falls behind.
+            int const initial_slots = tuning.drain_slots ? ring.pinned_slots : 1;
+            pool_ptr = std::make_unique<GpuBufferPool>(k, strength, testnet, device.free_bytes, initial_slots);
             num_pinned_slots = ring.pinned_slots;
             model = pool_ptr->required_device_bytes + pool_ptr->frags_dedicated_bytes;
             res.pipeline = "pooled";
@@ -1894,26 +1847,21 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             throw InsufficientVramError(message + reasons);
         }
     }
+    bool const reuse_idle_slots = pool_ptr && !tuning.drain_slots;
     if (!opts.quiet && !pool_ptr)
-        std::fprintf(stderr, "%s streaming tier: %s (%llu MiB device model, %d output slots)\n",
-            log_prefix.c_str(), res.pipeline.c_str(), (unsigned long long)(model >> 20), num_pinned_slots);
+        std::fprintf(stderr, "%s streaming tier: %s (%llu MiB device model, %d output slot%s)\n",
+            log_prefix.c_str(), res.pipeline.c_str(), (unsigned long long)(model >> 20),
+            num_pinned_slots, num_pinned_slots == 1 ? "" : "s");
     else if (verbose && pool_ptr)
-        std::fprintf(stderr, "%s pooled pipeline (%d pinned output slots)\n", log_prefix.c_str(), num_pinned_slots);
+        std::fprintf(stderr, "%s pooled pipeline (%s%d pinned output slot%s)\n",
+            log_prefix.c_str(), reuse_idle_slots ? "up to " : "", num_pinned_slots, num_pinned_slots == 1 ? "" : "s");
 
-    // Depth = num_pinned_slots - 1. See Channel's comment block above.
-    // Floored at 1: with a single slot (B1) the arithmetic depth is 0, and a
-    // zero-capacity Channel can never accept a push — the producer would
-    // block forever on the first plot. Depth 1 is safe because slot_gate,
-    // not the channel depth, is what actually serialises slot reuse.
+    // A one-slot ring still needs a queue that can accept the completed plot.
     bool const observe_layout = trial.tracking();
     double const setup_seconds = std::chrono::duration<double>(Clock::now() - setup_start).count();
     Channel chan(static_cast<std::size_t>(
         std::max(1, num_pinned_slots - 1)));
-    // Slot-reuse acknowledgment — see SlotGate's comment block. The
-    // channel depth bounds queue growth; the gate is what actually
-    // makes pinned-slot reuse safe when the consumer is slower than
-    // the producer.
-    SlotGate slot_gate;
+    BatchOutputSlots slot_gate(num_pinned_slots, reuse_idle_slots);
     std::atomic<bool>     consumer_failed{false};
     std::atomic<size_t>   plots_done{0};
     std::exception_ptr    consumer_err;
@@ -1952,9 +1900,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     auto const writing = observe_layout ? Clock::now() : Clock::time_point{};
                     std::filesystem::create_directories(private_storage_path(io::native_path(item.entry.out_dir), true));
 
-                    // Fragments are borrowed from the pool's pinned slot; the
-                    // producer is synchronised via the depth-1 channel so that
-                    // slot won't be reused until we're done here.
+                    // Keep the slot until its D2H and all writer reads finish.
                     wait_pipeline_d2h(item.result);
                     std::uint64_t const plot_bytes = write_plot_file_parallel(
                         full_path,
@@ -2008,13 +1954,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     size_t producer_failed = 0;
 
     // Producer (this thread): drives the GPU pipeline, hands off to consumer.
-    // local_count rotates this worker's own pinned-buffer slots (channel
-    // depth = kNumPinnedBuffers); it must NOT use the global plot index
-    // when shared_idx is in play, because peer workers also hold slots in
-    // their own pools.
     try {
         std::size_t& local_idx = trial.local_index;
-        std::size_t local_count = 0;
         std::size_t matching_end = 0;
         while (true) {
             if (consumer_failed) break;
@@ -2095,6 +2036,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             live_claim(live, worker_id, t_start);
 
             WorkItem item;
+            int slot = 0;
             auto t_plot = std::chrono::steady_clock::now();
             try {
                 if (skip_existing(i, res, t_start)) continue;
@@ -2107,32 +2049,35 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
 
                 item.entry  = entries[i];
                 item.index  = index;
-                int const slot = static_cast<int>(
-                    local_count % std::size_t(num_pinned_slots));
-                // Slot-reuse gate: the previous occupant of this slot was
-                // push number (local_count - num_pinned_slots); wait until
-                // the consumer has fully finished it (not merely popped it)
-                // before the pipeline's D2H writes into the slot.
-                if (local_count >= std::size_t(num_pinned_slots)) {
-                    std::size_t const need =
-                        local_count - std::size_t(num_pinned_slots) + 1;
-                    if (!slot_gate.wait_consumed(need)) break;  // consumer died
-                }
                 auto const generating = observe_layout ? Clock::now() : Clock::time_point{};
+                Clock::duration output_wait{};
+                auto acquire_slot = [&] {
+                    auto const waiting = observe_layout ? Clock::now() : Clock::time_point{};
+                    slot = slot_gate.acquire_pinned([&](int next) {
+                        try { return pool_ptr->ensure_pinned(next) != nullptr; }
+                        catch (CudaError const& e) {
+                            if (e.code != cudaErrorMemoryAllocation) throw;
+                            (void)cudaGetLastError();
+                            return false;
+                        }
+                        catch (std::bad_alloc const&) { return false; }
+                    });
+                    if (observe_layout) output_wait = Clock::now() - waiting;
+                    return slot;
+                };
                 if (pool_ptr) {
-                    // Pool path: rotate pinned slot per plot. The channel
-                    // bounds queue depth; the slot_gate wait above is what
-                    // guarantees the consumer is done reading this slot.
-                    item.result = run_gpu_pipeline(cfg, *pool_ptr, slot);
+                    // Device tables are independent of the previous writer's
+                    // host slot until this member submits its final D2H.
+                    item.result = run_gpu_pipeline(cfg, *pool_ptr, acquire_slot);
                 } else {
-                    // Streaming path with externally-owned pinned: same
-                    // rotation + gate invariant.
+                    acquire_slot();
                     item.result = run_gpu_pipeline_streaming(
-                        cfg, stream_pinned[slot].get(), stream_pinned_cap,
-                        workspace->scratch());
+                        cfg, stream_pinned[slot].get(), stream_pinned_cap, workspace->scratch());
                 }
                 if (observe_layout)
-                    item.generate_seconds = std::chrono::duration<double>(Clock::now() - generating).count();
+                    item.generate_seconds = std::chrono::duration<double>(Clock::now() - generating - output_wait).count();
+            } catch (BatchOutputSlots::Stopped const&) {
+                break;
             } catch (std::exception const& e) {
                 if (cancel_requested()) break;
                 ++producer_failed;
@@ -2162,7 +2107,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 // An earlier row stopped the writer. This row was never published.
                 break;
             }
-            ++local_count;
+            slot_gate.pushed(slot);
         }
     } catch (...) {
         chan.close();
@@ -2173,6 +2118,12 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     chan.close();
     consumer.join();
 
+    if (verbose && pool_ptr) {
+        int used = 0;
+        for (auto* pinned : pool_ptr->h_pinned_t3) if (pinned) ++used;
+        std::fprintf(stderr, "%s pool used %d of %d pinned output slot%s\n",
+            log_prefix.c_str(), used, num_pinned_slots, num_pinned_slots == 1 ? "" : "s");
+    }
     if (consumer_failed && consumer_err) std::rethrow_exception(consumer_err);
 
     vram.stop();

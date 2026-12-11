@@ -278,8 +278,11 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
 uint64_t* GpuBufferPool::ensure_pinned(int slot)
 {
     if (slot < 0 || slot >= kNumPinnedBuffers) throw std::out_of_range("invalid pinned output slot");
-    if (!h_pinned_t3[slot])
-        pool_alloc_host(reinterpret_cast<void**>(&h_pinned_t3[slot]), pinned_bytes, "h_pinned_t3");
+    if (!h_pinned_t3[slot]) {
+        void* pinned = nullptr;
+        pool_alloc_host(&pinned, pinned_bytes, "h_pinned_t3");
+        h_pinned_t3[slot] = static_cast<uint64_t*>(pinned);
+    }
     return h_pinned_t3[slot];
 }
 

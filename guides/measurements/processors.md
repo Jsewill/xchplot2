@@ -6,6 +6,20 @@ Compare CPU-only generation on the same k, strength, output device and worker co
 
 ## Native CPU plotting
 
+### December 11 workstation rerun
+
+The Intel Core Ultra 7 270K Plus used one native C++ CPU worker with
+access to all 24 logical CPUs. Each pass timed ten completed single-member
+k28 strength-2 plots after one warmup, including compression and publication
+to Linux tmpfs. GPU devices were hidden from the plotting process.
+
+| Run | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---:|---:|
+| First pass | 7.631 | 7.327–7.852 s | 7.88 GiB |
+| Repeat | 6.931 | 6.879–6.979 s | 7.89 GiB |
+
+The final measured file from each run passed full proof verification on the CPU.
+
 ### Ten-plot CPU benchmark
 
 On a shared Intel Core Ultra 7 270K Plus, the main CLI ran

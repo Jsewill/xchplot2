@@ -25,11 +25,13 @@ Four Linux systems ran the same k28, strength-2 benchmark with one **CPU-only** 
 | Ryzen 7 5800X | 16 | tmpfs | 17.69 | 17.51–17.88 s | 7.67 GiB |
 | Ryzen 9 5950X | 32 | tmpfs | 22.42 | 22.32–22.61 s | 8.85 GiB |
 
+On December 11 the Core Ultra averaged **7.631** and **6.931 s/plot** in two CPU-only ten-plot runs to RAM. [Workstation CPU repeats](guides/measurements/processors.md#december-11-workstation-rerun)
+
 In a later comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
 ## Single-GPU plotting
 
-For current k28 native CUDA measurements, compare the same tier, output slots and destination. The RTX 4090 results cover ten single-member plots per run. The RTX 3070 test measured publication of a ten-member group while farming. [RTX 4090 Pool and Tiny](guides/measurements/gpus.md#rtx-4090-output-buffer-and-gather-comparison) · [All five RTX 4090 tiers](guides/measurements/gpus.md#ten-plot-rtx-4090-tier-comparison-at-k28-strength-2) · [RTX 3070 grouped plotting](guides/measurements/gpus.md#ten-member-groups-on-the-rtx-3070)
+On December 11 the RTX 4090 averaged **2.127 and 2.122 s/plot** on native CUDA Pool in the first pass and **1.975 and 1.974 s/plot** in the repeat. Each average covers ten k28 strength-2 plots after one warmup, including compression and RAM publication. [All five RTX 4090 tiers and memory use](guides/measurements/gpus.md#december-11-rtx-4090-tier-benchmarks) · [RTX 3070 grouped plotting while farming](guides/measurements/gpus.md#ten-member-groups-on-the-rtx-3070)
 
 ## Find a measurement
 

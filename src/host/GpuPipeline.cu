@@ -604,7 +604,7 @@ void drain_fragments(GpuFragmentSink const& sink, uint64_t const* source, uint64
 }
 
 GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferPool& pool, int pinned_index,
-    std::function<void()> const& acquire_pinned, GpuFragmentSink const* sink, GpuDeviceFragmentOutput const* output)
+    std::function<int()> const& acquire_pinned, GpuFragmentSink const* sink, GpuDeviceFragmentOutput const* output)
 {
     // PoS2 1.0 supports even k in 18..28.
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
@@ -889,8 +889,13 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     } else if (sink) {
         drain_fragments(*sink, d_frags_sorted, t3_count, stream);
     } else {
-        if (acquire_pinned) acquire_pinned();
-        h_pinned_t3 = pool.ensure_pinned(pinned_index);
+        try {
+            h_pinned_t3 = pool.ensure_pinned(acquire_pinned ? acquire_pinned() : pinned_index);
+        } catch (...) {
+            // The final sort may still be using the pool during a failed handoff.
+            CHECK(cudaStreamSynchronize(stream));
+            throw;
+        }
     }
     if (!output && !sink && t3_count > 0) {
         if (pool.overlap_d2h && pool.copy_stream && pool.e_t3_sorted &&
@@ -962,7 +967,16 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
                                    int pinned_index, std::function<void()> const& acquire_pinned)
 {
-    return run_gpu_pipeline_impl(cfg, pool, pinned_index, acquire_pinned, nullptr, nullptr);
+    if (acquire_pinned)
+        return run_gpu_pipeline_impl(cfg, pool, pinned_index,
+            [&] { acquire_pinned(); return pinned_index; }, nullptr, nullptr);
+    return run_gpu_pipeline_impl(cfg, pool, pinned_index, {}, nullptr, nullptr);
+}
+
+GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
+                                   std::function<int()> const& acquire_pinned)
+{
+    return run_gpu_pipeline_impl(cfg, pool, 0, acquire_pinned, nullptr, nullptr);
 }
 
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool, GpuFragmentSink const& sink)

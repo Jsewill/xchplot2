@@ -56,6 +56,11 @@ Each worker's warmup is excluded separately, and the report shows the
 steady-state window and per-worker rates. Increase `-n` if a short run
 cannot measure a slower worker.
 
+When comparing two builds or settings, use the same output filesystem,
+GPU tier and warmup. Run each twice, reversing the order on the second
+pair. Record any other GPU work during the measured plots. A desktop,
+renderer or farmer can share the GPU while the plotter is running.
+
 Every pass includes FSE compression and real file writes. The second
 `--compute-only` pass uses tmpfs if there is enough room; otherwise it warns
 and reports a `compute+cache` pass in the output directory. Inspect that label

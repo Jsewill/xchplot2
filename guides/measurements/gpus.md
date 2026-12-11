@@ -4,6 +4,39 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 11 RTX 4090 tier benchmarks
+
+Two passes on a shared Linux workstation with an RTX 4090 and driver
+620.85.02 covered all five native CUDA tiers at k28 strength 2. Each run timed ten completed
+single-member plots after one excluded warmup, including compression and
+publication to tmpfs. CPU plot workers were off. All five tiers kept scratch
+in RAM. The host RAM ceiling was 24 GiB, subject to available memory.
+
+To reproduce the Pool run on a Linux machine with enough free RAM, use a
+writable tmpfs destination. Verbose output shows which tier and output
+buffers the GPU used.
+
+```bash
+xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
+  --tier auto --max-host-ram 24G --no-auto-spill --verbose -o /dev/shm
+```
+
+| Tier | First pass, s/plot | Repeat, s/plot | Peak process RAM, GiB | Sampled GPU memory, GiB | Output slots |
+|---|---:|---:|---:|---:|---:|
+| Pool (automatic) | 2.127, 2.122 | 1.975, 1.974 | 3.82 | 9.59 | 1 |
+| Plain | 2.753 | 2.496 | 7.61 | 7.57 | 3 |
+| Compact | 3.994 | 3.666 | 12.05 | 5.50 | 3 |
+| Minimal | 8.607 | 8.106 | 14.05 | 3.97 | 3 |
+| Tiny | 12.813 | 12.074 | 11.05 | 1.44 | 1 |
+
+Pool ran at the start and end of each pass. Memory figures come from the
+first pass and its opening Pool run. GPU memory is the highest process
+framebuffer usage sampled during the ten measured plots. Tiny explicitly
+requested one output slot. Desktop graphics shared the GPU at times, and a
+virtual machine averaged about 1.8 CPU cores during the first Compact run.
+The last file of every run passed full CPU proof verification.
+[CPU-only results on the same workstation](processors.md#december-11-workstation-rerun)
+
 ## Ten-plot RTX 4090 tier comparison at k28 strength 2
 
 On December 10, 2026, a Linux RTX 4090 plotted one warmup and ten measured

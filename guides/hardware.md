@@ -255,12 +255,18 @@ GPU's tier cannot use the selected scratch directory, the queue can use the
 next eligible GPU. On Linux, admission uses the headroom available inside
 the process's cgroup.
 
-An output slot holds a member until its file is published. One slot is enough
-for a single member. For a batch, two slots let the GPU generate the next member
-while the writer publishes the previous one. A third can help when write times
-vary. Under memory pressure, xchplot2 compares the scratch traffic needed for
-each depth. In a long batch it can use measured generation, publication and
-scratch times to change that choice after the current writes finish.
+An output slot holds a member in host RAM until its file is published. On
+the Pool tier, the GPU can generate the next member while the writer still
+holds that slot. At transfer time, an automatic batch reuses a free slot.
+If the writer is still busy, the batch can use another slot within its RAM
+budget. If that allocation fails for lack of RAM, the member waits for an
+existing slot and finishes. Verbose output shows how many slots the batch
+used.
+
+On streaming tiers, two slots let generation overlap with publication. A
+third can absorb variation in write time. Under memory pressure, xchplot2
+compares the scratch traffic needed at each depth. A long batch can adjust
+that depth using measured generation, publication and scratch times.
 
 Use `--drain-slots N` to fix the depth. To keep the batch in RAM, omit
 `--max-host-ram` and pass `--no-auto-spill`. An explicit host RAM limit
