@@ -103,7 +103,8 @@ jobs:
               - 'src/gpu/**'
               # The host side of POS2_GPU_SYCL_SRC uses the same backend compilers.
               - 'src/host/{GpuBufferPool,GpuPipeline,HostPinnedPool,TempFile}.{cpp,hpp}'
-              - 'src/host/{GpuCleanup,HostGuard,MultiGpuShardBufferPool,PlotRuntimeOptions,PoolSizing,Spill*,Vram*}.hpp'
+              - 'src/host/{Cancel,FileReservation,GpuCleanup,GroupFile,HostCgroup,HostGuard,HostMemory,JoiningThread}.hpp'
+              - 'src/host/{MultiGpuShardBufferPool,PlotParameters,PlotRuntimeOptions,PoolSizing,Spill*,StreamingHostSort,Vram*}.hpp'
               - 'tools/parity/{plot_file_parity,sycl_sort_parity,sycl_bucket_offsets_parity,sycl_g_x_parity}.cpp'
       - name: Select clean installs
         id: matrix
