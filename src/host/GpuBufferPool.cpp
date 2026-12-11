@@ -229,10 +229,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         d_pair_b       = allocate(pair_b_bytes,       "d_pair_b");
         d_sort_scratch = allocate(sort_scratch_bytes, "d_sort_scratch");
         d_counter      = static_cast<uint64_t*>(allocate(sizeof(uint64_t), "d_counter"));
-        // h_pinned_t3[] is allocated lazily in ensure_pinned(); see
-        // the header comment for why. Single-plot runs only ever
-        // touch slot 0 so the other two 2.2 GB malloc_host calls
-        // aren't paid at all.
+        // The output handoff pins each host slot on first use.
     } catch (...) {
         release_allocations(true);
         throw;

@@ -1,4 +1,5 @@
 // Host-only checks for the bounded GPU output handoff; no device is initialized.
+#include "host/BatchOutputSlots.hpp"
 #include "host/GroupGpu.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/PoolSizing.hpp"
@@ -556,6 +557,88 @@ void automatic_overlap()
     }
 }
 
+void batch_output_slots()
+{
+    using pos2gpu::BatchOutputSlots;
+    auto push = [](BatchOutputSlots& ring, int expected) {
+        int const slot = ring.acquire();
+        require(slot == expected, "unexpected batch output slot");
+        ring.pushed(slot);
+    };
+    for (int count : {1, 2, 3}) {
+        BatchOutputSlots ring(count, true);
+        for (int i = 0; i < 4; ++i) {
+            push(ring, 0);
+            ring.signal_consumed();
+        }
+        // A producer failure between acquisition and enqueue leaves no lease.
+        for (int i = 0; i < count; ++i) {
+            require(ring.acquire() == i, "failed attempt lost its output slot");
+            push(ring, i);
+        }
+        std::promise<void> entered;
+        auto pending = std::async(std::launch::async, [&] {
+            entered.set_value();
+            return ring.acquire();
+        });
+        entered.get_future().wait();
+        auto const status = pending.wait_for(std::chrono::milliseconds(20));
+        ring.signal_consumed();
+        require(pending.get() == 0 && status == std::future_status::timeout,
+                "busy ring grew past its limit or released a slot before the writer finished");
+        ring.pushed(0);
+        if (count > 1) {
+            ring.signal_consumed();
+            push(ring, 1);
+        }
+        std::promise<void> waiting;
+        auto stopped = std::async(std::launch::async, [&] {
+            waiting.set_value();
+            try { ring.acquire(); }
+            catch (BatchOutputSlots::Stopped const&) { return true; }
+            return false;
+        });
+        waiting.get_future().wait();
+        ring.abort();
+        require(stopped.get(), "stopped writer did not wake a blocked batch producer");
+
+        if (count > 1) {
+            BatchOutputSlots limited(count, true);
+            push(limited, 0);
+            // Only an explicit refusal can shrink the ring. An unrelated
+            // backend error must reach the caller before the same slot retries.
+            rejects([&] { limited.acquire_pinned([](int) -> bool {
+                throw std::runtime_error("injected device loss");
+            }); });
+            std::promise<void> declined;
+            auto retry = std::async(std::launch::async, [&] {
+                return limited.acquire_pinned([&](int next) {
+                    require(next == 1, "unexpected optional pin");
+                    declined.set_value();
+                    return false;
+                });
+            });
+            declined.get_future().wait();
+            auto const waiting_for_writer = retry.wait_for(std::chrono::milliseconds(20));
+            limited.signal_consumed();
+            require(retry.get() == 0 && waiting_for_writer == std::future_status::timeout,
+                    "declined growth failed to reuse the writer's allocated slot");
+        }
+
+        BatchOutputSlots fixed(count, false);
+        for (int i = 0; i < 2 * count + 1; ++i) {
+            int const slot = fixed.acquire_pinned([](int) -> bool {
+                throw std::runtime_error("fixed ring attempted optional pinning");
+            });
+            require(slot == i % count, "fixed output ring did not rotate");
+            fixed.pushed(slot);
+            fixed.signal_consumed();
+        }
+        fixed.abort();
+        rejects([&] { fixed.acquire(); });
+    }
+}
+
 void output_destruction()
 {
     for (bool fail : {false, true})
@@ -693,6 +776,7 @@ int main()
         member_output(source);
         streaming_host_sorts();
         automatic_overlap();
+        batch_output_slots();
         output_destruction();
         std::cout << "bounded GPU output handoff checks passed\n";
     }

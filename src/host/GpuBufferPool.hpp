@@ -1,10 +1,6 @@
-// GpuBufferPool.hpp — owns all device and pinned host buffers needed by
-// run_gpu_pipeline(), sized once at construction and reused across plots.
-//
-// Motivation: per-plot cudaMalloc / cudaMallocHost calls cost ~2.4 s in a
-// k=28 batch run (dominated by cudaMallocHost on a 2 GB pinned region,
-// ~600 ms). Amortising that across a batch of plots removes the gap
-// between device time (~2.75 s) and producer wall time (~5.1 s).
+// The pool owns the device tables and pinned host slots used by
+// run_gpu_pipeline(). Their sizes are fixed for the plot parameters.
+// A published member's host slot can be reused by the next transfer.
 //
 // The pool has seven cap-wide uint32 columns (1,040 MiB each at k=28).
 //   d_storage      — three columns for packed Xs, match keys, xbits or metadata.
@@ -12,12 +8,8 @@
 //   d_pair_b       — two columns for radix outputs, sorted T1 metadata or final fragments.
 //   d_sort_scratch — reused for radix workspace and match indices.
 //   d_counter      (8 B)      — reused uint64_t count output
-//   h_pinned_t3[N] (~2.2 GB ea) — rotating final-fragments DMA targets.
-//                                 Producer writes plot K into slot K mod N
-//                                 while consumer reads earlier plots from
-//                                 the other slots; channel depth N-1 keeps
-//                                 the producer from overwriting in-flight
-//                                 reads. N defaults to 3 (see kNumPinnedBuffers).
+//   h_pinned_t3[N] — final-fragment DMA targets. Each slot stays with
+//                    its writer until the plot has finished publication.
 //
 // sizing() queries the selected sort backend. The same byte counts size the
 // allocations and determine whether the pool fits the available device memory.
@@ -77,10 +69,8 @@ struct GpuBufferPool {
     // Queries backend sort scratch using the current device queue. This may
     // initialize its runtime/context, but allocates no pool or pinned tables.
     static Sizing sizing(int k, bool testnet = false, int strength = 2);
-    // Allocates all buffers sized for (k, strength, testnet). Throws
-    // InsufficientVramError when the sized pool will not fit in free
-    // device VRAM; throws std::runtime_error on any other CUDA
-    // allocation or API failure.
+    // Checks device capacity and allocates the persistent device tables.
+    // T1 match columns and pinned output slots are allocated on first use.
     GpuBufferPool(int k, int strength, bool testnet, uint64_t max_device_bytes = 0);
     ~GpuBufferPool();
 
@@ -111,22 +101,9 @@ struct GpuBufferPool {
     void*     d_sort_scratch = nullptr;
     uint64_t* d_counter      = nullptr;
 
-    // Number of rotating pinned slots for the final T3-fragment D2H.
-    // Set to 3 so the channel can hold depth-2 of in-flight plots
-    // without the producer ever overwriting a slot the consumer is
-    // still reading — useful when consumer wall > producer wall
-    // (slow disk / FSE-heavy strengths). 2 was enough for the
-    // previously measured producer-slower-than-consumer case, but
-    // 3 costs only ~2 GB of host pinned at k=28 and widens the
-    // "safe" consumer/producer ratio.
-    //
-    // Pinned slots are allocated LAZILY on first use via
-    // ensure_pinned(idx). The ctor no longer pays ~1.8 s at k=28
-    // for the 3 × 2.2 GB malloc_host calls; single-plot runs
-    // (plot -n 1) only ever allocate slot 0, saving ~1.2 s of
-    // ctor time. Batch runs (plot -n N, N ≥ 3) amortise the
-    // allocation cost across the first three plots' D2H phases
-    // instead of the ctor — identical total batch time.
+    // Upper bound for the final T3-fragment D2H ring. The automatic batch
+    // pool grows it on demand when earlier slots are still being written.
+    // Each pinned host slot is allocated on first use.
     static constexpr int kNumPinnedBuffers = 3;
     uint64_t* h_pinned_t3[kNumPinnedBuffers] = {};
 

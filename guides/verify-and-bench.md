@@ -58,6 +58,11 @@ Each worker's warmup is excluded separately. `-v` adds the steady-state
 window and detailed per-worker measurements to the report. Increase `-n` if a short run
 cannot measure a slower worker.
 
+When comparing two builds or settings, use the same output filesystem,
+GPU tier and warmup. Run each twice, reversing the order on the second
+pair. Record any other GPU work during the measured plots. A desktop,
+renderer or farmer can share the GPU while the plotter is running.
+
 Every pass includes FSE compression and file writes. The second
 `--compute-only` pass checks `XDG_RUNTIME_DIR` and `/dev/shm` on Linux, or the
 Windows temporary directory. It uses a verified RAM filesystem with enough space.

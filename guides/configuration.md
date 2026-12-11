@@ -132,7 +132,7 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 | `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
 | `--check-vram on\|off` | Warn by default when sampled dedicated GPU memory use exceeds the modeled budget. Set to `on` to make the check fatal. | `POS2GPU_ASSERT_VRAM` |
 | `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
-| `--drain-slots N` | Use one to three pinned output slots in single-member streaming. The RAM budget accounts for this ring before selecting tables to spill. Zero lets the budget choose. | `XCHPLOT2_DRAIN_SLOTS` |
+| `--drain-slots N` | Request one to three output slots for a single-member GPU batch. At the default of zero, Pool reuses free slots and grows within its budget. Streaming tiers budget the slots and scratch together. | `XCHPLOT2_DRAIN_SLOTS` |
 | `--spill-io-threads N` | Use one to 32 threads per single-member spill job. Default two. | `XCHPLOT2_SPILL_IO_THREADS` |
 | `--allow-ram-temp on\|off` | Permit single-member spill to RAM-backed storage. It consumes host RAM outside the spill budget. | `XCHPLOT2_ALLOW_RAM_TEMP_DIR` |
 | `--adaptive-cpu on\|off` | Adjust automatic batch CPU concurrency alongside GPUs using measured rates. | `XCHPLOT2_CPU_ADAPTIVE` |

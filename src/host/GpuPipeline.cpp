@@ -486,7 +486,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                                         int pinned_index,
                                         GpuFragmentSink const* sink,
                                         GpuDeviceFragmentOutput const* device_output,
-                                        std::function<void()> const& acquire_pinned = {})
+                                        std::function<int()> const& acquire_pinned = {})
 {
 
     sycl::queue& q = sycl_backend::queue();
@@ -531,7 +531,6 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     auto* d_frags_out = reinterpret_cast<uint64_t*>(pair_b);
     auto* d_count = pool.d_counter;
     auto* d_sort_scratch = pool.d_sort_scratch;
-    auto* h_pinned_t3 = sink || device_output ? nullptr : pool.ensure_pinned(pinned_index);
 
     // The T2 match fills the last live column. Its index and all radix
     // working storage are charged to the same separate allocation.
@@ -663,13 +662,8 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     uint64_t const t3_count = read_match_count(q, d_count, "T3 match count");
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
     if (phase_timing && cfg.k == 28) {
-        auto preference = [](MatchRoute route) {
-            if (route == MatchRoute::two_phase) return "two-phase";
-            if (route == MatchRoute::fused) return "fused";
-            return "unmeasured";
-        };
         std::fprintf(stderr, "[pooled-match] preferred T2=%s T3=%s\n",
-                     preference(pool.t2_route), preference(pool.t3_route));
+                     match_route_name(pool.t2_route), match_route_name(pool.t3_route));
     }
 
     // Sort T3 by proof_fragment (low 2k bits). T3PairingGpu is just a
@@ -692,9 +686,17 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // ---------- D2H ----------
     // Only the D2H writes this host slot. Its prior consumer can keep
     // reading while the next member generates and sorts on the device.
-    if (acquire_pinned) {
+    uint64_t* h_pinned_t3 = nullptr;
+    if (!sink && !device_output) {
         int const wait = begin_phase("pinned output wait");
-        acquire_pinned();
+        try {
+            h_pinned_t3 = pool.ensure_pinned(acquire_pinned ? acquire_pinned() : pinned_index);
+        } catch (...) {
+            // A stopped writer or failed allocation can leave the final sort
+            // in flight. Finish it before the caller retries or frees the pool.
+            sycl_backend::finish_queue(q);
+            throw;
+        }
         end_phase(wait);
     }
     int p_d2h = begin_phase("D2H copy T3 fragments (pinned)");
@@ -738,7 +740,16 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
                                    GpuBufferPool& pool,
                                    int pinned_index, std::function<void()> const& acquire_pinned)
 {
-    return run_gpu_pipeline_impl(cfg, pool, pinned_index, nullptr, nullptr, acquire_pinned);
+    if (acquire_pinned)
+        return run_gpu_pipeline_impl(cfg, pool, pinned_index, nullptr, nullptr,
+            [&] { acquire_pinned(); return pinned_index; });
+    return run_gpu_pipeline_impl(cfg, pool, pinned_index, nullptr, nullptr);
+}
+
+GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
+                                   std::function<int()> const& acquire_pinned)
+{
+    return run_gpu_pipeline_impl(cfg, pool, 0, nullptr, nullptr, acquire_pinned);
 }
 
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,

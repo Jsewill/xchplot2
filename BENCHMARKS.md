@@ -25,15 +25,19 @@ Four Linux systems ran the same k28, strength-2 benchmark with one **CPU-only** 
 | Ryzen 7 5800X | 16 | tmpfs | 17.69 | 17.51–17.88 s | 7.67 GiB |
 | Ryzen 9 5950X | 32 | tmpfs | 22.42 | 22.32–22.61 s | 8.85 GiB |
 
+On December 11 the Core Ultra averaged **7.631** and **6.931 s/plot** in two CPU-only ten-plot runs to RAM. [Workstation CPU repeats](guides/measurements/processors.md#december-11-workstation-rerun)
+
 In a later comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
 ## Single-GPU plotting
 
 On the same Core Ultra workstation and local Btrfs destination, the RTX 4090 averaged **2.09 s per completed plot** with xchplot2 and 7.21 s with cpos v0.3.0. Both wrote one warmup and ten measured k28, strength-2 files, with 16.3 GiB of VRAM free before the comparison. [Matched GPU comparison](guides/measurements/processors.md#ten-plot-cpu-benchmark)
 
-With RAM-backed output, the Linux SYCL Pool tier averaged **1.816 s/plot on the RTX 4090** across four ten-plot runs at k28 strength 2. The fastest ten-plot run averaged **1.707 s/plot**. In the earlier tier sweep, the RTX 4090 averaged **2.23 s/plot**, the RTX 3070 **6.30**, the RX 6700 XT **9.81** and the Arc B580 **11.69**. Each run excluded one warmup plot. [Per-tier results and scratch conditions](guides/measurements/gpus.md#ten-plot-gpu-tier-benchmarks-at-k28-strength-2)
+On December 11 the RTX 4090 averaged **1.454 s/plot** on the SYCL Pool tier with no other GPU work sampled. Its next ten-plot run averaged **1.571 s/plot** as desktop rendering resumed. The earlier sweep on that workstation measured **1.734–1.764 s/plot**. Each run used one warmup, k28 strength 2 and RAM output. [All workstation tiers and memory use](guides/measurements/gpus.md#december-11-rtx-4090-tier-benchmarks)
 
-The archived SYCL build that originally reached **1.63 s/plot** averaged **1.805 s/plot** when tested alongside the current build on the RTX 4090. Native CUDA averaged **2.28 s/plot** in a separate comparison. [RTX 4090 Pool results across builds](guides/measurements/gpus.md#comparing-rtx-4090-pool-runs-across-builds) · [Native CUDA and SYCL tier comparison](guides/measurements/gpus.md#ten-plot-rtx-4090-tier-comparison-at-k28-strength-2)
+In the earlier four-GPU sweep, Pool averaged **2.23 s/plot** on the RTX 4090, **6.30** on the RTX 3070, **9.81** on the RX 6700 XT and **11.69** on the Arc B580. [Four-GPU comparison](guides/measurements/gpus.md#ten-plot-gpu-tier-benchmarks-at-k28-strength-2)
+
+The archived build that originally reached **1.633 s/plot** and a later development build both averaged **1.734 s/plot** in a matched comparison. A controlled test with identical plots reproduced rates from **1.67 to 2.31 s/plot** by varying load on the GPU. [Matched builds](guides/measurements/gpus.md#comparing-rtx-4090-pool-runs-across-builds) · [Effect of sharing the RTX 4090](guides/measurements/gpus.md#why-the-same-rtx-4090-can-take-17-or-23-seconds)
 
 ## Find a measurement
 

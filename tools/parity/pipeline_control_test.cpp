@@ -136,12 +136,62 @@ void pooled_match_routes()
                 }, [&](unsigned first, unsigned last) { visit(first, last, false); });
             assert(cursor == buckets);
             if (buckets == 16) {
-                assert(choice == MatchRoute::fused && split_buckets == 2);
+                assert(choice == MatchRoute::fused && split_buckets == 4);
             } else if (lose_scratch) {
                 assert(choice == MatchRoute::unmeasured && split_buckets == 32);
             } else {
                 assert(choice == MatchRoute::two_phase && split_buckets == buckets / 2);
             }
+        }
+    }
+
+    // A brief delay during the first strength-two comparison used to pick
+    // the slower matcher for every following member. Check both directions,
+    // including losing the two-phase grant midway through confirmation.
+    for (bool faster_split : {false, true}) {
+        for (bool lose_scratch : {false, true}) {
+            MatchRoute choice = MatchRoute::unmeasured;
+            unsigned cursor = 0, split_buckets = 0;
+            auto visit = [&](unsigned first, unsigned last, bool split) {
+                assert(first == cursor && first < last && last <= 16);
+                if (split) split_buckets += last - first;
+                MatchClock::ticks += int(last - first) * (split == faster_split ? 90 : 100);
+                if (split == faster_split && first == (split ? 3u : 2u)) MatchClock::ticks += 150;
+                cursor = last;
+            };
+            dispatch_match_routes<MatchClock>(&choice, 0, 16,
+                [&](unsigned first, unsigned last) {
+                    if (lose_scratch && first >= 8) return false;
+                    visit(first, last, true);
+                    return true;
+                }, [&](unsigned first, unsigned last) { visit(first, last, false); });
+            assert(cursor == 16);
+            if (lose_scratch) assert(choice == MatchRoute::unmeasured && split_buckets == 4);
+            else assert(choice == (faster_split ? MatchRoute::two_phase : MatchRoute::fused) && split_buckets == 8);
+        }
+    }
+
+    // Equal timings retain two-phase after every bucket has contributed.
+    // Large tables still use elapsed time: one expensive section can cost
+    // more than the other three save, even though two-phase wins more votes.
+    for (unsigned buckets : {16u, 256u}) {
+        for (bool expensive_first : {false, true}) {
+            if (expensive_first && buckets == 16) continue;
+            MatchRoute choice = MatchRoute::unmeasured;
+            unsigned cursor = 0, split_buckets = 0;
+            auto visit = [&](unsigned first, unsigned last, bool split) {
+                assert(first == cursor && first < last && last <= buckets);
+                if (split) split_buckets += last - first;
+                for (; cursor < last; ++cursor) {
+                    int const split_cost = expensive_first ? (cursor < 64 ? 10 : 1) : 2;
+                    MatchClock::ticks += split ? split_cost : 2;
+                }
+            };
+            dispatch_match_routes<MatchClock>(&choice, 0, buckets,
+                [&](unsigned first, unsigned last) { visit(first, last, true); return true; },
+                [&](unsigned first, unsigned last) { visit(first, last, false); });
+            assert(cursor == buckets && split_buckets == buckets / 2);
+            assert(choice == (expensive_first ? MatchRoute::fused : MatchRoute::two_phase));
         }
     }
 }

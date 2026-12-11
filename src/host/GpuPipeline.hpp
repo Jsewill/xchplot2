@@ -289,6 +289,9 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
                                    GpuBufferPool& pool,
                                    int pinned_index,
                                    std::function<void()> const& acquire_pinned = {});
+// Choose a reusable pool slot at the final D2H, after submitting the device sort.
+GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
+                                   std::function<int()> const& acquire_pinned);
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
                                    GpuBufferPool& pool,
                                    GpuFragmentSink const& sink);

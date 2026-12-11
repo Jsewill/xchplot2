@@ -4,6 +4,78 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 11 RTX 4090 tier benchmarks
+
+Two passes on a shared Linux workstation with an RTX 4090 and driver
+620.85.02 covered every tier at k28 strength 2. Each run timed ten completed
+single-member plots after one excluded warmup, including compression and
+publication to tmpfs. All runs in the table kept plot data and scratch in
+RAM. GPU runs disabled CPU plotting and had a 24 GiB host RAM ceiling,
+subject to available memory. The repeat began when desktop GPU activity fell.
+
+To reproduce the Pool run on a Linux machine with enough free RAM, use a
+writable tmpfs destination. Verbose output shows which tier and output
+buffers the GPU used.
+
+```bash
+xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
+  --tier auto --max-host-ram 24G --no-auto-spill --verbose -o /dev/shm
+```
+
+| Tier | SYCL first pass, s/plot | SYCL repeat, s/plot | Native CUDA first pass, s/plot | Native CUDA repeat, s/plot |
+|---|---:|---:|---:|---:|
+| Pool (automatic) | 1.764, 1.734 | 1.454, 1.571, 1.645 | 2.127, 2.122 | 1.975, 1.974 |
+| Plain | 2.377 | 2.231 | 2.753 | 2.496 |
+| Compact | 3.467 | 3.198 | 3.994 | 3.666 |
+| Minimal | 9.126 | 9.591 | 8.607 | 8.106 |
+| Tiny | 19.165 | 20.072 | 12.813 | 12.074 |
+| Pinned | 19.894 | 20.008 | — | — |
+
+The Pool entries give individual ten-plot averages in run order. The GPU
+monitor recorded desktop activity during the latter two SYCL repeats.
+First-pass SYCL entries for Minimal, Tiny and Pinned use their warmed
+RAM-only runs. The last file from every run passed full CPU proof
+verification. [How sharing the GPU affects Pool](#why-the-same-rtx-4090-can-take-17-or-23-seconds)
+
+| Tier | SYCL host / GPU memory, GiB | Native host / GPU memory, GiB | Output slots, SYCL / native |
+|---|---:|---:|---:|
+| Pool | 3.92 / 8.32 | 3.82 / 9.59 | 1 / 1 |
+| Plain | 7.56 / 8.24 | 7.61 / 7.57 | 3 / 3 |
+| Compact | 14.03 / 6.22 | 12.05 / 5.50 | 3 / 3 |
+| Minimal | 12.04 / 5.32 | 14.05 / 3.97 | 1 / 3 |
+| Tiny | 16.13 / 1.42 | 11.05 / 1.44 | 1 / 1 |
+| Pinned | 16.11 / 1.42 | — | 1 / — |
+
+Host memory is peak process RSS. GPU memory is the highest process
+framebuffer usage sampled during the ten measured plots. Memory figures
+come from the first pass and its opening Pool run. A virtual machine
+averaged about 1.8 CPU cores during native Compact on that pass.
+[CPU-only results on the same workstation](processors.md#december-11-workstation-rerun)
+
+SYCL Minimal initially averaged **10.032 s/plot** and compiled two new
+kernel variants during the measured plots. Its warmed runs used the same
+single output slot. The **9.126 s/plot** run had no competing GPU work
+sampled, and the **9.591 s/plot** run overlapped desktop rendering. Neither
+timed window compiled a new variant.
+
+With a 14.30 GiB host grant, SYCL Tiny averaged **22.499 s/plot** and
+peaked at **12.07 GiB** of process RAM. Each member wrote **6 GiB** and
+read **8 GiB** of NVMe scratch. After more host RAM became available, it
+averaged **19.165 s/plot** with the populated cache and zero scratch
+traffic. Both Tiny runs explicitly used one slot. Pinned also used one
+slot and is available on the SYCL branch only. Its first RAM-only run
+averaged **19.378 s/plot** with a new kernel variant during measurement.
+The warmed run in the same pass averaged **19.894 s/plot** with no cache
+changes during the timed plots.
+
+In a separate Minimal test with a 6 GiB device limit, switching T2 and T3
+from two-phase to fused matching reduced publication time from **9.584 to
+9.521 s/plot**. Each of four runs produced the same fixed member three
+times and measured the last two intervals. The run order was two-phase,
+fused, fused, two-phase. Both routes kept the same scratch allocation.
+Sorting T2 took about **2.9 s/member** in all four runs. These timings
+used phase tracing and describe this RTX 4090.
+
 ## Ten-plot GPU tier benchmarks at k28 strength 2
 
 Times are **seconds per completed single-member plot**. In the December 10,
@@ -104,6 +176,49 @@ of the earlier 2.23–2.25 s/plot runs, which also kept all plot data in
 RAM. Those earlier runs did not record other processes' GPU use. A separate
 trace of the updated build measured **1.27 s/plot** in table matching
 across ten plots, with 468 ms in T1, 398 ms in T2 and 406 ms in T3.
+
+### Why the same RTX 4090 can take 1.7 or 2.3 seconds
+
+On December 11, the same executable plotted the same eleven k28 strength-2
+members to RAM in each run. The ten intervals after the first publication
+included generation, compression and publication. A second CUDA process
+remained on the GPU throughout. Varying how often it submitted work gave
+these results in both run orders.
+
+| Work requested by the second process | Seconds per completed plot |
+|---|---:|
+| Idle | 1.67–1.69 |
+| 12 ms of work every 60 ms | 1.91–1.93 |
+| 24 ms of work every 60 ms | 2.14–2.31 |
+
+Plotting kernels took longer under load. The median GPU core clock stayed
+at 2,625 MHz and transferring a member's fragments to host RAM took about
+82 ms in every run. In the two heaviest runs, the existing selector chose
+two-phase matching for T2 and T3 at **2.143 s/plot** and fused matching for
+both at **2.309 s/plot**. The selector now compares several parts of the
+first member's tables. In two repeats both selected two-phase matching
+despite an initial T3 timing that favored fused. The broader comparison
+added about 60 ms to the first publication. When both builds chose
+two-phase matching, the ten-plot averages were **2.14–2.15 s/plot**. The
+earlier 2.23-second tier sweep lacked per-process GPU samples, so its exact
+cause is unknown.
+
+Two C++ compilations on the host overlapped a separate fixed-input test.
+The plotter averaged **1.646 and 1.650 s/plot**, close to **1.646 s/plot**
+immediately before those builds. A later public `bench` run using the
+default Pool path averaged **1.454 s/plot**. Its ten intervals ranged from
+**1.436 to 1.477 s**, and the GPU monitor sampled no other process using
+the GPU's compute units. The next run averaged **1.571 s/plot** as desktop
+graphics became active again. Both used one output slot and compiled no
+new kernels during the timed plots.
+
+Output-buffer reuse made a separate difference on a lightly loaded GPU.
+Each new k28 pinned output buffer took **0.32–0.35 s** to register on
+first use. In two ten-plot runs with automatic buffering, reusing the first
+available buffer reduced elapsed time from **1.67–1.69 to 1.63–1.65 s/plot**
+and pinned memory from three 2.03 GiB buffers to one. With
+`--drain-slots 1`, letting the GPU start the next member while the writer
+finished the previous one reduced **2.11–2.12 to 1.66–1.69 s/plot**.
 
 ## RTX 4090 with a 14 GiB host RAM limit
 

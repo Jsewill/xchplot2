@@ -30,6 +30,13 @@ uint64_t reserve_narrow_match_slot(Atomic low, Atomic high, Fence fence)
 
 enum class MatchRoute { unmeasured, two_phase, fused };
 
+constexpr char const* match_route_name(MatchRoute route)
+{
+    if (route == MatchRoute::two_phase) return "two-phase";
+    if (route == MatchRoute::fused) return "fused";
+    return "unmeasured";
+}
+
 // Compare equal ranges of real buckets once per pooled table. Both matchers
 // append into the same output and complete before returning. Warm each one
 // before timing it, so first-use compilation and scratch allocation do not
@@ -54,14 +61,14 @@ void dispatch_match_routes(MatchRoute* choice, uint32_t first, uint32_t end,
         fused(first, first + width);
         first += width;
 
-        // Four adjacent buckets at k28/strength 6 can favor the opposite
-        // matcher from the whole table. Time an equal share of each of the
-        // four sections, alternating the order, while the first member is
-        // being produced. Smaller ranges keep their short startup trial.
-        if (buckets >= 256 && buckets % 8 == 0) {
+        // Both strength two's 16 buckets and the larger pooled tables can
+        // favor a different matcher outside the first section. Compare equal
+        // shares of each section in alternating order using this member's work.
+        if (buckets >= 16 && buckets % 8 == 0) {
             constexpr unsigned sections = 4;
             using Duration = decltype(Clock::now() - Clock::now());
             Duration split_time{}, fused_time{};
+            int votes = 0, clear_wins = 0;
             auto measure = [&](bool two_phase, uint32_t last) {
                 auto const start = Clock::now();
                 if (two_phase) {
@@ -75,6 +82,7 @@ void dispatch_match_routes(MatchRoute* choice, uint32_t first, uint32_t end,
                 return true;
             };
             for (unsigned section = 0; section < sections; ++section) {
+                auto const before_split = split_time, before_fused = fused_time;
                 uint32_t const last = end - (sections - section - 1) * (buckets / sections);
                 uint32_t const middle = first + (last - first) / 2;
                 bool const split_first = section % 2 != 0;
@@ -82,22 +90,32 @@ void dispatch_match_routes(MatchRoute* choice, uint32_t first, uint32_t end,
                     fused(first, end);
                     return;
                 }
+                if (buckets < 256) {
+                    auto const s = split_time - before_split, f = fused_time - before_fused;
+                    votes += (s < f) - (f < s);
+                    // End a clear short-table trial after two sections, one in
+                    // each order. Close calls use the remaining two sections so
+                    // a single host wait cannot decide the cached preference.
+                    clear_wins += (s + s / 3 < f) - (f + f / 3 < s);
+                    if (section == 1 && (clear_wins == 2 || clear_wins == -2)) break;
+                }
             }
-            *choice = split_time <= fused_time ? MatchRoute::two_phase : MatchRoute::fused;
-            return;
+            bool const prefer_split = votes ? votes > 0 : split_time <= fused_time;
+            *choice = prefer_split ? MatchRoute::two_phase : MatchRoute::fused;
+            if (first == end) return;
+        } else {
+            auto const start = Clock::now();
+            fused(first, first + width);
+            auto const middle = Clock::now();
+            first += width;
+            if (!split(first, first + width)) {
+                fused(first, end);
+                return;
+            }
+            auto const finish = Clock::now();
+            first += width;
+            *choice = (finish - middle <= middle - start) ? MatchRoute::two_phase : MatchRoute::fused;
         }
-
-        auto const start = Clock::now();
-        fused(first, first + width);
-        auto const middle = Clock::now();
-        first += width;
-        if (!split(first, first + width)) {
-            fused(first, end);
-            return;
-        }
-        auto const finish = Clock::now();
-        first += width;
-        *choice = (finish - middle <= middle - start) ? MatchRoute::two_phase : MatchRoute::fused;
     }
     if ((!choice || *choice != MatchRoute::fused) && split(first, end)) return;
     fused(first, end);
