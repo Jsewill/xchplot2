@@ -78,7 +78,7 @@ function(pos2_group_tests upstream_dir grow_include)
     add_executable(xchplot2_group_farming_test "${repo_dir}/tools/parity/group_farming_test.cpp")
     target_compile_features(xchplot2_group_farming_test PRIVATE cxx_std_20)
     if(TARGET xchplot2_group_merge_test)
-        target_sources(xchplot2_group_merge_test PRIVATE "${repo_dir}/tools/xchplot2/group_options.cpp")
+        target_sources(xchplot2_group_merge_test PRIVATE "${repo_dir}/tools/xchplot2/group_options.cpp" "${repo_dir}/src/host/NumaTopology.cpp")
     endif()
     foreach(target ${pos2_group_hash_tests} xchplot2_group_gpu_output_test xchplot2_group_farming_test
                    pos2_reference_stream_checkpoint_fixture pos2_reference_stream_checkpoint_recovery)

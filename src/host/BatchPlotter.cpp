@@ -13,6 +13,7 @@
 #include "host/GpuBufferPool.hpp"
 #include "host/VramBudget.hpp"
 #include "host/GpuPipeline.hpp"
+#include "host/GpuDrainTrial.hpp"
 #include "host/HostCgroup.hpp"
 #include "host/NativeStreamingWorkspace.hpp"
 #include "host/HostMemory.hpp"
@@ -172,6 +173,7 @@ void confirm_existing_plot(std::string const& filename, io::Stat const& observed
 struct WorkItem {
     BatchEntry        entry;
     GpuPipelineResult result;
+    double generate_seconds = 0;
     size_t            index = 0;
 };
 
@@ -1519,16 +1521,16 @@ SpillDirectory inspect_spill_directory(bool check_mapping, std::string const& lo
 // construction and pinned-host allocation, seconds behind a CPU slice's — so
 // merging them yields a timeline that never happened. Null → take a local
 // origin (single-worker paths, where nothing is compared across workers).
-BatchResult run_batch_slice(PendingPlots entries,
-                            BatchOptions const& opts,
-                            int                 device_id,
-                            int                 worker_id,
-                            BatchProgress&      live,
-                            std::atomic<std::size_t>* shared_idx = nullptr,
-                            std::chrono::steady_clock::time_point const*
-                                run_epoch = nullptr)
+BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts, int device_id, int worker_id,
+                                 BatchProgress& live, std::atomic<std::size_t>* shared_idx,
+                                 std::chrono::steady_clock::time_point const* run_epoch, GpuDrainTrial& trial)
 {
-
+    using Clock = std::chrono::steady_clock;
+    auto const setup_start = Clock::now();
+    auto pending = [&] {
+        size_t const next = shared_idx ? shared_idx->load(std::memory_order_relaxed) : trial.local_index;
+        return entries.size() - std::min(entries.size(), next);
+    };
     // Per-worker log prefix. Multi-GPU runs interleave stderr from N
     // workers, so prefix every line with which device it came from to
     // keep the log readable. Single-default-device path keeps the
@@ -1790,6 +1792,7 @@ BatchResult run_batch_slice(PendingPlots entries,
 
     auto pool_inputs = tier_host_inputs(k, StreamingTier::Plain, strength);
     pool_inputs.budget = budget;
+    pool_inputs.pending = pending();
     auto const ring = plan_host_ram_spill(pool_inputs);
     if (!requested && ring.meets_budget && ring.resident <= available &&
         vram_fits(device.free_bytes, GpuBufferPool::sizing(k, testnet, strength).device_bytes(), margin)) {
@@ -1812,6 +1815,11 @@ BatchResult run_batch_slice(PendingPlots entries,
             auto const peak = streaming_base_peak_bytes(k, tier, strength);
             auto input = tier_host_inputs(k, tier, strength);
             input.budget = budget;
+            input.pending = pending();
+            if (input.pending) {
+                auto const& next = entries[entries.size() - input.pending];
+                input.timing = trial.sample_for(next.out_dir, next.raw, int(tier));
+            }
             auto const ram_only = plan_host_ram_spill(input, /*allow_disk=*/false);
             auto const try_disk = opts.has_max_host_ram ||
                 (opts.auto_host_ram_spill && (entries.size() > 1 || !ram_only.meets_budget));
@@ -1846,6 +1854,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             }
             workspace = std::make_unique<NativeStreamingWorkspace>(k, strength, tier, plan, free, opts.quiet);
             workspace->scratch().check_vram = check_vram;
+            if (try_disk) trial.track(input, plan, int(tier));
             num_pinned_slots = plan.pinned_slots;
             for (int i = 0; i < num_pinned_slots; ++i)
                 stream_pinned.emplace_back(stream_pinned_cap);
@@ -1896,6 +1905,8 @@ BatchResult run_batch_slice(PendingPlots entries,
     // zero-capacity Channel can never accept a push — the producer would
     // block forever on the first plot. Depth 1 is safe because slot_gate,
     // not the channel depth, is what actually serialises slot reuse.
+    bool const observe_layout = trial.tracking();
+    double const setup_seconds = std::chrono::duration<double>(Clock::now() - setup_start).count();
     Channel chan(static_cast<std::size_t>(
         std::max(1, num_pinned_slots - 1)));
     // Slot-reuse acknowledgment — see SlotGate's comment block. The
@@ -1915,7 +1926,8 @@ BatchResult run_batch_slice(PendingPlots entries,
     auto t_start = run_epoch ? *run_epoch : std::chrono::steady_clock::now();
     res.work_start_seconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - t_start).count();
-    live_work_start(live, worker_id, res.work_start_seconds);
+    trial.work_started = true;
+    if (!trial.resumed) live_work_start(live, worker_id, res.work_start_seconds);
 
     std::atomic<size_t> plots_failed_consumer{0};
     std::atomic<bool> device_lost{false};
@@ -1937,6 +1949,7 @@ BatchResult run_batch_slice(PendingPlots entries,
             while (chan.pop(item)) {
                 auto const full_path = output_filename(item.entry);
                 try {
+                    auto const writing = observe_layout ? Clock::now() : Clock::time_point{};
                     std::filesystem::create_directories(private_storage_path(io::native_path(item.entry.out_dir), true));
 
                     // Fragments are borrowed from the pool's pinned slot; the
@@ -1953,6 +1966,10 @@ BatchResult run_batch_slice(PendingPlots entries,
                         std::chrono::steady_clock::now() - t_start).count();
                     std::size_t const done_now = record_plot_completion(
                         res, plot_bytes, completion_offset, live, worker_id, item.entry, opts);
+                    if (observe_layout)
+                        trial.observe(item.entry.out_dir, item.entry.raw, item.generate_seconds,
+                            std::chrono::duration<double>(Clock::now() - writing).count(),
+                            item.result.spill_bytes, item.result.spill_busy_seconds, item.result.spill_wait_seconds, plot_bytes);
                     if (verbose) {
                         std::fprintf(stderr, "%s consumer wrote plot %zu: %s\n",
                                      log_prefix.c_str(),
@@ -1996,8 +2013,9 @@ BatchResult run_batch_slice(PendingPlots entries,
     // when shared_idx is in play, because peer workers also hold slots in
     // their own pools.
     try {
-        std::size_t local_idx = 0;
+        std::size_t& local_idx = trial.local_index;
         std::size_t local_count = 0;
+        std::size_t matching_end = 0;
         while (true) {
             if (consumer_failed) break;
 
@@ -2013,6 +2031,48 @@ BatchResult run_batch_slice(PendingPlots entries,
                         std::fprintf(stderr, "%s %s\n",
                                      log_prefix.c_str(), why.c_str());
                     break;
+                }
+            }
+
+            // The next row still belongs to the queue. Reconfigure only if
+            // the predicted saving pays for draining and rebuilding this worker.
+            auto const left = pending();
+            auto const first = entries.size() - left;
+            if (observe_layout && left > 1 && trial.begin_review(entries[first].out_dir, entries[first].raw)) {
+                auto const& next = entries[first];
+                // A different output directory or encoding needs its own samples.
+                // Cache the end of this run so long manifests are scanned once.
+                if (matching_end <= first) {
+                    matching_end = first + 1;
+                    while (matching_end < entries.size() && entries[matching_end].out_dir == next.out_dir &&
+                           entries[matching_end].raw == next.raw) ++matching_end;
+                }
+                size_t on_worker = matching_end - first;
+                if (shared_idx) {
+                    auto rate = [&](size_t i) {
+                        auto const measured = worker_measured_s_per_plot(live.workers[i]);
+                        auto const seconds = measured > 0 ? measured : live.worker_prior_s[i];
+                        return seconds > 0 ? 1.0 / seconds : 0.0;
+                    };
+                    double const own = rate(worker_id);
+                    double peers = 0;
+                    for (size_t i = 0; i < live.workers.size(); ++i)
+                        if (i != size_t(worker_id) && live.workers[i].available.load(std::memory_order_relaxed))
+                            peers += rate(i);
+                    if (own > 0 && peers > 0) on_worker = size_t(double(on_worker) * (own / (own + peers)));
+                }
+                if (on_worker > 1) {
+                    auto const storage = inspect_spill_directory(true);
+                    auto const space = storage.worker_space(live.workers[worker_id], live.gpu_temp_workers);
+                    io::Stat scratch{}, destination{};
+                    bool const shared_volume = storage.error.empty() && !io::inspect_path(storage.path, &scratch) &&
+                        !io::inspect_path(next.out_dir, &destination) && scratch.st_dev == destination.st_dev;
+                    if (trial.reconsider(next.out_dir, next.raw, on_worker, space, storage.mapping_error.empty(),
+                                         shared_volume, setup_seconds)) {
+                        if (verbose) std::fprintf(stderr, "%s adjusting output slots and scratch after measured generation and publication times\n",
+                            log_prefix.c_str());
+                        break;
+                    }
                 }
             }
 
@@ -2058,6 +2118,7 @@ BatchResult run_batch_slice(PendingPlots entries,
                         local_count - std::size_t(num_pinned_slots) + 1;
                     if (!slot_gate.wait_consumed(need)) break;  // consumer died
                 }
+                auto const generating = observe_layout ? Clock::now() : Clock::time_point{};
                 if (pool_ptr) {
                     // Pool path: rotate pinned slot per plot. The channel
                     // bounds queue depth; the slot_gate wait above is what
@@ -2070,6 +2131,8 @@ BatchResult run_batch_slice(PendingPlots entries,
                         cfg, stream_pinned[slot].get(), stream_pinned_cap,
                         workspace->scratch());
                 }
+                if (observe_layout)
+                    item.generate_seconds = std::chrono::duration<double>(Clock::now() - generating).count();
             } catch (std::exception const& e) {
                 if (cancel_requested()) break;
                 ++producer_failed;
@@ -2137,6 +2200,46 @@ BatchResult run_batch_slice(PendingPlots entries,
     res.total_wall_seconds = std::chrono::duration<double>(
                                 std::chrono::steady_clock::now() - t_start).count();
     return res;
+}
+
+BatchResult run_batch_slice(PendingPlots entries,
+                            BatchOptions const& opts,
+                            int                 device_id,
+                            int                 worker_id,
+                            BatchProgress&      live,
+                            std::atomic<std::size_t>* shared_idx = nullptr,
+                            std::chrono::steady_clock::time_point const*
+                                run_epoch = nullptr)
+{
+    GpuDrainTrial trial;
+    auto const start = run_epoch ? *run_epoch : std::chrono::steady_clock::now();
+    auto result = run_batch_slice_once(entries, opts, device_id, worker_id, live, shared_idx, &start, trial);
+    while (trial.next_layout && !cancel_requested() && result.lost_gpu_devices.empty() &&
+           (!result.plots_failed || opts.continue_on_error)) {
+        auto const next = shared_idx ? shared_idx->load(std::memory_order_relaxed) : trial.local_index;
+        if (next >= entries.size()) break;
+        trial.start_next_layout();
+        BatchResult rest;
+        try {
+            rest = run_batch_slice_once(entries, opts, device_id, worker_id, live, shared_idx, &start, trial);
+        } catch (std::exception const&) {
+            // Scratch or available RAM changed during the handoff. No row has
+            // been claimed during setup. Try a fresh uncalibrated admission once.
+            if (trial.work_started || cancel_requested()) throw;
+            trial.previous_sample.reset();
+            rest = run_batch_slice_once(entries, opts, device_id, worker_id, live, shared_idx, &start, trial);
+        }
+        result.plots_written += rest.plots_written;
+        result.plots_skipped += rest.plots_skipped;
+        result.plots_failed += rest.plots_failed;
+        result.bytes_written += rest.bytes_written;
+        result.total_wall_seconds = rest.total_wall_seconds;
+        if (!rest.completion_seconds.empty() && result.pipeline != rest.pipeline) result.pipeline.clear();
+        result.completion_seconds.insert(result.completion_seconds.end(), rest.completion_seconds.begin(), rest.completion_seconds.end());
+        result.lost_gpu_devices.merge(rest.lost_gpu_devices);
+        result.gpu_admission_failed |= rest.gpu_admission_failed;
+    }
+    return result;
 }
 
 // Split the input and table work across the selected GPUs, gather the sorted

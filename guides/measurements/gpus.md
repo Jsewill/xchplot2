@@ -23,6 +23,17 @@ The matched Tiny runs used two output slots. With automatic sizing, Tiny
 used two slots before and three after and took 28.62 → 12.52 s/plot. Plain,
 Compact and Minimal used three slots in both builds.
 
+## RTX 4090 output buffer and gather comparison
+
+A separate test measured the native CUDA plotter on a shared RTX 4090 at k28 strength 2. Each build wrote ten measured single-member files to RAM after one warmup. CPU plotting and disk spill were disabled. Tiny used one output slot in both builds, and its second comparison reversed the build order.
+
+| Tier and output buffers | Previous, seconds per plot | Revised, seconds per plot |
+|---|---:|---:|
+| Pool, three slots | 2.67 | 2.67 |
+| Tiny, one slot | 15.08, 14.89 | 14.07, 14.05 |
+
+A build with only the fused T2 gather averaged 2.66 s/plot on Pool. Combining the metadata and Xbits reads removes a kernel launch. In this comparison the full Pool build had the same publication rate rounded to two decimal places.
+
 ## Streaming tiers at k28 strength 3
 
 These measurements used a Linux RTX 4090 with a software VRAM limit, the

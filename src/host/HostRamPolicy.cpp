@@ -8,15 +8,6 @@
 namespace pos2gpu {
 namespace {
 
-// Slots given up, floored at zero. A kept count ABOVE the baseline would wrap
-// on the cast to uint64_t, saturate the `est` subtraction, and report a
-// modelled peak of ZERO for a plan that frees nothing — the budget arithmetic
-// failing in the one direction that looks like success.
-constexpr uint64_t slots_freed(int baseline, int kept)
-{
-    return baseline > kept ? uint64_t(baseline - kept) : uint64_t(0);
-}
-
 // Smallest additional extent that lowers the resident floor of this worker.
 // A larger quota can fit the same table set or another full table quantum.
 uint64_t next_spill_extent(HostRamSpillInputs const& host, uint64_t current, uint64_t limit, bool can_map)
@@ -41,80 +32,28 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_di
 
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp_space, bool can_map)
 {
-    HostRamSpillPlan out;
-
-    uint64_t const table8 = uint64_t(8) * in.cap_entries;  // h_meta
-    uint64_t const table4 = uint64_t(4) * in.cap_entries;  // h_t2_xbits
-    uint64_t const B      = in.budget;                     // 0 == "min"
-
-    uint64_t already_freed = slots_freed(in.baseline_slots, in.pinned_slots) * table8;
-    uint64_t est = in.host_required - std::min(in.host_required, already_freed);
-    uint64_t routable_total = 0;
-
-    // Route LARGEST-FIRST (the 8-B table before the 4-B one) and stop as soon
-    // as the budget is met, so a run only pays for the I/O it actually needs.
-    // "min" (B == 0) never stops.
-    //
-    // The reserved extents determine temp-dir traffic, accumulated only for the tables
-    // this plan actually routes — a table left pinned costs no disk I/O.
-    // `mmap_class` tables leave the UNSWAPPABLE class (the kernel writes those
-    // pages back and evicts them under pressure) but stay resident while there
-    // is no pressure, so they are counted in `reclaimable` and carry NO
-    // modelled temp-dir traffic — the writeback schedule is the kernel's, and a
-    // fixed per-plot figure would be a guess dressed as a measurement.
-    auto consider = [&](uint64_t table, bool available, bool& bit,
-                        uint64_t extents,
-                        bool mmap_class = false) {
-        if (!available || !temp_space || (mmap_class && !can_map) || extents > temp_space) return;
-        temp_space -= extents;
-        routable_total += table;
-        if (B == 0 || est > B) {
-            bit = true;
-            est -= std::min(table, est);
-            out.spilled_bytes  += table;
-            out.disk_extent += extents;
-            if (mmap_class) {
-                out.reclaimable += table;
+    auto const full = in.cap_entries * sizeof(uint64_t), half = full / 2;
+    // Compact uses two metadata files and parks the first T3 pass. Minimal
+    // can map the same two host allocations, with one extent per allocation.
+    auto const meta_extents = 2 * full + compact_t3_park_entries(in.cap_entries) * sizeof(uint64_t);
+    return choose_gpu_drain_layout<HostRamSpillInputs, HostRamSpillPlan>(in, temp_space, 2,
+        [&](unsigned mask, uint64_t space, HostRamSpillPlan& plan) {
+            if (!mask) return true;
+            if (!in.tier_compact && !(in.tier_minimal && can_map)) return false;
+            bool const meta = mask & 1, xbits = mask & 2;
+            plan.spilled_bytes = (meta ? full : 0) + (xbits ? half : 0);
+            if (in.tier_compact) {
+                plan.tables.h_meta = meta;
+                plan.tables.h_t2_xbits = xbits;
+                plan.disk_extent = (meta ? meta_extents : 0) + (xbits ? half : 0);
+                plan.traffic_written = plan.traffic_read = plan.disk_extent;
             } else {
-                out.traffic_written += extents;
-                out.traffic_read += extents;
+                plan.mmap_h_meta = meta;
+                plan.mmap_h_t2_xbits = xbits;
+                plan.reclaimable = plan.disk_extent = plan.spilled_bytes;
             }
-        }
-    };
-
-    // Compact routes through the engine; Minimal takes the same tables as
-    // mappings. They are mutually exclusive by construction — a tier is one or
-    // the other — so the largest-first walk sees each table exactly once.
-    //
-    // Budget the two full meta parks and the first T3 pass. Each file
-    // is reserved at construction and read and written once per role.
-    auto const compact_meta_extents = 2 * table8 + compact_t3_park_entries(in.cap_entries) * sizeof(uint64_t);
-    consider(table8, in.tier_compact, out.tables.h_meta, compact_meta_extents);
-    consider(table4, in.tier_compact, out.tables.h_t2_xbits, table4);
-    consider(table8, in.tier_minimal, out.mmap_h_meta, table8, /*mmap_class=*/true);
-    consider(table4, in.tier_minimal, out.mmap_h_t2_xbits, table4, /*mmap_class=*/true);
-
-    // Routing cold tables first preserves overlap between producing and writing
-    // successive rows. A RAM-only plan skips those routes and reduces the ring.
-    out.pinned_slots = in.pinned_slots;
-    if (!in.forced_slots) {
-        while ((B == 0 || est > B) && out.pinned_slots > 1) {
-            --out.pinned_slots;
-            est -= std::min<uint64_t>(table8, est);
-        }
-    }
-    out.drain_freed =
-        slots_freed(in.baseline_slots, out.pinned_slots) * table8;
-
-    // The floor includes permitted table routes and respects a fixed drain count.
-    uint64_t const reachable =
-        routable_total + slots_freed(in.baseline_slots, in.forced_slots ? in.pinned_slots : 1) * table8;
-    out.floor_bytes =
-        in.host_required - std::min(reachable, in.host_required);
-
-    out.resident     = est;
-    out.meets_budget = !(B != 0 && est > B);
-    return out;
+            return plan.disk_extent <= space;
+        });
 }
 
 uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map)

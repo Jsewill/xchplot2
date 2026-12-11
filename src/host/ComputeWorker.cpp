@@ -2704,7 +2704,7 @@ struct WorkerService::Impl
                     cancel.check();
                     CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
                     owned.push_back(pos2gpu::cpu::generate(parameters(k, strength, id), compute.threads(),
-                        worker_cpu_generation_bytes(k, strength, threads), [&] { cancel.check(); }));
+                        worker_cpu_generation_bytes(k, strength, threads), [&] { cancel.check(); }, config.fixed_generation_threads));
                     cancel.check();
                     require(owned.back().size() <= bound, "worker CPU output exceeds admitted fragment bound");
                     members.push_back(owned.back());

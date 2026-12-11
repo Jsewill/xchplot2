@@ -2,7 +2,7 @@
 // Keep the implementation with the callers that already include those headers.
 #pragma once
 
-#include "host/CpuPlotMemory.hpp"
+#include "host/CpuPlotTuning.hpp"
 #include "pos/ProofCore.hpp"
 
 #include <algorithm>
@@ -30,9 +30,9 @@ class Table {
     struct Bin { uint32_t first, last, count; };
     static_assert(sizeof(Bin) == 12);
 public:
-    Table(Layout const& layout, uint32_t rows, uint32_t bins)
+    Table(Layout& layout, uint32_t rows, uint32_t bins)
         : block_(layout.block), limit_(rows), bins_(bins), lanes_(layout.lanes),
-          capacity_(layout.blocks(rows, bins)), data_(std::make_unique_for_overwrite<T[]>(size_t(capacity_) * block_)),
+          capacity_(layout.blocks(rows, bins)), data_(table_rows<T>(size_t(capacity_) * block_, layout.small_pages)),
           next_(std::make_unique_for_overwrite<uint32_t[]>(capacity_)), directory_(size_t(lanes_) * bins),
           runs_(lanes_)
     {}
@@ -72,6 +72,14 @@ public:
         return uint32_t(total);
     }
 
+    uint32_t size(unsigned bin) const
+    {
+        uint32_t total = 0;
+        for (unsigned lane = 0; lane < lanes_; ++lane)
+            total += directory_[size_t(lane) * bins_ + bin].count;
+        return total;
+    }
+
     template<class F>
     void visit(unsigned bin, F&& f) const
     {
@@ -88,7 +96,7 @@ public:
     }
 private:
     uint32_t block_, limit_, bins_, lanes_, capacity_;
-    std::unique_ptr<T[]> data_;
+    std::unique_ptr<T[], TableRowDelete<T>> data_;
     std::unique_ptr<uint32_t[]> next_;
     std::vector<Bin> directory_;
     std::vector<BlockRun> runs_;
@@ -312,7 +320,7 @@ private:
 };
 
 template<unsigned Stage, class Row, class Output>
-void match(Layout const& layout, PlotProofParams const& params, HashBatch const& hashes,
+void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashes,
            ProofCore& proof, Work& work, Table<Row> const& input, Table<Output>& output)
 {
     const unsigned shift = layout.k - layout.bucket_bits;
@@ -429,12 +437,11 @@ void match(Layout const& layout, PlotProofParams const& params, HashBatch const&
     output.size();
 }
 
-inline void sort_fragments(std::span<uint64_t> values, unsigned bits, Work& work)
+inline void sort_fragments(std::span<uint64_t> values, uint64_t* temp, unsigned bits, Work& work)
 {
     if (values.size() < 2) return;
-    auto temp = std::make_unique_for_overwrite<uint64_t[]>(values.size());
     uint64_t* from = values.data();
-    uint64_t* to = temp.get();
+    uint64_t* to = temp;
     for (unsigned shift = 0; shift < bits; shift += 8) {
         work.poll();
         std::array<uint32_t, 256> offsets{};
@@ -448,12 +455,112 @@ inline void sort_fragments(std::span<uint64_t> values, unsigned bits, Work& work
 }
 } // namespace detail
 
-inline std::vector<uint64_t> generate(PlotProofParams const& params, unsigned threads, uint64_t ram_bytes,
-                                      std::function<void()> const& check = {})
+// Owns the final table until collect or visit consumes it. A visited window
+// remains valid only until its callback returns.
+class FragmentBuckets {
+public:
+    FragmentBuckets(Layout layout, std::unique_ptr<detail::Table<uint64_t>> rows)
+        : layout_(layout), rows_(std::move(rows)), offsets_(layout.buckets + 1)
+    {
+        for (unsigned bin = 0; bin < layout_.buckets; ++bin)
+            offsets_[bin + 1] = offsets_[bin] + rows_->size(bin);
+    }
+
+    size_t size() const { return offsets_.back(); }
+
+    uint64_t maximum() const
+    {
+        const auto last = std::lower_bound(offsets_.begin(), offsets_.end(), size());
+        uint64_t value = 0;
+        if (last != offsets_.begin()) rows_->visit(unsigned(last - offsets_.begin() - 1),
+            [&](auto block) { value = std::max(value, *std::max_element(block.begin(), block.end())); });
+        return value;
+    }
+
+    // A window ends on both a sort-bucket and a consumer chunk boundary.
+    // In particular, a raw file chunk can span several small-k sort buckets.
+    unsigned window_bins(uint64_t chunk_range = 1) const
+    {
+        const auto bucket_range = uint64_t{1} << (2 * layout_.k - layout_.bucket_bits);
+        return std::max(unsigned(std::max(uint64_t{1}, chunk_range / bucket_range)),
+                        layout_.buckets / 8);
+    }
+
+    // A skewed window can contain most of the member. The consumer can
+    // fall back to owned raw output if its destination would exceed the sort grant.
+    bool fits_destination(uint64_t bytes, unsigned bins,
+                          unsigned bytes_per_row = 2 * sizeof(uint64_t)) const
+    {
+        const auto grant = uint64_t(layout_.bound) * 2 * sizeof(uint64_t);
+        return bytes <= grant && largest_window(bins) <= (grant - bytes) / bytes_per_row;
+    }
+
+    template<class F>
+    void visit(unsigned bins, std::function<void()> const& check, F&& consume)
+    {
+        detail::Work work(layout_.lanes, check);
+        const auto capacity = largest_window(bins);
+        auto values = std::make_unique_for_overwrite<uint64_t[]>(capacity);
+        auto temp = std::make_unique_for_overwrite<uint64_t[]>(capacity);
+        for (unsigned first = 0; first < layout_.buckets; first += bins) {
+            auto window = std::span(values.get(), offsets_[first + bins] - offsets_[first]);
+            work.parallel(bins, [&](unsigned, size_t i) {
+                const auto bin = first + i;
+                const auto begin = offsets_[bin] - offsets_[first];
+                auto rows = window.subspan(begin, offsets_[bin + 1] - offsets_[bin]);
+                auto dest = rows.begin();
+                unsigned blocks_seen = 0;
+                rows_->visit(unsigned(bin), [&](auto block) {
+                    if (!(blocks_seen++ % 256)) work.poll();
+                    dest = std::copy(block.begin(), block.end(), dest);
+                });
+                detail::sort_fragments(rows, temp.get() + begin, layout_.k * 2 - layout_.bucket_bits, work);
+            });
+            if (!window.empty()) consume(std::span<const uint64_t>(window));
+        }
+        rows_.reset();
+        work.poll();
+    }
+
+    std::vector<uint64_t> collect(std::function<void()> const& check)
+    {
+        detail::Work work(layout_.lanes, check);
+        std::vector<uint64_t> result;
+        result.reserve(size());
+        for (unsigned bin = 0; bin < layout_.buckets; ++bin) {
+            work.poll();
+            rows_->visit(bin, [&](auto block) { result.insert(result.end(), block.begin(), block.end()); });
+        }
+        rows_.reset();
+        work.parallel(layout_.buckets, [&](unsigned, size_t bin) {
+            auto rows = std::span(result).subspan(offsets_[bin], offsets_[bin + 1] - offsets_[bin]);
+            if (rows.size() < 2) return;
+            auto temp = std::make_unique_for_overwrite<uint64_t[]>(rows.size());
+            detail::sort_fragments(rows, temp.get(), layout_.k * 2 - layout_.bucket_bits, work);
+        });
+        work.poll();
+        return result;
+    }
+
+private:
+    size_t largest_window(unsigned bins) const
+    {
+        size_t largest = 0;
+        for (unsigned i = 0; i < layout_.buckets; i += bins)
+            largest = std::max(largest, offsets_[i + bins] - offsets_[i]);
+        return largest;
+    }
+
+    Layout layout_;
+    std::unique_ptr<detail::Table<uint64_t>> rows_;
+    std::vector<size_t> offsets_;
+};
+
+inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned threads, uint64_t ram_bytes,
+                                        std::function<void()> const& check = {}, bool fixed_threads = false)
 {
-    const Layout layout(unsigned(params.get_k()), threads);
-    if (layout.peak_bytes(params.get_strength()) > ram_bytes)
-        throw std::length_error("CPU plotting exceeds the available RAM grant");
+    ScopedPlotPlacement placement(unsigned(params.get_k()), params.get_strength(), threads, ram_bytes, fixed_threads);
+    auto& layout = placement.layout;
     detail::Work work(layout.lanes, check);
     work.poll();
     ProofCore proof(params);
@@ -474,24 +581,17 @@ inline std::vector<uint64_t> generate(PlotProofParams const& params, unsigned th
     auto t2 = std::make_unique<Table<Second>>(layout, layout.bound, layout.buckets);
     match<2>(layout, params, hashes, proof, work, *t1, *t2);
     t1.reset();
-    Table<uint64_t> fragments(layout, layout.bound, layout.buckets);
-    match<3>(layout, params, hashes, proof, work, *t2, fragments);
+    auto fragments = std::make_unique<Table<uint64_t>>(layout, layout.bound, layout.buckets);
+    match<3>(layout, params, hashes, proof, work, *t2, *fragments);
     t2.reset();
+    placement.finish();
+    return FragmentBuckets(layout, std::move(fragments));
+}
 
-    std::vector<uint64_t> result;
-    result.reserve(fragments.size());
-    std::vector<size_t> offsets(layout.buckets + 1);
-    for (unsigned bin = 0; bin < layout.buckets; ++bin) {
-        work.poll();
-        fragments.visit(bin, [&](auto block) { result.insert(result.end(), block.begin(), block.end()); });
-        offsets[bin + 1] = result.size();
-    }
-    work.parallel(layout.buckets, [&](unsigned, size_t bin) {
-        sort_fragments(std::span(result).subspan(offsets[bin], offsets[bin + 1] - offsets[bin]),
-                       layout.k * 2 - layout.bucket_bits, work);
-    });
-    work.poll();
-    return result;
+inline std::vector<uint64_t> generate(PlotProofParams const& params, unsigned threads, uint64_t ram_bytes,
+                                      std::function<void()> const& check = {}, bool fixed_threads = false)
+{
+    return generate_buckets(params, threads, ram_bytes, check, fixed_threads).collect(check);
 }
 
 } // namespace pos2gpu::cpu

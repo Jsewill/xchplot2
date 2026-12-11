@@ -157,6 +157,10 @@ struct SpillEngine {
     std::condition_variable cv_done;                 // producers wait for completion
     std::deque<Part>        parts;
     bool                    stopping = false;
+    // Wall time with at least one scratch operation running, counting overlap once.
+    unsigned                active_io = 0;
+    std::chrono::steady_clock::time_point busy_since{};
+    double                  busy_seconds = 0;
     // Parts of each still-incomplete job that have not finished yet. A job's
     // ticket completes when its entry reaches zero.
     std::unordered_map<uint64_t, unsigned> parts_left;
@@ -336,6 +340,7 @@ public:
                 if (parts.empty()) return;          // stopping and drained
                 p = parts.front();
                 parts.pop_front();
+                if (!active_io++) busy_since = std::chrono::steady_clock::now();
             }
             if (io_delay_us)   // debug race amplification; see io_delay_us
                 std::this_thread::sleep_for(std::chrono::microseconds(io_delay_us));
@@ -356,6 +361,8 @@ public:
                 // one bad part leaves its ticket forever incomplete and every
                 // waiter on it deadlocks instead of seeing io_error.
                 std::lock_guard<std::mutex> lk(mtx);
+                if (!--active_io)
+                    busy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - busy_since).count();
                 auto it = parts_left.find(p.ticket);
                 if (it != parts_left.end() && --it->second == 0) {
                     parts_left.erase(it);

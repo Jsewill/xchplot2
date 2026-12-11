@@ -310,6 +310,7 @@ struct WorkerConfig
     std::vector<int> cpu_affinity;
     bool require_cpu_affinity = false;
     unsigned generation_threads = 0, max_batch_members = 4, max_window_chunks = pool::default_max_codec_chunks;
+    bool fixed_generation_threads = false;
     unsigned task_timeout_ms = 3600000;
     // Codec input/output windows and count-derived initial-contribution scratch.
     uint64_t max_task_bytes = pool::default_codec_task_bytes;

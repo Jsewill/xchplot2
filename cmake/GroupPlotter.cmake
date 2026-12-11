@@ -28,6 +28,7 @@ function(pos2_grow_identity target upstream_dir)
     endforeach()
     set(local_sources)
     foreach(name CpuPlotMemory.hpp CpuTables.hpp GroupPlotter.cpp GroupPlotter.hpp GroupOptions.hpp GroupGpu.hpp GroupConstructionCache.hpp GroupDashboard.hpp DashboardAppearance.hpp DashboardPreferences.hpp GroupDashboardStyle.hpp ConfigFile.hpp GroupDashboardFeed.hpp ComputePoolChoice.hpp GroupHardwareTelemetry.hpp GroupFarmService.hpp GroupComputeSettings.hpp GroupEngine.hpp GroupCodec.hpp GroupMembers.hpp GroupPacked.hpp
+                 CpuPlotTuning.hpp NumaTopology.hpp NumaTopology.cpp HostCgroup.hpp
                  GroupStaging.hpp GroupStorage.hpp GroupStorageTopology.hpp GroupVolumeCapacity.hpp GroupFilePlacement.hpp
                  GroupMergerfsFile.hpp GroupMounts.hpp GroupMergeState.hpp GroupMerge.hpp GroupExternal.hpp
                  GroupScratch.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
@@ -49,7 +50,7 @@ function(pos2_grow_identity target upstream_dir)
     endif()
     if(grow_NETWORK OR XCHPLOT2_BUILD_GROUP_POOL)
         foreach(name ComputeAddress.hpp ComputeNetwork.hpp ComputeNetwork.cpp ComputePool.hpp ComputePool.cpp
-                     ComputeWorker.hpp ComputeWorker.cpp ComputeCompatibility.cpp SharedSnapshot.hpp NumaTopology.hpp NumaTopology.cpp GroupRemoteCodec.hpp GroupFarmComputeResources.hpp)
+                     ComputeWorker.hpp ComputeWorker.cpp ComputeCompatibility.cpp SharedSnapshot.hpp GroupRemoteCodec.hpp GroupFarmComputeResources.hpp)
             list(APPEND local_sources "${host_dir}/${name}")
         endforeach()
         list(APPEND local_sources "${repo_dir}/cmake/ComputePool.cmake")

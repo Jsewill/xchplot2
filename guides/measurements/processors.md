@@ -57,6 +57,43 @@ On the same workstation and Btrfs destination, the RTX 4090 averaged
 files. The GPU had 16.3 GiB free before the comparison. Full proof checks
 passed on a sample from each run.
 
+### CPU placement and fragment export on the Ryzen 9 5950X
+
+The Linux SYCL build ran one CPU worker at k28, strength 2, with output and
+scratch on tmpfs. Linux transparent huge pages were set to `madvise` for this
+comparison. Each run published one warmup file and ten measured files.
+The elapsed time spans those ten publications, and peak RAM covers the
+whole process, including warmup.
+
+| Process CPU mask | Plotter | Seconds per completed plot | Elapsed for ten plots | Peak process RAM |
+|---|---|---:|---:|---:|
+| All 32 logical CPUs | Previous | 16.55 | 165.54 s | 8.94 GiB |
+| All 32 logical CPUs | Updated | 14.01 | 140.07 s | 7.89 GiB |
+| One CPU per physical core (16) | Previous | 14.84 | 148.40 s | 7.74 GiB |
+| One CPU per physical core (16) | Updated | 13.80 | 137.96 s | 7.90 GiB |
+
+With all CPUs available, the updated generator tried each mask twice and
+then used the 16 physical cores for every remaining plot. The fixed-mask
+runs kept placement the same for both versions. The updated writer gathered,
+sorted and compressed the final fragments in bounded ranges. All four runs
+used the system page policy and recorded zero swap I/O. Fixed-input k28
+and k22 strength-2 plots and a k18 strength-8 plot matched the independent
+reference files and passed full-proof verification.
+
+In a repeat with all 32 CPUs available, the previous build averaged
+**16.68 s/plot** and the final build **14.07 s/plot**. Each wrote one
+warmup and ten measured files to RAM. Peak process memory fell from
+8.97 to 7.87 GiB. The final build selected the 16 physical cores after
+the comparison. Both placements produced the same fixed k28 reference
+file, which passed full-proof verification.
+
+On a Ryzen 7 5800X, exporting the sorted fragments of one fixed k28 member
+in ranges took 0.79 s with 16 logical CPUs, compared with 1.53 s for
+collecting the whole member. With eight physical cores, the same step took
+0.93 and 1.71–1.72 s respectively. Each setting ran twice, in reversed
+order. Compact packing took 2.16–2.21 s in all eight runs and produced
+identical output. These timings cover two steps before publication.
+
 ### Batched CPU matching
 
 On a shared Core Ultra 7 270K Plus, the CUDA-only CPU batch command
@@ -65,6 +102,14 @@ original native generator and 28.21 seconds with batched matching. Each
 build ran once on the same four pinned E-cores. Timing includes process
 startup, encoding, writing and publication. Both runs used 7.84 GiB of
 peak process RAM and matched the independent pos2-chip file byte for byte.
+
+In a separate fixed-input test on all 24 lanes of a Core Ultra 7 270K Plus, the
+existing right-row match index generated and sorted all k28 strength-2
+fragments in 7.77–9.72 s. The timer stopped before compression or file I/O.
+Two contiguous-index variants took 9.10–9.70 s and 9.69–10.18 s. Each
+ran twice with the build order reversed. All six outputs matched.
+Neither variant showed a repeatable gain, so the CPU plotter retains
+its existing index.
 
 ### Initial native CPU measurements
 

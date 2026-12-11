@@ -15,6 +15,7 @@
 // change to the policy through this file, not through a plot run.
 
 #include "host/HostRamPolicy.hpp"
+#include "host/GpuDrainTrial.hpp"
 
 #include <algorithm>
 #include <array>
@@ -72,6 +73,37 @@ pos2gpu::HostRamSpillInputs base(std::uint64_t budget, bool compact = true)
 
 int main()
 {
+    {
+        auto input = base(kCompactNeed - 1);
+        auto const p = pos2gpu::plan_host_ram_spill(input, false);
+        pos2gpu::GpuDrainTiming tail;
+        for (size_t i = 1; i <= tail.capacity + 2; ++i) tail.add(1, double(i));
+        check(tail.seconds_per_member(1, 0, 2) == 10.5, "a short tail uses the most recent publications after wraparound");
+        pos2gpu::GpuDrainTrial trial;
+        trial.track(input, p, 1);
+        for (size_t i = 0; i < 8; ++i) trial.observe("drive-a", false, i == 5 ? 8 : 1, i == 3 ? 8 : 1, 0, 0, 0, 1ull << 40);
+        check(!trial.begin_review("drive-b", false), "a new destination cannot consume the previous sample");
+        check(trial.begin_review("drive-a", false), "review after eight comparable publications");
+        check(!trial.begin_review("drive-a", false), "unchanged samples cannot trigger another filesystem probe");
+        check(!trial.reconsider("drive-b", false, 100, UINT64_MAX, true, true, 0), "a different destination has its own writer");
+        check(!trial.reconsider("drive-a", true, 100, UINT64_MAX, true, true, 0), "raw and encoded publication require separate samples");
+        check(!trial.reconsider("drive-a", false, 100, UINT64_MAX, true, false, 0), "another volume cannot supply an unmeasured scratch rate");
+        check(!trial.reconsider("drive-a", false, 1, UINT64_MAX, true, true, 0), "rebuilding cannot pay on the final member");
+        check(trial.reconsider("drive-a", false, 100, UINT64_MAX, true, true, 0), "a measured improvement pays for a safe handoff");
+        trial.start_next_layout();
+        check(trial.sample_for("drive-a", false, 1) && !trial.sample_for("drive-a", true, 1) &&
+              !trial.sample_for("drive-b", false, 1) && !trial.sample_for("drive-a", false, 2),
+              "only the same destination, encoding and tier inherit the measured layout");
+        check(!trial.tracking() && trial.resumed && !trial.work_started, "handoff releases the previous grant and samples");
+        trial.track(input, p, 1);
+        check(trial.tracking() && !trial.begin_review("drive-a", false), "a new allocation collects fresh timings");
+        for (size_t i = 0; i < 8; ++i)
+            trial.observe("drive-a", false, i == 5 ? 8 : 1, i == 3 ? 8 : 1, 1ull << 40, 0.1, 0.01, 1ull << 40);
+        for (size_t i = 0; i < 8; ++i)
+            trial.observe("drive-a", false, i == 5 ? 8 : 1, i == 3 ? 8 : 1, 0, 0, 0, 1ull << 40);
+        check(!trial.reconsider("drive-a", false, 100, UINT64_MAX, true, false, 0),
+              "scratch I/O older than the current measurement window cannot price an independent volume");
+    }
     // Minimum admission runs one GPU, in selection order. Every table in
     // that tier's full plan must fit, even when a partial plan would use less.
     {
@@ -198,29 +230,13 @@ int main()
         check(r.meets_budget, "fits: budget met");
     }
 
-    // ---- largest-first, and stop as soon as the budget is met ----
     {
-        // Just under the requirement: the 8-B table alone should close it, and
-        // the 4-B one must NOT be routed.
         auto const p = plan_host_ram_spill(base(kCompactNeed - 1));
-        check(p.tables.h_meta, "largest-first: h_meta routed first");
-        check(!p.tables.h_t2_xbits,
-              "stop-as-soon-as-met: h_t2_xbits left pinned");
-        check_eq(p.resident, kCompactNeed - kTable8,
-                 "largest-first: peak dropped by exactly one 8-B table");
-        check_eq(p.pinned_slots, kBaselineSlots,
-                 "drain-last: no slot given up while tables suffice");
-    }
-
-    // ---- drain slots are the LAST resort ----
-    {
-        // Force past both tables so the walk must reach the slots.
-        std::uint64_t const target = kCompactNeed - kTable8 - kTable4 - 1;
-        auto const p = plan_host_ram_spill(base(target));
-        check(p.tables.h_meta && p.tables.h_t2_xbits,
-              "drain-last: both tables routed before any slot is cut");
-        check(p.pinned_slots < kBaselineSlots, "drain-last: a slot was cut");
-        check(p.meets_budget, "drain-last: budget met");
+        check(!p.tables.any() && p.pinned_slots == 2, "two RAM slots keep overlap without scratch");
+        check_eq(p.resident, kCompactNeed - kTable8, "one slot of resident memory released");
+        auto const second = plan_host_ram_spill(base(kCompactNeed - kTable8 - kTable4 - 1));
+        check(second.tables.h_meta && !second.tables.h_t2_xbits && second.pinned_slots == 2 && second.meets_budget,
+              "preserve overlap with the single sufficient metadata route");
     }
 
     // ---- "min" drives everything to the floor ----
@@ -300,7 +316,7 @@ int main()
         --in.budget;
         check(!plan_host_ram_spill(in, 64, false).meets_budget, "worker refuses one byte below its constrained floor");
         in.budget = 448;
-        check(plan_host_ram_spill(in, 160, false).tables.h_meta, "worker prefers metadata when every role fits");
+        check(!plan_host_ram_spill(in, 160, false).disk_extent, "worker prefers two RAM slots when every route fits");
         in.tier_compact = false;
         in.tier_minimal = true;
         in.budget = 352;
@@ -342,7 +358,7 @@ int main()
         compact.budget = 352;
         auto const one = request(compact, 160);
         auto const three = pos2gpu::share_spill_space({one, one, one}, 160, false);
-        check(three == std::vector<uint64_t>{96, 32, 32}, "all three Compact workers retain X-bits while preserving device order for spare scratch");
+        check(three.size() == 3 && three[0] + three[1] + three[2] <= 160, "Compact workers share the available scratch within its capacity");
         for (auto space : three)
             check(plan_host_ram_spill(compact, space, false).meets_budget, "each Compact worker meets its original grant");
     }

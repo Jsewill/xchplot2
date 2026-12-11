@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include "host/GpuDrainPolicy.hpp"
 #include "host/GpuPipeline.hpp"   // StreamingPinnedScratch::SpillPlan
 
 #include <cstdint>
@@ -78,10 +79,12 @@ struct HostRamSpillInputs {
 
     // Slot count `host_required` was modelled at (GpuBufferPool::
     // kNumPinnedBuffers in the real caller). Every slot below this frees one
-    // 8-B table. `pinned_slots` must not exceed it — the env parser clamps to
+    // 8-B table. `pinned_slots` must not exceed it — the option parser clamps to
     // [1, baseline] precisely so this cannot go negative and wrap the unsigned
     // credit into a peak of zero.
     int baseline_slots = 0;
+    size_t pending = SIZE_MAX;
+    GpuDrainTiming const* timing = nullptr;
 };
 
 struct HostRamSpillPlan {
@@ -98,7 +101,7 @@ struct HostRamSpillPlan {
     bool mmap_h_meta     = false;
     bool mmap_h_t2_xbits = false;
 
-    int pinned_slots = 0;        // slots left after the walk
+    int pinned_slots = 0;        // selected output slot count
 
     uint64_t resident      = 0;  // modelled unswappable peak under this plan
     uint64_t reclaimable   = 0;  // of which file-backed mmap (add for RSS)
@@ -139,7 +142,7 @@ struct HostRamSpillPlan {
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_disk = true);
 // Each selected table must fit its full extent within the worker's usable scratch.
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp_space, bool can_map);
-// Smallest worker grant supportable by the normal spill order or a RAM-only ring.
+// Smallest worker grant supportable by the permitted scratch extents and output slots.
 uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map = true);
 
 struct SpillSpaceRequest {

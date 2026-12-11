@@ -254,6 +254,10 @@ struct GpuPipelineResult {
     // header stays CUDA-free); consumer must call wait_pipeline_d2h()
     // before reading fragments(). Null when overlap is off / one-shot.
     void* d2h_done_event = nullptr;
+
+    // Time and traffic in the spill engine during this generation.
+    uint64_t spill_bytes = 0;
+    double spill_busy_seconds = 0, spill_wait_seconds = 0;
 };
 
 // A Tiny T2 bucket can exceed its device staging estimate. Treat an

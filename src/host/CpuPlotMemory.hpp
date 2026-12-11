@@ -12,6 +12,14 @@
 
 namespace pos2gpu::cpu {
 
+// Private row mappings can occupy the final partial native page. Kernels
+// with larger base pages retain the ordinary allocator.
+#ifdef __linux__
+inline constexpr uint64_t table_page_bound = uint64_t{64} << 10;
+#else
+inline constexpr uint64_t table_page_bound = 1;
+#endif
+
 inline uint32_t member_bound(unsigned k)
 {
     if (!supported_plot_k(k)) throw std::invalid_argument("unsupported CPU plot k");
@@ -30,6 +38,7 @@ struct alignas(64) BlockRun {
 struct Layout {
     unsigned k, lanes, bucket_bits;
     uint32_t n, bound, buckets, block, query_rows, right_tile, heads;
+    bool small_pages = false;
 
     Layout(unsigned size, unsigned threads) : k(size), bound(member_bound(k))
     {
@@ -54,8 +63,10 @@ struct Layout {
 
     uint64_t table_bytes(uint32_t rows, uint32_t bins, unsigned stride) const
     {
-        return uint64_t(blocks(rows, bins)) * (uint64_t(block) * stride + sizeof(uint32_t))
-             + uint64_t(lanes) * (bins * 3 * sizeof(uint32_t) + sizeof(BlockRun));
+        uint64_t const count = blocks(rows, bins);
+        uint64_t const data = count * block * stride;
+        uint64_t const mapped = (data + table_page_bound - 1) / table_page_bound * table_page_bound;
+        return mapped + count * sizeof(uint32_t) + uint64_t(lanes) * (bins * 3 * sizeof(uint32_t) + sizeof(BlockRun));
     }
 
     uint64_t peak_bytes(unsigned strength = 2) const

@@ -88,6 +88,7 @@ add_executable(numa_topology_test
     src/host/NumaTopology.cpp)
 target_include_directories(numa_topology_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_features(numa_topology_test PRIVATE cxx_std_20)
+target_link_libraries(numa_topology_test PRIVATE Threads::Threads)
 add_executable(vram_budget_test tools/parity/vram_budget_test.cpp)
 target_include_directories(vram_budget_test PRIVATE src)
 target_compile_features(vram_budget_test PRIVATE cxx_std_20)

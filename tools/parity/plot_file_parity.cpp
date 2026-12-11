@@ -98,6 +98,18 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
             identified = !io::inspect_link(tmp, &named, io::FileUse::ordinary) && file.matches(named);
         });
     if (!identified) { std::fprintf(stderr, "writer did not identify its published plot\n"); return false; }
+    if (raw || seed == 2) {
+        auto const streamed = tmp.parent_path() / ("cpu_" + entry.out_name);
+        entry.out_name = streamed.filename().string();
+        auto const bytes = pos2gpu::write_cpu_plot_file(streamed.string(), entry, lanes, memory, {});
+        std::ifstream expected(tmp, std::ios::binary), actual(streamed, std::ios::binary);
+        bool const equal = expected && actual && bytes == std::filesystem::file_size(tmp) &&
+            std::equal(std::istreambuf_iterator<char>(expected), {}, std::istreambuf_iterator<char>(actual),
+                       std::istreambuf_iterator<char>());
+        actual.close();
+        std::filesystem::remove(streamed);
+        if (!equal) { std::fprintf(stderr, "streamed CPU file differs for %s\n", label); return false; }
+    }
     if (!raw) fragments.erase(std::unique(fragments.begin(), fragments.end()), fragments.end());
 
     std::vector<uint64_t> roundtrip = pos2gpu::read_plot_file_fragments(tmp.string());
@@ -246,17 +258,23 @@ bool file_safety(bool raw)
         return names;
     };
     auto const before = filenames();
-    try {
-        pos2gpu::write_plot_file_parallel(path.string(), fragments, entry, 1, [&] {
-            for (auto const& file : std::filesystem::directory_iterator(dir))
-                if (!before.contains(file.path()) && std::filesystem::is_regular_file(file.symlink_status()) &&
-                    file.file_size() == static_cast<std::uintmax_t>(original.st_size))
-                    throw pos2gpu::PlotInterrupted{};
-        });
-        return false;
-    } catch (pos2gpu::PlotInterrupted const&) {}
-    if (io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
-    if (filenames() != before) return false;
+    auto cancel_replacement = [&] {
+        for (auto const& file : std::filesystem::directory_iterator(dir))
+            if (!before.contains(file.path()) && std::filesystem::is_regular_file(file.symlink_status()) &&
+                file.file_size() == static_cast<std::uintmax_t>(original.st_size))
+                throw pos2gpu::PlotInterrupted{};
+    };
+    for (bool native : {false, true}) {
+        try {
+            if (native)
+                pos2gpu::write_cpu_plot_file(path.string(), entry, 1,
+                    pos2gpu::cpu::Layout(entry.k, 1).peak_bytes(entry.strength), cancel_replacement);
+            else pos2gpu::write_plot_file_parallel(path.string(), fragments, entry, 1, cancel_replacement);
+            return false;
+        } catch (pos2gpu::PlotInterrupted const&) {}
+        if (io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
+        if (filenames() != before) return false;
+    }
     std::ifstream in(victim);
     std::string sentinel; std::getline(in, sentinel);
     if (sentinel != "preserve me" || std::filesystem::is_symlink(path)) return false;

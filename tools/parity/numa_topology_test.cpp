@@ -8,6 +8,7 @@
 // produce, which is precisely the shape no single-socket dev box can generate.
 
 #include "host/NumaTopology.hpp"
+#include "host/CpuPlotTuning.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -49,6 +50,55 @@ int main()
              && all_ok;
     all_ok = check(eq(parse_cpu_list("4-4"), {4}), "cpulist: degenerate range")
              && all_ok;
+
+    {
+        auto siblings = [](int cpu) { return std::vector<int>{cpu % 4, cpu % 4 + 4}; };
+        all_ok = check(eq(pos2gpu::physical_core_cpus({1, 2, 4, 5, 6}, siblings), {1, 2, 4}),
+                       "cores: choose an allowed sibling, including a core missing its first CPU") && all_ok;
+        all_ok = check(pos2gpu::physical_core_cpus({0, 1}, [](int) { return std::vector<int>{0}; }).empty(),
+                       "cores: incomplete topology cannot narrow the inherited placement") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu::cpu;
+        using Ms = std::chrono::milliseconds;
+        PlacementTrials trials(true, true);
+        auto sample = [&](PlacementTrials& trials, Placement expected, int ms) {
+            all_ok = check(trials.next() == expected, "placement: expected trial order") && all_ok;
+            auto const sequence = trials.sequence();
+            trials.observe(sequence, Ms(ms));
+            trials.observe(sequence, Ms(1));  // An overlapping member cannot fill the next trial.
+        };
+        Placement const cores{true, false}, pages{false, true}, both{true, true};
+        sample(trials, {}, 20); sample(trials, cores, 15); sample(trials, pages, 17); sample(trials, both, 14);
+        sample(trials, both, 14); sample(trials, pages, 17); sample(trials, cores, 15); sample(trials, {}, 20);
+        all_ok = check(trials.next() == Placement{true, true}, "placement: choose reproducibly faster cores and pages") && all_ok;
+        PlacementTrials losing(true, false);
+        sample(losing, {}, 15); sample(losing, cores, 18); sample(losing, {}, 15); sample(losing, {}, 16);
+        sample(losing, cores, 18); sample(losing, {}, 15);
+        all_ok = check(losing.next() == Placement{}, "placement: separated losses keep the inherited baseline") && all_ok;
+        PlacementTrials recovered(true, true);
+        sample(recovered, {}, 20); sample(recovered, cores, 25); sample(recovered, {}, 20);
+        sample(recovered, pages, 18); sample(recovered, both, 17);
+        sample(recovered, both, 17); sample(recovered, pages, 18); sample(recovered, {}, 20);
+        sample(recovered, both, 17); sample(recovered, cores, 15); sample(recovered, cores, 14); sample(recovered, both, 16);
+        all_ok = check(recovered.next() == cores, "placement: a deferred candidate can beat the confirmed winner") && all_ok;
+        PlacementTrials noisy(false, true);
+        for (int ms : {10, 6, 15, 10}) noisy.observe(noisy.sequence(), Ms(ms));
+        all_ok = check(noisy.next() == Placement{}, "placement: one fast sample preserves the inherited default") && all_ok;
+        PlacementTrials unsupported(true, false);
+        unsupported.observe(unsupported.sequence(), Ms(10));
+        unsupported.observe(unsupported.sequence(), PlacementTrials::Clock::duration::max());
+        unsupported.observe(unsupported.sequence(), Ms(1));
+        unsupported.observe(unsupported.sequence(), Ms(10));
+        all_ok = check(unsupported.next() == Placement{}, "placement: a failed pin cannot win") && all_ok;
+        bool small = true;
+        auto rows = table_rows<unsigned>(8192, small);
+        rows[0] = 11;
+        rows[8191] = 31;
+        all_ok = check(rows[0] == 11 && rows[8191] == 31 && small == bool(rows.get_deleter().bytes),
+                       "pages: mapped and fallback rows retain their own allocation lifetime") && all_ok;
+    }
 
     // Ascending and deduplicated, whatever order sysfs used.
     all_ok = check(eq(parse_cpu_list("5,1,1,3"), {1, 3, 5}),
@@ -140,6 +190,13 @@ int main()
                 all_ok = check(pos2gpu::current_thread_cpus().size() == 1,
                                "scoped: the narrowing actually took effect")
                          && all_ok;
+                pos2gpu::cpu::ScopedPlotPlacement placement(18, 2, 8, UINT64_MAX, false);
+                all_ok = check(placement.layout.lanes == 1, "placement: a larger worker grant respects the inherited mask") && all_ok;
+                bool rejected = false;
+                try {
+                    pos2gpu::cpu::ScopedPlotPlacement short_grant(18, 2, 2, pos2gpu::cpu::Layout(18, 2).peak_bytes() - 1, true);
+                } catch (std::length_error const&) { rejected = true; }
+                all_ok = check(rejected, "placement: a narrower affinity cannot admit an undersized RAM grant") && all_ok;
             }
             all_ok = check(pos2gpu::current_thread_cpus() == before,
                            "scoped: mask restored exactly on scope exit") && all_ok;

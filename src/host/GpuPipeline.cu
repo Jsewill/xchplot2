@@ -77,6 +77,17 @@ __global__ void gather_packed_xbits(uint32_t const* source, uint64_t const* pack
     if (index < count) result[index] = source[static_cast<uint32_t>(packed[index])];
 }
 
+__global__ void gather_t2(uint64_t const* __restrict__ meta, uint32_t const* __restrict__ xbits,
+                          uint32_t* __restrict__ indices, uint64_t* __restrict__ sorted_meta,
+                          uint64_t count)
+{
+    uint64_t const p = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
+    if (p >= count) return;
+    uint32_t const i = indices[p];
+    sorted_meta[p] = meta[i];
+    indices[p] = xbits[i];
+}
+
 // Gather-by-index helpers. Used to split the fused merge-permute into
 // merge + per-column gather, letting the streaming path free the source
 // column between gather passes and shrink the peak VRAM window.
@@ -632,8 +643,8 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     auto* d_t1_mi = pair_b;
     auto* d_t1_meta_sorted = reinterpret_cast<uint64_t*>(pair_b);
     auto* d_t1_mi_sorted = storage + 2 * cap;
-    auto* d_t2_mi = storage;
-    auto* d_t2_xbits = storage + cap;
+    auto* d_t2_xbits = storage;
+    auto* d_t2_mi = storage + cap;
     auto* d_frags_out = reinterpret_cast<uint64_t*>(pair_b);
     auto* d_count = pool.d_counter;
     auto* d_sort_scratch = pool.d_sort_scratch;
@@ -775,7 +786,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     uint32_t* d_t2_mi_sorted;
     uint32_t* d_t2_xbits_sorted;
     uint64_t* d_t2_meta_sorted;
-    T3PairingGpu* d_t3;
+    auto* d_t3 = reinterpret_cast<T3PairingGpu*>(pair_a);
     {
         auto* const indices_in = storage + 2 * cap;
         auto* const indices_out = pair_b + cap;
@@ -787,37 +798,19 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, dk, dv,
                                               t2_count, 0, cfg.k, stream));
 
-        // Keep the actual CUB outputs live through both gathers. Each
-        // branch consumes one input before the next gather reuses its space.
-        d_t2_mi_sorted = dk.Current();
-        if (dv.Current() == indices_out) {
-            d_t2_xbits_sorted = dk.Alternate();
-            d_t2_meta_sorted = reinterpret_cast<uint64_t*>(storage + cap);
-            gather_u32<<<blocks(t2_count), kThreads, 0, stream>>>(
-                d_t2_xbits, dv.Current(), d_t2_xbits_sorted, t2_count);
-            CHECK(cudaGetLastError());
-            gather_u64<<<blocks(t2_count), kThreads, 0, stream>>>(
-                d_meta, dv.Current(), d_t2_meta_sorted, t2_count);
-            CHECK(cudaGetLastError());
-            d_t3 = reinterpret_cast<T3PairingGpu*>(pair_a);
-        } else {
-            // B must receive the metadata. If a backend selected B for keys
-            // alone, move them to their other column before writing B.
-            if (d_t2_mi_sorted != d_t2_mi) {
-                CHECK(cudaMemcpyAsync(d_t2_mi, d_t2_mi_sorted, t2_count * sizeof(uint32_t),
-                                      cudaMemcpyDeviceToDevice, stream));
-                d_t2_mi_sorted = d_t2_mi;
-            }
-            d_t2_meta_sorted = reinterpret_cast<uint64_t*>(pair_b);
-            d_t2_xbits_sorted = pair_a;
-            gather_u64<<<blocks(t2_count), kThreads, 0, stream>>>(
-                d_meta, dv.Current(), d_t2_meta_sorted, t2_count);
-            CHECK(cudaGetLastError());
-            gather_u32<<<blocks(t2_count), kThreads, 0, stream>>>(
-                d_t2_xbits, dv.Current(), d_t2_xbits_sorted, t2_count);
-            CHECK(cudaGetLastError());
-            d_t3 = reinterpret_cast<T3PairingGpu*>(storage + cap);
-        }
+        // Keep keys and indices side by side in the selected radix buffer.
+        // Each lane replaces its own index with Xbits. The two unused radix
+        // columns are contiguous and receive the sorted metadata.
+        d_t2_xbits_sorted = dv.Current();
+        bool const in_b = d_t2_xbits_sorted == indices_out;
+        d_t2_mi_sorted = in_b ? pair_b : d_t2_mi;
+        if (d_t2_mi_sorted != dk.Current())
+            CHECK(cudaMemcpyAsync(d_t2_mi_sorted, dk.Current(), t2_count * sizeof(uint32_t),
+                                  cudaMemcpyDeviceToDevice, stream));
+        d_t2_meta_sorted = reinterpret_cast<uint64_t*>(in_b ? d_t2_mi : pair_b);
+        gather_t2<<<blocks(t2_count), kThreads, 0, stream>>>(
+            d_meta, d_t2_xbits, d_t2_xbits_sorted, d_t2_meta_sorted, t2_count);
+        CHECK(cudaGetLastError());
     }
     end_phase(p_t2_sort);
 
@@ -846,7 +839,6 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                      cudaMemcpyDeviceToHost));
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
-    // The fragment input may be in A or storage, depending on the T2 sort.
     // A dedicated destination enables D2H overlap; the existing evacuation
     // event protects the actual sorted input until its copy finishes.
     uint64_t* d_frags_in = reinterpret_cast<uint64_t*>(d_t3);
@@ -3634,6 +3626,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                      ? stats.phys_peak - stats.peak : 0) / 1048576.0,
                 stats.budget / 1048576.0);
         }
+    }
+    if (spill_engine) {
+        spill_engine->drain();
+        result.spill_bytes = spill_engine->bytes_written.load() + spill_engine->bytes_read.load();
+        result.spill_busy_seconds = spill_engine->busy_seconds;
+        result.spill_wait_seconds = spill_engine->blocked_ns * 1e-9;
     }
     return result;
 }
