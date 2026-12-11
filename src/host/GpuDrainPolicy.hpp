@@ -78,9 +78,9 @@ Plan choose_gpu_drain_layout(Inputs const& in, uint64_t temp_space, unsigned tab
     // Keep the lowest reachable peak when a grant cannot be met. Among plans
     // that fit, prefer measured completion time. Until there are measurements
     // keep the producer and writer overlapping, then avoid extra scratch traffic.
-    using Score = std::tuple<uint64_t, bool, double, double, int, uint64_t>;
+    using Score = std::tuple<uint64_t, bool, double, double, uint64_t, int, uint64_t>;
     Score best_score{UINT64_MAX, true, std::numeric_limits<double>::infinity(),
-                     std::numeric_limits<double>::infinity(), 0, UINT64_MAX};
+                     std::numeric_limits<double>::infinity(), UINT64_MAX, 0, UINT64_MAX};
     for (unsigned mask = 0; mask < (1u << tables); ++mask) {
         Plan routed{};
         if (!routes(mask, temp_space, routed)) continue;
@@ -99,9 +99,14 @@ Plan choose_gpu_drain_layout(Inputs const& in, uint64_t temp_space, unsigned tab
             double const seconds = measured ? estimated_drain_time(*in.timing, plan, in.pending) : 0;
             // For --max-host-ram min, walk all the way to the minimum depth
             // even in synthetic or very small shapes whose peak saturates at 0.
-            bool const loses_overlap = in.budget && !measured && in.pending > 1 && slots < 2;
+            // An extra output slot can evict mapped working pages. Until we
+            // have timings, only favor overlap that fits alongside those pages.
+            auto const available_for_mapping = in.budget - std::min(in.budget, plan.resident);
+            auto const paging = in.budget && !measured ?
+                plan.reclaimable - std::min(plan.reclaimable, available_for_mapping) : 0;
+            bool const loses_overlap = in.budget && !measured && in.pending > 1 && (slots < 2 || paging);
             Score const score{excess, loses_overlap, in.budget ? seconds : 0,
-                in.budget ? traffic : -double(plan.spilled_bytes), in.budget ? -slots : slots,
+                in.budget ? traffic : -double(plan.spilled_bytes), paging, in.budget ? -slots : slots,
                 plan.spilled_bytes};
             if (score < best_score) { best_score = score; best = plan; }
         }

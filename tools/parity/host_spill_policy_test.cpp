@@ -239,6 +239,18 @@ int main()
               "preserve overlap with the single sufficient metadata route");
     }
 
+    {
+        auto in = base(kCompactNeed - 2 * kTable8, false);
+        in.tier_minimal = true;
+        auto const resident = plan_host_ram_spill(in);
+        in.pinned_slots = 2;
+        in.forced_slots = true;
+        auto const mapped = plan_host_ram_spill(in);
+        check(resident.meets_budget && resident.pinned_slots == 1 && !resident.reclaimable &&
+              mapped.meets_budget && mapped.pinned_slots == 2 && mapped.reclaimable == kTable8,
+              "minimal: keep a live table resident when automatic overlap would evict it");
+    }
+
     // ---- "min" drives everything to the floor ----
     {
         auto const p = plan_host_ram_spill(base(0));
