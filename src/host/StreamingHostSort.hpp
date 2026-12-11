@@ -119,7 +119,7 @@ void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_t const
                     next[b] += count;
                 }
         }
-        auto const [meta, xbits] = load_tile(offset, rows);
+        auto const columns = load_tile(offset, rows);
         run_host_sort_lanes(lanes, [&](unsigned lane) {
             auto* cursor = lanes == 1 ? next.data() : cursors.data() + lane * buckets;
             auto const end = rows * (lane + 1) / lanes;
@@ -127,8 +127,8 @@ void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_t const
                 uint32_t const key = keys[offset + i];
                 uint32_t const dest = cursor[bucket(key)]++;
                 part_keys[dest] = key;
-                part_meta[dest] = meta[i];
-                if (part_xbits) part_xbits[dest] = xbits[i];
+                part_meta[dest] = columns.first[i];
+                if (part_xbits) part_xbits[dest] = columns.second[i];
             }
         });
     }
