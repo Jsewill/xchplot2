@@ -4,6 +4,25 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Ten-plot RTX 4090 tier comparison at k28 strength 2
+
+On December 10, 2026, a Linux RTX 4090 plotted one warmup and ten measured
+single-member files per native CUDA build and tier. The runs wrote to RAM
+with a 24 GiB host limit, CPU plotting and disk spill off, and the farm and
+desktop active. The table gives seconds per completed plot after warmup.
+
+| Tier | Earlier seconds per plot | Updated seconds per plot |
+|---|---:|---:|
+| Pool | 3.02 | 2.28 |
+| Plain | 3.29 | 3.34 |
+| Compact | 4.52 | 4.37 |
+| Minimal | 10.44 | 9.05 |
+| Tiny | 29.67 | 12.94 |
+
+The matched Tiny runs used two output slots. With automatic sizing, Tiny
+used two slots before and three after and took 28.62 → 12.52 s/plot. Plain,
+Compact and Minimal used three slots in both builds.
+
 ## Streaming tiers at k28 strength 3
 
 These measurements used a Linux RTX 4090 with a software VRAM limit, the
