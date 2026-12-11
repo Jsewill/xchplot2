@@ -37,8 +37,8 @@ try {
     auto const [threads, required] = pos2gpu::cpu::worker_grant(k, strength, limit, memory.available);
     if (required > memory.available)
         throw std::runtime_error("k" + std::to_string(k) + " needs at least " +
-            std::to_string((required + mib - 1) / mib) + " MiB of available host RAM; observed " +
-            std::to_string(memory.available / mib) + " MiB");
+            std::to_string((required + mib - 1) / mib) + " MiB of available host RAM. Only " +
+            std::to_string(memory.available / mib) + " MiB is available now. Close memory-intensive applications and retry.");
     std::cerr << "k=" << k << " strength=" << strength << " cpu_threads=" << threads
               << " required_MiB=" << (required + mib - 1) / mib << " available_MiB=" << memory.available / mib << '\n';
 

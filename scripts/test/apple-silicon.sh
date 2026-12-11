@@ -21,8 +21,14 @@ exec > >(tee "$report") 2>&1
 cd "$work"
 echo "xchplot2 Apple Silicon hardware check"
 echo "Report to send back: $report"
+if [[ ${1:-} == --smoke ]]; then
+    echo "Quick check (k18 only). Run bash run-test.sh without --smoke to include k28."
+else
+    echo "Full check (k18 and k28). Plots use temporary space and are removed after each check."
+fi
 memory=$(sysctl -n hw.memsize | awk '{printf "%.1f GiB", $1 / 1073741824}')
-echo "macOS $(sw_vers -productVersion), $(sysctl -n machdep.cpu.brand_string), $memory unified memory"
+version=$(sw_vers -productVersion)
+echo "macOS $version, $(sysctl -n machdep.cpu.brand_string), $memory unified memory"
 status=0
 metal_hardware_ok=1
 if ! "$kit/bin/check-metal"; then
@@ -47,11 +53,18 @@ measure() {
 }
 metal_cli="$kit/metal/bin/xchplot2"
 metal_ready=0
-if [[ $(sw_vers -productVersion | cut -d. -f1) -lt 26 ]]; then
-    echo "The experimental xchplot2 Metal plotter requires macOS 26. This run covers the native CPU plotter and Metal hardware check."
+if [[ ! -e $metal_cli ]]; then
+    echo "SKIP  GPU plotting. This kit tests the CPU plotter and Metal hardware only."
+    echo "For GPU plotting, use xchplot2-apple-silicon.zip on macOS 26 or later."
+elif [[ ${version%%.*} -lt 26 ]]; then
+    echo "SKIP  GPU plotting. This kit's experimental Metal plotter requires macOS 26 or later."
+    echo "The Metal hardware check can run on macOS $version. It does not generate a plot."
 elif (( ! metal_hardware_ok )); then
     echo "Skipping GPU plotting after the Metal hardware check failed. The CPU checks will still run."
-elif [[ -x $metal_cli ]]; then
+elif [[ ! -x $metal_cli ]]; then
+    echo "FAIL  The Metal plotter is not executable. Extract the original ZIP again using Archive Utility."
+    status=1
+else
     if ACPP_VISIBILITY_MASK=metal "$metal_cli" devices -v --config /dev/null > devices.txt && grep -Eq '\[0\].*backend=metal' devices.txt; then
         metal_ready=1
     else
@@ -59,8 +72,6 @@ elif [[ -x $metal_cli ]]; then
         status=1
     fi
     cat devices.txt
-else
-    echo "This kit includes the native CPU plotter and Metal hardware check. It has no full Metal plotter."
 fi
 for k in "${sizes[@]}"; do
     if [[ $k == 28 ]]; then
@@ -84,7 +95,7 @@ for k in "${sizes[@]}"; do
         echo "Metal plot and full-proof check, k$k strength 2"
         file="metal-k$k.gplot"
         printf '%s 2 0 0 gplot-v2 %s %s . %s\n' "$k" "$group" "$memo" "$file" > job.tsv
-        if ACPP_VISIBILITY_MASK=metal measure "$metal_cli" batch job.tsv --devices gpu0 --cpu-workers 0 --config /dev/null &&
+        if ACPP_VISIBILITY_MASK=metal measure "$metal_cli" batch job.tsv --devices gpu0 --cpu-workers off --config /dev/null &&
            check_hash "$k" "$file" &&
            "$metal_cli" verify "$file" --full --trials 100 --devices cpu --config /dev/null; then
             echo "PASS  k$k Metal plot matched the reference and passed full verification"

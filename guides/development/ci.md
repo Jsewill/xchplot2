@@ -132,7 +132,9 @@ bash "$HOME/Downloads/xchplot2-apple-test/run-test.sh"
 The kit tests the graphics device, generates one small CPU plot and one
 farming-size k28 strength-2 plot, and checks the exact file hashes and full
 proofs. It uses synthetic plot identities and a private temporary directory.
-Allow 1 GiB of temporary disk space. The CPU check uses up to four threads.
+Allow 1 GiB of temporary disk space and about 9 GiB of available memory for
+the k28 CPU check. The CPU check uses up to four threads. If the report
+shows too little available memory, close memory-intensive apps and retry.
 The script runs offline, removes each plot, and prints the path of the
 results file to send back.
 
@@ -141,8 +143,10 @@ the experimental Metal plotter also exercises `batch --devices gpu0` on macOS 26
 and verifies the resulting plot on the CPU. The report names each check it
 actually ran. If the small GPU check fails, the script skips the larger GPU
 plot and continues the CPU checks. Send the report even if a check fails.
-Use `--smoke` for just the small k18 fixture. Its time does
-not predict k28 farming performance.
+Use `--smoke` for just the small k18 fixture. Its time does not predict
+k28 farming performance. A successful Metal hardware check confirms the
+Mac can run a small compute task. Look for `PASS  k28 Metal plot` in the
+full report to confirm the GPU generated a verified farming-size plot.
 
 The native CMake CLI supports ordinary CPU member generation and verification.
 The Metal build uses AdaptiveCpp's generic SYCL target. The farm and
