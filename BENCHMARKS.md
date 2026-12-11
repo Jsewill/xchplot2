@@ -16,22 +16,26 @@ Record whether the farm was running, the output filesystem, available memory and
 
 ## Ten-plot CPU benchmark
 
-Four Linux systems ran the same k28, strength-2 benchmark with one **CPU-only** worker, one warmup and ten measured single-member files. The Ryzen 7 5800X was also farming.
+Four Linux systems ran one native C++ CPU worker at k28, strength 2. Each
+published one warmup and ten measured single-member files to RAM. The Ryzen
+7 5800X host ran a Chia node with farming stopped. [CPU measurements and run conditions](guides/measurements/processors.md#four-machine-cpu-comparison-with-ram-output)
 
-| CPU | Logical CPUs | Output filesystem | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
-|---|---:|---|---:|---:|---:|
-| Core Ultra 7 270K Plus | 24 | Local disk | 7.97 | 7.88–8.11 s | 7.70 GiB |
-| Ryzen 5 7500X3D | 12 | Local disk | 16.40 | 16.35–16.48 s | 7.65 GiB |
-| Ryzen 7 5800X | 16 | tmpfs | 17.69 | 17.51–17.88 s | 7.67 GiB |
-| Ryzen 9 5950X | 32 | tmpfs | 22.42 | 22.32–22.61 s | 8.85 GiB |
+| CPU | Logical CPUs available | Seconds per plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | 7.372 | 7.21–7.81 s | 7.88 GiB |
+| Ryzen 7 5800X | 16 | 17.723 | 17.03–20.23 s | 7.87 GiB |
+| Ryzen 9 5950X | 32 | 14.016 | 13.72–15.73 s | 7.89 GiB |
+| Ryzen 5 7500X3D | 12 | 17.724 | 16.63–21.89 s | 7.86 GiB |
 
 On December 11 the Core Ultra averaged **7.631** and **6.931 s/plot** in two CPU-only ten-plot runs to RAM. [Workstation CPU repeats](guides/measurements/processors.md#december-11-workstation-rerun)
 
-In a later comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
+In a separate build comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
 ## Single-GPU plotting
 
-On the same Core Ultra workstation and local Btrfs destination, the RTX 4090 averaged **2.09 s per completed plot** with xchplot2 and 7.21 s with cpos v0.3.0. Both wrote one warmup and ten measured k28, strength-2 files, with 16.3 GiB of VRAM free before the comparison. [Matched GPU comparison](guides/measurements/processors.md#ten-plot-cpu-benchmark)
+The latest ten-plot comparison covers every supported tier on the RTX 4090, RTX 3070, RX 6700 XT and Arc B580, including matched RTX 4090 measurements before and after the streaming changes. [GPU tier timings](guides/measurements/gpus.md#four-gpu-comparison-after-the-streaming-changes)
+
+In an earlier comparison writing to local Btrfs, the Core Ultra workstation’s RTX 4090 averaged **2.09 s per completed plot** with xchplot2 and 7.21 s with cpos v0.3.0. Both wrote one warmup and ten measured k28, strength-2 files, with 16.3 GiB of VRAM free before the comparison. [Matched GPU comparison](guides/measurements/processors.md#ten-plot-cpu-benchmark)
 
 On December 11 the RTX 4090 averaged **1.454 s/plot** on the SYCL Pool tier with no other GPU work sampled. Its next ten-plot run averaged **1.571 s/plot** as desktop rendering resumed. The earlier sweep on that workstation measured **1.734–1.764 s/plot**. Each run used one warmup, k28 strength 2 and RAM output. [All workstation tiers and memory use](guides/measurements/gpus.md#december-11-rtx-4090-tier-benchmarks)
 

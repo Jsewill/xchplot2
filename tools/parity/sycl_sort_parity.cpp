@@ -1,11 +1,8 @@
-// sycl_sort_parity — exercises launch_sort_pairs_u32_u32 and
-// launch_sort_keys_u64 on synthetic input and compares against a
-// std::sort reference. Built always (independent of XCHPLOT2_BUILD_CUDA),
-// so it validates whichever Sort backend is wired into pos2_gpu:
-// CUB on the NVIDIA build, oneDPL on the SYCL/AdaptiveCpp build.
-//
-// Pass criterion: byte-identical sorted streams.
+// Compare the active sort backend and the streaming two-way merge against
+// host references. A stable merge must preserve the original row indices
+// across equal keys as well as the sorted keys themselves.
 
+#include "gpu/PipelineKernels.cuh"
 #include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"
 
@@ -18,9 +15,52 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
+
+bool run_merge(uint32_t left, uint32_t right)
+{
+    auto& q = pos2gpu::sycl_backend::queue();
+    using Row = std::pair<uint32_t, uint32_t>;
+    std::vector<Row> input;
+    auto const count = left + right;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto const position = i < left ? i : i - left;
+        // A long equal-key run crosses a workgroup boundary in both inputs.
+        auto const key = position < 1100 ? 0u : position < 1500 ? position : UINT32_MAX;
+        input.emplace_back(key, i);
+    }
+    auto reference = input;
+    std::inplace_merge(reference.begin(), reference.begin() + left, reference.end(),
+                       [](Row a, Row b) { return a.first < b.first; });
+
+    // The streaming pipeline can supply mapped host runs. A spare element
+    // also permits an empty input when exercising the zero-length cases.
+    auto const size = std::max(count, 1u);
+    auto* keys = sycl::malloc_host<uint32_t>(2 * size, q);
+    auto* vals = keys + size;
+    for (uint32_t i = 0; i < count; ++i) {
+        keys[i] = input[i].first;
+        vals[i] = input[i].second;
+    }
+    auto* output = sycl::malloc_device<uint32_t>(2 * size, q);
+    pos2gpu::launch_merge_pairs_stable_2way_u32_u32(
+        keys, vals, left, keys + left, vals + left, right, output, output + size, count, q);
+    if (count) {
+        q.memcpy(keys, output, count * sizeof(*keys));
+        q.memcpy(vals, output + size, count * sizeof(*vals));
+        q.wait_and_throw();
+    }
+    bool ok = true;
+    for (uint32_t i = 0; i < count; ++i)
+        if (Row{keys[i], vals[i]} != reference[i]) { ok = false; break; }
+    sycl::free(output, q);
+    sycl::free(keys, q);
+    std::printf("%s  stable merge  left=%u right=%u\n", ok ? "PASS" : "FAIL", left, right);
+    return ok;
+}
 
 bool run_pairs(uint32_t seed, uint64_t count)
 {
@@ -171,6 +211,9 @@ int main()
                 q.get_device().get_info<sycl::info::device::name>().c_str());
 
     bool all_pass = true;
+    for (auto [left, right] : {std::pair{0u, 0u}, {0u, 2053u}, {1031u, 0u},
+                               {9u, 3113u}, {1768u, 1875u}})
+        all_pass &= run_merge(left, right);
     // The powers of two all make scan_n (= RADIX * ceil(count/1024)) an exact
     // multiple of the parallel scan's SCAN_TILE, so they only ever exercise
     // clean block boundaries. The trailing non-power-of-two sizes force a

@@ -181,6 +181,8 @@ int main()
         }
     }
 
+    all_pass &= run_case(31, 8192 + 37, 8, 4);   // Partial workgroup of rows.
+    all_pass &= run_case(31, 16384 + 17, 9, 5);  // Wider bucket fallback.
     std::printf("\n==> %s\n", all_pass ? "ALL OK" : "SOME FAILED");
     return all_pass ? 0 : 1;
 }

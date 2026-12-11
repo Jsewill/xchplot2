@@ -4,6 +4,57 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Four-GPU comparison after the streaming changes
+
+Each entry is **seconds per completed plot** on Linux on December 11, 2026.
+Each run published one warmup and ten measured k28, strength-2 single-member
+files to tmpfs using one GPU. The time includes compression and publication.
+Automatic selection chose Pool on all four GPUs. Pinned is available in the
+SYCL build.
+
+| GPU and engine | Pool (auto) | Plain | Compact | Minimal | Tiny | Pinned |
+|---|---:|---:|---:|---:|---:|---:|
+| RTX 4090 (SYCL) | 1.667 | 2.273 | 3.237 | 6.449 | 9.999 | 9.669 |
+| RTX 3070 (SYCL) | 6.185 | 8.318 | 9.864 | 13.889 | 18.904 | 18.891 |
+| RX 6700 XT (SYCL) | 8.966 | 9.739 | 10.475 | 14.544 | 16.143 | 16.189 |
+| Arc B580 (SYCL) | 11.711 | 13.004 | 15.548 | 26.458 | 27.005 | 26.449 |
+| RTX 4090 (native CUDA) | 2.084 | 2.612 | 3.833 | 8.810 | 12.614 | — |
+| RTX 3070 (native CUDA) | 7.687 | 8.260 | 9.940 | 19.506 | 27.677 | — |
+
+The host RAM ceiling was 24 GiB, subject to available memory. CPU plotting
+was off. Tiny and Pinned used one output slot. The other tiers chose their
+own depth. The RTX 4090 native Pool, Plain and Compact entries use a repeat
+after compilation on the workstation finished. The two NVIDIA hosts and the
+Radeon host kept scratch in RAM. The Arc B580 used local NVMe scratch for
+Minimal, Tiny and Pinned. The RTX 3070 host ran a Chia node with farming
+stopped. The RTX 4090 runs finished before its farm recompute service
+started. A farm fill also has to assemble and publish its plot groups.
+[CPU-only controls on the same hosts](processors.md#four-machine-cpu-comparison-with-ram-output)
+
+With one output slot for both versions, the RTX 4090 averaged
+**9.927 → 6.850 s/plot** on Minimal and
+**21.086 → 9.196 s/plot** on Tiny. Both pairs used the same
+driver, RAM destination and 24 GiB limit. Minimal ran the previous version
+first. Tiny ran the updated version first. Minimal now reads contiguous
+slices of sorted runs into GPU workgroup memory before merging them.
+On supported GPUs, Tiny and Pinned group rows by destination bucket before
+writing them back to host RAM.
+
+A separate trace repeated the same fixed member three times with one output
+slot and measured the last two intervals. GPU time spent partitioning Tiny’s
+rows fell from **12.36–12.40 to 1.24 s/member**. Minimal’s stable merge fell
+from **3.29 to 0.47 s/member**. These are individual operations within the
+completed-plot timings above. [Earlier GPU traces](#where-sycl-and-native-cuda-spend-time)
+
+To repeat the ten-plot comparison, run the same command with each build
+on an idle GPU. Change `tiny` to `minimal` for the merge comparison. The
+single output slot keeps the amount of work in flight equal across builds.
+
+```bash
+xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
+  --tier tiny --drain-slots 1 --max-host-ram 24G --no-auto-spill -o /dev/shm
+```
+
 ## December 11 RTX 4090 tier benchmarks
 
 Two passes on a shared Linux workstation with an RTX 4090 and driver
@@ -80,8 +131,9 @@ used phase tracing and describe this RTX 4090.
 
 Both builds chose Pool automatically on this RTX 4090. It was the fastest
 tier in each ten-plot benchmark. A separate GPU trace explains why the
-faster build changes with the tier. Each run generated the same k28,
-strength-2 member three times in RAM and timed the last two publication
+faster build changed with the tier before the SYCL partition and merge updates.
+Each run generated the same k28, strength-2 member three times in RAM and
+timed the last two publication
 intervals. Pool and Tiny each ran twice per build, reversing the order.
 The final file from every run matched the CPU reference SHA-256.
 
@@ -92,17 +144,22 @@ The final file from every run matched the CPU reference SHA-256.
 - In **Plain** and **Compact**, the native build spent more time between
   GPU operations. In Compact, **0.86 s/member** of generation had neither
   a kernel nor a transfer active, compared with **0.10 s** on SYCL. The
-  trace does not identify the host operation responsible for each gap.
+  follow-up trace recorded CUDA runtime calls. On native Compact,
+  **0.54 of 0.85 s/member** outside recorded kernels and copies elapsed
+  inside device synchronization, and **0.19 s** inside pinned host
+  allocation and release. On Plain, device synchronization accounted
+  for **0.38 of 0.44 s/member** outside recorded GPU operations.
+  [Native CUDA allocator experiments](https://github.com/Jsewill/xchplot2/blob/cuda-only/guides/measurements/gpus.md#cuda-memory-pool-experiments-on-the-rtx-4090)
 - In **Minimal**, SYCL spent **3.29 s/member** in a GPU kernel merging
   sorted rows. Native CUDA merges sorted tiles on the CPU. With one
   output slot for both builds, publication averaged **9.56 s/plot** on
   SYCL and **8.35 s/plot** on native CUDA.
 - In **Tiny**, both builds spent about **1.7 s/member** matching rows.
   Arranging those rows into buckets took **12.36–12.40 s/member** on
-  SYCL and **1.09 s/member** on native CUDA. SYCL reserves one position
-  per row and scatters writes across host RAM. Native CUDA collects each
-  block’s rows by bucket and writes them to adjacent addresses. Completed
-  plots averaged **19.92–19.98 s** and **11.93–12.04 s**, respectively.
+  SYCL and **1.09 s/member** on native CUDA. The earlier SYCL kernel reserved
+  one position per row and scattered writes across host RAM. Native CUDA
+  collected each block’s rows by bucket and wrote them to adjacent addresses.
+  Completed plots averaged **19.92–19.98 s** and **11.93–12.04 s**, respectively.
 
 ## Ten-plot GPU tier benchmarks at k28 strength 2
 

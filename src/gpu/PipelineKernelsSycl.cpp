@@ -6,6 +6,7 @@
 #include "gpu/PipelineKernels.cuh"
 #include "gpu/SyclBackend.hpp"
 
+#include <algorithm>
 #include <sycl/sycl.hpp>
 
 namespace pos2gpu {
@@ -18,6 +19,22 @@ inline size_t global_for(uint64_t count)
 {
     size_t groups = static_cast<size_t>((count + kThreads - 1) / kThreads);
     return groups * kThreads;
+}
+
+// Count the rows from the left input in the first rank outputs. Equal keys
+// from the left input precede equal keys from the right input.
+template<class Size, class Left, class Right>
+Size left_merge_rank(Size rank, Size left_size, Size right_size, Left left, Right right)
+{
+    Size lo = rank > right_size ? rank - right_size : 0;
+    Size hi = rank < left_size ? rank : left_size;
+    while (lo < hi) {
+        Size const i = lo + (hi - lo + 1) / 2;
+        Size const j = rank - i;
+        if (j < right_size && left(i - 1) > right(j)) hi = i - 1;
+        else lo = i;
+    }
+    return lo;
 }
 
 } // namespace
@@ -149,41 +166,52 @@ void launch_merge_pairs_stable_2way_u32_u32(
     uint32_t* d_out_keys, uint32_t* d_out_vals, uint64_t total,
     sycl::queue& q)
 {
-    q.parallel_for(
-        sycl::nd_range<1>{ global_for(total), kThreads },
-        [=](sycl::nd_item<1> it) {
-            uint64_t p = it.get_global_id(0);
-            if (p >= total) return;
-
-            uint64_t lo = (p > nB) ? (p - nB) : 0;
-            uint64_t hi = (p < nA) ? p : nA;
-            while (lo < hi) {
-                uint64_t i = lo + (hi - lo + 1) / 2;
-                uint64_t j = p - i;
-                uint32_t a_prev = d_A_keys[i - 1];
-                uint32_t b_here = (j < nB) ? d_B_keys[j] : 0xFFFFFFFFu;
-                if (a_prev > b_here) {
-                    hi = i - 1;
+    if (!total) return;
+    constexpr unsigned rows_per_block = kThreads * 4;
+    size_t const blocks = 1 + (total - 1) / rows_per_block;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint64_t, 1> cuts{sycl::range<1>{2}, h};
+        sycl::local_accessor<uint32_t, 1> keys{sycl::range<1>{rows_per_block}, h};
+        sycl::local_accessor<uint32_t, 1> vals{sycl::range<1>{rows_per_block}, h};
+        h.parallel_for(sycl::nd_range<1>{blocks * kThreads, kThreads}, [=](sycl::nd_item<1> it) {
+            unsigned const lane = it.get_local_linear_id();
+            uint64_t const first = it.get_group_linear_id() * uint64_t{rows_per_block};
+            unsigned const count = static_cast<unsigned>(std::min(total - first, uint64_t{rows_per_block}));
+            // Input runs can live in mapped host RAM. Search their endpoints
+            // once per block, then read both spans consecutively over PCIe.
+            if (lane < 2) {
+                uint64_t const rank = lane == 0 ? first : first + count;
+                cuts[lane] = left_merge_rank(rank, nA, nB,
+                    [=](auto i) { return d_A_keys[i]; },
+                    [=](auto j) { return d_B_keys[j]; });
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            unsigned const a_count = static_cast<unsigned>(cuts[1] - cuts[0]);
+            uint64_t const b_first = first - cuts[0];
+            for (unsigned p = lane; p < count; p += kThreads) {
+                if (p < a_count) {
+                    keys[p] = d_A_keys[cuts[0] + p];
+                    vals[p] = d_A_vals[cuts[0] + p];
                 } else {
-                    lo = i;
+                    auto const j = b_first + (p - a_count);
+                    keys[p] = d_B_keys[j];
+                    vals[p] = d_B_vals[j];
                 }
             }
-            uint64_t i = lo;
-            uint64_t j = p - i;
-
-            bool take_a;
-            if (i >= nA)      take_a = false;
-            else if (j >= nB) take_a = true;
-            else              take_a = d_A_keys[i] <= d_B_keys[j];
-
-            if (take_a) {
-                d_out_keys[p] = d_A_keys[i];
-                d_out_vals[p] = d_A_vals[i];
-            } else {
-                d_out_keys[p] = d_B_keys[j];
-                d_out_vals[p] = d_B_vals[j];
+            it.barrier(sycl::access::fence_space::local_space);
+            unsigned const b_count = count - a_count;
+            for (unsigned p = lane; p < count; p += kThreads) {
+                unsigned const i = left_merge_rank(p, a_count, b_count,
+                    [=](auto v) { return keys[v]; },
+                    [=](auto v) { return keys[a_count + v]; });
+                unsigned const j = p - i;
+                bool const take_a = i < a_count && (j == b_count || keys[i] <= keys[a_count + j]);
+                unsigned const source = take_a ? i : a_count + j;
+                d_out_keys[first + p] = keys[source];
+                d_out_vals[first + p] = vals[source];
             }
-        }).wait();
+        });
+    }).wait();
 }
 
 } // namespace pos2gpu

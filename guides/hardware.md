@@ -179,8 +179,10 @@ pipeline checks other placements on the selected GPUs.
 
 ## Memory requirements
 
-At k=28, auto selection tries the persistent pool, then Plain, Compact,
-Minimal, and Tiny. Pinned is a separate manual tier, not a smaller automatic fallback.
+At k=28, automatic selection tries the persistent pool, then Plain, Compact,
+Minimal, and Tiny. You can also request Pinned explicitly. It uses the same
+partitioning and matching code as Tiny. At k28 strength 2 its declared VRAM
+requirement is 50 MiB higher. That can leave less memory for optional matching scratch.
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 

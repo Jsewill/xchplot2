@@ -6,6 +6,26 @@ Compare CPU-only generation on the same k, strength, output device and worker co
 
 ## Native CPU plotting
 
+### Four-machine CPU comparison with RAM output
+
+On December 11, 2026, the SYCL distribution’s native C++ CPU plotter ran
+one worker on each Linux host with automatic CPU tuning. Each result averages
+ten publication intervals after one excluded warmup. The time includes
+compression and publication of k28, strength-2 single-member files to tmpfs.
+Only CPU devices were selected. The Ryzen 7 5800X host was running a Chia node
+with farming stopped.
+
+| CPU | Logical CPUs available | Seconds per plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | 7.372 | 7.21–7.81 s | 7.88 GiB |
+| Ryzen 7 5800X | 16 | 17.723 | 17.03–20.23 s | 7.87 GiB |
+| Ryzen 9 5950X | 32 | 14.016 | 13.72–15.73 s | 7.89 GiB |
+| Ryzen 5 7500X3D | 12 | 17.724 | 16.63–21.89 s | 7.86 GiB |
+
+Peak RAM is the plotting process’s maximum resident set size. The logical
+CPU count is the starting allowance. Automatic tuning can use fewer lanes
+during a run. [CPU placement and memory use](#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
+
 ### December 11 workstation rerun
 
 The Intel Core Ultra 7 270K Plus used one native C++ CPU worker with

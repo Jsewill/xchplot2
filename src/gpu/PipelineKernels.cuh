@@ -102,11 +102,8 @@ void launch_permute_t2_scatter(
     uint64_t count,
     sycl::queue& q);
 
-// Stable 2-way merge of two sorted (key, value) runs via per-thread
-// merge-path binary search. A wins on ties (load-bearing for parity
-// with the pool path's CUB radix sort). Only the (uint32, uint32)
-// instantiation is currently used — both T1 and T2 streaming-merge
-// paths sort uint32 keys (match_info) by uint32 indices.
+// Merge two sorted runs of match_info keys and row indices. Equal keys in
+// A precede those in B, matching the persistent pool's stable radix sort.
 void launch_merge_pairs_stable_2way_u32_u32(
     uint32_t const* d_A_keys, uint32_t const* d_A_vals, uint64_t nA,
     uint32_t const* d_B_keys, uint32_t const* d_B_vals, uint64_t nB,

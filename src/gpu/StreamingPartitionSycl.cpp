@@ -1,24 +1,4 @@
-// StreamingPartitionSycl.cpp — SYCL implementation of
-// launch_streaming_partition_u32_u64.
-//
-// Two-pass algorithm:
-//   Pass 1 (histogram): kernel walks d_keys_in once, atomic-incs
-//     d_hist[bucket(key)]. D2H to host, exclusive-scan to get
-//     h_bucket_starts. H2D the starts into d_cursors (atomic
-//     write positions, initialized to bucket starts).
-//   Pass 2 (per-tile partition):
-//     For each tile of source positions [tile_off, tile_off + tile_n):
-//       H2D h_vals_in[tile_off..] → d_vals_tile (device)
-//       Partition kernel: for each i in tile, look up bucket from
-//         d_keys_in[tile_off+i], atomic-fetch-add d_cursors[bucket],
-//         write (key, val) to (h_part_keys[slot], h_part_vals[slot])
-//         via the USM-host pointers (zero-copy from kernel).
-//
-// USM-host writes from kernels: malloc_host allocations are
-// device-accessible via USM. The writes go across PCIe — random,
-// uncoalesced. That's the slow cost we accept in exchange for
-// keeping the device peak low.
-
+// Partition match keys and their value columns into buckets in mapped host memory.
 #include "gpu/StreamingPartition.cuh"
 #include "gpu/SyclBackend.hpp"
 
@@ -46,6 +26,95 @@ inline uint32_t bucket_of(uint32_t key, int top_bit_offset, int num_top_bits)
 {
     uint32_t const mask = (uint32_t{1} << num_top_bits) - 1u;
     return (key >> top_bit_offset) & mask;
+}
+
+constexpr unsigned kBlockRows = kThreads * 32;
+constexpr unsigned kBlockBucketBits = 8;
+static_assert(kThreads == (1u << kBlockBucketBits) && kBlockRows <= UINT16_MAX);
+
+using LocalCounter = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+    sycl::memory_scope::work_group, sycl::access::address_space::local_space>;
+using GlobalCounter = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+    sycl::memory_scope::device, sycl::access::address_space::global_space>;
+
+struct PartitionTile {
+    uint32_t const* keys;
+    uint64_t const* vals;
+    uint32_t const* vals2;
+    uint32_t* part_keys;
+    uint64_t* part_vals;
+    uint32_t* part_vals2;
+
+    void write(uint64_t row, uint32_t key, uint32_t position) const
+    {
+        part_keys[position] = key;
+        part_vals[position] = vals[row];
+        if (part_vals2) part_vals2[position] = vals2[row];
+    }
+};
+
+bool can_group_writes(sycl::device const& device, int bits)
+{
+    constexpr size_t local_bytes = kBlockRows * sizeof(uint16_t) + 2 * kThreads * sizeof(uint32_t);
+    return bits <= int(kBlockBucketBits) && device.is_gpu() &&
+           device.get_info<sycl::info::device::local_mem_size>() >= local_bytes;
+}
+
+sycl::event scatter_partition(sycl::queue& q, PartitionTile tile, uint64_t rows,
+                             int shift, int bits, uint32_t* cursors, bool group_writes)
+{
+    if (!group_writes) {
+        return q.parallel_for(sycl::nd_range<1>{global_for(rows), kThreads}, [=](sycl::nd_item<1> it) {
+            uint64_t const row = it.get_global_linear_id();
+            if (row >= rows) return;
+            auto const key = tile.keys[row];
+            tile.write(row, key, GlobalCounter(cursors[bucket_of(key, shift, bits)]).fetch_add(1));
+        });
+    }
+
+    size_t const blocks = (rows + kBlockRows - 1) / kBlockRows;
+    return q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint32_t, 1> next{sycl::range<1>{kThreads}, h};
+        sycl::local_accessor<uint32_t, 1> base{sycl::range<1>{kThreads}, h};
+        sycl::local_accessor<uint16_t, 1> order{sycl::range<1>{kBlockRows}, h};
+        h.parallel_for(sycl::nd_range<1>{blocks * kThreads, kThreads}, [=](sycl::nd_item<1> it) {
+            unsigned const lane = it.get_local_linear_id();
+            uint64_t const first = it.get_group_linear_id() * uint64_t{kBlockRows};
+            auto const count = static_cast<unsigned>(std::min(rows - first, uint64_t{kBlockRows}));
+            unsigned const buckets = 1u << bits;
+            next[lane] = 0;
+            it.barrier(sycl::access::fence_space::local_space);
+            for (unsigned row = lane; row < count; row += kThreads)
+                LocalCounter(next[bucket_of(tile.keys[first + row], shift, bits)]).fetch_add(1);
+            it.barrier(sycl::access::fence_space::local_space);
+
+            // Reserve one contiguous host span per populated bucket. A single
+            // lane scans the small histogram without a backend group collective.
+            uint32_t const population = next[lane];
+            if (population) base[lane] = GlobalCounter(cursors[lane]).fetch_add(population);
+            it.barrier(sycl::access::fence_space::local_space);
+            if (lane == 0) {
+                uint32_t start = 0;
+                for (unsigned bucket = 0; bucket < buckets; ++bucket) {
+                    auto const n = next[bucket];
+                    next[bucket] = start;
+                    if (n) base[bucket] -= start;
+                    start += n;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (unsigned row = lane; row < count; row += kThreads) {
+                auto const bucket = bucket_of(tile.keys[first + row], shift, bits);
+                order[LocalCounter(next[bucket]).fetch_add(1)] = static_cast<uint16_t>(row);
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (unsigned pos = lane; pos < count; pos += kThreads) {
+                uint64_t const row = first + order[pos];
+                uint32_t const key = tile.keys[row];
+                tile.write(row, key, base[bucket_of(key, shift, bits)] + pos);
+            }
+        });
+    });
 }
 
 // Default tile size: ~16 MiB of u64 values per tile = 2M entries.
@@ -195,6 +264,7 @@ void launch_streaming_partition_u32_u64(
         }
         spill_reader->submit(spill_reader->ctx, 0, 0, n0 * sizeof(uint64_t));
     }
+    bool const group_writes = can_group_writes(q.get_device(), num_top_bits);
     for (uint64_t t = 0; t < tiles; ++t) {
         uint64_t const tile_off = t * tile_size;
         if (tile_off >= count) break;
@@ -239,31 +309,9 @@ void launch_streaming_partition_u32_u64(
                      tile_n * sizeof(uint64_t)).wait();
         }
 
-        // Capture-by-value: the kernel writes through h_part_keys /
-        // h_part_vals which are USM-host pointers. SYCL guarantees
-        // these are device-accessible. AdaptiveCpp maps them through
-        // the CUDA backend's mapped-host mechanism (or equivalent on
-        // HIP/L0/CPU).
-        uint32_t* const part_keys = h_part_keys;
-        uint64_t* const part_vals = h_part_vals;
-        uint32_t const* const keys_tile = d_keys_in + tile_off;
-        auto scatter = q.parallel_for(
-            sycl::nd_range<1>{ global_for(tile_n), kThreads },
-            [=](sycl::nd_item<1> it) {
-                uint64_t const i = it.get_global_id(0);
-                if (i >= tile_n) return;
-                uint32_t const k = keys_tile[i];
-                uint64_t const v = d_vals_tile[i];
-                uint32_t const b = bucket_of(k, top_bit_offset, num_top_bits);
-                sycl::atomic_ref<uint32_t,
-                    sycl::memory_order::relaxed,
-                    sycl::memory_scope::device,
-                    sycl::access::address_space::global_space>
-                    cur(d_hist_cursors[b]);
-                uint32_t const pos = cur.fetch_add(1u);
-                part_keys[pos] = k;
-                part_vals[pos] = v;
-            });
+        auto scatter = scatter_partition(q, {d_keys_in + tile_off, d_vals_tile, nullptr,
+            h_part_keys, h_part_vals, nullptr}, tile_n, top_bit_offset, num_top_bits,
+            d_hist_cursors, group_writes);
         sycl_backend::finish_copy(q, scatter);
         check_gpu_output("T1 metadata partition scatter");
     }
@@ -411,6 +459,7 @@ void launch_streaming_partition_u32_u64_u32(
     };
 
     // Pass 2: per-tile partition with two parallel val streams.
+    bool const group_writes = can_group_writes(q.get_device(), num_top_bits);
     for (uint64_t t = 0; t < tiles; ++t) {
         uint64_t const tile_off = t * tile_size;
         if (tile_off >= count) break;
@@ -445,29 +494,9 @@ void launch_streaming_partition_u32_u64_u32(
         e_vals.wait();
         e_vals2.wait();
 
-        uint32_t* const part_keys  = h_part_keys;
-        uint64_t* const part_vals  = h_part_vals;
-        uint32_t* const part_vals2 = h_part_vals2;
-        uint32_t const* const keys_tile = d_keys_in + tile_off;
-        auto scatter = q.parallel_for(
-            sycl::nd_range<1>{ global_for(tile_n), kThreads },
-            [=](sycl::nd_item<1> it) {
-                uint64_t const i = it.get_global_id(0);
-                if (i >= tile_n) return;
-                uint32_t const k  = keys_tile[i];
-                uint64_t const v  = d_vals_tile[i];
-                uint32_t const v2 = d_vals2_tile[i];
-                uint32_t const b  = bucket_of(k, top_bit_offset, num_top_bits);
-                sycl::atomic_ref<uint32_t,
-                    sycl::memory_order::relaxed,
-                    sycl::memory_scope::device,
-                    sycl::access::address_space::global_space>
-                    cur(d_hist_cursors[b]);
-                uint32_t const pos = cur.fetch_add(1u);
-                part_keys[pos]  = k;
-                part_vals[pos]  = v;
-                part_vals2[pos] = v2;
-            });
+        auto scatter = scatter_partition(q, {d_keys_in + tile_off, d_vals_tile, d_vals2_tile,
+            h_part_keys, h_part_vals, h_part_vals2}, tile_n, top_bit_offset, num_top_bits,
+            d_hist_cursors, group_writes);
         sycl_backend::finish_copy(q, scatter);
         check_gpu_output("T2 metadata and xbits partition scatter");
     }
