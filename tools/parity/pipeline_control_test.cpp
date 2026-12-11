@@ -64,6 +64,36 @@ void pooled_match_routes()
             if (calibrated && split_cost < 2) assert(split_calls == 1 && fused_calls == (allowed == 0));
         }
     }
+
+    // The first k28 section can favor fused matching even when two-phase
+    // finishes the whole table sooner. Consume every bucket exactly once,
+    // including when the split loses its scratch after the first section.
+    for (unsigned buckets : {16u, 256u}) {
+        for (bool lose_scratch : {false, true}) {
+            MatchRoute choice = MatchRoute::unmeasured;
+            unsigned cursor = 0, split_buckets = 0;
+            auto visit = [&](unsigned first, unsigned last, bool split) {
+                assert(first == cursor && first < last && last <= buckets);
+                for (; cursor < last; ++cursor)
+                    MatchClock::ticks += split ? (cursor < 64 ? 4 : 1) : 2;
+            };
+            dispatch_match_routes<MatchClock>(&choice, 0, buckets,
+                [&](unsigned first, unsigned last) {
+                    if (lose_scratch && first >= 64) return false;
+                    visit(first, last, true);
+                    split_buckets += last - first;
+                    return true;
+                }, [&](unsigned first, unsigned last) { visit(first, last, false); });
+            assert(cursor == buckets);
+            if (buckets == 16) {
+                assert(choice == MatchRoute::fused && split_buckets == 2);
+            } else if (lose_scratch) {
+                assert(choice == MatchRoute::unmeasured && split_buckets == 32);
+            } else {
+                assert(choice == MatchRoute::two_phase && split_buckets == buckets / 2);
+            }
+        }
+    }
 }
 
 void match_dispatches()
