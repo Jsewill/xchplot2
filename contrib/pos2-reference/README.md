@@ -71,6 +71,27 @@ Fixtures are written directly as raw-v2 members; no legacy header conversion
 is performed. Files are removed when the test exits. Synthetic IDs are not
 farming keys; the Rust shim separately checks key and memo derivation.
 
+## Qualify standalone CPU generation
+
+The standalone tester uses the production CPU tables to generate one strength-2
+member. It writes a group with the upstream encoder and reconstructs and
+validates full proofs from the saved file for 32 fixed challenges. The tool
+reports generation, write and verification times and the number of full proofs.
+
+```sh
+cmake -S contrib/pos2-reference -B build-cpu-qualification -DCMAKE_BUILD_TYPE=Release \
+  -DXCHPLOT2_CPU_QUALIFICATION_ONLY=ON -DPOS2_REFERENCE_DIR="$PWD/third_party/pos2-chip"
+cmake --build build-cpu-qualification --parallel 2
+fixture=$(mktemp -d)
+build-cpu-qualification/xchplot2_cpu_qualification 18 "$fixture/k18.gplot"
+```
+
+Pass `28` and a new output name for the larger fixture. The tester checks
+available RAM before generation and uses up to four CPU threads. Both sizes
+use member and collection zero, group ID byte `ab` repeated 32 times and a
+112-byte zero memo. The build needs a C++20 compiler, CMake, Git and the
+pinned pos2-chip checkout. The executable uses the system C and C++ runtimes.
+
 ## Experimental grouped jobs
 
 The separate build also produces `pos2_reference_group` and builds the existing

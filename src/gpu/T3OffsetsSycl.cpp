@@ -101,15 +101,11 @@ namespace {
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
     uint64_t saved_count;
-    q.memcpy(&saved_count, d_out_count, sizeof(saved_count)).wait();
+    sycl_backend::copy_twophase_counter(q, &saved_count, d_out_count, "T3 two-phase output count readback");
     uint32_t* d_cand_l     = scratch.d_cand_l;
     uint32_t* d_cand_r     = scratch.d_cand_r;
     uint64_t* d_cand_count = scratch.d_cand_count;
     uint32_t* d_overflow   = scratch.d_overflow;
-    auto* d_cand_count_ull =
-        reinterpret_cast<unsigned long long*>(d_cand_count);
-    auto* d_out_count_ull =
-        reinterpret_cast<unsigned long long*>(d_out_count);
 
     // Sticky overflow flag, checked once after the bucket loop. A
     // skewed bucket that blows past cand_cap must fail LOUDLY —
@@ -194,11 +190,7 @@ namespace {
                         uint32_t target_r = d_sorted_mi[r] & target_mask;
                         if (target_r != target_l) break;
 
-                        sycl::atomic_ref<unsigned long long,
-                                         sycl::memory_order::relaxed,
-                                         sycl::memory_scope::device>
-                            cand_atomic{ *d_cand_count_ull };
-                        unsigned long long ci = cand_atomic.fetch_add(1ULL);
+                        auto const ci = reserve_match_slot(d_cand_count, cand_cap);
                         if (ci >= cand_cap) {
                             sycl::atomic_ref<uint32_t,
                                              sycl::memory_order::relaxed,
@@ -256,11 +248,7 @@ namespace {
                     uint64_t all_x_bits = (uint64_t(xb_l) << k) | uint64_t(xb_r);
                     uint64_t fragment   = pos2gpu::feistel_encrypt(fk_copy, all_x_bits);
 
-                    sycl::atomic_ref<unsigned long long,
-                                     sycl::memory_order::relaxed,
-                                     sycl::memory_scope::device>
-                        out_count_atomic{ *d_out_count_ull };
-                    unsigned long long out_idx = out_count_atomic.fetch_add(1ULL);
+                    auto const out_idx = reserve_match_slot(d_out_count, out_capacity);
                     if (out_idx >= out_capacity) return;
 
                     T3PairingGpu p;
@@ -344,15 +332,11 @@ namespace {
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
     uint64_t saved_count;
-    q.memcpy(&saved_count, d_out_count, sizeof(saved_count)).wait();
+    sycl_backend::copy_twophase_counter(q, &saved_count, d_out_count, "T3 two-phase output count readback");
     uint32_t* d_cand_l     = scratch.d_cand_l;
     uint32_t* d_cand_r     = scratch.d_cand_r;
     uint64_t* d_cand_count = scratch.d_cand_count;
     uint32_t* d_overflow   = scratch.d_overflow;
-    auto* d_cand_count_ull =
-        reinterpret_cast<unsigned long long*>(d_cand_count);
-    auto* d_out_count_ull =
-        reinterpret_cast<unsigned long long*>(d_out_count);
 
     // Sticky overflow flag — see run_t3_match_twophase.
     q.memset(d_overflow, 0, sizeof(uint32_t)).wait();
@@ -416,11 +400,7 @@ namespace {
                         uint32_t target_r = d_sorted_mi[r] & target_mask;
                         if (target_r != target_l) break;
 
-                        sycl::atomic_ref<unsigned long long,
-                                         sycl::memory_order::relaxed,
-                                         sycl::memory_scope::device>
-                            cand_atomic{ *d_cand_count_ull };
-                        unsigned long long ci = cand_atomic.fetch_add(1ULL);
+                        auto const ci = reserve_match_slot(d_cand_count, cand_cap);
                         if (ci >= cand_cap) {
                             sycl::atomic_ref<uint32_t,
                                              sycl::memory_order::relaxed,
@@ -476,11 +456,7 @@ namespace {
                     uint64_t all_x_bits = (uint64_t(xb_l) << k) | uint64_t(xb_r);
                     uint64_t fragment   = pos2gpu::feistel_encrypt(fk_copy, all_x_bits);
 
-                    sycl::atomic_ref<unsigned long long,
-                                     sycl::memory_order::relaxed,
-                                     sycl::memory_scope::device>
-                        out_count_atomic{ *d_out_count_ull };
-                    unsigned long long out_idx = out_count_atomic.fetch_add(1ULL);
+                    auto const out_idx = reserve_match_slot(d_out_count, out_capacity);
                     if (out_idx >= out_capacity) return;
 
                     T3PairingGpu p;
@@ -656,9 +632,7 @@ void launch_t3_match_section_pair_split(
     auto emit = [=](Pair pair, uint32_t const* tables) {
         auto const hash = pairing_smem(keys, d_meta_l_slice[pair.left], d_meta_r_slice[pair.right], tables);
         if (hash.r[3] & test_mask) return;
-        sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device>
-            count{*reinterpret_cast<unsigned long long*>(d_out_count)};
-        auto const idx = count.fetch_add(1);
+        auto const idx = reserve_match_slot(d_out_count, out_capacity);
         if (idx >= out_capacity) return;
         auto const bits = (uint64_t(d_xbits_l_slice[pair.left]) << k) | d_xbits_r_slice[pair.right];
         d_out_pairings[idx].proof_fragment = feistel_encrypt(fk, bits);

@@ -1587,7 +1587,7 @@ class DashboardTerminal
             struct sigaction prior{}, action{};
             if (::sigaction(SIGUSR1, nullptr, &prior) || (prior.sa_handler != SIG_DFL && prior.sa_handler != SIG_IGN)) return false;
             action.sa_handler = [](int) { reopen_signals_.fetch_add(1, std::memory_order_relaxed); };
-            ::sigemptyset(&action.sa_mask);
+            sigemptyset(&action.sa_mask);
             action.sa_flags = SA_RESTART;
             return ::sigaction(SIGUSR1, &action, nullptr) == 0;
         }();

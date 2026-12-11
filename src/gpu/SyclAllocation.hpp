@@ -4,6 +4,7 @@
 #include "gpu/CudaHalfShim.hpp"
 #include <sycl/sycl.hpp>
 #include <cstddef>
+#include <limits>
 #include <mutex>
 #include <shared_mutex>
 
@@ -18,10 +19,32 @@ inline std::shared_mutex& allocation_mutex()
     return mutex;
 }
 
+// Called inside the ordinary or optional allocation lock. On Apple Silicon
+// the Metal backend's shared-buffer allocator checks newBuffer for failure.
+// Its private-buffer allocator derives a GPU address even from a nil buffer.
+inline void* allocate_device(std::size_t bytes, sycl::queue& q)
+{
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+    auto const device = q.get_device();
+    if (device.get_backend() == sycl::backend::metal) {
+        if (bytes > device.get_info<sycl::info::device::max_mem_alloc_size>()) return nullptr;
+        return sycl::malloc_shared(bytes, q);
+    }
+#endif
+    return sycl::malloc_device(bytes, q);
+}
+
+template<class T>
+T* allocate_device(std::size_t count, sycl::queue& q)
+{
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(T)) return nullptr;
+    return static_cast<T*>(allocate_device(count * sizeof(T), q));
+}
+
 inline void* malloc_device(std::size_t bytes, sycl::queue& q)
 {
     std::shared_lock lock(allocation_mutex());
-    return sycl::malloc_device(bytes, q);
+    return allocate_device(bytes, q);
 }
 
 inline void* malloc_host(std::size_t bytes, sycl::queue& q)
@@ -33,7 +56,8 @@ inline void* malloc_host(std::size_t bytes, sycl::queue& q)
 template<class T>
 T* malloc_device(std::size_t count, sycl::queue& q)
 {
-    return static_cast<T*>(sycl_backend::malloc_device(count * sizeof(T), q));
+    std::shared_lock lock(allocation_mutex());
+    return allocate_device<T>(count, q);
 }
 
 // AdaptiveCpp removes errors from its process-wide list before invoking the
@@ -49,6 +73,13 @@ inline void deliver_async_errors(sycl::queue& q)
 {
     std::lock_guard lock(async_dispatch_mutex());
     q.throw_asynchronous();
+}
+
+inline void finish_copy(sycl::queue& q, sycl::event& event)
+{
+    event.wait();
+    // AdaptiveCpp's event does not retain the submitting queue's handler.
+    deliver_async_errors(q);
 }
 
 inline thread_local sycl::usm::alloc delivering_allocation_refusal = sycl::usm::alloc::unknown;

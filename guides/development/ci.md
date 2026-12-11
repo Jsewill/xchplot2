@@ -123,17 +123,39 @@ the GPU suites below.
 
 ### Apple Silicon
 
-The full CLI still needs a macOS port. Its CMake link group uses `RESCAN`,
-which CMake rejects for Darwin. The build also enables `plan`, `fill`, and
-`compute` only on Linux and Windows.
+On an M-series Mac, save the tester ZIP in Downloads, open it, and run this command in Terminal.
 
-Once a native test build is available, use an M-series Mac with macOS 26,
-the version tested by AdaptiveCpp's experimental Metal backend. Record the
-chip, unified memory, and macOS version. Check that `xchplot2 devices -v`
-lists the Apple GPU, generate a k28 strength-2 member with a fixed identity,
-compare it with the CPU reference, and run `verify --full`. Measure peak
-unified memory and seconds per completed member. The matching kernels use
-64-bit atomics that Metal currently emulates. [AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md)
+```bash
+bash "$HOME/Downloads/xchplot2-apple-test/run-test.sh"
+```
+
+The kit tests the graphics device, generates one small CPU plot and one
+farming-size k28 strength-2 plot, and checks the exact file hashes and full
+proofs. It uses synthetic plot identities and a private temporary directory.
+Allow 1 GiB of temporary disk space. The CPU check uses up to four threads.
+The script runs offline, removes each plot, and prints the path of the
+results file to send back.
+
+The CPU and Metal hardware checks run on macOS 15 and later. A kit containing
+the experimental Metal plotter also exercises `batch --devices gpu0` on macOS 26
+and verifies the resulting plot on the CPU. The report names each check it
+actually ran. If the small GPU check fails, the script skips the larger GPU
+plot and continues the CPU checks. Send the report even if a check fails.
+Use `--smoke` for just the small k18 fixture. Its time does
+not predict k28 farming performance.
+
+The native CMake CLI supports ordinary CPU member generation and verification.
+The Metal build uses AdaptiveCpp's generic SYCL target. The farm and
+compute-pool commands currently build on Linux and Windows.
+[AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/b03d4fff3acab736c444cbdda4b3f7b845ffaa34/doc/install-metal.md)
+
+For a new kit, run the manual Apple Silicon qualification workflow. It builds
+the CPU tester on macOS 15 and the Metal runtime on macOS 26. A fresh macOS
+26 runner checks the extracted combined archive with a small fixed plot.
+Send volunteers the verified `xchplot2-apple-silicon.zip` or a direct
+download link. The Actions artifact link requires a GitHub login.
+Physical-device checks use the same kit with the default k28 run.
+[Workflow](../../.github/workflows/apple-silicon.yml)
 
 ## GPU CI
 

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "host/CpuPlotMemory.hpp"
+#include "host/JoiningThread.hpp"
 #include "pos/ProofCore.hpp"
 
 #include <algorithm>
@@ -15,7 +16,6 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
-#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -133,7 +133,7 @@ public:
             }
         };
         {
-            std::vector<std::jthread> threads;
+            std::vector<JoiningThread> threads;
             threads.reserve(active - 1);
             for (unsigned lane = 1; lane < active; ++lane) threads.emplace_back(run, lane);
             run(0);

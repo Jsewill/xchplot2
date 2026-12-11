@@ -689,6 +689,11 @@ inline int resize_file(int fd, Offset bytes) { return ::ftruncate(fd, bytes); }
 inline int flush(int fd, FileUse = FileUse::group)
 {
     int result;
+#ifdef __APPLE__
+    // Darwin fsync alone can leave a completed publication in the drive cache.
+    do { result = ::fcntl(fd, F_FULLFSYNC, 0); } while (result && errno == EINTR);
+    if (!result || (errno != ENOTSUP && errno != ENOTTY && errno != EINVAL)) return result;
+#endif
     do { result = ::fsync(fd); } while (result && errno == EINTR);
 #ifdef __linux__
     if (result && (errno == EINVAL || errno == EOPNOTSUPP || errno == ENOSYS)) {
@@ -756,6 +761,16 @@ inline auto modified_time(Stat const& value)
     return value.st_mtim;
 #endif
 }
+inline auto changed_time(Stat const& value)
+{
+#ifdef __APPLE__
+    return value.st_ctimespec;
+#else
+    return value.st_ctim;
+#endif
+}
+template<class Time> inline bool same_time(Time a, Time b)
+{ return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec; }
 inline bool same_file(Stat const& a, Stat const& b)
 {
 #ifdef _WIN32

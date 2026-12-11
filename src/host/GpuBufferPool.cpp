@@ -23,6 +23,9 @@
 #include "gpu/SyclDeviceList.hpp"
 #include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+#include "gpu/MetalMemory.hpp"
+#endif
 #include "host/PoolSizing.hpp"
 #include "host/VramBudget.hpp"
 #include "host/VramProbe.hpp"  // validate_sysman_reading — Level Zero probe sanity
@@ -60,6 +63,14 @@ DeviceMemInfo observed_device_memory()
     if (!device_memory_probe(sycl_backend::current_device_id(), memory.free_bytes, memory.total_bytes))
         throw InsufficientVramError("Cannot query free device memory; refusing an unverified VRAM budget");
     memory.free_bytes = std::min(memory.free_bytes, memory.total_bytes);
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+    if (sycl_backend::queue().get_device().get_backend() == sycl::backend::metal) {
+        auto const host = group_grow::profile_detail::memory_bound();
+        if (!host.observed) throw InsufficientHostMemoryError("Cannot measure available unified RAM for Metal");
+        auto const usable = host.available - std::min<uint64_t>(host.available, host_memory_reserve());
+        memory.shared_bytes = std::min<uint64_t>(memory.free_bytes, usable);
+    }
+#endif
     return memory;
 }
 
@@ -207,7 +218,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     // driver's queued malloc error before any sibling dispatches it.
     auto allocate = [&](size_t bytes, char const* what) {
         auto* ptr = sycl_backend::try_allocation(q, sycl::usm::alloc::device,
-            [&] { return sycl::malloc_device(bytes, q); });
+            [&] { return sycl_backend::allocate_device(bytes, q); });
         if (!ptr) throw pool_allocation_error(bytes, what);
         return ptr;
     };
@@ -234,7 +245,7 @@ void* GpuBufferPool::ensure_pair_a()
     if (d_pair_a) return d_pair_a;
     sycl::queue& q = sycl_backend::queue();
     d_pair_a = sycl_backend::try_allocation(q, sycl::usm::alloc::device,
-        [&] { return sycl::malloc_device(pair_a_bytes, q); });
+        [&] { return sycl_backend::allocate_device(pair_a_bytes, q); });
     if (!d_pair_a) {
         // Xs was already submitted. Surface any execution fault before
         // reporting the device allocation refusal.
@@ -686,7 +697,7 @@ bool host_memory_probe(size_t& free_bytes, size_t& total_bytes)
 // vendor in it. SYCL index 1 here is the Arc, and HIP device 1 does not exist.
 namespace {
 
-enum class ProbeRuntime { None, Cuda, Hip, LevelZero, OpenCl };
+enum class ProbeRuntime { None, Cuda, Hip, LevelZero, OpenCl, Metal };
 
 struct ProbeTarget {
     ProbeRuntime  runtime = ProbeRuntime::None;
@@ -695,6 +706,7 @@ struct ProbeTarget {
                                    // sanity-checking whatever the runtime says
     std::optional<bool> host_unified_memory;
     std::optional<sycl::device> opencl;
+    uint64_t metal_registry = 0;
 };
 
 ProbeTarget probe_target_for(int device_ordinal)
@@ -729,6 +741,9 @@ ProbeTarget probe_target_for(int device_ordinal)
               : (backend == sycl::backend::hip)        ? ProbeRuntime::Hip
               : (backend == sycl::backend::level_zero) ? ProbeRuntime::LevelZero
               : (backend == sycl::backend::ocl)        ? ProbeRuntime::OpenCl
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+              : (backend == sycl::backend::metal)      ? ProbeRuntime::Metal
+#endif
                                                        : ProbeRuntime::None;
             t.global_mem =
                 devs[idx].get_info<sycl::info::device::global_mem_size>();
@@ -738,6 +753,11 @@ ProbeTarget probe_target_for(int device_ordinal)
                 int rank = 0;
                 if (rt == ProbeRuntime::OpenCl) {
                     t.opencl = devs[idx];
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+                } else if (rt == ProbeRuntime::Metal) {
+                    t.metal_registry = sycl_backend::metal_registry_id(devs[idx]);
+                    t.host_unified_memory = devs[idx].get_info<sycl::info::device::host_unified_memory>();
+#endif
                 } else if (rt == ProbeRuntime::LevelZero) {
                     rank = sysman_rank_for_pci(gpu_physical_identity(int(idx)));
                 } else {
@@ -809,6 +829,18 @@ bool device_memory_probe(int device_ordinal,
     ProbeTarget const target = probe_target_for(device_ordinal);
     if (physical_space && !target.opencl && target.host_unified_memory.value_or(true)) return false;
 
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+    if (target.runtime == ProbeRuntime::Metal) {
+        if (physical_space || !target.host_unified_memory.value_or(false)) return false;
+        auto const native = unified_metal_memory(target.metal_registry);
+        auto const host = group_grow::profile_detail::memory_bound();
+        uint64_t free = 0, total = 0;
+        if (!native || !host.observed || !metal_memory_reading(host.available, host.capacity, target.global_mem,
+            native->recommended, native->allocated, free, total)) return false;
+        free_bytes = free; total_bytes = total;
+        return true;
+    }
+#endif
 #ifdef XCHPLOT2_HAVE_CUB
     if (target.runtime == ProbeRuntime::Cuda) {
         std::size_t f = 0;
@@ -838,7 +870,7 @@ std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident, [
     size_t free = 0, total = 0;
     auto const target = probe_target_for(device_ordinal);
     if (target.opencl) {
-        if (sycl_backend::opencl_plotting_error(*target.opencl)) return {};
+        if (sycl_backend::plotting_error(*target.opencl)) return {};
         if (!sycl_backend::opencl_memory_probe(*target.opencl, free, total, false, resident)) return {};
     } else {
         if (!device_memory_probe(device_ordinal, free, total)) return {};
@@ -942,9 +974,9 @@ size_t streaming_peak_bytes(int k, int strength)
 
 StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free)
 {
-    for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal})
-        if (vram_fits(free, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin())) return tier;
-    return StreamingTier::Tiny;
+    return first_fitting_streaming_tier([&](StreamingTier tier) {
+        return vram_fits(free, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin());
+    });
 }
 
 size_t streaming_plain_peak_bytes(int k, int strength)
@@ -1025,6 +1057,18 @@ size_t streaming_minimal_host_bytes(int k, int strength)
 size_t streaming_tiny_host_bytes(int k, int strength)
 {
     return streaming_host_bytes(k, 80) + streaming_match_index_growth(k, strength);
+}
+
+size_t streaming_tier_host_bytes(int k, int strength, StreamingTier tier)
+{
+    switch (tier) {
+    case StreamingTier::Plain: return streaming_plain_host_bytes(k);
+    case StreamingTier::Compact: return streaming_compact_host_bytes(k);
+    case StreamingTier::Minimal: return streaming_minimal_host_bytes(k, strength);
+    case StreamingTier::Tiny:
+    case StreamingTier::Pinned: return streaming_tiny_host_bytes(k, strength);
+    }
+    throw std::invalid_argument("unknown streaming tier");
 }
 
 size_t host_memory_reserve()

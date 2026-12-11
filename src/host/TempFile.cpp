@@ -21,7 +21,11 @@
 #include "host/WindowsFile.hpp"
 #else
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#else
 #include <sys/vfs.h>    // statfs / struct statfs — dir_is_ram_backed
+#endif
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/magic.h>
@@ -170,6 +174,9 @@ bool TempFile::dir_is_ram_backed(std::string const& dir)
     if (::statfs(resolved.c_str(), &st) != 0) {
         return false;  // can't probe — do not block spilling on an unknown fs
     }
+#ifdef __APPLE__
+    return std::strcmp(st.f_fstypename, "tmpfs") == 0 || std::strcmp(st.f_fstypename, "ramfs") == 0;
+#else
     // RAM-backed filesystem magics (linux/magic.h), hardcoded so the check
     // has no dependency on that header across toolchains. Compare the low 32
     // bits: f_type's width and signedness vary by platform, but every magic
@@ -182,6 +189,7 @@ bool TempFile::dir_is_ram_backed(std::string const& dir)
     return fsmagic == kTmpfsMagic
         || fsmagic == kRamfsMagic
         || fsmagic == kHugetlbfsMagic;
+#endif
 #endif
 }
 

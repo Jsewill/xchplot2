@@ -2,12 +2,15 @@ include_guard(GLOBAL)
 
 # Patch private copies, then update compiler inputs only when their bytes change.
 function(xchplot2_patch_headers source_dir output_dir)
-    cmake_parse_arguments(PARSE_ARGV 2 overlay "" "ARM_PATCH" "HEADERS;PATCHES")
+    cmake_parse_arguments(PARSE_ARGV 2 overlay "FULL_TREE" "ARM_PATCH" "HEADERS;PATCHES")
     if(overlay_ARM_PATCH AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        # Relative includes in pos2-chip must see the same ARM platform headers.
+        set(overlay_FULL_TREE ON)
+        list(PREPEND overlay_PATCHES "${overlay_ARM_PATCH}")
+    endif()
+    if(overlay_FULL_TREE)
+        # Relative includes in pos2-chip must see the same private platform headers.
         file(GLOB_RECURSE overlay_HEADERS CONFIGURE_DEPENDS LIST_DIRECTORIES false
             RELATIVE "${source_dir}" "${source_dir}/*")
-        list(PREPEND overlay_PATCHES "${overlay_ARM_PATCH}")
     endif()
     set(stage "${output_dir}-patch")
     foreach(header IN LISTS overlay_HEADERS)

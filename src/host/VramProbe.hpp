@@ -94,6 +94,18 @@ struct VramReading {
     std::uint64_t total_physical = 0;
 };
 
+// Apple GPU resources and CPU allocations draw from the same RAM. Host free
+// already excludes resident Metal buffers; subtract process usage only from
+// the Metal working-set ceiling. Neither counter measures dedicated VRAM.
+inline bool metal_memory_reading(uint64_t host_free, uint64_t host_total, uint64_t device_cap,
+                                 uint64_t recommended, uint64_t allocated, uint64_t& free, uint64_t& total)
+{
+    if (!host_total || host_free > host_total || !device_cap || !recommended) return false;
+    total = std::min({host_total, device_cap, recommended});
+    free = std::min(host_free, total - std::min(total, allocated));
+    return true;
+}
+
 // Validate a sysman (free, total) pair against the device's own global memory
 // size, and normalise it into the allocatable space the tier picker works in.
 //

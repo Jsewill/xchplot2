@@ -37,6 +37,7 @@
 #include "gpu/Sort.cuh"
 #include "gpu/SortDistributedPeer.hpp"  // peer-path scatter kernels (Phase 2.4b)
 #include "host/MultiGpuShardBufferPool.hpp"
+#include "host/JoiningThread.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -44,7 +45,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace pos2gpu {
@@ -305,7 +305,7 @@ void launch_sort_pairs_u32_u32_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -348,7 +348,7 @@ void launch_sort_pairs_u32_u32_distributed(
     // [dest_offset[s][d], dest_offset[s][d] + counts_src_dst[s][d])
     // slices of recv_*[d], so no atomics needed.
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -579,7 +579,7 @@ void launch_sort_keys_u64_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -615,7 +615,7 @@ void launch_sort_keys_u64_distributed(
     }
 
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -904,7 +904,7 @@ void launch_sort_pairs_u32_u64_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -942,7 +942,7 @@ void launch_sort_pairs_u32_u64_distributed(
     }
 
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -1248,7 +1248,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
     std::vector<std::vector<std::size_t>> counts_src_dst(
         N, std::vector<std::size_t>(N, 0));
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {
@@ -1288,7 +1288,7 @@ void launch_sort_pairs_u32_u64u32_distributed(
     }
 
     {
-        std::vector<std::jthread> threads;
+        std::vector<JoiningThread> threads;
         threads.reserve(N);
         for (std::size_t s = 0; s < N; ++s) {
             threads.emplace_back([&, s] {

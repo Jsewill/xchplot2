@@ -42,7 +42,7 @@ struct GpuSolverFilter::Impl {
         size_t free = 0, total = 0;
         if (!device_memory_probe(device_id, free, total) || words * sizeof(uint32_t) > free / 2) return nullptr;
         return sycl_backend::try_allocation(*queue, sycl::usm::alloc::device,
-            [&] { return sycl::malloc_device<uint32_t>(words, *queue); });
+            [&] { return sycl_backend::allocate_device<uint32_t>(words, *queue); });
     }
     void upload(uint32_t* dst, uint32_t const* src, size_t words)
     {

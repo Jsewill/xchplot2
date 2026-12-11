@@ -6,6 +6,28 @@
 
 namespace pos2gpu {
 
+// The Metal matcher writes at most UINT32_MAX rows. Preserve the actual
+// attempted 64-bit count even for pathological duplicate inputs. Publishing a
+// carry before wrapping the low word prevents a later reservation from
+// overwriting a row in an already completed bucket. All changes to the low
+// word are RMWs. A reader after its wrap acquires the published carry through
+// that release sequence. A losing carry is removed after its own increment.
+template<class Atomic, class Fence>
+uint64_t reserve_narrow_match_slot(Atomic low, Atomic high, Fence fence)
+{
+    auto value = low.load();
+    while (value != UINT32_MAX) {
+        if (low.compare_exchange_weak(value, value + 1)) {
+            fence();
+            return high.load() == 0 ? uint64_t(value) : UINT64_MAX;
+        }
+    }
+    high.fetch_add(1);
+    fence();
+    if (low.fetch_add(1) != UINT32_MAX) high.fetch_sub(1);
+    return UINT64_MAX;
+}
+
 enum class MatchRoute { unmeasured, two_phase, fused };
 
 // Compare equal ranges of real buckets once per pooled table. Both matchers

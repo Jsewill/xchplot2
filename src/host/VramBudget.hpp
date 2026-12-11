@@ -11,6 +11,14 @@ namespace pos2gpu {
 
 enum class StreamingTier { Plain, Compact, Minimal, Tiny, Pinned };
 
+template<class Fits>
+StreamingTier first_fitting_streaming_tier(Fits fits)
+{
+    for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal})
+        if (fits(tier)) return tier;
+    return StreamingTier::Tiny;
+}
+
 inline char const* streaming_tier_name(StreamingTier tier)
 {
     switch (tier) {

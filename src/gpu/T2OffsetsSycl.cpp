@@ -163,15 +163,11 @@ namespace {
     if (!scratch_p) return false;   // over budget or OOM → single-kernel path
     auto& scratch = *scratch_p;
     uint64_t saved_count;
-    q.memcpy(&saved_count, d_out_count, sizeof(saved_count)).wait();
+    sycl_backend::copy_twophase_counter(q, &saved_count, d_out_count, "T2 two-phase output count readback");
     uint32_t* d_cand_l     = scratch.d_cand_l;
     uint32_t* d_cand_r     = scratch.d_cand_r;
     uint64_t* d_cand_count = scratch.d_cand_count;
     uint32_t* d_overflow   = scratch.d_overflow;
-    auto* d_cand_count_ull =
-        reinterpret_cast<unsigned long long*>(d_cand_count);
-    auto* d_out_count_ull =
-        reinterpret_cast<unsigned long long*>(d_out_count);
 
     // Sticky overflow flag, checked once after the bucket loop —
     // silent candidate truncation would produce a plot that farms
@@ -240,11 +236,7 @@ namespace {
                         uint32_t target_r = d_sorted_mi[r] & target_mask;
                         if (target_r != target_l) break;
 
-                        sycl::atomic_ref<unsigned long long,
-                                         sycl::memory_order::relaxed,
-                                         sycl::memory_scope::device>
-                            cand_atomic{ *d_cand_count_ull };
-                        unsigned long long ci = cand_atomic.fetch_add(1ULL);
+                        auto const ci = reserve_match_slot(d_cand_count, cand_cap);
                         if (ci >= cand_cap) {
                             sycl::atomic_ref<uint32_t,
                                              sycl::memory_order::relaxed,
@@ -310,11 +302,7 @@ namespace {
                     uint32_t x_bits_r = static_cast<uint32_t>((meta_r >> k) >> half_k);
                     uint32_t x_bits   = (x_bits_l << half_k) | x_bits_r;
 
-                    sycl::atomic_ref<unsigned long long,
-                                     sycl::memory_order::relaxed,
-                                     sycl::memory_scope::device>
-                        out_count_atomic{ *d_out_count_ull };
-                    unsigned long long out_idx = out_count_atomic.fetch_add(1ULL);
+                    auto const out_idx = reserve_match_slot(d_out_count, out_capacity);
                     if (out_idx >= out_capacity) return;
 
                     d_out_meta [out_idx] = meta_result;
@@ -445,9 +433,7 @@ void launch_t2_match_section_pair_split(
     auto emit = [=](Pair pair, uint32_t const* tables) {
         auto const hash = pairing_smem(keys, pair.left, pair.right, tables);
         if (hash.r[3] & test_mask) return;
-        sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device>
-            count{*reinterpret_cast<unsigned long long*>(d_out_count)};
-        auto const idx = count.fetch_add(1);
+        auto const idx = reserve_match_slot(d_out_count, out_capacity);
         if (idx >= out_capacity) return;
         uint64_t const meta = uint64_t(hash.r[1]) | (uint64_t(hash.r[2]) << 32);
         d_out_meta[idx] = meta & meta_mask;

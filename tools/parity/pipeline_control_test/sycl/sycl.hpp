@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -19,8 +20,9 @@ struct event {
 };
 struct queue {
     unsigned* waits = nullptr;
+    std::function<void()> deliver = {};
     void wait() { if (waits) ++*waits; }
-    void throw_asynchronous() {}
+    void throw_asynchronous() { if (deliver) deliver(); }
     event memcpy(void* dest, void const* src, std::size_t bytes) {
         std::memcpy(dest, src, bytes);
         return {waits};

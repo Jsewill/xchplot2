@@ -1791,7 +1791,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             char const* auto_note = d.requires_explicit_index ? "  (integrated Intel Level Zero requires an explicit index. Select CPU for production)" :
                 !d.memory_probe_available ? "  (no matching free-memory counter for plotting)" :
                 d.auto_dispatchable ? "" : "  (auto-dispatch skips this — explicit --devices only)";
-            std::printf("  %-7s%-32s %5zu MiB VRAM", tag.c_str(), d.name.c_str(), vram_mb);
+            char const* memory_label = "VRAM";
+            if (d.host_unified_memory.value_or(false))
+                memory_label = d.backend == "metal" ? "unified GPU working set" : "shared GPU memory";
+            std::printf("  %-7s%-32s %5zu MiB %s", tag.c_str(), d.name.c_str(), vram_mb, memory_label);
             if (!quiet) std::printf("  --devices %s", pos2gpu::device_label(int(d.id)).c_str());
             if (verbose) std::printf("  backend=%s CUs=%u sort:%s physical=%s", d.backend.c_str(), d.cu_count, sort_hint,
                 d.physical_identity.empty() ? "unknown" : d.physical_identity.c_str());

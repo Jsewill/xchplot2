@@ -26,6 +26,7 @@
 
 #include "gpu/MatchDispatch.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -161,6 +162,18 @@ private:
 struct DeviceMemInfo {
     size_t free_bytes  = 0;
     size_t total_bytes = 0;
+    // Metal host USM and device USM draw from one physical working set.
+    // Keep its measured headroom independent of the device-only --max-vram.
+    std::optional<uint64_t> shared_bytes{};
+
+    uint64_t host_budget(uint64_t worker_ram, uint64_t device_bytes) const {
+        if (!shared_bytes) return worker_ram;
+        auto const available = std::min(worker_ram, *shared_bytes);
+        return available - std::min(available, device_bytes);
+    }
+    uint64_t device_budget(uint64_t worker_ram, uint64_t host_bytes) const {
+        return shared_bytes ? std::min<uint64_t>(free_bytes, host_budget(worker_ram, host_bytes)) : free_bytes;
+    }
 };
 DeviceMemInfo query_device_memory();
 // The same adapter reading before applying the plotting limit.
@@ -343,6 +356,7 @@ size_t streaming_plain_host_bytes(int k);
 size_t streaming_compact_host_bytes(int k);
 size_t streaming_minimal_host_bytes(int k, int strength = 2);
 size_t streaming_tiny_host_bytes(int k, int strength = 2);
+size_t streaming_tier_host_bytes(int k, int strength, StreamingTier tier);
 
 // Host RAM held back from pinned allocation, so the OS and other tenants keep
 // a working set. Override with --reserve-ram.

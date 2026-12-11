@@ -1,0 +1,161 @@
+name: Apple Silicon qualification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tester:
+    name: Build and run the portable tester (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the ARM64 CPU and Metal hardware tests
+        run: |
+          kit="$RUNNER_TEMP/xchplot2-apple-test"
+          mkdir -p "$kit/bin" "$kit/licenses"
+          cmake -S contrib/pos2-reference -B "$RUNNER_TEMP/qualification" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DXCHPLOT2_CPU_QUALIFICATION_ONLY=ON
+          cmake --build "$RUNNER_TEMP/qualification" --parallel 2 --target xchplot2_cpu_qualification
+          cp "$RUNNER_TEMP/qualification/xchplot2_cpu_qualification" "$kit/bin/"
+          xcrun swiftc -O -target arm64-apple-macos15.0 tools/sanity/apple_metal.swift -o "$kit/bin/check-metal"
+          cp scripts/test/apple-silicon.sh "$kit/run-test.sh"
+          cp LICENSE NOTICE "$kit/licenses/"
+          upstream="$RUNNER_TEMP/qualification/_deps/pos2_reference-src"
+          cp "$upstream/LICENSE" "$kit/licenses/pos2-chip.txt"
+          cp "$upstream/lib/fse/LICENSE" "$kit/licenses/fse.txt"
+          for exe in "$kit"/bin/*; do
+            file "$exe"
+            codesign --verify --strict "$exe"
+            otool -L "$exe"
+          done
+      - name: Run the extracted tester with a clean path
+        run: |
+          cd "$RUNNER_TEMP"
+          zip -q -r xchplot2-apple-test.zip xchplot2-apple-test
+          mkdir clean
+          unzip -q xchplot2-apple-test.zip -d clean
+          PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash clean/xchplot2-apple-test/run-test.sh --smoke
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/xchplot2-apple-test.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+  metal:
+    name: Build the macOS 26 Metal plotter
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install native build tools
+        id: tools
+        run: |
+          brew install llvm@20 lld@20 libomp boost ninja cargo-about
+          { xcodebuild -version; brew list --versions llvm@20 lld@20 libomp boost; } > "$RUNNER_TEMP/metal-tools"
+          echo "versions=$(shasum -a 256 "$RUNNER_TEMP/metal-tools" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: toolchain
+        with:
+          path: ${{ github.workspace }}/.apple-toolchain
+          key: xchplot2-arm64-metal-${{ steps.tools.outputs.versions }}-${{ hashFiles('ci/release/build-adaptivecpp-macos.sh') }}
+      - name: Build the pinned Metal-enabled AdaptiveCpp
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: bash ci/release/build-adaptivecpp-macos.sh "$GITHUB_WORKSPACE/.apple-toolchain"
+      - name: Build the native CLI and real SYCL kernel checks
+        run: |
+          llvm_prefix=$(brew --prefix llvm@20)
+          cmake -S . -B "$RUNNER_TEMP/xchplot2" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BUILD_CUDA=OFF \
+            -DXCHPLOT2_FETCH_ADAPTIVECPP=OFF -DACPP_TARGETS=generic \
+            -DCMAKE_C_COMPILER="$llvm_prefix/bin/clang" -DCMAKE_CXX_COMPILER="$llvm_prefix/bin/clang++" \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DCMAKE_EXE_LINKER_FLAGS=-Wl,-headerpad_max_install_names \
+            -DAdaptiveCpp_DIR="$GITHUB_WORKSPACE/.apple-toolchain/lib/cmake/AdaptiveCpp"
+          cmake --build "$RUNNER_TEMP/xchplot2" --parallel 3 --target xchplot2 hellosycl sycl_g_x_parity sycl_t1_parity
+      - name: Assemble the portable Metal runtime
+        run: |
+          prefix="$GITHUB_WORKSPACE/.apple-toolchain"
+          kit="$RUNNER_TEMP/runtime/metal"
+          python3 ci/release/package-apple-test.py "$RUNNER_TEMP/xchplot2/tools/xchplot2/xchplot2" "$prefix" "$kit"
+          cp -R "$prefix/share/licenses/." "$kit/licenses/"
+          test -s "$kit/licenses/metal-cpp.txt"
+          cp ci/release/llvm-third-party.txt "$kit/licenses/"
+          rustup component add rust-docs
+          rust_docs="$(rustc --print sysroot)/share/doc/rust"
+          mkdir -p "$kit/licenses/rust-standard-library"
+          cp "$rust_docs/COPYRIGHT-library.html" "$kit/licenses/rust-standard-library/"
+          cp -R "$rust_docs/licenses" "$kit/licenses/rust-standard-library/"
+          cargo about generate --locked --fail --manifest-path keygen-rs/Cargo.toml --target aarch64-apple-darwin \
+            --output-file "$kit/licenses/rust.txt" ci/release/licenses.hbs
+          tar -C "$RUNNER_TEMP/runtime" -czf "$RUNNER_TEMP/apple-metal.tar.gz" metal
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/apple-metal.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
+      - name: Exercise the device and the plotting hash against the CPU
+        env:
+          ACPP_VISIBILITY_MASK: metal
+        run: |
+          "$RUNNER_TEMP/xchplot2/tools/sanity/hellosycl"
+          "$RUNNER_TEMP/xchplot2/tools/parity/sycl_g_x_parity"
+          "$RUNNER_TEMP/xchplot2/tools/parity/sycl_t1_parity" --k 18 --strength 2
+
+  qualify:
+    name: Run the relocated CPU and GPU kit on a fresh Mac
+    needs: [tester, metal]
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: xchplot2-apple-test.zip
+          path: inputs
+          skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: apple-metal.tar.gz
+          path: inputs
+          skip-decompress: true
+      - name: Package the physical Mac tester
+        run: |
+          cd "$RUNNER_TEMP"
+          unzip -q "$GITHUB_WORKSPACE/inputs/xchplot2-apple-test.zip"
+          tar -xzf "$GITHUB_WORKSPACE/inputs/apple-metal.tar.gz" -C xchplot2-apple-test
+          zip -q -r xchplot2-apple-silicon.zip xchplot2-apple-test
+      - name: Prepare the extracted kit on a fresh Metal device
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir checked
+          unzip -q xchplot2-apple-silicon.zip -d checked
+          # The hosted 7 GiB VM caches its runner image. Release that file
+          # cache on the disposable runner before applying normal GPU admission.
+          sudo -n purge
+      - name: Repeat the full Metal plot and proof check
+        run: |
+          cd "$RUNNER_TEMP/checked/xchplot2-apple-test"
+          # A previous intermittent driver timeout surfaced only on a later run.
+          for sample in 1 2 3; do
+            echo "Plot and verify, sample $sample"
+            PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash ./run-test.sh --smoke
+          done
+          grep -lF 'PASS  k18 Metal plot matched the reference' results-* > "$RUNNER_TEMP/metal-passes"
+          test "$(wc -l < "$RUNNER_TEMP/metal-passes")" -eq 3
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/xchplot2-apple-silicon.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 30

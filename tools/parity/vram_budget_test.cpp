@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "host/VramBudget.hpp"
+#include "host/GpuBufferPool.hpp"
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -11,6 +12,19 @@ int main()
     using namespace pos2gpu;
     constexpr std::uint64_t MiB = 1ULL << 20, GiB = 1ULL << 30;
     constexpr std::uint64_t buffer = 128 * MiB;
+    // A CPU peer and --max-host-ram can restrict the GPU worker's share.
+    // --max-vram limits its device allocations independently.
+    DeviceMemInfo unified{6 * GiB, 6 * GiB, 10 * GiB};
+    assert(unified.host_budget(9 * GiB, 4 * GiB) == 5 * GiB);
+    assert(unified.device_budget(9 * GiB, 7 * GiB) == 2 * GiB);
+    assert(unified.device_budget(12 * GiB, 2 * GiB) == 6 * GiB);
+    assert(unified.host_budget(12 * GiB, 11 * GiB) == 0);
+    assert(unified.device_budget(4 * GiB, 5 * GiB) == 0);
+    auto const scratch = vram_scratch_budget(unified.device_budget(9 * GiB, 5 * GiB), 3 * GiB, buffer);
+    assert(5 * GiB + 3 * GiB + buffer + scratch == 9 * GiB);
+    DeviceMemInfo discrete{6 * GiB, 8 * GiB};
+    assert(discrete.host_budget(3 * GiB, 6 * GiB) == 3 * GiB);
+    assert(discrete.device_budget(3 * GiB, 3 * GiB) == 6 * GiB);
     std::array tiers{StreamingTier::Plain, StreamingTier::Compact,
                      StreamingTier::Minimal, StreamingTier::Tiny, StreamingTier::Pinned};
     for (int k = 18; k <= 28; k += 2) {

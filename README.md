@@ -69,7 +69,7 @@ Keep the job’s `.xchplot2` records and its private account state. If a drive i
 | VRAM | At k28 and the default strength of 2, Tiny requires at least 1,228 MiB free after context creation, including the default 128 MiB buffer. Higher strengths and backend sort scratch can raise this floor. |
 | Host RAM | Depends on tier and worker count. Lower VRAM tiers generally use more host RAM; see [memory requirements](guides/hardware.md#memory-requirements). |
 | CPU plotting | `fill` can use CPU workers automatically. For ordinary `plot`, select `--devices cpu`, `--devices all` or `--cpu`. |
-| OS | Linux; WSL2 requires support from the GPU vendor. [Native Windows builds](INSTALL.md#windows) are experimental. macOS is unsupported. |
+| OS | Linux, including WSL2 with a supported GPU driver. [Native Windows builds](INSTALL.md#windows) are experimental. [Apple Silicon test kits](guides/development/ci.md#apple-silicon) are available separately from release binaries. |
 
 Only k28 is intended for farming. This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job manifests from 1.0.0 remain compatible. Plots made with the earlier experimental cipher need replotting. Check that your farmer and network support the format. [Compatibility and reference tools](contrib/pos2-reference/README.md)
 

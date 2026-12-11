@@ -323,6 +323,13 @@ option(XCHPLOT2_FETCH_ADAPTIVECPP "Fall back to FetchContent if AdaptiveCpp not 
 # between running install-deps.sh and the build (the script can't set env
 # vars in the parent shell), and FetchContent would fire pointlessly.
 find_package(AdaptiveCpp QUIET HINTS /opt/adaptivecpp ENV ACPP_PREFIX "$ENV{HOME}/.local")
+if(APPLE)
+    set(_xchplot2_metal_setup
+        "Build AdaptiveCpp with -DWITH_METAL_BACKEND=ON as described in https://github.com/AdaptiveCpp/AdaptiveCpp/blob/b03d4fff3acab736c444cbdda4b3f7b845ffaa34/doc/install-metal.md and set AdaptiveCpp_DIR to its installed lib/cmake/AdaptiveCpp.")
+    if(NOT AdaptiveCpp_FOUND)
+        message(FATAL_ERROR "macOS requires an installed AdaptiveCpp toolchain. ${_xchplot2_metal_setup}")
+    endif()
+endif()
 if(NOT AdaptiveCpp_FOUND)
     if(WIN32)
         message(FATAL_ERROR "Install AdaptiveCpp with LLVM on Windows and set ACPP_PREFIX to its installation directory")
@@ -585,6 +592,12 @@ if(_xchplot2_acpp_lib_dir)
                   CONTENT "${_xchplot2_acpp_lib_dir}\n")
     message(STATUS "xchplot2: AdaptiveCpp lib dir = ${_xchplot2_acpp_lib_dir}")
 endif()
+if(APPLE AND NOT EXISTS "${_xchplot2_acpp_lib_dir}/hipSYCL/librt-backend-metal.dylib")
+    message(WARNING "The selected AdaptiveCpp installation has no Metal runtime plug-in. "
+        "Use --devices cpu for native CPU plotting. ${_xchplot2_metal_setup}")
+elseif(APPLE AND NOT "generic" IN_LIST ACPP_TARGETS)
+    message(WARNING "Apple GPU plotting requires -DACPP_TARGETS=generic.")
+endif()
 
 # Embed runtime library paths so binaries built via plain `cmake` (parity
 # tests, dev rebuilds, anything not invoked through cargo+build.rs) can
@@ -711,10 +724,17 @@ add_subdirectory("${POS2_CHIP_DIR}/lib/fse" "${CMAKE_BINARY_DIR}/fse" EXCLUDE_FR
 set(_pos2_solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver")
 find_package(Git REQUIRED)
 include(cmake/PatchedHeaders.cmake)
+if(APPLE)
+    # Darwin's linker rejects multiple definitions of these header functions.
+    # Relative includes must all resolve to the patched AES implementation.
+    set(_pos2_apple_header_tree FULL_TREE)
+    set(_pos2_apple_aes_patch "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inline-aes.patch")
+endif()
 xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}"
+    ${_pos2_apple_header_tree}
     HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
     ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
-    PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
+    PATCHES ${_pos2_apple_aes_patch} "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
             "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch")
 # CCCL 2.x uses long2 for 64-bit PTX operands; Windows long is only 32 bits.
 # Backport NVIDIA's fix to a build-local header, as with the solver below.
@@ -874,6 +894,13 @@ endif()
 add_library(pos2_gpu STATIC
     ${POS2_GPU_SYCL_SRC}
 )
+if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(pos2_gpu PRIVATE src/gpu/MetalMemory.mm)
+    set_target_properties(pos2_gpu PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+    set_source_files_properties(src/gpu/MetalMemory.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(pos2_gpu PUBLIC "-framework Metal" "-framework Foundation")
+endif()
 target_include_directories(pos2_gpu PUBLIC
     src
 )
@@ -1150,7 +1177,7 @@ set_target_properties(xchplot2_cli PROPERTIES
 # SortSyclCub.cpp in pos2_gpu references cub_sort_* in xchplot2_cli;
 # a single-pass linker has already processed that archive at this point.
 add_executable(xchplot2 tools/xchplot2/main.cpp)
-if(WIN32)
+if(WIN32 OR APPLE)
     target_link_libraries(xchplot2 PRIVATE xchplot2_cli pos2_gpu_host)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(xchplot2 PRIVATE
@@ -1159,12 +1186,12 @@ else()
     target_link_libraries(xchplot2 PRIVATE
         "$<LINK_GROUP:RESCAN,xchplot2_cli,pos2_gpu_host,pos2_gpu>")
 endif()
-# pos2-chip headers define non-inline soft_aesenc/soft_aesdec, which now
-# end up in two TUs (PlotFileWriterParallel.cpp and CpuPlotter.cpp) inside
-# pos2_gpu_host. Tolerate the duplicates at host link.
-set(_xchplot2_multiple_definitions LINKER:--allow-multiple-definition)
+# The two CPU writer TUs include pos2-chip's header-defined AES functions.
+# Darwin's private headers mark them inline. Other linkers accept duplicates.
 if(WIN32)
     set(_xchplot2_multiple_definitions LINKER:/FORCE:MULTIPLE)
+elseif(NOT APPLE)
+    set(_xchplot2_multiple_definitions LINKER:--allow-multiple-definition)
 endif()
 target_link_options(xchplot2 PRIVATE ${_xchplot2_multiple_definitions})
 

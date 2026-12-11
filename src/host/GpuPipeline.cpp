@@ -799,6 +799,14 @@ GpuWriterWindow::GpuWriterWindow(size_t bytes)
 }
 
 namespace {
+uint64_t standalone_device_budget(GpuPipelineConfig const& cfg, DeviceMemInfo const& memory, StreamingTier tier)
+{
+    if (!memory.shared_bytes) return memory.free_bytes;
+    // A one-shot result owns its pageable copy after the pinned output retires.
+    auto const host = streaming_tier_host_bytes(cfg.k, cfg.strength, tier) + GpuWriterWindow::bytes_for(cfg.k, tier);
+    return memory.device_budget(UINT64_MAX, host);
+}
+
 GpuPipelineResult generate_pageable_once(GpuPipelineConfig const& cfg, GpuBufferPool* pool,
                                           StreamingPinnedScratch const& scratch, size_t bytes)
 {
@@ -823,10 +831,23 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
     // streaming so users on small-VRAM cards get a working plot with no
     // flags. Other CUDA errors propagate.
     try {
-        GpuBufferPool pool(cfg.k, cfg.strength, cfg.testnet);
+        uint64_t device_budget = 0;
+        auto admitted = cfg;
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+        if (sycl_backend::queue().get_device().get_backend() == sycl::backend::metal) {
+            auto const memory = query_device_memory();
+            device_budget = standalone_device_budget(cfg, memory, StreamingTier::Plain);
+            auto const base = GpuBufferPool::sizing(cfg.k, cfg.testnet, cfg.strength).device_bytes();
+            if (!vram_fits(device_budget, base, vram_safety_margin()))
+                throw InsufficientVramError("Metal pool and host output exceed available unified RAM");
+            admitted.twophase_budget_bytes = std::min(cfg.twophase_budget_bytes,
+                vram_scratch_budget(device_budget, base, vram_safety_margin()));
+        }
+#endif
+        GpuBufferPool pool(cfg.k, cfg.strength, cfg.testnet, device_budget);
         if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, StreamingTier::Plain))
-            return generate_pageable_once(cfg, &pool, {}, bytes);
-        GpuPipelineResult r = run_gpu_pipeline(cfg, pool, /*pinned_index=*/0);
+            return generate_pageable_once(admitted, &pool, {}, bytes);
+        GpuPipelineResult r = run_gpu_pipeline(admitted, pool, /*pinned_index=*/0);
         // Pool (and its pinned buffer) is about to be destroyed, so
         // materialise a self-contained copy before returning.
         if (r.external_fragments_ptr && r.external_fragments_count > 0) {
@@ -962,7 +983,14 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
 {
     StreamingPinnedScratch scratch{};
     auto const mem = query_device_memory();
-    auto const tier = automatic_streaming_tier(cfg.k, cfg.strength, mem.free_bytes);
+    auto const tier = first_fitting_streaming_tier([&](StreamingTier candidate) {
+        return vram_fits(standalone_device_budget(cfg, mem, candidate),
+                         streaming_tier_peak_bytes(cfg.k, candidate, cfg.strength), vram_safety_margin());
+    });
+    if (mem.shared_bytes) {
+        scratch.max_device_bytes = standalone_device_budget(cfg, mem, tier);
+        if (!scratch.max_device_bytes) throw InsufficientHostMemoryError("Metal host staging exceeds available unified RAM");
+    }
     scratch.set_tier(tier);
     scratch.twophase_budget_bytes = cfg.twophase_budget_bytes;
     if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, tier))

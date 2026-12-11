@@ -11,6 +11,7 @@
 #include "host/VramBudget.hpp"
 #include "host/PoolSizing.hpp"
 #include "gpu/SyclBackend.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -33,6 +34,55 @@ struct MatchClock {
     static inline int ticks = 0;
     static int now() { return ticks; }
 };
+
+void native_word_match_reservations()
+{
+    using pos2gpu::reserve_narrow_match_slot;
+    uint32_t low = 0, high = 0;
+    // Match the translated MSL's relaxed RMWs and explicit device fences.
+    struct Word {
+        std::atomic_ref<uint32_t> ref;
+        uint32_t load() const { return ref.load(std::memory_order_relaxed); }
+        uint32_t fetch_add(uint32_t n) const { return ref.fetch_add(n, std::memory_order_relaxed); }
+        uint32_t fetch_sub(uint32_t n) const { return ref.fetch_sub(n, std::memory_order_relaxed); }
+        bool compare_exchange_weak(uint32_t& value, uint32_t next) const {
+            return ref.compare_exchange_weak(value, next, std::memory_order_relaxed);
+        }
+    };
+    Word const lo{std::atomic_ref{low}}, hi{std::atomic_ref{high}};
+    auto fence = [] { std::atomic_thread_fence(std::memory_order_acq_rel); };
+    auto reserve = [&] { return reserve_narrow_match_slot(lo, hi, fence); };
+
+    // Append from a saved cursor. Include an exactly full row and enough
+    // over-capacity rows to exercise the count used by Tiny's tile retry.
+    lo.ref.store(7, std::memory_order_relaxed);
+    std::array<uint64_t, 64> tickets{};
+    std::array<std::thread, 4> lanes;
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i] = std::thread([&, i] {
+            for (size_t j = i; j < tickets.size(); j += lanes.size()) tickets[j] = reserve();
+        });
+    }
+    for (auto& lane : lanes) lane.join();
+    std::sort(tickets.begin(), tickets.end());
+    for (size_t i = 0; i < tickets.size(); ++i) assert(tickets[i] == 7 + i);
+    assert(hi.load() == 0 && lo.load() == 7 + tickets.size());
+
+    lo.ref.store(UINT32_MAX - 1, std::memory_order_relaxed);
+    assert(reserve() == UINT32_MAX - 1);
+    // Preempt the first carrier immediately after it publishes its credit.
+    // A second lane wraps the low word and a third tries to append while the
+    // first is still paused. None can issue an index in the saved prefix.
+    auto preempt = [&] {
+        fence();
+        assert(reserve() == UINT64_MAX);
+        assert(reserve() == UINT64_MAX);
+    };
+    assert(reserve_narrow_match_slot(lo, hi, preempt) == UINT64_MAX);
+    assert(hi.load() == 1 && lo.load() == 2);
+    assert(reserve() == UINT64_MAX);
+    assert(hi.load() == 1 && lo.load() == 3);
+}
 
 void pooled_match_routes()
 {
@@ -281,6 +331,44 @@ void optional_scratch_failures()
         assert(output_count == (overflow ? 7U : 29U));
         assert(waits == (overflow ? 2U : 1U));
     }
+
+    for (unsigned fail_at : {0U, 1U, 2U}) {
+        pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+        unsigned waits = 0;
+        sycl::queue measured{&waits, [&] {
+            if (waits == fail_at) pos2gpu::record_async_error("metal: failed command buffer");
+        }};
+        uint32_t overflow = fail_at == 1 ? 0 : 1;
+        uint64_t output_count = 29;
+        try {
+            finish_twophase_match(measured, &overflow, &output_count, 7);
+            assert(false);
+        } catch (std::runtime_error const& error) {
+            auto const message = std::string_view(error.what());
+            assert(message.find("metal: failed command buffer") != message.npos);
+            assert(message.find(fail_at == 2 ? "two-phase output count rewind" :
+                                "two-phase candidate overflow readback") != message.npos);
+        }
+        assert(waits == fail_at);
+        if (fail_at < 2) assert(output_count == 29);
+    }
+
+    uint64_t const count = (uint64_t{1} << 36) + 7;
+    uint64_t saved = 0;
+    copy_twophase_counter(q, &saved, &count, "T3 two-phase output count readback");
+    assert(saved == count);
+    pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+    unsigned waits = 0;
+    sycl::queue measured{&waits, [&] {
+        if (waits) pos2gpu::record_async_error("metal: failed count readback");
+    }};
+    try {
+        copy_twophase_counter(measured, &saved, &count, "T3 two-phase output count readback");
+        assert(false);
+    } catch (std::runtime_error const& error) {
+        assert(std::string_view(error.what()).find("T3 two-phase output count readback") != std::string_view::npos);
+    }
+    assert(waits == 1);
 }
 }
 namespace pos2gpu {
@@ -328,6 +416,7 @@ int main(int argc, char** argv)
         std::_Exit(1);
     }).detach();
     match_dispatches();
+    native_word_match_reservations();
     pooled_match_routes();
     failed_native_frees();
     optional_scratch_failures();

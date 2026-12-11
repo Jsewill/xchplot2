@@ -54,9 +54,9 @@
 #include <optional>
 #include <queue>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
-#include <syncstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -625,8 +625,7 @@ size_t write_plot_file_parallel(
     // An output that appeared after an absent-target check must be inspected
     // before it can be replaced. Leave the competing publication intact.
     if (target.fd >= 0) require(!io::inspect_link(filename, &current, use) && io::same_file(held, current) &&
-        held.st_size == current.st_size && held.st_mtim.tv_sec == current.st_mtim.tv_sec &&
-        held.st_mtim.tv_nsec == current.st_mtim.tv_nsec,
+        held.st_size == current.st_size && io::same_time(io::modified_time(held), io::modified_time(current)),
         "Plot destination changed before publication: " + filename);
     check_gpu_output();
     if (check_cancelled) check_cancelled();
@@ -665,11 +664,15 @@ size_t write_plot_file_parallel(
         auto const ns = [](Clock::duration d) { return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count(); };
         int const saved = errno;
         try {
-            std::osyncstream(std::cerr) << "[phase-timing][writer] target=" << std::quoted(filename)
+            std::ostringstream line;
+            line << "[phase-timing][writer] target=" << std::quoted(filename)
                 << " written_bytes=" << bytes_written << " compression_ns=" << ns(write_begin - compression_begin + index_compression)
                 << " write_ns=" << ns(flush_begin - write_begin - index_compression) << " flush_ns=" << ns(close_times.flushed - flush_begin)
                 << " file_sync_ns=" << ns(close_times.synced - close_times.flushed) << " close_ns=" << ns(close)
                 << " publish_ns=" << ns(publish) << '\n';
+            static std::mutex timing_mutex;
+            std::lock_guard lock(timing_mutex);
+            std::cerr << line.str();
         } catch (...) { } // Diagnostics cannot fail a completed publication.
         errno = saved;
     }

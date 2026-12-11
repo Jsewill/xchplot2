@@ -12,6 +12,10 @@
 #ifdef __linux__
 #include <sys/resource.h>
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -23,6 +27,13 @@
 namespace group_grow::profile_detail
 {
 struct HostMemoryBound { uint64_t capacity = 0, available = 0; bool observed = false; };
+
+inline uint64_t darwin_mach_available_pages(uint32_t free_count, uint32_t purgeable, uint32_t inactive, uint32_t cleaned)
+{
+    // Mach's free_count includes speculative pages. Mach counts cleaned
+    // pages as inactive, and those pages can also be purgeable.
+    return uint64_t(free_count) + std::max(purgeable, std::min(inactive, cleaned));
+}
 #ifdef _WIN32
 struct WindowsJobMemory
 {
@@ -166,6 +177,23 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
         result.available = ::K32GetProcessMemoryInfo(::GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&usage), sizeof(usage))
             ? std::min(result.available, job->process_limit - std::min(job->process_limit, uint64_t(usage.PrivateUsage))) : 0;
     }
+#elif defined(__APPLE__)
+    size_t size = sizeof(result.capacity);
+    if (::sysctlbyname("hw.memsize", &result.capacity, &size, nullptr, 0) || size != sizeof(result.capacity)) return {};
+    auto const page = vm_kernel_page_size;
+    if (!page || page > result.capacity) return {};
+    auto const host = ::mach_host_self();
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    auto const status = ::host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    ::mach_port_deallocate(mach_task_self(), host);
+    if (status != KERN_SUCCESS) return {};
+    uint32_t cleaned = 0;
+    size = sizeof(cleaned);
+    if (::sysctlbyname("vm.page_cleaned_count", &cleaned, &size, nullptr, 0) || size != sizeof(cleaned)) cleaned = 0;
+    auto const available = darwin_mach_available_pages(vm.free_count, vm.purgeable_count, vm.inactive_count, cleaned);
+    result.available = std::min(result.capacity / page, available) * page;
+    result.observed = true;
 #elif defined(__linux__)
     std::ifstream in("/proc/meminfo"); std::string key, unit; uint64_t value;
     while (in >> key >> value >> unit)

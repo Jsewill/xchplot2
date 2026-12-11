@@ -2717,7 +2717,7 @@ def check(binary, root, reference=None, suite="all"):
 
     devices = run("devices").stdout
     assert "Host CPU plotter" in devices and "backend=" not in devices
-    gpu_rows = [line for line in devices.splitlines() if "MiB VRAM" in line]
+    gpu_rows = [line for line in devices.splitlines() if re.match(r"\s*\[\d+\]", line)]
     for row in gpu_rows:
         ordinal = re.match(r"\s*\[(\d+)\]", row)
         selector = re.search(r"--devices gpu(\d+)\b", row)
@@ -3616,7 +3616,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     # without changing plot identity or requiring enrollment/listeners.
     cpu = available_cpu_node(devices)
     selectors = [cpu]
-    gpu = re.search(r"^\s*\[(\d+)\].*MiB VRAM", devices, re.MULTILINE)
+    gpu = re.search(r"^\s*\[(\d+)\]", devices, re.MULTILINE)
     if gpu:
         selectors.append("gpu" + gpu.group(1) + "," + cpu)
     for selector in selectors:

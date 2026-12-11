@@ -23,14 +23,14 @@ namespace pos2gpu {
 struct GpuDeviceInfo {
     std::size_t   id;
     std::string   name;
-    std::string   backend;          // "cuda" / "hip" / "level_zero" / "opencl" / "?"
+    std::string   backend;          // "cuda" / "hip" / "level_zero" / "opencl" / "metal" / "?"
     bool          is_cuda_backend;  // true iff backend == sycl::backend::cuda
     std::optional<bool> host_unified_memory; // unknown when the driver cannot identify its memory domain
     std::uint64_t vram_bytes;
     unsigned      cu_count;         // max_compute_units
     bool          auto_dispatchable; // chosen by --devices gpu/all with a working memory probe
-    // Physical PCI function from the selected backend's native device, when
-    // supported. Empty means unknown; ordinals and names are not identities.
+    // Physical PCI function or Metal registry ID from the selected native
+    // device. Empty means unknown; ordinals and names are not identities.
     std::string   physical_identity;
     std::string   activity_luid; // Windows PDH adapter and optional physical node prefix.
     bool          memory_probe_available = true; // Plot admission requires a matching driver counter.

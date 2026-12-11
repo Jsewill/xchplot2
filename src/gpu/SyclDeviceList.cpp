@@ -123,6 +123,12 @@ std::string activity_luid(sycl::device const& device)
 std::string physical_identity(sycl::device const& device)
 {
     auto const backend = device.get_backend();
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+    if (backend == sycl::backend::metal) {
+        auto const id = sycl_backend::metal_registry_id(device);
+        return id ? "metal:" + std::to_string(id) : std::string{};
+    }
+#endif
 #if __has_include(<CL/cl.h>)
     if (backend == sycl::backend::ocl) {
         auto const cl = opencl_device(device);
@@ -187,8 +193,32 @@ std::string physical_identity(sycl::device const& device)
 }
 } // namespace
 
-char const* sycl_backend::opencl_plotting_error(sycl::device const& device)
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+uint64_t sycl_backend::metal_registry_id(sycl::device const& device)
 {
+    // The SSCP Metal backend exposes MTLDevice.registryID as its architecture.
+    auto* backend = device.AdaptiveCpp_runtime()->backends().get(sycl::backend::metal);
+    if (!backend) return 0;
+    auto* ctx = backend->get_hardware_manager()->get_device(device.AdaptiveCpp_device_id().get_id());
+    return ctx ? ctx->get_property(hipsycl::rt::device_uint_property::architecture) : 0;
+}
+#endif
+
+char const* sycl_backend::plotting_error(sycl::device const& device)
+{
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+    if (device.get_backend() == sycl::backend::metal) {
+        if (!device.get_info<sycl::info::device::host_unified_memory>())
+            return "Metal plotting requires an Apple unified-memory GPU";
+        if (!device.has(sycl::aspect::atomic64) || !device.has(sycl::aspect::usm_shared_allocations) ||
+            !device.has(sycl::aspect::usm_host_allocations))
+            return "Metal plotting requires 64-bit atomics and shared and host USM";
+        if (device.get_info<sycl::info::device::max_work_group_size>() < 256 ||
+            device.get_info<sycl::info::device::local_mem_size>() < 10304)
+            return "Metal plotting requires 256 threads and 10304 bytes of local memory per radix work-group";
+        return nullptr;
+    }
+#endif
     if (device.get_backend() != sycl::backend::ocl) return nullptr;
 #if __has_include(<CL/cl.h>)
     return opencl_device(device).plotting_error;
@@ -247,7 +277,7 @@ std::vector<int> sycl_backend::auto_dispatchable_indices()
     std::map<std::string, size_t> physical;
     for (size_t i = 0; i < devices.size(); ++i) {
         size_t free = 0, total = 0;
-        if (requires_explicit_index(devices[i]) || opencl_plotting_error(devices[i]) ||
+        if (requires_explicit_index(devices[i]) || plotting_error(devices[i]) ||
             !device_memory_probe(int(i), free, total)) continue;
         auto const identity = physical_identity(devices[i]);
         if (!identity.empty()) {
@@ -295,12 +325,16 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
 #endif
         info.backend = sycl_backend::backend_name(d.get_backend());
         info.is_cuda_backend = d.get_backend() == sycl::backend::cuda;
+        if (auto reason = sycl_backend::plotting_error(d)) info.plotting_error = reason;
         if (d.get_backend() == sycl::backend::cuda || d.get_backend() == sycl::backend::hip) {
             info.host_unified_memory = native_gpu_unified_memory(info.backend, info.physical_identity);
-        } else if (d.get_backend() == sycl::backend::level_zero) {
+        } else if (d.get_backend() == sycl::backend::level_zero
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+                   || d.get_backend() == sycl::backend::metal
+#endif
+        ) {
             info.host_unified_memory = d.get_info<sycl::info::device::host_unified_memory>();
         } else if (d.get_backend() == sycl::backend::ocl) {
-            if (auto reason = sycl_backend::opencl_plotting_error(d)) info.plotting_error = reason;
 #if __has_include(<CL/cl.h>)
             auto const cl = opencl_device(d);
             if (cl.domain_known) info.host_unified_memory = cl.unified;

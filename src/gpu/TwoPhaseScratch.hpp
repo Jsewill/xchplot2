@@ -157,13 +157,13 @@ inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q,
     s.cap = cand_cap; // Also sizes partial allocations if the driver fails during cleanup.
     try {
         if (try_allocation(q, sycl::usm::alloc::device, [&] {
-            s.d_cand_l = sycl::malloc_device<uint32_t>(cand_cap, q);
+            s.d_cand_l = allocate_device<uint32_t>(cand_cap, q);
             if (!s.d_cand_l) return false;
-            s.d_cand_r = sycl::malloc_device<uint32_t>(cand_cap, q);
+            s.d_cand_r = allocate_device<uint32_t>(cand_cap, q);
             if (!s.d_cand_r) return false;
-            s.d_cand_count = sycl::malloc_device<uint64_t>(1, q);
+            s.d_cand_count = allocate_device<uint64_t>(1, q);
             if (!s.d_cand_count) return false;
-            s.d_overflow = sycl::malloc_device<uint32_t>(1, q);
+            s.d_overflow = allocate_device<uint32_t>(1, q);
             return s.d_overflow != nullptr;
         })) {
             s.bytes = want;
@@ -182,13 +182,25 @@ inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q,
     return nullptr;
 }
 
+// Fail on errors from the preceding kernels before submitting a counter copy.
+// A failed copy can leave a plausible saved count or overflow flag.
+template<class T>
+inline void copy_twophase_counter(sycl::queue& q, T* destination, T const* source, char const* operation)
+{
+    deliver_async_errors(q);
+    check_gpu_output(operation);
+    auto copy = q.memcpy(destination, source, sizeof(T));
+    finish_copy(q, copy);
+    check_gpu_output(operation);
+}
+
 // A partial pass may already have appended rows before a bucket overflowed.
 inline bool finish_twophase_match(sycl::queue& q, uint32_t const* overflow,
                                   uint64_t* output_count, uint64_t saved_count)
 {
     uint32_t overflowed = 0;
-    q.memcpy(&overflowed, overflow, sizeof(overflowed)).wait();
-    if (overflowed) q.memcpy(output_count, &saved_count, sizeof(saved_count)).wait();
+    copy_twophase_counter(q, &overflowed, overflow, "two-phase candidate overflow readback");
+    if (overflowed) copy_twophase_counter(q, output_count, &saved_count, "two-phase output count rewind");
     return overflowed == 0;
 }
 

@@ -15,9 +15,10 @@ Download the `-sycl` archive for your operating system and CPU architecture, tog
 | Windows x86-64 | `windows-x86_64-sycl.zip` | Windows 10 22H2, Windows 11 or Server 2022/2025 and AES, SSSE3, SSE4.1 |
 | Windows ARM64 | `windows-aarch64-sycl.zip` | Windows 11 ARM64 with crypto extensions |
 
-**Apple Silicon Macs.** xchplot2 has no native macOS CLI or release archive.
-This applies to both CPU and Apple GPU plotting. The ARM64 downloads above
-require their listed operating system. [Apple Silicon development status](guides/development/ci.md#apple-silicon)
+**Apple Silicon Macs.** Native CPU plotting is in hardware testing. The
+test kit runs on macOS 15 and later. Experimental GPU plotting uses Metal
+on macOS 26. Official release downloads currently cover Linux and Windows.
+[Apple Silicon test instructions and supported commands](guides/development/ci.md#apple-silicon)
 
 ### Verify the download and start the CLI
 

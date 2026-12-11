@@ -121,8 +121,6 @@ void launch_t1_match_all_buckets(
 
     constexpr size_t threads = match_threads;
 
-    auto* d_out_count_ull =
-        reinterpret_cast<unsigned long long*>(d_out_count);
 
     using Pair = MatchPair<uint32_t>;
     bool const compact = local_match_pairs_fit<uint32_t>(q.get_device());
@@ -134,9 +132,7 @@ void launch_t1_match_all_buckets(
     auto emit = [=](Pair pair, uint32_t const* tables) {
         auto const hash = pairing_smem(keys, pair.left, pair.right, tables, extra_rounds_bits);
         if (hash.r[3] & test_mask) return;
-        sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device>
-            count{*d_out_count_ull};
-        auto const idx = count.fetch_add(1);
+        auto const idx = reserve_match_slot(d_out_count, out_capacity);
         if (idx < out_capacity) {
             d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
             d_out_mi[idx] = hash.r[0] & info_mask;

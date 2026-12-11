@@ -18,9 +18,9 @@
 // the right answer for a platform we cannot pin on. Windows is a supported
 // build target (see the _WIN32 branches in GpuBufferPool.cpp), so only the
 // affinity call is walled off — not the header, and not the callers.
-#ifndef _WIN32
+#ifdef __linux__
 #include <sched.h>
-#else
+#elif defined(_WIN32)
 #include "host/GroupHarvesterProfile.hpp"
 #endif
 
@@ -157,12 +157,8 @@ static bool set_thread_cpus(std::vector<int> const& cpus)
 {
     if (cpus.empty()) return false;
 
-#ifdef _WIN32
-    // No affinity here yet. Returning false is honest — the caller logs that it
-    // is running unpinned and carries on, which is the same graceful path a
-    // Linux host takes when sched_setaffinity is refused. Windows would need
-    // SetThreadGroupAffinity + processor groups, and none of the multi-socket
-    // measurement this exists for has happened on Windows.
+#ifndef __linux__
+    // The caller can run the worker without a CPU affinity mask.
     (void)cpus;
     return false;
 #else
@@ -184,7 +180,7 @@ static bool set_thread_cpus(std::vector<int> const& cpus)
 std::vector<int> current_thread_cpus()
 {
     std::vector<int> out;
-#ifndef _WIN32
+#ifdef __linux__
     cpu_set_t set;
     CPU_ZERO(&set);
     if (::sched_getaffinity(0, sizeof(set), &set) != 0) {

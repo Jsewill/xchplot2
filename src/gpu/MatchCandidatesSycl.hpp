@@ -1,9 +1,36 @@
 #pragma once
 
+#include "gpu/MatchDispatch.hpp"
 #include <sycl/sycl.hpp>
 #include <cstdint>
 
 namespace pos2gpu {
+
+inline uint64_t reserve_match_slot(uint64_t* count, [[maybe_unused]] uint64_t capacity)
+{
+#ifdef SYCL_EXT_ACPP_BACKEND_METAL
+    // The SSCP translator resolves this query for each backend. Metal's
+    // emulated atomic64 acquires a global spinlock for every matching lane.
+    __acpp_if_target_sscp(
+        namespace jit = sycl::AdaptiveCpp_jit;
+        if (jit::reflect<jit::reflection_query::compiler_backend>() == jit::compiler_backend::metal &&
+            capacity <= UINT32_MAX) {
+            // Apple GPUs are little-endian. The 8-byte USM counter is zeroed
+            // or copied as a whole between ranges and read after the last event.
+            using Atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device>;
+            auto* words = reinterpret_cast<uint32_t*>(count);
+            return reserve_narrow_match_slot(Atomic{words[0]}, Atomic{words[1]}, [] {
+                // Metal's 32-bit RMW builtins emit relaxed operations. Explicit
+                // device fences order the two limbs around the low-word RMW.
+                sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+            });
+        }
+    );
+#endif
+    sycl::atomic_ref<unsigned long long, sycl::memory_order::relaxed, sycl::memory_scope::device>
+        wide{*reinterpret_cast<unsigned long long*>(count)};
+    return wide.fetch_add(1);
+}
 
 inline constexpr unsigned match_threads = 256;
 inline constexpr uint32_t match_pair_capacity = 2 * match_threads;

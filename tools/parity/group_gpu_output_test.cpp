@@ -183,20 +183,31 @@ void match_readback()
 
 void overlapped_output(std::span<uint64_t const> source)
 {
-    // AdaptiveCpp can deliver a CUDA copy failure to the thread waiting on
-    // another backend. Only the in-flight CUDA output is suspect here.
-    {
-        auto cuda = std::make_shared<pos2gpu::AsyncErrorLog>();
+    // AdaptiveCpp can deliver a native error to a worker waiting on a different backend.
+    for (auto [backend, error] : {
+             std::pair{"cuda", "cuda_queue: final copy failed (error code = CUDA:1)"},
+             std::pair{"metal", "metal: Command buffer failed: Caused GPU Timeout Error "
+                                "(00000002:kIOGPUCommandBufferCallbackErrorTimeout)"},
+             std::pair{"metal", "metal_queue: Memcpy (device→host) failed"}}) {
+        auto owner = std::make_shared<pos2gpu::AsyncErrorLog>();
         auto ze = std::make_shared<pos2gpu::AsyncErrorLog>();
-        pos2gpu::ScopedAsyncErrors producer(cuda);
-        pos2gpu::ActiveGpuOutput generating("cuda");
+        pos2gpu::ScopedAsyncErrors producer(owner);
+        pos2gpu::ActiveGpuOutput generating(backend);
         {
             pos2gpu::ScopedAsyncErrors waiter(ze);
             pos2gpu::ActiveGpuOutput independent("level_zero");
-            pos2gpu::record_async_error("cuda_queue: final copy failed (error code = CUDA:1)", "level_zero");
+            pos2gpu::record_async_error(error, "level_zero");
             pos2gpu::check_gpu_output();
         }
         rejects([] { pos2gpu::check_gpu_output(); });
+        require(pos2gpu::async_device_loss().empty(), "one failed command disabled the device");
+    }
+    {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        pos2gpu::record_async_error("metal: Command buffer failed: Ignored (for causing prior/excessive GPU errors) "
+                                    "(00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored)", "metal");
+        require(!pos2gpu::async_device_loss("metal").empty() && pos2gpu::async_device_loss("cuda").empty(),
+                "Metal's rejection of further submissions was lost or attributed to another device");
     }
     std::array<uint64_t, 6> window{};
     auto run = [](std::span<uint64_t> allocation, DeferredTransfers& transfers)

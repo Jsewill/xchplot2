@@ -11,6 +11,7 @@
 // Pure integer arithmetic — no SYCL, CUDA, Level Zero, or device.
 
 #include "host/VramProbe.hpp"
+#include "host/HostMemory.hpp"
 #include "gpu/OpenClMemory.hpp"
 #include <cstring>
 
@@ -396,6 +397,29 @@ void test_runtime_device_selection()
 
 int main()
 {
+    // Metal usage is charged once against its working set. Host free RAM
+    // separately includes allocations from this process and other users.
+    std::uint64_t free = 0, total = 0;
+    check(pos2gpu::metal_memory_reading(12, 16, 10, 12, 3, free, total) && free == 7 && total == 10,
+          "Metal budget includes existing buffers and the runtime ceiling");
+    check(pos2gpu::metal_memory_reading(4, 16, 12, 10, 3, free, total) && free == 4 && total == 10,
+          "Metal budget under host pressure does not subtract existing buffers twice");
+    check(pos2gpu::metal_memory_reading(12, 16, 12, 10, 14, free, total) && !free,
+          "Metal allocations above the recommendation leave zero headroom");
+    check(!pos2gpu::metal_memory_reading(17, 16, 12, 10, 0, free, total) &&
+          !pos2gpu::metal_memory_reading(0, 0, 12, 10, 0, free, total) &&
+          !pos2gpu::metal_memory_reading(8, 16, 0, 10, 0, free, total) &&
+          !pos2gpu::metal_memory_reading(8, 16, 10, 0, 0, free, total), "Metal budget needs valid readings");
+    {
+        using group_grow::profile_detail::darwin_mach_available_pages;
+        // macOS 26.7.2 M1 VM before cache release. vm_stat reports free and
+        // speculative separately, while Mach includes both in free_count.
+        auto const pages = darwin_mach_available_pages(7702 + 12322, 1608, 181181, 0);
+        check_eq(pages * (16 * 1024), 338 * MiB, "Mach headroom with an empty cleaned queue");
+        check(darwin_mach_available_pages(100, 40, 250, 300) == 350 &&
+              darwin_mach_available_pages(100, 400, 250, 300) == 500,
+              "the cleaned count is bounded by the inactive count and can overlap purgeable pages");
+    }
     test_arc_b580_idle();
     test_physical_space_for_deltas();
     test_tracks_real_usage();

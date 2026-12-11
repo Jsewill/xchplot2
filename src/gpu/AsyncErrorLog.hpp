@@ -68,6 +68,8 @@ inline std::string_view lost_gpu_backend(std::string_view error) noexcept
              "cudaErrorIllegalAddress", "cudaErrorLaunchFailure", "CUDA:700)", "CUDA:709)", "CUDA:719)"})) return "cuda";
     if (has({"hipErrorContextIsDestroyed", "hipErrorIllegalAddress", "hipErrorLaunchFailure",
              "HIP:700)", "HIP:709)", "HIP:719)"})) return "hip";
+    // Metal can reject further submissions after repeated command-buffer failures.
+    if (has({"kIOGPUCommandBufferCallbackErrorSubmissionsIgnored"})) return "metal";
     return {};
 }
 inline bool is_gpu_device_loss(std::string_view message) noexcept { return !lost_gpu_backend(message).empty(); }
@@ -144,6 +146,7 @@ inline std::string_view queue_error_backend(std::string_view message) noexcept
     if (has({"HIP:", "hip_", "hipError"})) return "hip";
     if (has({"ze:", "ze_", "ZE_RESULT_"})) return "level_zero";
     if (has({"ocl:", "ocl_", "CL:", "CL_OUT_OF_"})) return "opencl";
+    if (has({"metal:", "metal_", "kIOGPUCommandBufferCallbackError"})) return "metal";
     return {};
 }
 

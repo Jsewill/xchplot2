@@ -93,6 +93,9 @@ inline char const* backend_name(sycl::backend backend)
         case sycl::backend::hip: return "hip";
         case sycl::backend::level_zero: return "level_zero";
         case sycl::backend::ocl: return "opencl";
+#ifdef SYCL_EXT_ACPP_BACKEND_METAL
+        case sycl::backend::metal: return "metal";
+#endif
         case sycl::backend::omp: return "omp";
         default: return "?";
     }
@@ -125,13 +128,6 @@ QueuePtr make_queue(Args&&... args)
 inline void finish_queue(sycl::queue& q)
 {
     q.wait();
-    deliver_async_errors(q);
-}
-
-inline void finish_copy(sycl::queue& q, sycl::event& event)
-{
-    event.wait();
-    // AdaptiveCpp's event does not retain the submitting queue's handler.
     deliver_async_errors(q);
 }
 
@@ -181,7 +177,10 @@ inline std::vector<sycl::device> usable_gpu_devices()
 }
 
 bool opencl_memory_probe(sycl::device const& device, size_t& free, size_t& total, bool physical, size_t resident = 0);
-char const* opencl_plotting_error(sycl::device const& device);
+char const* plotting_error(sycl::device const& device);
+#if defined(__APPLE__) && defined(SYCL_EXT_ACPP_BACKEND_METAL)
+uint64_t metal_registry_id(sycl::device const& device);
+#endif
 
 // Minimum max_compute_units for a GPU to be eligible for AUTOMATIC dispatch
 // (--devices gpu/all and the zero-config default). An integrated GPU -- an AMD
@@ -309,7 +308,7 @@ inline QueuePtr make_device_queue(int id)
                 " out of range (found " + std::to_string(devices.size()) +
                 " usable GPU device(s))");
         }
-        if (auto reason = opencl_plotting_error(devices[chosen])) throw std::runtime_error(reason);
+        if (auto reason = plotting_error(devices[chosen])) throw std::runtime_error(reason);
         q = make_queue(devices[chosen], queue_error_handler(devices[chosen]));
     }
     validate_kernel_dispatch(*q);

@@ -19,24 +19,40 @@ find_package(Git REQUIRED)
 find_package(Threads REQUIRED)
 include("${XCHPLOT2_SOURCE_DIR}/cmake/GroupPlotter.cmake")
 option(XCHPLOT2_BUILD_GROUP_POOL "Build shared compute reference services and tests" OFF)
+option(XCHPLOT2_CPU_QUALIFICATION_ONLY "Build only the standalone CPU qualification tool" OFF)
 add_subdirectory("${POS2_REFERENCE_DIR}/lib/fse" fse EXCLUDE_FROM_ALL)
 
 # Exercise the same solver correctness fix as the production build.
+if(APPLE)
+    set(apple_header_tree FULL_TREE)
+    set(apple_aes_patch "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-inline-aes.patch")
+endif()
 xchplot2_patch_headers("${POS2_REFERENCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
+    ${apple_header_tree}
     HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
-    PATCHES "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
+    ARM_PATCH "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
+    PATCHES ${apple_aes_patch} "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
             "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch")
 
-add_executable(pos2_reference_check reference.cpp "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
-target_compile_features(pos2_reference_check PRIVATE cxx_std_20)
-target_include_directories(pos2_reference_check PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver" "${POS2_REFERENCE_DIR}/src")
-target_link_libraries(pos2_reference_check PRIVATE fse Threads::Threads)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
-    target_compile_options(pos2_reference_check PRIVATE -maes -msse4.1 -mssse3 -msse2)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
-    target_compile_options(pos2_reference_check PRIVATE -march=armv8-a+crypto)
+function(pos2_reference_checker target source)
+    add_executable(${target} ${source} "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_include_directories(${target} PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver" "${POS2_REFERENCE_DIR}/src")
+    target_link_libraries(${target} PRIVATE fse Threads::Threads)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
+        target_compile_options(${target} PRIVATE -maes -msse4.1 -mssse3 -msse2)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+        target_compile_options(${target} PRIVATE -march=armv8-a+crypto)
+    endif()
+endfunction()
+
+pos2_reference_checker(xchplot2_cpu_qualification cpu_qualification.cpp)
+if(XCHPLOT2_CPU_QUALIFICATION_ONLY)
+    return()
 endif()
+set_property(TARGET xchplot2_cpu_qualification PROPERTY EXCLUDE_FROM_ALL TRUE)
+pos2_reference_checker(pos2_reference_check reference.cpp)
 
 # External-assembly prototype: deliberately use the unmodified upstream reader
 # and format headers, without the experimental member-index extension.

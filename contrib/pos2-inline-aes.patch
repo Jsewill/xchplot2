@@ -1,0 +1,12 @@
+--- a/pos/aes/soft_aes.hpp
++++ b/pos/aes/soft_aes.hpp
+@@ -2367,3 +2367,3 @@
+-rx_vec_i128 soft_aesenc(rx_vec_i128 in, rx_vec_i128 key)
++inline rx_vec_i128 soft_aesenc(rx_vec_i128 in, rx_vec_i128 key)
+ {
+     uint32_t s0, s1, s2, s3;
+@@ -2388,3 +2388,3 @@
+-rx_vec_i128 soft_aesdec(rx_vec_i128 in, rx_vec_i128 key)
++inline rx_vec_i128 soft_aesdec(rx_vec_i128 in, rx_vec_i128 key)
+ {
+     uint32_t s0, s1, s2, s3;
