@@ -1811,7 +1811,7 @@ void farming_log(fs::path const& directory)
     auto const sibling = directory / "job-output"; fs::create_directory(sibling);
     if (auto id = farming_cached_directory_mount(sibling); id && farming_cached_directory_mount("/proc"))
     {
-        FarmingFilterScope allowed({*id});
+        FarmingFilterScope allowed({{*id, {}}});
         auto const link = log.parent_path() / "outside.gplot";
         fs::create_symlink(log, link);
         require(allowed.memory_bytes() > FarmingFilterScope::initial_bytes() && allowed.allows(log.parent_path(), log) &&
@@ -1955,6 +1955,47 @@ void farming_log(fs::path const& directory)
     }
     fs::remove_all(directory);
 }
+#ifdef __linux__
+void farming_mount_recovery(FarmingFilterPlot const& plot)
+{
+    using Scope = FarmingFilterScope; using Clock = std::chrono::steady_clock;
+    auto const parent = plot.path.parent_path(); auto const id = farming_cached_directory_mount(parent);
+    if (!id || farming_cached_mount(plot.path, 0) != id) return;
+    auto changed = [&](Scope::Locations values) {
+        // Closing a pipe's writer makes the original epoch pollable without
+        // changing the test runner's mount namespace or requiring privileges.
+        int fds[2]; require(!::pipe(fds), "cannot create a test mount change");
+        inventory_detail::Handle writer(fds[1]);
+        auto scope = std::make_unique<Scope>(std::move(values), inventory_detail::Handle(fds[0]));
+        require(scope->allows(parent, plot.path), "an unchanged original mount lost its scope");
+        return scope;
+    };
+    for (uint64_t visible : {11, 12})
+    {
+        auto scope = changed({{*id, {11}}});
+        size_t lookups = 0;
+        auto lookup = [&](uint64_t unique) -> std::optional<uint64_t> {
+            ++lookups; return unique == visible ? id : std::nullopt;
+        };
+        require(!scope->allows(parent, plot.path), "a changed mount epoch kept its old permission");
+        scope->refresh(Clock::time_point{}, lookup);
+        require(!scope->allows(parent, plot.path) && !lookups, "an expired capture admitted an unchecked mount");
+        scope->refresh(Clock::now() + std::chrono::seconds(1), lookup);
+        require(scope->allows(parent, plot.path) == (visible == 11),
+            "mount recovery lost the original mount or approved a replacement with its recycled ID");
+        scope->refresh(Clock::now() + std::chrono::seconds(1), lookup);
+        require(lookups == 1, "an unchanged verified epoch repeated the mount lookup");
+    }
+    Scope::Locations actual{{*id, {}}};
+    Scope::identify_mounts(actual, Clock::now() + std::chrono::seconds(1));
+    auto const unique = actual.at(*id).unique;
+    if (unique) require(Scope::legacy_mount(unique) == id, "kernel unique mount ID disagrees with fdinfo");
+    auto scope = changed(std::move(actual));
+    auto volumes = FarmingFilterVolumes::capture(std::make_shared<int>(1), std::span(&plot, 1),
+        FarmingFilterVolumes::Namespace::unknown, 65536, [] {}, false, {}, scope.get());
+    require(bool((*volumes)(0)) == bool(unique), "catalog refresh ignored the original mount's available kernel identity");
+}
+#endif
 void farming_filter_locality(fs::path const& root)
 {
     using Volumes = FarmingFilterVolumes; using Space = Volumes::Namespace;
@@ -1987,6 +2028,9 @@ void farming_filter_locality(fs::path const& root)
         return Volumes::capture(generation, plots, space, budget, [] {}, cached_only, previous);
     };
     auto first = make_plot(root / "local/a.gplot"); auto sibling = make_plot(root / "local/b.gplot", 11);
+#ifdef __linux__
+    farming_mount_recovery(first);
+#endif
     auto absent = first; absent.path = root / "absent/plot.gplot";
     auto moved = first; moved.path = root / "local/missing.gplot";
     auto wrong = make_plot(root / "mismatch/file.gplot"); wrong.group_id[1] ^= 1;
