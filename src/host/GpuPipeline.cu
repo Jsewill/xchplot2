@@ -606,14 +606,8 @@ void drain_fragments(GpuFragmentSink const& sink, uint64_t const* source, uint64
 GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferPool& pool, int pinned_index,
     std::function<int()> const& acquire_pinned, GpuFragmentSink const* sink, GpuDeviceFragmentOutput const* output)
 {
-    // PoS2 1.0 supports even k in 18..28.
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (cfg.k < 18 || cfg.k > 28 || (cfg.k & 1) != 0) {
-        throw std::runtime_error("k must be even in [18, 28]");
-    }
-    if (cfg.strength < 2) {
-        throw std::runtime_error("strength must be >= 2");
-    }
+    validate_plot_parameters(cfg.k, cfg.strength);
     if (pool.k != cfg.k || pool.strength != cfg.strength
         || pool.testnet != cfg.testnet)
     {
@@ -650,39 +644,36 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     auto* d_sort_scratch = pool.d_sort_scratch;
     uint64_t* h_pinned_t3 = nullptr;
 
-    auto index_bits = [&](auto const& params) {
-        auto const buckets = uint64_t{1} << (params.num_section_bits + params.num_match_key_bits);
-        return match_index_bits(buckets, params.fine_bits, pool.sort_scratch_bytes);
-    };
-
     // ---- profiling: cudaEvent helpers ----
     struct PhaseTimer {
         cudaEvent_t start, stop;
+        cudaStream_t stream;
         std::string label;
     };
     CudaTimingEvents timers;
     std::vector<PhaseTimer> phases;
-    auto begin_phase = [&](char const* label) -> int {
+    auto begin_phase = [&](char const* label, cudaStream_t phase_stream = nullptr) -> int {
         if (!cfg.profile) return -1;
         PhaseTimer pt;
         pt.label = label;
+        pt.stream = phase_stream;
         pt.start = timers.event();
         pt.stop = timers.event();
-        CHECK(cudaEventRecord(pt.start, stream));
+        CHECK(cudaEventRecord(pt.start, pt.stream));
         phases.push_back(pt);
         return int(phases.size()) - 1;
     };
     auto end_phase = [&](int idx) {
         if (!cfg.profile || idx < 0) return;
-        CHECK(cudaEventRecord(phases[idx].stop, stream));
+        CHECK(cudaEventRecord(phases[idx].stop, phases[idx].stream));
     };
     auto report_phases = [&]() {
         if (!cfg.profile) return;
-        CHECK(cudaDeviceSynchronize());
         std::fprintf(stderr, "=== gpu_pipeline phase breakdown ===\n");
         float total_ms = 0;
         for (auto& pt : phases) {
             float ms = 0;
+            CHECK(cudaEventSynchronize(pt.stop));
             CHECK(cudaEventElapsedTime(&ms, pt.start, pt.stop));
             std::fprintf(stderr, "  %-30s %8.2f ms\n", pt.label.c_str(), ms);
             total_ms += ms;
@@ -691,36 +682,33 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     };
 
     // ---------- Phase Xs ----------
-    cudaEvent_t e_xs_start = nullptr, e_xs_gen_done = nullptr, e_xs_sort_done = nullptr;
-    if (cfg.profile) {
-        e_xs_start = timers.event();
-        e_xs_gen_done = timers.event();
-        e_xs_sort_done = timers.event();
-        CHECK(cudaEventRecord(e_xs_start, stream));
-    }
+    int const p_gen = begin_phase("Xs gen (g_x)");
     // Generation, radix sort and pack share the default stream. Both
     // CUB sides are already allocated and separate from the packed Xs.
     CHECK(launch_xs_gen(cfg.plot_id.data(), cfg.k, cfg.testnet, pair_a, pair_a + cap, stream));
-    if (e_xs_gen_done) CHECK(cudaEventRecord(e_xs_gen_done, stream));
+    end_phase(p_gen);
+    int const p_xs_sort = begin_phase("Xs sort");
     {
         cub::DoubleBuffer<uint32_t> keys(pair_a, pair_b);
         cub::DoubleBuffer<uint32_t> values(pair_a + cap, pair_b + cap);
         size_t sort_bytes = pool.sort_scratch_bytes;
         CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, keys, values,
                                               total_xs, 0, cfg.k, stream));
-        if (e_xs_sort_done) CHECK(cudaEventRecord(e_xs_sort_done, stream));
+        end_phase(p_xs_sort);
+        int const p_pack = begin_phase("Xs pack");
         CHECK(launch_xs_pack(keys.Current(), values.Current(), d_xs, total_xs, stream));
+        end_phase(p_pack);
     }
 
     // ---------- Phase T1 ----------
     auto t1p = make_t1_params(cfg.k, cfg.strength);
+    select_match_index(t1p, std::max<size_t>(pool.sort_scratch_bytes, cap * sizeof(uint32_t)));
     size_t t1_temp_bytes = 0;
     CHECK(launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
                           nullptr, nullptr, d_count, cap,
                           nullptr, &t1_temp_bytes));
-    CHECK(cudaMemsetAsync(d_count, 0, sizeof(uint64_t), stream));
     // Packed Xs occupies at most two columns. The third is idle until
-    // T1 completes and can hold its fixed 16-bucket index.
+    // T1 completes and can hold its index if sort scratch is smaller.
     void* d_t1_index = d_sort_scratch;
     if (t1_temp_bytes > pool.sort_scratch_bytes) {
         if (t1_temp_bytes > cap * sizeof(uint32_t)) throw std::logic_error("CUDA T1 index exceeds pooled workspace");
@@ -765,12 +753,11 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 
     // ---------- Phase T2 ----------
     auto t2p = make_t2_params(cfg.k, cfg.strength);
-    t2p.fine_bits = index_bits(t2p);
+    select_match_index(t2p, pool.sort_scratch_bytes);
     size_t t2_temp_bytes = 0;
     CHECK(launch_t2_match(cfg.plot_id.data(), t2p, nullptr, nullptr, t1_count,
                           nullptr, nullptr, nullptr, d_count, cap,
                           nullptr, &t2_temp_bytes));
-    CHECK(cudaMemsetAsync(d_count, 0, sizeof(uint64_t), stream));
     int p_t2 = begin_phase("T2 match");
     CHECK(launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count,
                           d_meta, d_t2_mi, d_t2_xbits, d_count, cap,
@@ -815,17 +802,15 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     end_phase(p_t2_sort);
 
     // ---------- Phase T3 ----------
-    // d_t2_mi_sorted holds the T2 sorted match_info — pass as the slim
-    // stream for binary search in T3.
+    // T3 indexes the sorted match_info column from T2.
     auto t3p = make_t3_params(cfg.k, cfg.strength);
-    t3p.fine_bits = index_bits(t3p);
+    select_match_index(t3p, pool.sort_scratch_bytes);
     size_t t3_temp_bytes = 0;
     CHECK(launch_t3_match(cfg.plot_id.data(), t3p,
                           d_t2_meta_sorted, d_t2_xbits_sorted,
                           nullptr, t2_count,
                           d_t3, d_count, cap,
                           nullptr, &t3_temp_bytes));
-    CHECK(cudaMemsetAsync(d_count, 0, sizeof(uint64_t), stream));
     int p_t3 = begin_phase("T3 match + Feistel");
     CHECK(launch_t3_match(cfg.plot_id.data(), t3p,
                           d_t2_meta_sorted, d_t2_xbits_sorted,
@@ -871,23 +856,27 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     }
     end_phase(p_t3_sort);
 
-    // ---------- D2H ----------
-    int p_d2h = begin_phase("D2H copy T3 fragments (pinned)");
+    // ---------- Output ----------
     GpuPipelineResult result;
     result.t1_count = t1_count;
     result.t2_count = t2_count;
     result.t3_count = t3_count;
 
     if (output) {
-        if (t3_count && d_frags_sorted != d_frags_out)
+        if (t3_count && d_frags_sorted != d_frags_out) {
+            int const p_copy = begin_phase("D2D copy T3 fragments");
             CHECK(cudaMemcpyAsync(d_frags_out, d_frags_sorted, t3_count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
+            end_phase(p_copy);
+        }
         CHECK(cudaStreamSynchronize(stream));
     } else if (sink && sink->consume_device) {
         CHECK(cudaStreamSynchronize(stream));
         auto* alternate = d_frags_sorted == d_frags_out ? d_frags_in : d_frags_out;
         sink->drain_device({d_frags_sorted, cap}, t3_count, {alternate, cap});
     } else if (sink) {
+        int const p_drain = begin_phase("T3 host fragment sink");
         drain_fragments(*sink, d_frags_sorted, t3_count, stream);
+        end_phase(p_drain);
     } else {
         try {
             h_pinned_t3 = pool.ensure_pinned(acquire_pinned ? acquire_pinned() : pinned_index);
@@ -911,11 +900,13 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 
             uint64_t const* d2h_src = d_frags_sorted;
             if (!sort_ended_in_dedicated) {
+                int const p_evac = begin_phase("D2D stage T3 fragments", cs);
                 // Evacuate before the next plot reuses the input columns.
                 CHECK(cudaMemcpyAsync(d_frags_out,
                                       const_cast<uint64_t*>(d_frags_sorted),
                                       sizeof(uint64_t) * t3_count,
                                       cudaMemcpyDeviceToDevice, cs));
+                end_phase(p_evac);
                 CHECK(cudaEventRecord(e_evac, cs));
                 d2h_src = d_frags_out;
             } else {
@@ -925,37 +916,29 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
             // Next plot's default stream waits once on evacuation.
             CHECK(cudaStreamWaitEvent(stream, e_evac, 0));
 
+            int const p_d2h = begin_phase("D2H copy T3 fragments (pinned)", cs);
             CHECK(cudaMemcpyAsync(h_pinned_t3, d2h_src,
                                   sizeof(uint64_t) * t3_count,
                                   cudaMemcpyDeviceToHost, cs));
+            end_phase(p_d2h);
             CHECK(cudaEventRecord(e_d2h, cs));
             result.d2h_done_event = e_d2h;
-            // Do NOT synchronize — producer returns; consumer waits.
+            // The consumer waits for this event. Only profiling waits here.
         } else {
+            int const p_d2h = begin_phase("D2H copy T3 fragments (pinned)");
             CHECK(cudaMemcpyAsync(h_pinned_t3, d_frags_sorted,
                                   sizeof(uint64_t) * t3_count,
                                   cudaMemcpyDeviceToHost, stream));
+            end_phase(p_d2h);
             CHECK(cudaStreamSynchronize(stream));
         }
     }
-    end_phase(p_d2h);
 
     if (h_pinned_t3 && t3_count > 0) {
         // Borrow: caller (batch producer) promises to finish consuming this
         // pinned slot before reusing it for another plot.
         result.external_fragments_ptr   = h_pinned_t3;
         result.external_fragments_count = t3_count;
-    }
-
-    // Inject Xs gen / sort timings before reporting (avoids the double-event
-    // ownership headache by handling them out-of-band here).
-    if (cfg.profile) {
-        CHECK(cudaDeviceSynchronize());
-        float gen_ms = 0, sort_ms = 0;
-        CHECK(cudaEventElapsedTime(&gen_ms, e_xs_start, e_xs_gen_done));
-        CHECK(cudaEventElapsedTime(&sort_ms, e_xs_gen_done, e_xs_sort_done));
-        std::fprintf(stderr, "  %-30s %8.2f ms\n", "Xs gen (g_x)", gen_ms);
-        std::fprintf(stderr, "  %-30s %8.2f ms\n", "Xs sort", sort_ms);
     }
 
     report_phases();
@@ -1107,12 +1090,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     StreamingPinnedScratch const& scratch, GpuFragmentSink const* sink)
 {
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
-    if (cfg.k < 18 || cfg.k > 28 || (cfg.k & 1) != 0) {
-        throw std::runtime_error("k must be even in [18, 28]");
-    }
-    if (cfg.strength < 2) {
-        throw std::runtime_error("strength must be >= 2");
-    }
+    validate_plot_parameters(cfg.k, cfg.strength);
 
     int const num_section_bits = (cfg.k < 28) ? 2 : (cfg.k - 26);
     uint64_t const total_xs = 1ULL << cfg.k;
@@ -1225,6 +1203,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     s_init_budget(stats, cfg.k, cfg.strength, tier);
     auto const tier_peak = streaming_base_peak_bytes(cfg.k, tier, cfg.strength);
 
+    // Stay below the admitted peak. Reserve space for Tiny's largest
+    // pair of slices and keep any host prefix table within its RAM grant.
+    auto allocate_index = [&](auto& params, void*& storage, size_t& bytes,
+                              char const* name, uint64_t slices = 0) {
+        auto const available = vram_scratch_budget(tier_peak, stats.live, slices);
+        if (available >= bytes)
+            bytes = select_match_index(params, available, slices ? bytes : match_index_budget);
+        s_malloc(stats, storage, bytes, name);
+    };
+
     // --- pipeline-wide tiny allocations ---
     // d_counter: per-phase uint64 count output (reused).
     // The match kernels each need their own temp-storage buffer sized via
@@ -1233,6 +1221,48 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     stats.phase = "init";
     uint64_t* d_counter = nullptr;
     s_malloc(stats, d_counter, sizeof(uint64_t), "d_counter");
+
+    // Tiny holds sorted keys on the host. Find slice sizes there, then
+    // upload only the offsets. Exact target offsets are built from each
+    // right slice on the GPU, with no full-table key upload.
+    auto prepare_slices = [&](auto& params, uint64_t rows, size_t left_bytes, size_t right_bytes,
+                              void*& storage, size_t& bytes, char const* name) {
+        uint32_t const keys = 1u << params.num_match_key_bits;
+        uint32_t const buckets = keys << params.num_section_bits;
+        auto lower_bounds = [&](int bits) {
+            uint32_t const count = buckets << bits;
+            std::vector<uint64_t> offsets(count + 1);
+            auto const* first = scratch.h_keys_merged;
+            auto const* last = first + rows;
+            for (uint32_t i = 1; i < count; ++i) {
+                auto const key = i << (params.num_match_target_bits - bits);
+                offsets[i] = std::lower_bound(first + offsets[i - 1], last, key) - first;
+            }
+            offsets[count] = rows;
+            return offsets;
+        };
+        auto coarse = lower_bounds(0);
+        uint64_t peak = 0;
+        for (uint32_t b = 0; b < buckets; ++b) {
+            uint32_t const left = b / keys * keys;
+            uint32_t const right = matching_section_host(b / keys, params.num_section_bits) * keys + b % keys;
+            auto const l = coarse[left + keys] - coarse[left];
+            auto const r = coarse[right + 1] - coarse[right];
+            peak = std::max(peak, l * left_bytes + r * right_bytes);
+        }
+        allocate_index(params, storage, bytes, name, peak);
+        std::vector<uint64_t> fine;
+        if (!params.exact_index) fine = lower_bounds(params.fine_bits);
+        CHECK(cudaMemcpyAsync(storage, coarse.data(), coarse.size() * sizeof(uint64_t),
+                              cudaMemcpyHostToDevice, stream));
+        if (!fine.empty())
+            CHECK(cudaMemcpyAsync(static_cast<uint64_t*>(storage) + coarse.size(),
+                                  fine.data(), fine.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+        CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
+        CHECK(cudaStreamSynchronize(stream));
+        return coarse;
+    };
+
 
     auto const gather_n = scratch.gather_tile_count;
     bool const staged = scratch.stop_after_t1_sort || scratch.start_at_t2_match ||
@@ -1539,15 +1569,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             ((cap + uint64_t(t1_num_buckets) - 1) / uint64_t(t1_num_buckets))
             * 5ULL / 4ULL;
 
-        // matching_section mirrors pos2-chip / SYCL's rotation math.
-        int      const ns_bits  = t1p.num_section_bits;
-        uint32_t const num_secs = num_sections;
-        auto matching_section = [ns_bits, num_secs](uint32_t s) -> uint32_t {
-            uint32_t const rl  = ((s << 1) | (s >> (ns_bits - 1))) & (num_secs - 1);
-            uint32_t const rl1 = (rl + 1) & (num_secs - 1);
-            return ((rl1 >> 1) | (rl1 << (ns_bits - 1))) & (num_secs - 1);
-        };
-
         // Pre-compute per-section per-bucket entry boundaries in
         // h_xs_pinned. h_xs_pinned is sorted by match_info, so within
         // section s the bucket-ids are contiguous; binary-search the
@@ -1555,8 +1576,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // RELATIVE to h_xs_section_starts[s].
         int const t1_bucket_shift = t1p.num_match_target_bits;
         std::vector<std::vector<uint64_t>> section_bucket_starts(
-            num_secs, std::vector<uint64_t>(num_match_keys + 1));
-        for (uint32_t s = 0; s < num_secs; ++s) {
+            num_sections, std::vector<uint64_t>(num_match_keys + 1));
+        for (uint32_t s = 0; s < num_sections; ++s) {
             uint64_t const s_off  = h_xs_section_starts[s];
             uint64_t const s_size = h_xs_section_starts[s + 1] - s_off;
             section_bucket_starts[s][0] = 0;
@@ -1578,10 +1599,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Sub-tile size = max over all section pairs of
         // (L_section_size + max R bucket in matching R section).
         uint64_t max_pair = 0;
-        for (uint32_t s = 0; s < num_secs; ++s) {
+        for (uint32_t s = 0; s < num_sections; ++s) {
             uint64_t const sl_size =
                 h_xs_section_starts[s + 1] - h_xs_section_starts[s];
-            uint32_t const sr = matching_section(s);
+            uint32_t const sr = matching_section_host(s, t1p.num_section_bits);
             uint64_t r_max_bucket = 0;
             for (uint32_t b = 0; b < num_match_keys; ++b) {
                 uint64_t const b_size =
@@ -1599,14 +1620,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_xs_tile, max_pair * sizeof(XsCandidateGpu), "d_xs_tile_pinned");
         s_malloc(stats, d_t1_meta_stage, t1_bucket_pair_cap * sizeof(uint64_t), "d_t1_meta_stage");
         s_malloc(stats, d_t1_mi_stage,   t1_bucket_pair_cap * sizeof(uint32_t), "d_t1_mi_stage");
-        s_malloc(stats, d_t1_match_temp, t1_temp_bytes,                          "d_t1_match_temp");
+        allocate_index(t1p, d_t1_match_temp, t1_temp_bytes, "d_t1_match_temp");
 
         uint32_t* h_t1_mi = s_alloc_pinned_u32(stats, cap);
         if (!h_t1_mi) throw std::runtime_error("pinned alloc for h_t1_mi failed");
 
         uint64_t host_offset = 0;
         for (uint32_t section_l = 0; section_l < num_sections; ++section_l) {
-            uint32_t const section_r = matching_section(section_l);
+            uint32_t const section_r = matching_section_host(section_l, t1p.num_section_bits);
             uint64_t const l_off = h_xs_section_starts[section_l];
             uint64_t const l_n   = h_xs_section_starts[section_l + 1] - l_off;
             uint64_t const r_sec_off = h_xs_section_starts[section_r];
@@ -1708,7 +1729,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t* d_t1_mi_stage   = nullptr;
         s_malloc(stats, d_t1_meta_stage,  tile_cap_t1 * sizeof(uint64_t), "d_t1_meta_stage");
         s_malloc(stats, d_t1_mi_stage,    tile_cap_t1 * sizeof(uint32_t), "d_t1_mi_stage");
-        s_malloc(stats, d_t1_match_temp,  t1_temp_bytes,                  "d_t1_match_temp");
+        allocate_index(t1p, d_t1_match_temp, t1_temp_bytes, "d_t1_match_temp");
 
         // Per-plot pinned T1 mi accumulator (same shape as h_t2_mi in
         // T2-match compact path). h_meta serves as the meta accumulator
@@ -1776,7 +1797,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Plain / Compact non-tiled path. Tiny already handled above.
         s_malloc(stats, d_t1_meta,        cap * sizeof(uint64_t), "d_t1_meta");
         s_malloc(stats, d_t1_mi,          cap * sizeof(uint32_t), "d_t1_mi");
-        s_malloc(stats, d_t1_match_temp,  t1_temp_bytes,          "d_t1_match_temp");
+        allocate_index(t1p, d_t1_match_temp, t1_temp_bytes, "d_t1_match_temp");
 
         CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
         CHECK(launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
@@ -2153,8 +2174,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     }
 
     // In compact mode the match output is accumulated into the pinned
-    // host slots (scratch.h_meta / scratch.h_t2_xbits) across two
-    // half-cap passes, so the full-cap d_t2_meta / d_t2_xbits are never
+    // host slots (scratch.h_meta / scratch.h_t2_xbits) across several
+    // passes, so the full-cap d_t2_meta / d_t2_xbits are never
     // live on device — the gather-time JIT H2D blocks below allocate
     // them when needed. In plain mode the match allocates full-cap on
     // device directly (the gather path uses them without H2D).
@@ -2196,7 +2217,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t2_meta_stage,  t2_bucket_pair_cap * sizeof(uint64_t), "d_t2_meta_stage");
         s_malloc(stats, d_t2_mi_stage,    t2_bucket_pair_cap * sizeof(uint32_t), "d_t2_mi_stage");
         s_malloc(stats, d_t2_xbits_stage, t2_bucket_pair_cap * sizeof(uint32_t), "d_t2_xbits_stage");
-        s_malloc(stats, d_t2_match_temp,  t2_temp_bytes,                         "d_t2_match_temp");
 
         // CRITICAL: Tiny T2 match reads scratch.h_meta + scratch.h_t2_xbits
         // (T1 sorted meta + unused xbits) per pass for the R bucket
@@ -2212,69 +2232,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t* h_t2_mi = s_alloc_pinned_u32(stats, cap);
         if (!h_t2_mi) throw std::runtime_error("pinned alloc for h_t2_mi failed");
 
-        // Phase 1.6d — host-side T2 prepare. scratch.h_keys_merged is
-        // sorted by mi (output of Tiny T1 sort); compute bucket +
-        // fine-bucket offsets via binary search on host, then H2D the
-        // small (~33 KB at k=28) offsets table to d_t2_match_temp.
-        // Skips the 1 GB d_t1_keys_merged_prep GPU H2D spike.
-        int const fine_bits = t2p.fine_bits;
-        uint32_t const t2_fine_count =
-            t2_num_buckets * (1u << fine_bits);
-        int const t2_bucket_shift = t2p.num_match_target_bits;
-        int const t2_fine_shift   = t2p.num_match_target_bits - fine_bits;
-
-        std::vector<uint64_t> h_t2_bucket_off(t2_num_buckets + 1);
-        std::vector<uint64_t> h_t2_fine_off  (t2_fine_count + 1);
-        h_t2_bucket_off[0] = 0;
-        for (uint32_t b = 1; b <= t2_num_buckets; ++b) {
-            uint64_t lo = h_t2_bucket_off[b - 1], hi = t1_count;
-            while (lo < hi) {
-                uint64_t mid = lo + (hi - lo) / 2;
-                uint32_t const bm = scratch.h_keys_merged[mid] >> t2_bucket_shift;
-                if (bm < b) lo = mid + 1;
-                else        hi = mid;
-            }
-            h_t2_bucket_off[b] = lo;
-        }
-        for (uint32_t b = 0; b < t2_num_buckets; ++b) {
-            uint64_t const b_start = h_t2_bucket_off[b];
-            uint64_t const b_end   = h_t2_bucket_off[b + 1];
-            uint64_t cursor = b_start;
-            for (uint32_t f = 0; f < (1u << fine_bits); ++f) {
-                uint64_t const fine_idx = (uint64_t(b) << fine_bits) | f;
-                uint32_t const target_fine = (b << fine_bits) | f;
-                uint64_t lo = cursor, hi = b_end;
-                while (lo < hi) {
-                    uint64_t mid = lo + (hi - lo) / 2;
-                    uint32_t const fm = scratch.h_keys_merged[mid] >> t2_fine_shift;
-                    if (fm < target_fine) lo = mid + 1;
-                    else                  hi = mid;
-                }
-                h_t2_fine_off[fine_idx] = lo;
-                cursor = lo;
-            }
-        }
-        h_t2_fine_off[t2_fine_count] = h_t2_bucket_off[t2_num_buckets];
-
-        CHECK(cudaMemcpyAsync(d_t2_match_temp, h_t2_bucket_off.data(),
-                              (t2_num_buckets + 1) * sizeof(uint64_t),
-                              cudaMemcpyHostToDevice, stream));
-        CHECK(cudaMemcpyAsync(static_cast<uint64_t*>(d_t2_match_temp) + (t2_num_buckets + 1),
-                              h_t2_fine_off.data(),
-                              (t2_fine_count + 1) * sizeof(uint64_t),
-                              cudaMemcpyHostToDevice, stream));
-        CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
-        CHECK(cudaStreamSynchronize(stream));
-
-        // matching_section helper (T2 has its own num_section_bits which
-        // equals T1's at strength=2 — same rotation math).
-        int      const ns_bits_t2  = t2p.num_section_bits;
-        uint32_t const num_secs_t2 = num_sections_t2;
-        auto compute_section_r_t2 = [ns_bits_t2, num_secs_t2](uint32_t s) -> uint32_t {
-            uint32_t const rl  = ((s << 1) | (s >> (ns_bits_t2 - 1))) & (num_secs_t2 - 1);
-            uint32_t const rl1 = (rl + 1) & (num_secs_t2 - 1);
-            return ((rl1 >> 1) | (rl1 << (ns_bits_t2 - 1))) & (num_secs_t2 - 1);
-        };
+        auto const h_t2_bucket_off = prepare_slices(
+            t2p, t1_count, sizeof(uint64_t), 3 * sizeof(uint32_t),
+            d_t2_match_temp, t2_temp_bytes, "d_t2_match_temp");
 
         // Per-section L cache + per-bucket R re-load.
         int32_t cur_section_l = -1;
@@ -2308,7 +2268,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         t2_count = 0;
         for (uint32_t bucket_id = 0; bucket_id < t2_num_buckets; ++bucket_id) {
             uint32_t const section_l = bucket_id / num_match_keys_t2;
-            uint32_t const section_r = compute_section_r_t2(section_l);
+            uint32_t const section_r = matching_section_host(section_l, t2p.num_section_bits);
             uint32_t const mk        = bucket_id % num_match_keys_t2;
             uint32_t const r_bucket_id = section_r * num_match_keys_t2 + mk;
 
@@ -2395,8 +2355,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // round-trips and a per-plot pinned h_t2_mi allocation (freed
         // before T2 sort).
         //
-        // N = scratch.t2_tile_count: 2 = compact (~2080 MB staging),
-        // 8 = minimal (~520 MB staging, fits 4 GiB cards).
+        // At k28 the default staging sizes are 1040 MiB for Compact
+        // and 260 MiB for Minimal.
         //
         // Bucket count constraint: N must divide t2_num_buckets evenly
         // (equivalently, N ≤ t2_num_buckets and both powers of 2).
@@ -2424,7 +2384,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t2_meta_stage,  t2_tile_cap * sizeof(uint64_t), "d_t2_meta_stage");
         s_malloc(stats, d_t2_mi_stage,    t2_tile_cap * sizeof(uint32_t), "d_t2_mi_stage");
         s_malloc(stats, d_t2_xbits_stage, t2_tile_cap * sizeof(uint32_t), "d_t2_xbits_stage");
-        s_malloc(stats, d_t2_match_temp,  t2_temp_bytes,                  "d_t2_match_temp");
+        allocate_index(t2p, d_t2_match_temp, t2_temp_bytes, "d_t2_match_temp");
 
         // scratch.h_meta (cap * u64) doubles as the pinned accumulator
         // for T2 meta — its T1 meta park lifetime ended at T1 gather.
@@ -2531,7 +2491,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t2_meta,       cap * sizeof(uint64_t), "d_t2_meta");
         s_malloc(stats, d_t2_mi,         cap * sizeof(uint32_t), "d_t2_mi");
         s_malloc(stats, d_t2_xbits,      cap * sizeof(uint32_t), "d_t2_xbits");
-        s_malloc(stats, d_t2_match_temp, t2_temp_bytes,          "d_t2_match_temp");
+        allocate_index(t2p, d_t2_match_temp, t2_temp_bytes, "d_t2_match_temp");
 
         CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
         CHECK(launch_t2_match(cfg.plot_id.data(), t2p,
@@ -3034,68 +2994,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t const num_sections_t3   = 1u << t3p.num_section_bits;
         uint32_t const num_match_keys_t3 = 1u << t3p.num_match_key_bits;
         uint32_t const t3_num_buckets    = num_sections_t3 * num_match_keys_t3;
-        s_malloc(stats, d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
 
-        // Phase 1.6d (T3) — host-side prepare offsets over
-        // scratch.h_keys_merged (sorted by mi from T2 sort). Eliminates
-        // the 1 GB d_t2_keys_merged GPU H2D.
-        int const fine_bits = t3p.fine_bits;
-        uint32_t const t3_fine_count =
-            t3_num_buckets * (1u << fine_bits);
-        int const t3_bucket_shift = t3p.num_match_target_bits;
-        int const t3_fine_shift   = t3p.num_match_target_bits - fine_bits;
-
-        std::vector<uint64_t> h_t3_bucket_off(t3_num_buckets + 1);
-        std::vector<uint64_t> h_t3_fine_off  (t3_fine_count + 1);
-        h_t3_bucket_off[0] = 0;
-        for (uint32_t b = 1; b <= t3_num_buckets; ++b) {
-            uint64_t lo = h_t3_bucket_off[b - 1], hi = t2_count;
-            while (lo < hi) {
-                uint64_t mid = lo + (hi - lo) / 2;
-                uint32_t const bm = scratch.h_keys_merged[mid] >> t3_bucket_shift;
-                if (bm < b) lo = mid + 1;
-                else        hi = mid;
-            }
-            h_t3_bucket_off[b] = lo;
-        }
-        for (uint32_t b = 0; b < t3_num_buckets; ++b) {
-            uint64_t const b_start = h_t3_bucket_off[b];
-            uint64_t const b_end   = h_t3_bucket_off[b + 1];
-            uint64_t cursor = b_start;
-            for (uint32_t f = 0; f < (1u << fine_bits); ++f) {
-                uint64_t const fine_idx = (uint64_t(b) << fine_bits) | f;
-                uint32_t const target_fine = (b << fine_bits) | f;
-                uint64_t lo = cursor, hi = b_end;
-                while (lo < hi) {
-                    uint64_t mid = lo + (hi - lo) / 2;
-                    uint32_t const fm = scratch.h_keys_merged[mid] >> t3_fine_shift;
-                    if (fm < target_fine) lo = mid + 1;
-                    else                  hi = mid;
-                }
-                h_t3_fine_off[fine_idx] = lo;
-                cursor = lo;
-            }
-        }
-        h_t3_fine_off[t3_fine_count] = h_t3_bucket_off[t3_num_buckets];
-
-        CHECK(cudaMemcpyAsync(d_t3_match_temp, h_t3_bucket_off.data(),
-                              (t3_num_buckets + 1) * sizeof(uint64_t),
-                              cudaMemcpyHostToDevice, stream));
-        CHECK(cudaMemcpyAsync(static_cast<uint64_t*>(d_t3_match_temp) + (t3_num_buckets + 1),
-                              h_t3_fine_off.data(),
-                              (t3_fine_count + 1) * sizeof(uint64_t),
-                              cudaMemcpyHostToDevice, stream));
-        // CRITICAL: host prepare bypasses launch_t3_match_prepare, which
-        // is where the GPU prepare would upload g_t3_fk (the __constant__
-        // Feistel key used by feistel_encrypt inside the match kernel).
-        // Without this upload, fragments are computed with stale/zero
-        // Feistel key → wrong plot bytes. Took several rounds of
-        // debugging to find — t3_count matched Minimal exactly (same
-        // match SET), but fragment VALUES were wrong because of the
-        // missing key upload.
-        CHECK(launch_t3_upload_feistel_key(cfg.plot_id.data(), t3p, stream));
-        CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
-        CHECK(cudaStreamSynchronize(stream));
+        auto const h_t3_bucket_off = prepare_slices(
+            t3p, t2_count, 3 * sizeof(uint32_t), 4 * sizeof(uint32_t),
+            d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
 
         auto* const h_t3_acc = allocate_t3_accumulator();
 
@@ -3205,20 +3107,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
 
     } else if (t3_input_slice_path) {
-        // Cut #3 (minimal tier): T3 match section-pair input slicing.
-        // d_t2_meta_sorted is parked on scratch.h_meta from cut #2's
-        // deferred re-hydrate (skipped when t3_input_slice_count >= 2);
-        // each section_l pass H2Ds the section_l + section_r row slices
-        // onto a cap/2 device buffer instead of the cap-sized
-        // d_t2_meta_sorted. d_t2_xbits_sorted + d_t2_keys_merged stay
-        // full-cap on device for binary-search / target reads.
-        //
-        // Each section's output is copied from d_t3_stage to the separate
-        // pinned accumulator, which remains readable until its sort completes.
-        //
-        // Peak budget at k=28: d_t2_meta_slice (cap/2 × u64 = 1040 MB) +
-        // d_t2_xbits_sorted (1040 MB) + d_t2_keys_merged (1040 MB) +
-        // d_t3_stage (cap/4 × u64 = 520 MB) + offsets temp ≈ 3700 MB.
+        // Minimal keeps keys and x bits on the device. Copy each pair
+        // of metadata sections once, then return matching fragments to
+        // the pinned accumulator before reusing the output tile.
         uint32_t const t3_num_buckets = (1u << t3p.num_section_bits)
                                       * (1u << t3p.num_match_key_bits);
         uint32_t const num_sections   = 1u << t3p.num_section_bits;
@@ -3239,13 +3130,18 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint64_t const slice_row_cap =
             static_cast<uint64_t>(max_pairs_per_section(cfg.k, t3p.num_section_bits));
         uint64_t const slice_capacity = slice_row_cap * 2;  // section_l + section_r rows
-        uint64_t const t3_tile_cap    = (cap + uint64_t(N) - 1) / uint64_t(N);
+        // Retain both input sections while matching half their buckets
+        // at a time. The smaller k28 output leaves room for exact offsets.
+        uint32_t const output_tiles = cfg.k == 28 ? 2 : 1;
+        uint32_t const keys_per_tile = num_match_keys / output_tiles;
+        uint64_t const passes = uint64_t(N) * output_tiles;
+        uint64_t const t3_tile_cap = (cap + passes - 1) / passes;
 
         uint64_t*     d_t2_meta_slice = nullptr;
         T3PairingGpu* d_t3_stage      = nullptr;
         s_malloc(stats, d_t2_meta_slice, slice_capacity * sizeof(uint64_t), "d_t2_meta_slice");
         s_malloc(stats, d_t3_stage,      t3_tile_cap * sizeof(T3PairingGpu), "d_t3_stage");
-        s_malloc(stats, d_t3_match_temp, t3_temp_bytes,                     "d_t3_match_temp");
+        allocate_index(t3p, d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
 
         // Per-plot pinned T3 accumulator. h_meta is in use as the T2
         // meta input source across the per-section_l loop and can't double
@@ -3314,34 +3210,36 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 static_cast<int64_t>(section_l_count)
                 - static_cast<int64_t>(section_r_row_start);
 
-            CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
-            CHECK(launch_t3_match_section_pair_range(
-                cfg.plot_id.data(), t3p,
-                d_t2_meta_slice, d_t2_xbits_sorted, d_t2_keys_merged, t2_count,
-                d_t3_stage, d_counter, t3_tile_cap,
-                d_t3_match_temp,
-                /*bucket_begin=*/section_l * num_match_keys,
-                /*bucket_end=*/(section_l + 1) * num_match_keys,
-                meta_l_index_bias, meta_r_index_bias,
-                stream));
+            for (uint32_t tile = 0; tile < output_tiles; ++tile) {
+                uint32_t const first = section_l * num_match_keys + tile * keys_per_tile;
+                CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
+                CHECK(launch_t3_match_section_pair_range(
+                    cfg.plot_id.data(), t3p,
+                    d_t2_meta_slice, d_t2_xbits_sorted, d_t2_keys_merged, t2_count,
+                    d_t3_stage, d_counter, t3_tile_cap,
+                    d_t3_match_temp,
+                    first, first + keys_per_tile,
+                    meta_l_index_bias, meta_r_index_bias,
+                    stream));
 
-            uint64_t pass_count = 0;
-            CHECK(cudaMemcpyAsync(&pass_count, d_counter, sizeof(uint64_t),
-                                  cudaMemcpyDeviceToHost, stream));
-            CHECK(cudaStreamSynchronize(stream));
-            if (pass_count > t3_tile_cap) {
-                throw std::runtime_error(
-                    "T3 input-slice pass overflow: section_l=" +
-                    std::to_string(section_l) + " produced " +
-                    std::to_string(pass_count) + " pairs, staging holds " +
-                    std::to_string(t3_tile_cap));
+                uint64_t pass_count = 0;
+                CHECK(cudaMemcpyAsync(&pass_count, d_counter, sizeof(uint64_t),
+                                      cudaMemcpyDeviceToHost, stream));
+                CHECK(cudaStreamSynchronize(stream));
+                if (pass_count > t3_tile_cap) {
+                    throw std::runtime_error(
+                        "T3 input-slice pass overflow: section_l=" +
+                        std::to_string(section_l) + " produced " +
+                        std::to_string(pass_count) + " pairs, staging holds " +
+                        std::to_string(t3_tile_cap));
+                }
+                if (pass_count > cap - t3_count) throw std::runtime_error("T3 overflow");
+                CHECK(cudaMemcpyAsync(h_t3_acc + t3_count, d_t3_stage,
+                                      pass_count * sizeof(T3PairingGpu),
+                                      cudaMemcpyDeviceToHost, stream));
+                CHECK(cudaStreamSynchronize(stream));
+                t3_count += pass_count;
             }
-            if (pass_count > cap - t3_count) throw std::runtime_error("T3 overflow");
-            CHECK(cudaMemcpyAsync(h_t3_acc + t3_count, d_t3_stage,
-                                  pass_count * sizeof(T3PairingGpu),
-                                  cudaMemcpyDeviceToHost, stream));
-            CHECK(cudaStreamSynchronize(stream));
-            t3_count += pass_count;
         }
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
@@ -3384,7 +3282,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         T3PairingGpu* d_t3_stage = nullptr;
         s_malloc(stats, d_t3_stage,      t3_tile_cap * sizeof(T3PairingGpu), "d_t3_stage");
-        s_malloc(stats, d_t3_match_temp, t3_temp_bytes,                      "d_t3_match_temp");
+        allocate_index(t3p, d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
 
         // h_meta (cap × u64) doubles as the pinned accumulator for T3
         // pairings — same size in bytes (T3PairingGpu == 8) and its T2
@@ -3469,7 +3367,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         CHECK(cudaStreamSynchronize(stream));
     } else if (!tiny_t3_match) {
         s_malloc(stats, d_t3,            cap * sizeof(T3PairingGpu), "d_t3");
-        s_malloc(stats, d_t3_match_temp, t3_temp_bytes,              "d_t3_match_temp");
+        allocate_index(t3p, d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
 
         CHECK(cudaMemsetAsync(d_counter, 0, sizeof(uint64_t), stream));
         CHECK(launch_t3_match(cfg.plot_id.data(), t3p,

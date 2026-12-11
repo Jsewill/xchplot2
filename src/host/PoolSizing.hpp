@@ -17,7 +17,12 @@ inline constexpr std::uint64_t compact_t3_park_entries(std::uint64_t capacity, u
     auto const tile = capacity / passes + (capacity % passes != 0);
     return std::min(capacity, tile * (passes - 1));
 }
-
+// A k28 Minimal stage can make room for exact matching by staging
+// smaller T2 tiles. The multi-GPU pipeline uses the same stage budget.
+inline constexpr int minimal_t2_tile_count(int k)
+{
+    return k == 28 ? 16 : 8;
+}
 
 // Maximum L-side rows that can fall into any single (section, match_key)
 // bucket at the given (k, section_bits). Used to size the persistent
@@ -50,6 +55,15 @@ inline constexpr std::uint64_t match_index_bytes(std::uint64_t buckets, int fine
     return (buckets + (buckets << fine_bits) + 2) * sizeof(std::uint64_t);
 }
 
+// An exact index covers one quarter of one section at a time. All
+// supported k have four sections. Recycle it after the matching launch
+// on the same stream. Include the end offset in both arrays.
+inline constexpr std::uint64_t exact_match_index_bytes(int k, std::uint64_t buckets)
+{
+    return (buckets + 1) * sizeof(std::uint64_t)
+         + ((std::uint64_t{1} << (k - 4)) + 1) * sizeof(std::uint32_t);
+}
+
 inline constexpr std::uint64_t match_index_budget = 8u << 20;
 
 inline constexpr int match_index_bits(std::uint64_t buckets, int desired, std::uint64_t budget)
@@ -59,8 +73,22 @@ inline constexpr int match_index_bits(std::uint64_t buckets, int desired, std::u
     return bits;
 }
 
-// Streaming and sharding own their index. Retain the measured eight-bit
-// layout where it fits and use a shallower search index as bucket count grows.
+// Both layouts reuse memory from the current phase. Prefer the full
+// target directory when it fits. Otherwise use at most 8 MiB of prefixes.
+template<class Params>
+inline std::size_t select_match_index(Params& p, std::uint64_t available,
+                                      std::uint64_t prefix_budget = match_index_budget)
+{
+    auto const buckets = std::uint64_t{1} << (p.num_section_bits + p.num_match_key_bits);
+    auto const exact = exact_match_index_bytes(p.k, buckets);
+    p.exact_index = exact <= available;
+    if (p.exact_index) return exact;
+    p.fine_bits = match_index_bits(buckets, p.num_match_target_bits, std::min(available, prefix_budget));
+    return match_index_bytes(buckets, p.fine_bits);
+}
+
+// Baseline for streaming and sharding. A streaming phase can spend
+// additional unused device space without changing this admission floor.
 inline constexpr int streaming_match_index_bits(int bucket_bits, int target_bits)
 {
     return match_index_bits(std::uint64_t{1} << bucket_bits, std::min(8, target_bits), match_index_budget);

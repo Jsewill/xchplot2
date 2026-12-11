@@ -38,7 +38,8 @@ using pos2gpu::parity::derive_plot_id;
     }                                                                                        \
 } while (0)
 
-bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k, int strength)
+bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k, int strength,
+                bool exact = false)
 {
     uint64_t const total = 1ULL << k;
     std::printf("[%s  k=%d  strength=%d  N=%llu]\n",
@@ -128,6 +129,7 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
                      sizeof(uint32_t) * h_t2_mi.size(),    cudaMemcpyHostToDevice));
 
     auto t3p = pos2gpu::make_t3_params(k, strength);
+    t3p.exact_index = exact;
     uint64_t capacity = static_cast<uint64_t>(max_pairs);
 
     pos2gpu::T3PairingGpu* d_t3 = nullptr;
@@ -143,11 +145,45 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
                                    nullptr, &t3_temp_bytes));
     void* d_t3_temp = nullptr;
     CHECK(cudaMalloc(&d_t3_temp, t3_temp_bytes));
-    CHECK(pos2gpu::launch_t3_match(plot_id.data(), t3p,
-                                   d_t2_meta, d_t2_xbits, d_t2_mi,
-                                   t2_snapshot.size(),
-                                   d_t3, d_t3_count, capacity,
-                                   d_t3_temp, &t3_temp_bytes));
+    if (exact) {
+        // Prepare B after A but before A's match. A global Feistel key
+        // would silently produce B's fragments for A's pairings.
+        auto other = plot_id;
+        other[0] ^= 1;
+        cudaStream_t first, second;
+        CHECK(cudaStreamCreateWithFlags(&first, cudaStreamNonBlocking));
+        CHECK(cudaStreamCreateWithFlags(&second, cudaStreamNonBlocking));
+        void* scratch = nullptr;
+        uint64_t* count = nullptr;
+        pos2gpu::T3PairingGpu* out = nullptr;
+        CHECK(cudaMalloc(&scratch, t3_temp_bytes));
+        CHECK(cudaMalloc(&count, sizeof(uint64_t)));
+        CHECK(cudaMalloc(&out, capacity * sizeof(*out)));
+        CHECK(pos2gpu::launch_t3_match_prepare(plot_id.data(), t3p, d_t2_mi, t2_snapshot.size(),
+                                               d_t3_count, d_t3_temp, &t3_temp_bytes, first));
+        CHECK(cudaStreamSynchronize(first));
+        CHECK(pos2gpu::launch_t3_match_prepare(other.data(), t3p, d_t2_mi, t2_snapshot.size(),
+                                               count, scratch, &t3_temp_bytes, second));
+        CHECK(cudaStreamSynchronize(second));
+        uint32_t const buckets = 1u << (t3p.num_section_bits + t3p.num_match_key_bits);
+        CHECK(pos2gpu::launch_t3_match_range(other.data(), t3p, d_t2_meta, d_t2_xbits, d_t2_mi,
+                t2_snapshot.size(), out, count, capacity, scratch, 0, buckets, second));
+        CHECK(pos2gpu::launch_t3_match_range(plot_id.data(), t3p, d_t2_meta, d_t2_xbits, d_t2_mi,
+                t2_snapshot.size(), d_t3, d_t3_count, capacity, d_t3_temp, 0, buckets, first));
+        CHECK(cudaStreamSynchronize(first));
+        CHECK(cudaStreamSynchronize(second));
+        CHECK(cudaFree(scratch));
+        CHECK(cudaFree(count));
+        CHECK(cudaFree(out));
+        CHECK(cudaStreamDestroy(first));
+        CHECK(cudaStreamDestroy(second));
+    } else {
+        CHECK(pos2gpu::launch_t3_match(plot_id.data(), t3p,
+                                       d_t2_meta, d_t2_xbits, d_t2_mi,
+                                       t2_snapshot.size(),
+                                       d_t3, d_t3_count, capacity,
+                                       d_t3_temp, &t3_temp_bytes));
+    }
     CHECK(cudaDeviceSynchronize());
 
     uint64_t gpu_count = 0;
@@ -218,6 +254,8 @@ int main()
         std::array<uint8_t, 32> id{};
         for (auto& b : id) b = 0xab;
         all_ok = run_for_id(id, "plot_id=0xab*32", /*k=*/18, /*strength=*/2) && all_ok;
+        all_ok = run_for_id(id, "exact offsets", 18, 2, /*exact=*/true) && all_ok;
+        all_ok = run_for_id(id, "exact offsets across adjacent buckets", 18, 4, /*exact=*/true) && all_ok;
         all_ok = run_for_id(id, "short target index", /*k=*/18, /*strength=*/9) && all_ok;
     }
     for (uint32_t seed : {

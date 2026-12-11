@@ -500,7 +500,7 @@ try
 
                     StreamingPinnedScratch sc{};
                     sc.tiny_mode          = (roles[s].tier == PipelineStageTier::Tiny);
-                    sc.t2_tile_count      = 8;
+                    sc.t2_tile_count      = minimal_t2_tile_count(k0);
                     sc.gather_tile_count  = 4;
                     sc.t3_input_slice_count = 1 << num_section_bits;
                     sc.h_meta             = bufs[slot].meta;

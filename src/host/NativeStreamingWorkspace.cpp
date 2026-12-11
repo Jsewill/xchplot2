@@ -1,6 +1,7 @@
 #include "host/NativeStreamingWorkspace.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/PlotParameters.hpp"
+#include "host/PoolSizing.hpp"
 
 namespace pos2gpu {
 
@@ -61,9 +62,13 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         xbits_ = NativePinnedBuffer<std::uint32_t>(cap);
         scratch_.h_t2_xbits = xbits_.get();
     }
-    scratch_.t3_tile_count = 2;
+    // At k28 smaller output tiles leave room for the exact match
+    // index within the same tier. A spilled T3 keeps two passes to
+    // respect the park extent reserved by HostRamPolicy.
+    scratch_.t2_tile_count = k == 28 ? 4 : 2;
+    scratch_.t3_tile_count = k == 28 && !spill.tables.h_meta ? 4 : 2;
     if (tier == StreamingTier::Minimal || tier == StreamingTier::Tiny) {
-        scratch_.t2_tile_count = 8;
+        scratch_.t2_tile_count = minimal_t2_tile_count(k);
         scratch_.gather_tile_count = 4;
         scratch_.t3_input_slice_count = 1 << (k < 28 ? 2 : k - 26);
         scratch_.tiny_mode = tier == StreamingTier::Tiny;

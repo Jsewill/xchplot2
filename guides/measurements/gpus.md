@@ -4,6 +4,49 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## RTX 4090 matching at k28
+
+On December 11, 2026, an RTX 4090 on Linux (driver 620.85.02) wrote
+single-member k28 plots to tmpfs. Each entry is the **average seconds per
+completed plot** over ten plots after one warmup, including compression and
+publication. Lower is faster. CPU plotting was off, host RAM was capped at
+24 GiB and automatic spill was disabled. The desktop remained in use.
+
+| Native CUDA tier | Strength | Before | After |
+|---|---:|---:|---:|
+| Pool (auto) | 2 | 1.733 | 1.055, 1.058 |
+| Pool (auto) | 3 | 2.400 | 1.801 |
+| Plain | 2 | 2.360 | 1.812 |
+| Compact | 2 | 3.519 | 3.147 |
+| Minimal | 2 | 8.733 | 7.825 |
+| Tiny | 2 | 11.982 | 11.786 |
+
+The strength-2 Pool runs used the updated build, then the original, then
+the updated build again. Plain and Compact used three output slots. Minimal
+automatically selected two slots before and three after, so the Minimal
+difference includes the effect of buffering. Tiny used one slot in both
+runs, with the original build tested first. The Tiny intervals overlapped
+(11.89–12.24 s before and 11.61–12.10 s after). An earlier run using
+automatic buffering had one slot before and three after, and averaged
+12.835 and 13.005 s/plot respectively. Expect a smaller, less consistent
+change on Tiny than on Pool.
+
+For each stage, the matcher uses a direct lookup if it fits inside the
+existing GPU memory budget. Stages with less space search a smaller index
+of key prefixes. Compact and Minimal now collect results in smaller batches
+at k28 to leave room for more direct lookups.
+
+To compare on your own GPU, keep the output filesystem, tier and other
+GPU activity the same across runs. Replace `gpu0` and the path as needed.
+
+```bash
+xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
+  --tier auto --max-host-ram 24G --no-auto-spill -o /dev/shm
+```
+
+For the matched Tiny comparison, replace `--tier auto` with
+`--tier tiny --drain-slots 1`.
+
 ## Two-GPU native CUDA comparison
 
 On December 11, 2026, each Linux GPU published one warmup and ten measured

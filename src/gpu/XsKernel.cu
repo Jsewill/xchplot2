@@ -12,6 +12,7 @@
 // == nullptr the function only writes the required *temp_bytes and returns
 // without launching anything.
 
+#define XCHPLOT2_AES_TEZCAN_KERNEL
 #include "gpu/AesGpu.cuh"
 #include "gpu/AesHashGpu.cuh"
 #include "gpu/XsKernel.cuh"

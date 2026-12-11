@@ -55,7 +55,8 @@ struct T2Key {
     }
 };
 
-bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k, int strength)
+bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k, int strength,
+                bool exact = false)
 {
     uint64_t const total = 1ULL << k;
     std::printf("[%s  k=%d  strength=%d  N=%llu]\n",
@@ -138,6 +139,7 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
                      sizeof(uint32_t) * h_t1_mi.size(),   cudaMemcpyHostToDevice));
 
     auto t2p = pos2gpu::make_t2_params(k, strength);
+    t2p.exact_index = exact;
     uint64_t capacity = static_cast<uint64_t>(max_pairs);
 
     // T2 match emits SoA: three parallel streams.
@@ -157,10 +159,24 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
                                    nullptr, &t2_temp_bytes));
     void* d_t2_temp = nullptr;
     CHECK(cudaMalloc(&d_t2_temp, t2_temp_bytes));
-    CHECK(pos2gpu::launch_t2_match(plot_id.data(), t2p, d_t1_meta, d_t1_mi, t1_snapshot.size(),
-                                   d_t2_meta, d_t2_mi, d_t2_xbits,
-                                   d_t2_count, capacity,
-                                   d_t2_temp, &t2_temp_bytes));
+    if (exact) {
+        // Split inside a batch. The second range crosses section boundaries.
+        CHECK(pos2gpu::launch_t2_match_prepare(plot_id.data(), t2p, d_t1_mi, t1_snapshot.size(),
+                                               d_t2_count, d_t2_temp, &t2_temp_bytes));
+        uint32_t const buckets = 1u << (t2p.num_section_bits + t2p.num_match_key_bits);
+        uint32_t first = 0;
+        for (auto last : {3u, buckets}) {
+            CHECK(pos2gpu::launch_t2_match_range(plot_id.data(), t2p, d_t1_meta, d_t1_mi,
+                    t1_snapshot.size(), d_t2_meta, d_t2_mi, d_t2_xbits, d_t2_count, capacity,
+                    d_t2_temp, first, last));
+            first = last;
+        }
+    } else {
+        CHECK(pos2gpu::launch_t2_match(plot_id.data(), t2p, d_t1_meta, d_t1_mi, t1_snapshot.size(),
+                                       d_t2_meta, d_t2_mi, d_t2_xbits,
+                                       d_t2_count, capacity,
+                                       d_t2_temp, &t2_temp_bytes));
+    }
     CHECK(cudaDeviceSynchronize());
 
     uint64_t gpu_count = 0;
@@ -239,6 +255,8 @@ int main()
         std::array<uint8_t, 32> id{};
         for (auto& b : id) b = 0xab;
         all_ok = run_for_id(id, "plot_id=0xab*32", /*k=*/18, /*strength=*/2) && all_ok;
+        all_ok = run_for_id(id, "exact offsets", 18, 2, /*exact=*/true) && all_ok;
+        all_ok = run_for_id(id, "exact offsets across adjacent buckets", 18, 4, /*exact=*/true) && all_ok;
         all_ok = run_for_id(id, "short target index", /*k=*/18, /*strength=*/9) && all_ok;
     }
     for (uint32_t seed : {

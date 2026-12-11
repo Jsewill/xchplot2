@@ -75,7 +75,7 @@ std::vector<Xs_Candidate> make_skewed_xs(PlotProofParams const& params)
 }
 
 bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k, int strength,
-                bool skewed = false)
+                bool skewed = false, bool exact = false)
 {
     auto const params = PlotProofParams::create_raw(PlotId(plot_id),
         static_cast<uint8_t>(k), static_cast<uint8_t>(strength));
@@ -140,6 +140,7 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
     }
 
     auto t1p = pos2gpu::make_t1_params(k, strength);
+    t1p.exact_index = exact;
     // Capacity: max_pairs from PlotLayout is the CPU's worst-case sizing;
     // re-use it.
     uint64_t capacity = static_cast<uint64_t>(max_pairs);
@@ -158,6 +159,21 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
                                    nullptr, &t1_temp_bytes));
     void* d_t1_temp = nullptr;
     CHECK(cudaMalloc(&d_t1_temp, t1_temp_bytes));
+    auto invalid = t1p;
+    invalid.strength = 3;
+    invalid.num_match_key_bits = 3;
+    --invalid.num_match_target_bits;
+    if (pos2gpu::launch_t1_match_prepare(invalid, d_xs, total, d_t1_count, nullptr, &t1_temp_bytes)
+        != cudaErrorInvalidValue) {
+        std::fprintf(stderr, "T1 accepted a T2 match layout\n");
+        std::exit(2);
+    }
+    size_t short_bytes = t1_temp_bytes - 1;
+    if (pos2gpu::launch_t1_match_prepare(t1p, d_xs, total, d_t1_count, d_t1_temp, &short_bytes)
+        != cudaErrorInvalidValue) {
+        std::fprintf(stderr, "T1 accepted undersized match scratch\n");
+        std::exit(2);
+    }
     CHECK(pos2gpu::launch_t1_match(plot_id.data(), t1p, d_xs, total,
                                    d_t1_meta, d_t1_mi, d_t1_count, capacity,
                                    d_t1_temp, &t1_temp_bytes));
@@ -270,6 +286,10 @@ int main()
 
     bool all_ok = run_for_id(derive_plot_id(1u), "skewed T1 bucket",
                              /*k=*/18, /*strength=*/2, /*skewed=*/true);
+    all_ok = run_for_id(derive_plot_id(1u), "exact T1 with duplicate and empty buckets",
+                        18, 2, /*skewed=*/true, /*exact=*/true) && all_ok;
+    all_ok = run_for_id(derive_plot_id(17u), "exact T1 with extra AES rounds",
+                        18, 3, /*skewed=*/false, /*exact=*/true) && all_ok;
     // Fixed plot_id for historical reproducibility.
     {
         std::array<uint8_t, 32> id{};

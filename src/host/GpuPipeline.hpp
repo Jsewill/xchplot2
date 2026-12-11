@@ -502,12 +502,8 @@ struct StreamingPinnedScratch {
     uint64_t* h_meta         = nullptr;  // parks t1_meta, then t2_meta, then t3 accumulator
     uint32_t* h_keys_merged  = nullptr;  // parks t1_keys_merged, then t2_keys_merged
     uint32_t* h_t2_xbits     = nullptr;  // parks t2_xbits
-    // T2 match staging tile count. compact uses 2 (cap/2 staging, ~2.3 GB at
-    // k=28); minimal sets it to 8 (cap/8 staging, ~570 MB) to fit 4 GiB cards
-    // at the cost of more PCIe round-trips during T2 match. Must be a power
-    // of 2 in [2, t2_num_buckets] — at k=28 strength=2 that's [2, 16].
-    // BatchPlotter's tier selection (kMinimalFloorBytes constant) gates
-    // when minimal vs compact gets picked.
+    // Staging counts must be powers of two up to the bucket count.
+    // NativeStreamingWorkspace selects the counts for each tier.
     int t2_tile_count = 2;
     // T3 match staging tile count. After T2-match got tiled, T3 match
     // became the new overall pipeline peak (d_t2_meta_sorted +
@@ -529,17 +525,10 @@ struct StreamingPinnedScratch {
     // k=28. Default 1 = no tiling. Used by the minimal tier (set to 4
     // by BatchPlotter); requires h_meta + h_keys_merged populated.
     int gather_tile_count = 1;
-    // T3 match input-slice count. When >= 2 d_t2_meta_sorted is parked
-    // on h_meta across T3 match; each pass H2Ds the section_l +
-    // section_r row slices onto cap/N device buffers. d_t2_xbits_sorted
-    // and d_t2_keys_merged stay full-cap on device for binary-search /
-    // target reads. Caller iterates section_l ∈ [0, num_sections) using
-    // bucket_begin = section_l × num_match_keys, bucket_end =
-    // (section_l+1) × num_match_keys. Must equal num_sections (= 4 at
-    // k=28 strength=2) when active. Default 1 = no slicing. Requires
-    // h_meta populated and orthogonal to t3_tile_count (input slicing
-    // already gives one D2H accumulator pass per section, no separate
-    // output staging needed when input slicing is on).
+    // Minimal keeps T2 metadata on the host and loads a section pair
+    // at a time. Set to the number of sections to enable input slicing,
+    // or 1 to disable it. Sliced T3 stages its own output independently
+    // of t3_tile_count, in two tiles per section at k28 and one otherwise.
     int t3_input_slice_count = 1;
     // Tiny keeps sorted metadata on the host and loads the matching slices
     // for each bucket. T3 writes directly into its pinned host accumulator.

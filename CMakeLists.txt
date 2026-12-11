@@ -249,8 +249,8 @@ endif()
 option(XCHPLOT2_INSTRUMENT_MATCH "Instrument T3 match_all_buckets with clock64 breakdown" OFF)
 
 # Shared-memory AES round variant for the hot kernels (Xs/T1/T2/T3).
-#   auto     — tezcan16 on sm_89 when a TU opts in via XCHPLOT2_AES_TEZCAN_KERNEL;
-#              ttable4 elsewhere / without opt-in (safe default for fat builds)
+#   auto     — tezcan16 for Xs and exact matching on sm_89,
+#              ttable4 for prefix searches and other architectures
 #   ttable4  — force the 4-table 4 KB path everywhere
 #   tezcan16 — force Tezcan 16x-replica 16 KB path everywhere (needs hardware
 #              validation on non-Ada arches; community measurements wanted)

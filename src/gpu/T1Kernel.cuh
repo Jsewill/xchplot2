@@ -29,6 +29,8 @@ struct T1MatchParams {
     int num_section_bits;     // = (k < 28) ? 2 : (k - 26)
     int num_match_key_bits;   // = 2 for T1
     int num_match_target_bits;// = k - section_bits - match_key_bits
+    int fine_bits = 8;
+    bool exact_index = false; // Reuse scratch between batches of right-side keys.
 };
 
 // Compute the parameters from k and strength, mirroring ProofParams.
@@ -63,10 +65,9 @@ cudaError_t launch_t1_match(
     size_t* temp_bytes,
     cudaStream_t stream = nullptr);
 
-// Split entry points — compute bucket / fine offsets once, then run the
-// match kernel over one or more disjoint bucket sub-ranges. The minimal
-// streaming tier uses these to slice T1 match per section_l so the
-// cap-sized T1 output never has to be alive on device in full.
+// Prepare the bucket offsets once, then match disjoint ranges on
+// the same stream. Exact matching reuses the tail of d_temp_storage
+// for each range. Concurrent streams need independent workspaces.
 //
 // Across multiple launch_t1_match_range calls sharing the same
 // d_out_meta + d_out_mi + d_out_count, the kernel's atomic counter
@@ -91,7 +92,7 @@ cudaError_t launch_t1_match_range(
     uint32_t* d_out_mi,
     uint64_t* d_out_count,
     uint64_t capacity,
-    void const* d_temp_storage,
+    void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
     cudaStream_t stream = nullptr);

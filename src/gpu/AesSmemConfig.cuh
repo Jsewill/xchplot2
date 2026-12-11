@@ -5,13 +5,11 @@
 // CMake option XCHPLOT2_AES_ROUND={auto,ttable4,tezcan16}:
 //   ttable4   → XCHPLOT2_AES_FORCE_TTABLE4
 //   tezcan16  → XCHPLOT2_AES_FORCE_TEZCAN16
-//   auto      → tezcan16 on __CUDA_ARCH__ == 890 only, else ttable4
+//   auto      → tezcan16 for Xs and exact matching on sm_89,
+//               ttable4 for prefix searches and other architectures.
 //
-// Per-TU opt-in for incremental family landing: define
-// XCHPLOT2_AES_TEZCAN_KERNEL before including this header (or AesHashGpu)
-// so only that translation unit takes the Tezcan path under `auto`.
-// Once every hot kernel family has landed, the opt-in can be dropped and
-// `auto` applies globally.
+// Xs opts in for the entire translation unit. Matching selects the
+// shared-memory layout separately for its two kernel instantiations.
 //
 // Macros for kernel smem sites:
 //   XCHPLOT2_AES_SMEM_DECL(name)  — __shared__ table storage
@@ -44,3 +42,18 @@
 #  define XCHPLOT2_AES_SMEM_LOAD(name) \
       ::pos2gpu::load_aes_tables_smem(name)
 #endif
+
+// A full target directory removes the random binary-search loads. With
+// that traffic gone Ada benefits from trading shared memory for fewer
+// AES bank conflicts. Keep the smaller tables for prefix searches.
+namespace pos2gpu {
+template<bool Exact>
+constexpr int match_aes_banks =
+#if defined(XCHPLOT2_AES_SMEM_TEZCAN)
+    XCHPLOT2_AES_TEZCAN_BANK;
+#elif !defined(XCHPLOT2_AES_FORCE_TTABLE4) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    Exact ? XCHPLOT2_AES_TEZCAN_BANK : 0;
+#else
+    0;
+#endif
+} // namespace pos2gpu

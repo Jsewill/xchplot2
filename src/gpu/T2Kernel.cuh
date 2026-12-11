@@ -35,6 +35,7 @@ struct T2MatchParams {
     int num_match_key_bits;   // = strength for T2
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8; // Bounded search index for the selected scratch allocation.
+    bool exact_index = false; // Reuse scratch between batches of right-side keys.
 };
 
 T2MatchParams make_t2_params(int k, int strength);
@@ -68,16 +69,14 @@ cudaError_t launch_t2_match(
     size_t* temp_bytes,
     cudaStream_t stream = nullptr);
 
-// Split entry points — compute bucket offsets once, then run the match
-// kernel over one or more disjoint bucket sub-ranges. The compact
-// streaming tier uses these to emit T2 in halves into a half-cap
-// device staging buffer, D2H each half to pinned host between passes,
-// so the cap-sized T2 output never has to be alive on device in full.
+// Prepare the bucket offsets once, then match disjoint ranges on
+// the same stream. Exact matching reuses the tail of d_temp_storage
+// for each range. Concurrent streams need independent workspaces.
 //
 // Across multiple launch_t2_match_range calls sharing the same
 // d_out_* + d_out_count, the kernel's atomic counter accumulates —
 // output is concatenated. If the caller wants non-overlapping output
-// per pass (e.g. separate half-cap staging reused across passes), they
+// per pass (e.g. separate tile staging reused across passes), they
 // must reset d_out_count between passes themselves.
 cudaError_t launch_t2_match_prepare(
     uint8_t const* plot_id_bytes,
@@ -100,7 +99,7 @@ cudaError_t launch_t2_match_range(
     uint32_t* d_out_xbits,
     uint64_t* d_out_count,
     uint64_t capacity,
-    void const* d_temp_storage,
+    void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
     cudaStream_t stream = nullptr);
@@ -133,7 +132,7 @@ cudaError_t launch_t2_match_section_pair_split_range(
     uint32_t* d_out_xbits,
     uint64_t* d_out_count,
     uint64_t capacity,
-    void const* d_temp_storage,
+    void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
     cudaStream_t stream = nullptr);

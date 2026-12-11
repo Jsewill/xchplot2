@@ -23,6 +23,28 @@ int main()
             assert(vram_scratch_budget(peak + buffer + 812, peak, buffer) == 812);
         }
     }
+    // Every supported strength uses the same number of target entries
+    // per batch. Only the coarse table grows with strength.
+    for (int k = 18; k <= 28; k += 2) {
+        for (int strength = 2; supported_plot_strength(k, strength); ++strength) {
+            struct {
+                int k, num_section_bits, num_match_key_bits, num_match_target_bits;
+                int fine_bits = 8;
+                bool exact_index = false;
+            } p{k, 2, strength, k - 2 - strength};
+            auto const buckets = 1u << (2 + strength);
+            auto const targets = (buckets / 16u) << p.num_match_target_bits;
+            auto const exact = exact_match_index_bytes(k, buckets);
+            assert(exact == (buckets + 1) * 8ULL + (targets + 1) * 4ULL);
+            assert(select_match_index(p, exact) == exact && p.exact_index);
+            auto const minimum = match_index_bytes(buckets, 0);
+            if (minimum < exact) {
+                auto const prefix = select_match_index(p, exact - 1);
+                assert(!p.exact_index && prefix < exact);
+                assert(prefix == match_index_bytes(buckets, p.fine_bits));
+            }
+        }
+    }
     // Small plots retain the full partition tile and proportionally more
     // overflow capacity. Scaling the k=28 byte count alone underestimates both.
     auto const index_growth = match_index_bytes(1u << 11, 7) - match_index_bytes(16, 8);
