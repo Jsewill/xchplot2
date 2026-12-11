@@ -83,6 +83,10 @@ struct GpuPipelineResult {
     uint64_t t1_count = 0;
     uint64_t t2_count = 0;
     uint64_t t3_count = 0;
+
+    // Time and traffic in the spill engine during this generation.
+    uint64_t spill_bytes = 0;
+    double spill_busy_seconds = 0, spill_wait_seconds = 0;
 };
 
 // A match count or bucket offset is used to size buffers and index them.
@@ -515,9 +519,9 @@ struct StreamingPinnedScratch {
     // Host-RAM disk-offload plan: which cold, spillable tables to redirect
     // to a TempFile-backed disk home (streamed through the shared
     // SpillEngine's 64 MiB of pinned staging) instead of a full pinned
-    // allocation. Chosen largest-first by BatchPlotter's budget policy
-    // from --max-host-ram. Default (all false) =
-    // no spill, byte-identical to the historical all-pinned path.
+    // allocation. BatchPlotter selects these tables and the output depth
+    // together, within the worker's host RAM and scratch grants.
+    // With every flag clear, all eligible tables stay in RAM.
     // Two redirect classes:
     //   - DMA tables (SpillBuffer, device<->disk via the shared 64 MiB
     //     staging): h_t1_meta, h_t3, h_t2_xbits. The full buffer never

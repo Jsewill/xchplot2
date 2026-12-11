@@ -34,7 +34,8 @@ void launch_gather_u32(
 
 // dst_meta[idx]  = src_meta [indices[idx]]
 // dst_xbits[idx] = src_xbits[indices[idx]]
-// for idx in [0, count). T2's two-stream gather, fused.
+// for idx in [0, count). The Xbits destination may be the indices array:
+// each work-item consumes its own index before replacing it.
 void launch_permute_t2(
     uint64_t const* d_src_meta,
     uint32_t const* d_src_xbits,

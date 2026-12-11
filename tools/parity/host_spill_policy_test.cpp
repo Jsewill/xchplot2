@@ -14,6 +14,7 @@
 // Pure arithmetic over integers — no SYCL, no CUDA, no device, no filesystem.
 
 #include "host/HostRamPolicy.hpp"
+#include "host/GpuDrainTrial.hpp"
 #include "host/CpuPlotMemory.hpp"
 
 #include <algorithm>
@@ -136,49 +137,74 @@ void test_fits_without_spilling()
     check(r.meets_budget, "fits: budget met");
 }
 
-// ---- largest-first, and stop as soon as the budget is met ------------------
-
-void test_largest_first_and_minimal_work()
+void test_output_overlap_and_scratch_cost()
 {
-    // One 8-B table short. Exactly one table should move, and it must be an
-    // 8-B one (h_t1_meta, first in the order) — routing the 4-B h_t2_xbits
-    // instead would be two spills' worth of I/O for the same relief.
-    auto const r = pos2gpu::plan_host_ram_spill(tiny_at(kTinyNeed - 1));
-    check(r.tables.h_t1_meta, "one-short: h_t1_meta goes first");
-    check(!r.tables.h_t3 && !r.tables.h_t2_meta && !r.tables.h_t2_xbits,
-          "one-short: no other table routed");
-    check_eq(r.spilled_bytes, kTable8, "one-short: exactly one 8-B table");
-    check_eq(r.resident, kTinyNeed - kTable8, "one-short: peak down by one table");
-    check_eq(r.pinned_slots, kSlots, "one-short: drain slots NOT touched");
+    auto input = tiny_at(kTinyNeed - 1);
+    auto p = pos2gpu::plan_host_ram_spill(input);
+    check(!p.tables.any() && p.pinned_slots == 2, "two RAM slots overlap generation and publication without spill");
+    check_eq(p.resident, kTinyNeed - kTable8, "RAM savings are one slot");
 
-    // Two tables' worth short: two tables, still no drain cut.
-    auto const r2 =
-        pos2gpu::plan_host_ram_spill(tiny_at(kTinyNeed - kTable8 - 1));
-    check(r2.tables.h_t1_meta && r2.tables.h_t3, "two-short: two 8-B tables");
-    check(!r2.tables.h_t2_meta, "two-short: stopped at two");
-    check_eq(r2.pinned_slots, kSlots, "two-short: drain slots NOT touched");
+    input.budget -= kTable8;
+    p = pos2gpu::plan_host_ram_spill(input);
+    check(p.pinned_slots == 2 && p.tables.h_t3 && p.spilled_bytes == kTable8,
+          "retain overlap using the two-pass T3 table before either five-pass metadata table");
+    input.pending = 1;
+    p = pos2gpu::plan_host_ram_spill(input);
+    check(p.meets_budget && p.pinned_slots == 1 && !p.spilled_bytes, "one remaining member gets no speculative overlap");
+
+    auto compact = minimal_at(kMinNeed - kTable8 - 1);
+    compact.tier_tiled_gather = false;
+    auto c = pos2gpu::plan_host_ram_spill(compact);
+    check(c.pinned_slots == 2 && c.spilled_bytes == kTable4, "half-table Compact parks are eligible with a full ring slot reclaimed");
+    auto const all_tables = kTinyNeed - 3 * kTable8 - kTable4;
+    auto const floor = pos2gpu::plan_host_ram_spill(tiny_at(all_tables - kTable8 - 1));
+    check_eq(floor.pinned_slots, 1, "single slot supports a grant below the two-slot floor");
+    check(floor.meets_budget, "single-slot grant is reachable");
 }
 
-// ---- drain slots are the last resort, and are walked one at a time ---------
-
-void test_drain_slots_last()
+void test_measured_publication()
 {
-    // Past every routable table, the walk starts. A budget one byte under the
-    // all-tables peak must give up ONE slot, not all of them: spilling costs
-    // I/O per plot, but a drain slot costs producer/consumer overlap, which is
-    // worse once the batch is deeper than one plot.
-    uint64_t const all_tables = kTinyNeed - 3 * kTable8 - kTable4;
-    auto const r = pos2gpu::plan_host_ram_spill(tiny_at(all_tables - 1));
-    check_eq(r.pinned_slots, kSlots - 1, "drain: exactly one slot given up");
-    check_eq(r.drain_freed, kTable8, "drain: one slot == one 8-B table");
-    check_eq(r.resident, all_tables - kTable8, "drain: peak down one more table");
+    pos2gpu::GpuDrainTiming tail;
+    for (size_t i = 1; i <= tail.capacity + 2; ++i) tail.add(1, double(i));
+    check(tail.seconds_per_member(1, 0, 2) == 10.5, "a short tail uses the most recent publications after wraparound");
+    pos2gpu::GpuDrainTiming timing;
+    for (size_t i = 0; i < 8; ++i) timing.add(i == 5 ? 8 : 1, i == 3 ? 8 : 1);
+    auto input = tiny_at(kTinyNeed - 1);
+    input.timing = &timing;
+    timing.scratch_bytes_per_second = 1e12;
+    auto p = pos2gpu::plan_host_ram_spill(input);
+    check(p.pinned_slots == 3 && p.tables.h_t3, "fast scratch can buy back an observed writer stall");
+    timing.scratch_bytes_per_second = 1e7;
+    p = pos2gpu::plan_host_ram_spill(input);
+    check(p.pinned_slots == 2 && !p.spilled_bytes, "slow scratch costs more than the observed wait");
+    p = pos2gpu::plan_host_ram_spill(input, false);
+    check(p.meets_budget && !p.spilled_bytes, "measured performance cannot authorize unavailable scratch");
 
-    // Two slots' worth under: down to one slot, the floor.
-    auto const r2 =
-        pos2gpu::plan_host_ram_spill(tiny_at(all_tables - kTable8 - 1));
-    check_eq(r2.pinned_slots, 1, "drain: walks to one slot");
-    check_eq(r2.drain_freed, 2 * kTable8, "drain: two slots freed");
-    check(r2.meets_budget, "drain: floor budget is met");
+    input.timing = nullptr;
+    pos2gpu::GpuDrainTrial trial;
+    trial.track(input, p, 1);
+    for (size_t i = 0; i < 8; ++i) trial.observe("drive-a", false, i == 5 ? 8 : 1, i == 3 ? 8 : 1, 0, 0, 0, 1ull << 40);
+    check(!trial.begin_review("drive-b", false), "a new destination cannot consume the previous sample");
+    check(trial.begin_review("drive-a", false), "review after eight comparable publications");
+    check(!trial.begin_review("drive-a", false), "unchanged samples cannot trigger another filesystem probe");
+    check(!trial.reconsider("drive-b", false, 100, UINT64_MAX, true, true, 0), "a different destination has its own writer");
+    check(!trial.reconsider("drive-a", true, 100, UINT64_MAX, true, true, 0), "raw and encoded publication require separate samples");
+    check(!trial.reconsider("drive-a", false, 100, UINT64_MAX, true, false, 0), "another volume cannot supply an unmeasured scratch rate");
+    check(!trial.reconsider("drive-a", false, 1, UINT64_MAX, true, true, 0), "rebuilding cannot pay on the final member");
+    check(trial.reconsider("drive-a", false, 100, UINT64_MAX, true, true, 0), "a measured improvement pays for a safe handoff");
+    trial.start_next_layout();
+    check(trial.sample_for("drive-a", false, 1) && !trial.sample_for("drive-a", true, 1) &&
+          !trial.sample_for("drive-b", false, 1) && !trial.sample_for("drive-a", false, 2),
+          "only the same destination, encoding and tier inherit the measured layout");
+    check(!trial.tracking() && trial.resumed && !trial.work_started, "handoff releases the previous grant and samples");
+    trial.track(input, p, 1);
+    check(trial.tracking() && !trial.begin_review("drive-a", false), "a new allocation collects fresh timings");
+    for (size_t i = 0; i < 8; ++i)
+        trial.observe("drive-a", false, i == 5 ? 8 : 1, i == 3 ? 8 : 1, 1ull << 40, 0.1, 0.01, 1ull << 40);
+    for (size_t i = 0; i < 8; ++i)
+        trial.observe("drive-a", false, i == 5 ? 8 : 1, i == 3 ? 8 : 1, 0, 0, 0, 1ull << 40);
+    check(!trial.reconsider("drive-a", false, 100, UINT64_MAX, true, false, 0),
+          "scratch I/O older than the current measurement window cannot price an independent volume");
 }
 
 // ---- "min" ----------------------------------------------------------------
@@ -360,17 +386,17 @@ void test_k28_tiny_ladder()
     // the policy enforces, so it is what is pinned here.
     check_eq(kTinyNeed, 23173529600ull, "ladder: tiny k=28 requirement");
 
-    // Rung 1 — the three 8-B DMA tables.
+    // Two spilled full tables and one fewer output slot.
     auto const r1 = pos2gpu::plan_host_ram_spill(
         tiny_at(kTinyNeed - 3 * kTable8));
     check_eq(r1.resident, kTinyNeed - 3 * kTable8, "ladder: 3x 8-B tables");
-    check_eq(r1.pinned_slots, kSlots, "ladder: rung 1 keeps every slot");
+    check_eq(r1.pinned_slots, 2, "ladder: rung 1 retains pipeline overlap");
 
-    // Rung 2 — plus the 4-B table.
+    // The extra half-table of RAM comes from X-bits.
     auto const r2 = pos2gpu::plan_host_ram_spill(
         tiny_at(kTinyNeed - 3 * kTable8 - kTable4));
-    check_eq(r2.spilled_bytes, 3 * kTable8 + kTable4, "ladder: all four tables");
-    check_eq(r2.pinned_slots, kSlots, "ladder: rung 2 keeps every slot");
+    check_eq(r2.spilled_bytes, 2 * kTable8 + kTable4, "ladder: three tables need scratch");
+    check_eq(r2.pinned_slots, 2, "ladder: rung 2 retains pipeline overlap");
 
     // Rung 3 — the drain walk, ending on the floor.
     auto const r3 = pos2gpu::plan_host_ram_spill(tiny_at(0));
@@ -594,8 +620,8 @@ int main()
     check_eq(live_worker_budget(800, 1000, 1200, 1300), 900, "CPU worker can use returned physical capacity");
     test_tier_gating();
     test_fits_without_spilling();
-    test_largest_first_and_minimal_work();
-    test_drain_slots_last();
+    test_output_overlap_and_scratch_cost();
+    test_measured_publication();
     test_min_takes_everything();
     test_mmap_class_accounting();
     test_unreachable_budget();

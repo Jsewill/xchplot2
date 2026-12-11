@@ -1,14 +1,52 @@
 #undef NDEBUG
+#include "gpu/MatchCandidatesSycl.hpp"
 #include "gpu/SyclBackend.hpp"
 #include "host/GpuPipeline.hpp"
 #include <hipSYCL/runtime/error.hpp>
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <limits>
 #include <thread>
+#include <utility>
 
 namespace {
 using namespace pos2gpu;
 namespace rt = hipsycl::rt;
+
+void group_reservations(sycl::queue& q)
+{
+    if (!q.get_device().is_cpu() && q.get_device().get_backend() != sycl::backend::cuda) return;
+    // The unusually long run reserves directly. The shorter runs go through
+    // their workgroup, including peers with no matches, across a 32-bit carry.
+    constexpr std::array<uint64_t, 3> lengths{3, UINT32_MAX / match_threads + 1, 1};
+    uint64_t const begin = UINT32_MAX - 1;
+    auto* count = sycl::malloc_shared<uint64_t>(1, q);
+    auto* starts = sycl::malloc_shared<uint64_t>(2 * lengths.size(), q);
+    assert(count && starts);
+    *count = begin;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<MatchGroupReservation, 1> group{sycl::range<1>{1}, h};
+        h.parallel_for(sycl::nd_range<1>{2 * match_threads, match_threads}, [=](sycl::nd_item<1> it) {
+            size_t const lane = it.get_local_id(0);
+            if (lane == 0) group[0].used = 0;
+            it.barrier(sycl::access::fence_space::local_space);
+            auto const base = reserve_group_match_slots(it, group[0], count, lane < lengths.size() ? lengths[lane] : 0);
+            if (lane < lengths.size()) starts[it.get_group(0) * lengths.size() + lane] = base;
+        });
+    }).wait_and_throw();
+    std::array<std::pair<uint64_t, uint64_t>, 2 * lengths.size()> ranges;
+    for (size_t i = 0; i < ranges.size(); ++i) ranges[i] = {starts[i], lengths[i % lengths.size()]};
+    std::sort(ranges.begin(), ranges.end());
+    auto next = begin;
+    for (auto const& [base, length] : ranges) {
+        assert(base == next);
+        next += length;
+    }
+    assert(*count == next);
+    sycl::free(starts, q);
+    sycl::free(count, q);
+}
 
 void device_oom(char const* origin)
 {
@@ -159,6 +197,7 @@ int main()
 {
     using namespace pos2gpu::sycl_backend;
     sycl::queue q;
+    group_reservations(q);
     set_twophase_budget(q, 812);
     auto* scratch = acquire_twophase_scratch(q, 100);
     assert(scratch && twophase_bytes_held(q) == 812);

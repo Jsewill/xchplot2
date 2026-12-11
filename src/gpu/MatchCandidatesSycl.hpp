@@ -35,6 +35,80 @@ inline uint64_t reserve_match_slot(uint64_t* count, [[maybe_unused]] uint64_t ca
 inline constexpr unsigned match_threads = 256;
 inline constexpr uint32_t match_pair_capacity = 2 * match_threads;
 
+struct MatchGroupReservation {
+    uint64_t base;
+    uint32_t used;
+};
+
+// At strength two, enough lanes pass the pairing test to amortize the
+// extra workgroup barriers on CUDA. Sparser tests keep the backend atomic.
+inline bool batch_match_slots(sycl::queue const& q, int num_test_bits)
+{
+    return num_test_bits == 2 && q.get_device().get_backend() == sycl::backend::cuda;
+}
+
+// All lanes enter, including the tail with zero matches. The caller clears
+// used before the AES-table barrier. Very long duplicate runs reserve their
+// own range so the sum of the remaining lanes always fits the local counter.
+inline uint64_t reserve_group_match_slots(sycl::nd_item<1> it, MatchGroupReservation& group,
+                                         uint64_t* count, uint64_t n)
+{
+    sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::device> global{*count};
+    constexpr uint64_t max_run = UINT32_MAX / match_threads;
+    uint64_t direct = 0;
+    uint32_t offset = 0;
+    if (n > max_run) {
+        direct = global.fetch_add(n);
+    } else if (n) {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+            sycl::access::address_space::local_space> local{group.used};
+        offset = local.fetch_add(static_cast<uint32_t>(n));
+    }
+    it.barrier(sycl::access::fence_space::local_space);
+    if (it.get_local_id(0) == 0)
+        group.base = group.used ? global.fetch_add(group.used) : 0;
+    it.barrier(sycl::access::fence_space::local_space);
+    return n > max_run ? direct : group.base + offset;
+}
+
+inline uint64_t reserve_tested_match(sycl::nd_item<1> it, MatchGroupReservation& group, bool batch,
+                                     bool keep, uint64_t* count, uint64_t capacity)
+{
+    if (!batch) return keep ? reserve_match_slot(count, capacity) : capacity;
+    auto const slot = reserve_group_match_slots(it, group, count, keep);
+    return keep ? slot : capacity;
+}
+
+inline void store_match_candidates(sycl::nd_item<1> it, MatchGroupReservation& group, bool batch,
+                                   uint64_t l, uint64_t lo, uint64_t end, uint32_t const* mi,
+                                   uint32_t mask, uint32_t target, uint32_t* left, uint32_t* right,
+                                   uint64_t* count, uint64_t capacity, uint32_t* overflow)
+{
+    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> failed{*overflow};
+    if (batch) {
+        uint64_t r = lo;
+        while (r < end && (mi[r] & mask) == target) ++r;
+        auto const n = r - lo;
+        auto const base = reserve_group_match_slots(it, group, count, n);
+        auto const fit = base < capacity ? sycl::min(n, capacity - base) : 0;
+        if (fit < n) failed.store(1);
+        for (uint64_t i = 0; i < fit; ++i) {
+            left[base + i] = static_cast<uint32_t>(l);
+            right[base + i] = static_cast<uint32_t>(lo + i);
+        }
+    } else {
+        for (uint64_t r = lo; r < end && (mi[r] & mask) == target; ++r) {
+            auto const i = reserve_match_slot(count, capacity);
+            if (i >= capacity) {
+                failed.store(1);
+                return;
+            }
+            left[i] = static_cast<uint32_t>(l);
+            right[i] = static_cast<uint32_t>(r);
+        }
+    }
+}
+
 template<class Word>
 struct MatchPair { Word left, right; };
 

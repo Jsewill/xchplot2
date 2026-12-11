@@ -522,12 +522,12 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     auto* d_t1_meta_sorted = reinterpret_cast<uint64_t*>(pair_b);
     auto* d_t1_mi = pair_b;
     auto* d_t1_mi_sorted = storage + 2 * cap;
-    auto* d_t2_mi = storage;
-    auto* d_t2_xbits = storage + cap;
+    auto* d_t2_xbits = storage;
+    auto* d_t2_mi = storage + cap;
     auto* d_t2_mi_sorted = pair_b;
     auto* d_t2_indices = pair_b + cap;
     auto* d_t2_meta_sorted = reinterpret_cast<uint64_t*>(storage + cap);
-    auto* d_t2_xbits_sorted = storage;
+    auto* d_t2_xbits_sorted = d_t2_indices;
     auto* d_frags_out = reinterpret_cast<uint64_t*>(pair_b);
     auto* d_count = pool.d_counter;
     auto* d_sort_scratch = pool.d_sort_scratch;
@@ -639,15 +639,15 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     int p_t2_sort = begin_phase("T2 sort");
     {
-        // T1 is consumed. Use its keys for the identity input and B for
-        // both radix outputs. Gather xbits first so the metadata can reuse
-        // their old column; both gathers retain the sorted indices in B.
+        // B holds both radix outputs. Each gather lane replaces its own
+        // sorted index with Xbits. The dead radix inputs are adjacent and
+        // hold sorted metadata without overlapping either gathered source.
         launch_init_u32_identity(storage + 2 * cap, t2_count, q);
         size_t sort_bytes = pool.sort_scratch_bytes;
         launch_sort_pairs_u32_u32(d_sort_scratch, sort_bytes, d_t2_mi, d_t2_mi_sorted,
                                   storage + 2 * cap, d_t2_indices, t2_count, 0, cfg.k, q);
-        launch_gather_u32(d_t2_xbits, d_t2_indices, d_t2_xbits_sorted, t2_count, q);
-        launch_gather_u64(d_meta, d_t2_indices, d_t2_meta_sorted, t2_count, q);
+        launch_permute_t2(d_meta, d_t2_xbits, d_t2_indices,
+                          d_t2_meta_sorted, d_t2_xbits_sorted, t2_count, q);
     }
     end_phase(p_t2_sort);
 
@@ -3048,7 +3048,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint64_t* d_bmeta       = nullptr;
         uint64_t* d_bmeta_out   = nullptr;
         uint32_t* d_bxbits      = nullptr;
-        uint32_t* d_bxbits_out  = nullptr;
         s_malloc(stats, d_bk_in,      max_bucket * sizeof(uint32_t), "d_t2_bk_in");
         s_malloc(stats, d_bk_out,     max_bucket * sizeof(uint32_t), "d_t2_bk_out");
         s_malloc(stats, d_bidx_in,    max_bucket * sizeof(uint32_t), "d_t2_bidx_in");
@@ -3056,7 +3055,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_bmeta,      max_bucket * sizeof(uint64_t), "d_t2_bmeta");
         s_malloc(stats, d_bmeta_out,  max_bucket * sizeof(uint64_t), "d_t2_bmeta_out");
         s_malloc(stats, d_bxbits,     max_bucket * sizeof(uint32_t), "d_t2_bxbits");
-        s_malloc(stats, d_bxbits_out, max_bucket * sizeof(uint32_t), "d_t2_bxbits_out");
 
         size_t bucket_sort_bytes = 0;
         launch_sort_pairs_u32_u32(
@@ -3095,11 +3093,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 d_bk_in, d_bk_out, d_bidx_in, d_bidx_out,
                 bsz, 0, t2p_top_bit_offset, q);
 
-            // Gather meta + xbits using the sort permutation.
-            // d_bmeta / d_bxbits are bucket-sized on device →
-            // random reads are L2-cached and fast.
-            launch_gather_u64(d_bmeta,  d_bidx_out, d_bmeta_out,  bsz, q);
-            launch_gather_u32(d_bxbits, d_bidx_out, d_bxbits_out, bsz, q);
+            // Each lane can replace its sorted index with the gathered Xbits.
+            auto* const d_bxbits_out = d_bidx_out;
+            launch_permute_t2(d_bmeta, d_bxbits, d_bidx_out, d_bmeta_out, d_bxbits_out, bsz, q);
 
             // D2H sorted triple. h_t2_keys_merged + h_t2_meta +
             // h_t2_xbits are overwritten in place — the unsorted
@@ -3137,7 +3133,6 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_bmeta);
         s_free(stats, d_bmeta_out);
         s_free(stats, d_bxbits);
-        s_free(stats, d_bxbits_out);
         s_free_host(stats, h_part_meta, q);
         s_free_host(stats, h_part_xbits, q);
         s_free_host(stats, h_bucket_starts, q);
@@ -4281,6 +4276,12 @@ t3_match_entry:
             cfg.k, cfg.strength, stats.peak / 1048576.0);
     }
     report_phases();
+    if (spill_engine) {
+        spill_engine->drain();
+        result.spill_bytes = spill_engine->bytes_written.load() + spill_engine->bytes_read.load();
+        result.spill_busy_seconds = spill_engine->busy_seconds;
+        result.spill_wait_seconds = spill_engine->blocked_ns * 1e-9;
+    }
     return result;
 }
 

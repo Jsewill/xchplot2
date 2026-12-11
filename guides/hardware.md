@@ -79,6 +79,19 @@ The native generator sizes its thread team from the available CPUs and
 its input size. Each worker reserves its own table memory before generation.
 The writer uses the existing shared compression pool.
 
+During repeated Linux CPU generation, the first member uses the inherited
+CPU mask and system page policy. Subsequent members of the same size,
+strength and CPU allowance compare that placement with one allowed hardware
+thread per physical core when SMT siblings are available. On hosts with
+transparent huge pages set to `always`, the generator can also try small
+pages for its private table rows. If a trial runs slower, the next member
+returns to the baseline. A longer job can retry that setting, and the generator
+keeps a change after two faster samples. Batch plots, grouped plots and
+compute workers share this behavior.
+An explicit compute `--generation-threads` preserves the granted lane count.
+Use `--phase-timing on` to see the lanes, affinity and table page policy for
+each completed generation.
+
 ```text
 [cpu1#0] pinned to NUMA node 1 (cpus 32-63)
 ```
@@ -285,12 +298,18 @@ The diagnostic `--sycl-cpu-test on` runs a device implementation on host
 memory and requires an uncapped test run. Use the native CPU backend for a
 RAM-limited CPU job.
 
-A single pending plot first tries a smaller output ring when host RAM is tight.
-With `--no-auto-spill`, any batch can reduce the ring from three slots to two
-or one to fit in RAM. An explicit `--drain-slots N` keeps that depth. For
-longer batches, automatic disk offload can preserve overlap between plotting
-and writing. If the temp directory is unavailable, the worker uses the largest
-ring that fits in RAM. GPU workers sharing one temp directory divide its available
+An output slot holds a member until its file is published. One slot is enough
+for a single member. For a batch, two slots let the GPU generate the next member
+while the writer publishes the previous one. A third can help when write times
+vary. Under memory pressure, xchplot2 compares the scratch traffic needed for
+each depth. In a long batch it can use measured generation, publication and
+scratch times to change that choice after the current writes finish.
+
+Use `--drain-slots N` to fix the depth. To keep the batch in RAM, omit
+`--max-host-ram` and pass `--no-auto-spill`. An explicit host RAM limit
+allows eligible tables to use scratch. If scratch is unavailable, the
+plotter uses a ring that fits in RAM when one is available.
+GPU workers sharing one temp directory divide its available
 space, giving priority to plots that need disk to fit their RAM grant.
 If the preferred split would exclude a GPU, another worker can spill a
 smaller table to free host RAM for it.
@@ -305,15 +324,10 @@ the fallback after an earlier flag or configuration setting. Replace an exported
 `XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
 or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
 
-The plotter makes these adjustments in order until the budget fits.
-
-1. Move eligible tables to scratch as needed. Compact can spill T2 X-bits
-   and the first pass of T3. Minimal can spill T2 X-bits and all of T3, and
-   use a file for the final fragment merge. Tiny and Pinned can spill T1
-   and T2 metadata, T2 X-bits and T3 output. Two shared 32 MiB windows let
-   disk I/O overlap compute.
-2. Reduce the D2H drain slot count from three toward one. Fewer slots use less
-   pinned host RAM and reduce producer/consumer overlap across plots.
+Compact can spill T2 X-bits and the first pass of T3. Minimal can spill T2
+X-bits and all of T3, and use a file for the final fragment merge. Tiny and
+Pinned can spill T1 and T2 metadata, T2 X-bits and T3 output. Two shared 32 MiB
+windows let disk I/O overlap compute.
 
 Notes:
 

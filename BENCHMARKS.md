@@ -25,13 +25,15 @@ Four Linux systems ran the same k28, strength-2 benchmark with one **CPU-only** 
 | Ryzen 7 5800X | 16 | tmpfs | 17.69 | 17.51–17.88 s | 7.67 GiB |
 | Ryzen 9 5950X | 32 | tmpfs | 22.42 | 22.32–22.61 s | 8.85 GiB |
 
-On the Ryzen 9 5950X, one thread per physical core reduced the same ten-plot average to 15.58 s. With transparent huge pages disabled for that process, it reached 14.43 s. These figures use 16 threads and a RAM destination. [CPU settings and comparison with cpos](guides/measurements/processors.md#ten-plot-cpu-benchmark)
+In a later comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
 ## Single-GPU plotting
 
 On the same Core Ultra workstation and local Btrfs destination, the RTX 4090 averaged **2.09 s per completed plot** with xchplot2 and 7.21 s with cpos v0.3.0. Both wrote one warmup and ten measured k28, strength-2 files, with 16.3 GiB of VRAM free before the comparison. [Matched GPU comparison](guides/measurements/processors.md#ten-plot-cpu-benchmark)
 
-Using the RTX 4090’s in-memory pool and RAM-backed output, the updated SYCL build averaged **2.38 and 2.50 s per plot** in two runs at k28 strength 2. Native CUDA averaged **2.28 s** in one run. Each run wrote ten measured files after one warmup. [Earlier builds and streaming tiers](guides/measurements/gpus.md#ten-plot-rtx-4090-tier-comparison-at-k28-strength-2)
+With RAM-backed output, the Linux SYCL Pool tier averaged **1.816 s/plot on the RTX 4090** across four ten-plot runs at k28 strength 2. The fastest ten-plot run averaged **1.707 s/plot**. In the earlier tier sweep, the RTX 4090 averaged **2.23 s/plot**, the RTX 3070 **6.30**, the RX 6700 XT **9.81** and the Arc B580 **11.69**. Each run excluded one warmup plot. [Per-tier results and scratch conditions](guides/measurements/gpus.md#ten-plot-gpu-tier-benchmarks-at-k28-strength-2)
+
+The archived SYCL build that originally reached **1.63 s/plot** averaged **1.805 s/plot** when tested alongside the current build on the RTX 4090. Native CUDA averaged **2.28 s/plot** in a separate comparison. [RTX 4090 Pool results across builds](guides/measurements/gpus.md#comparing-rtx-4090-pool-runs-across-builds) · [Native CUDA and SYCL tier comparison](guides/measurements/gpus.md#ten-plot-rtx-4090-tier-comparison-at-k28-strength-2)
 
 ## Find a measurement
 
@@ -52,6 +54,9 @@ Using the RTX 4090’s in-memory pool and RAM-backed output, the updated SYCL bu
 
 ### GPU plotting measurements
 
+- [Ten-plot GPU tier benchmarks at k28 strength 2](guides/measurements/gpus.md#ten-plot-gpu-tier-benchmarks-at-k28-strength-2)
+- [Choosing GPU output buffers with 14 GiB of host RAM](guides/measurements/gpus.md#rtx-4090-with-a-14-gib-host-ram-limit)
+- [Matching time by GPU at k28 strength 2](guides/measurements/gpus.md#matching-time-by-gpu-at-k28-strength-2)
 - [Adaptive matching at k28](guides/measurements/gpus.md#adaptive-matching-at-k28)
 - [Ten-plot RTX 4090 tier comparison at k28 strength 2](guides/measurements/gpus.md#ten-plot-rtx-4090-tier-comparison-at-k28-strength-2)
 - [Publishing 128 Compact members to an SSD at k28 strength 3](guides/measurements/gpus.md#publishing-128-compact-members-to-an-ssd-at-k28-strength-3)
@@ -71,6 +76,8 @@ Using the RTX 4090’s in-memory pool and RAM-backed output, the updated SYCL bu
 
 #### HDD scratch, assembly and publication
 
+- [Publishing the same group over 10 GbE](guides/measurements/farm-storage.md#publishing-the-same-group-over-10-gbe)
+- [CPU fills on local HDD and SSD](guides/measurements/farm-storage.md#cpu-fills-on-local-hdd-and-ssd)
 - <a name="external-scratch-bandwidth"></a>[External scratch bandwidth](guides/measurements/farm-storage.md#external-scratch-bandwidth)
 - <a name="final-packing-on-four-scratch-hdds"></a>[Final packing on four scratch HDDs](guides/measurements/farm-storage.md#final-packing-on-four-scratch-hdds)
 - <a name="packing-onto-independent-output-hdds"></a>[Packing onto independent output HDDs](guides/measurements/farm-storage.md#packing-onto-independent-output-hdds)

@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -75,6 +76,11 @@ bool pin_thread_to_cpus(std::vector<int> const& cpus);
 // if it cannot be read (or on a platform with no affinity call), which callers
 // must read as "unknown", never as "none".
 std::vector<int> current_thread_cpus();
+// One allowed logical CPU per physical core. Missing sibling information
+// leaves the inherited mask as the only available placement.
+std::vector<int> physical_core_cpus(std::vector<int> const& allowed);
+std::vector<int> physical_core_cpus(std::vector<int> const& allowed,
+                                    std::function<std::vector<int>(int)> const& siblings);
 // Logical CPUs available for native work, including Windows process CPU sets.
 unsigned available_cpu_threads();
 

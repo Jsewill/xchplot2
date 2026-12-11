@@ -48,6 +48,7 @@ function(pos2_reference_checker target source)
 endfunction()
 
 pos2_reference_checker(xchplot2_cpu_qualification cpu_qualification.cpp)
+target_sources(xchplot2_cpu_qualification PRIVATE "${XCHPLOT2_SOURCE_DIR}/src/host/NumaTopology.cpp")
 if(XCHPLOT2_CPU_QUALIFICATION_ONLY)
     return()
 endif()
@@ -69,7 +70,7 @@ if(UNIX)
 
     # Same-file construction uses the ordinary upstream v2 codec and reader.
     pos2_grow_prepare("${POS2_REFERENCE_DIR}" grow_include)
-    add_executable(xchplot2_grow "${XCHPLOT2_SOURCE_DIR}/src/host/GroupPlotter.cpp"
+    add_executable(xchplot2_grow "${XCHPLOT2_SOURCE_DIR}/src/host/GroupPlotter.cpp" "${XCHPLOT2_SOURCE_DIR}/src/host/NumaTopology.cpp"
         "${XCHPLOT2_SOURCE_DIR}/tools/xchplot2/group_options.cpp" "${XCHPLOT2_SOURCE_DIR}/tools/xchplot2/group_reference.cpp" "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
     target_compile_features(xchplot2_grow PRIVATE cxx_std_20)
     target_include_directories(xchplot2_grow PRIVATE

@@ -2547,8 +2547,8 @@ struct Backend
 #else
         (void)borrow;
 #endif
-        // CPU generation releases its layout before compact conversion. The
-        // owned raw vector and complete compact destination coexist in conversion.
+        // Compact CPU export fits its destination inside the sort grant.
+        // A skewed window can fall back to converting a complete owned member.
         return sum(std::max(cpu_peak(identity.params, cpu_threads(args)), sum(raw, compact)), fallback_retained);
     }
     uint64_t retained() const
@@ -2567,6 +2567,36 @@ struct Backend
         if (gpu) return gpu->device_resident_bytes();
 #endif
         return 0;
+    }
+    template<class F>
+    auto generate_cpu(Identity const& identity, uint16_t index, Arguments const& args, F&& finish)
+    {
+        require(mode == "cpu", "member producer was not initialized");
+        unsigned const threads = cpu_threads(args);
+        require(threads, "CPU producer has no plotting CPU allowance");
+        // The native producer normally owns the full CPU gate for one member.
+        // Keep that admission when a saved offer gives it fewer working threads.
+        auto const grant = cpu_scheduler && args.plotting_worker_identity && args.pool_offer_cpu_limit ? cpu_scheduler->workers() : threads;
+        auto const check = [&] { check_cancel(args); };
+        std::optional<group_grow::CodecScheduler::Lease> compute(std::in_place, cpu_scheduler.get(), grant, check);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        std::optional<pos2gpu::ScopedThreadAffinity> affinity;
+        if (!args.producer_cpu_affinity.empty())
+        {
+            affinity.emplace();
+            require(pos2gpu::pin_thread_to_cpus(args.producer_cpu_affinity), "cannot bind the reviewed producer to the selected CPU nodes");
+        }
+#endif
+        const auto params = identity.params.get_plot_params_for_index(index);
+        auto buckets = pos2gpu::cpu::generate_buckets(params, threads, cpu_peak(identity.params, threads), check);
+        // Sinks acquire their own codec permits and release them for storage
+        // I/O. Resume the full generation grant for the next parallel sort.
+        auto without_compute = [&](auto&& consume)
+        {
+            compute.reset(); consume();
+            compute.emplace(cpu_scheduler.get(), grant, check);
+        };
+        return finish(buckets, check, without_compute);
     }
     group_grow::Member generate(Identity const& identity, uint16_t index,
                                 Arguments const& args, MemberLease* lease,
@@ -2598,29 +2628,30 @@ struct Backend
             return group_grow::Member(gpu->generate(plot_id));
         }
 #else
-        (void)args;
         (void)lease;
-        (void)hash;
 #endif
-        require(mode == "cpu", "member producer was not initialized");
-        unsigned const threads = cpu_threads(args);
-        require(threads, "CPU producer has no plotting CPU allowance");
-        // The native producer normally owns the full CPU gate for one member.
-        // Keep that admission when a saved offer gives it fewer working threads.
-        auto const grant = cpu_scheduler && args.plotting_worker_identity && args.pool_offer_cpu_limit ? cpu_scheduler->workers() : threads;
-        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), grant, [&] { check_cancel(args); });
-#ifdef XCHPLOT2_GROUP_COMMANDS
-        std::optional<pos2gpu::ScopedThreadAffinity> affinity;
-        if (!args.producer_cpu_affinity.empty())
+        return generate_cpu(identity, index, args, [&](auto& buckets, auto const& check, auto without_compute)
         {
-            affinity.emplace();
-            require(pos2gpu::pin_thread_to_cpus(args.producer_cpu_affinity), "cannot bind the reviewed producer to the selected CPU nodes");
-        }
-#endif
-        const auto params = identity.params.get_plot_params_for_index(index);
-        auto result = pos2gpu::cpu::generate(params, threads, cpu_peak(identity.params, threads),
-            [&] { check_cancel(args); });
-        return group_grow::Member(std::move(result));
+            if (args.member_storage == "compact")
+            {
+                auto const k = uint8_t(identity.params.get_k());
+                auto const bins = buckets.window_bins();
+                if (buckets.fits_destination(group_grow::Member::compact_bytes(k, buckets.size()), bins))
+                {
+                    group_grow::CompactMemberBuilder member(k, buckets.size(), hash);
+                    buckets.visit(bins, check, [&](auto values)
+                    {
+                        without_compute([&]
+                        {
+                            group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), 1, check);
+                            member.append(values);
+                        });
+                    });
+                    return member.finish();
+                }
+            }
+            return group_grow::Member(buckets.collect(check));
+        });
     }
 };
 
@@ -3668,21 +3699,34 @@ struct Producer
                 ++generated; continue;
             }
 #endif
-            // CPU generation inherently returns an owned raw member. Retire it
-            // immediately after its bounded scratch consumer, before generating
-            // another member. Fixture loading keeps its established validation.
-            group_grow::Member values;
-            if (fixture)
+            if (!fixture && backend.mode == "cpu")
             {
-                auto const plan = inspect_raw(fixture->paths[index], identity, index);
-                values = group_grow::Member(load_raw(fixture->paths[index], plan, uint8_t(identity.params.get_k())));
+                backend.generate_cpu(identity, index, args, [&](auto& buckets, auto const& check, auto without_compute)
+                {
+                    input.begin_member(member, buckets.size());
+                    buckets.visit(buckets.window_bins(), check, [&](auto tile)
+                    {
+                        without_compute([&] { input.append_raw(tile); });
+                    });
+                });
+                input.finish_member();
             }
             else
             {
-                auto options = args; options.member_storage = "raw";
-                values = backend.generate(identity, index, options, nullptr, nullptr);
+                group_grow::Member values;
+                if (fixture)
+                {
+                    auto const plan = inspect_raw(fixture->paths[index], identity, index);
+                    values = group_grow::Member(load_raw(fixture->paths[index], plan, uint8_t(identity.params.get_k())));
+                }
+                else
+                {
+                    auto options = args; options.member_storage = "raw";
+                    values = backend.generate(identity, index, options, nullptr, nullptr);
+                }
+                input.begin_member(member, values.size()); input.append_raw(values.view().raw()); input.finish_member();
             }
-            input.begin_member(member, values.size()); input.append_raw(values.view().raw()); input.finish_member(); ++generated;
+            ++generated;
             progress_generated(backend.progress);
         }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND

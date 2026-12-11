@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -206,6 +207,30 @@ bool pin_thread_to_cpus(std::vector<int> const& cpus)
     auto allowed = current_thread_cpus();
     std::erase_if(allowed, [&](int cpu) { return std::find(cpus.begin(), cpus.end(), cpu) == cpus.end(); });
     return set_thread_cpus(allowed);
+}
+
+std::vector<int> physical_core_cpus(std::vector<int> const& allowed,
+                                    std::function<std::vector<int>(int)> const& siblings)
+{
+    std::set<int> seen;
+    std::vector<int> cores;
+    for (int cpu : allowed) {
+        if (seen.contains(cpu)) continue;
+        auto const group = siblings(cpu);
+        if (!std::binary_search(group.begin(), group.end(), cpu)) return {};
+        cores.push_back(cpu);
+        seen.insert(group.begin(), group.end());
+    }
+    return cores;
+}
+
+std::vector<int> physical_core_cpus(std::vector<int> const& allowed)
+{
+    if (allowed.size() < 2 || read_sysfs("/sys/devices/system/cpu/smt/active") == "0") return allowed;
+    return physical_core_cpus(allowed, [](int cpu) {
+        return parse_cpu_list(read_sysfs("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                                         "/topology/thread_siblings_list"));
+    });
 }
 
 unsigned available_cpu_threads()

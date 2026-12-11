@@ -53,7 +53,7 @@ struct Passes { int writes; int reads; };
 // Drain slots given up, floored at zero.
 //
 // `baseline_slots < pinned_slots` cannot happen through BatchPlotter —
-// drain_slots_env() returns either 0 or a count already clamped to
+// the drain slot option selects automatic depth or a count in
 // [1, kNumPinnedBuffers]. But this is a pure function with a public header and
 // its own test binary, and the whole point of pulling it out of BatchPlotter
 // was that a caller can now reach it without owning a GPU. An inverted pair
@@ -103,81 +103,33 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_di
 
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp_space, bool can_map)
 {
-    HostRamSpillPlan out;
-
-    uint64_t const table8 = uint64_t(8) * in.cap_entries;  // an 8-B/entry table
-    uint64_t const table4 = uint64_t(4) * in.cap_entries;  // a 4-B/entry table
-    uint64_t const B      = in.budget;                     // 0 == "min"
-
-    uint64_t est = host_bytes_with_drain_slots(in.host_required, in.cap_entries,
-                                              in.baseline_slots, in.pinned_slots);
-    uint64_t routable_total = 0;
-
-    // Route LARGEST-FIRST (every 8-B table before the 4-B one) and stop as
-    // soon as the budget is met, so a run only pays for the I/O it needs.
-    // "min" (B == 0) never stops.
-    // `passes` is per-table temp-dir traffic, accumulated only for the tables
-    // this plan actually routes — a table left pinned costs no disk I/O. The
-    // mmap class is excluded (h_frags passes {0,0}): the kernel writes those
-    // pages back on its own schedule, so a fixed per-plot figure would be a
-    // guess dressed as a measurement.
-    auto consider = [&](uint64_t table, bool available, bool& bit,
-                        Passes passes, bool mmap_class = false) {
-        if (!available || !temp_space || (mmap_class && !can_map) || table > temp_space - routable_total) return;
-        routable_total += table;
-        if (B == 0 || est > B) {
-            bit = true;
-            est -= std::min(table, est);
-            out.spilled_bytes += table;
-            if (mmap_class) out.reclaimable += table;
-            out.traffic_written += uint64_t(passes.writes) * table;
-            out.traffic_read    += uint64_t(passes.reads)  * table;
-        }
-    };
-
-    Passes const xbits_passes =
-        in.tier_tiny          ? kXbitsPassesTiny
-      : in.tier_tiled_gather  ? kXbitsPassesTiled
-                              : kXbitsPassesFlat;
-
-    // Which tables are routable per tier, and why the rest are not, is
-    // documented at the call site in BatchPlotter::run().
-    consider(table8, in.tier_tiny,                        out.tables.h_t1_meta,
-             kT1MetaPasses);
+    using Tables = StreamingPinnedScratch::SpillPlan;
+    struct Route { bool Tables::* table; uint64_t bytes; Passes passes; bool mapped = false; };
+    auto const full = in.cap_entries * sizeof(uint64_t), half = full / 2;
     bool const compact = in.tier_streams && !in.tier_tiled_gather && !in.tier_tiny;
-    uint64_t const t3_bytes = compact ? compact_t3_park_entries(in.cap_entries) * sizeof(uint64_t) : table8;
-    consider(t3_bytes, in.tier_streams,                   out.tables.h_t3,
-             kT3Passes);
-    consider(table8, in.tier_tiny,                        out.tables.h_t2_meta,
-             kT2MetaPasses);
-    consider(table8, in.tier_streams && !in.tier_tiny && !compact, out.tables.h_frags,
-             Passes{0, 0}, /*mmap_class=*/true);
-    consider(table4, in.tier_streams,                     out.tables.h_t2_xbits,
-             xbits_passes);
-
-    // Routing cold tables first preserves overlap between producing and writing
-    // successive rows. A RAM-only plan skips those routes and reduces the ring.
-    // At k=28 Compact, n=3 measured 1.29x baseline with full spill and 2.91x with one slot.
-    out.pinned_slots = in.pinned_slots;
-    if (!in.forced_slots) {
-        while ((B == 0 || est > B) && out.pinned_slots > 1) {
-            --out.pinned_slots;
-            est -= std::min<uint64_t>(table8, est);
-        }
-    }
-    out.drain_freed =
-        slots_freed(in.baseline_slots, out.pinned_slots) * table8;
-
-    // The floor spills every routable table and honors a forced drain count.
-    int const minimum_slots = in.forced_slots ? in.pinned_slots : 1;
-    uint64_t const reachable =
-        routable_total + slots_freed(in.baseline_slots, minimum_slots) * table8;
-    out.floor_bytes =
-        in.host_required - std::min(reachable, in.host_required);
-
-    out.resident     = est;
-    out.meets_budget = !(B != 0 && est > B);
-    return out;
+    auto const xbits = in.tier_tiny ? kXbitsPassesTiny : in.tier_tiled_gather ? kXbitsPassesTiled : kXbitsPassesFlat;
+    std::array const routes{
+        Route{&Tables::h_t1_meta, in.tier_tiny ? full : 0, kT1MetaPasses},
+        Route{&Tables::h_t3, !in.tier_streams ? 0 : compact ? compact_t3_park_entries(in.cap_entries) * sizeof(uint64_t) : full, kT3Passes},
+        Route{&Tables::h_t2_meta, in.tier_tiny ? full : 0, kT2MetaPasses},
+        Route{&Tables::h_frags, in.tier_streams && !in.tier_tiny && !compact && can_map ? full : 0, {0, 0}, true},
+        Route{&Tables::h_t2_xbits, in.tier_streams ? half : 0, xbits}
+    };
+    return choose_gpu_drain_layout<HostRamSpillInputs, HostRamSpillPlan>(in, temp_space, routes.size(),
+        [&](unsigned mask, uint64_t space, HostRamSpillPlan& plan) {
+            for (size_t i = 0; i < routes.size(); ++i) {
+                if (!(mask & (1u << i))) continue;
+                auto const& r = routes[i];
+                if (!r.bytes || r.bytes > space) return false;
+                space -= r.bytes;
+                plan.tables.*r.table = true;
+                plan.spilled_bytes += r.bytes;
+                plan.traffic_written += r.passes.writes * r.bytes;
+                plan.traffic_read += r.passes.reads * r.bytes;
+                if (r.mapped) plan.reclaimable += r.bytes;
+            }
+            return true;
+        });
 }
 
 uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map)

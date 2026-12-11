@@ -92,6 +92,8 @@ namespace {
         (l_count_max + threads - 1) / threads);
 
     bool const dbg = pos2gpu::plot_runtime_options().gpu_trace;
+    // Shorter T3 grids on the RTX 3070 favor the scalar reservations.
+    bool const batch = k == 28 && batch_match_slots(q, num_test_bits);
 
     // Per-bucket candidate scratch: {u32 l, u32 r} per pair. The test filter
     // passes one in num_match_keys candidates. Shared sizing keeps headroom
@@ -149,17 +151,10 @@ namespace {
             h.depends_on(e_memset);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
+            sycl::local_accessor<MatchGroupReservation, 1> group{sycl::range<1>{1}, h};
             h.parallel_for(
                 sycl::nd_range<1>{ blocks_x * threads, threads },
                 [=, keys_copy = keys](sycl::nd_item<1> it) {
-                    uint32_t* sT = &sT_local[0];
-                    size_t local_id = it.get_local_id(0);
-                    #pragma unroll 1
-                    for (size_t i = local_id; i < 4 * 256; i += threads) {
-                        sT[i] = d_aes_tables[i];
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-
                     uint32_t bucket_id   = b;
                     uint32_t section_l   = bucket_id / num_match_keys;
                     uint32_t match_key_r = bucket_id % num_match_keys;
@@ -169,39 +164,30 @@ namespace {
                     uint64_t l_start = d_offsets[section_l * num_match_keys];
                     uint64_t l_end   = d_offsets[(section_l + 1) * num_match_keys];
                     uint32_t r_bucket = section_r * num_match_keys + match_key_r;
+                    if (l_start + it.get_group(0) * threads >= l_end) return;
 
-                    uint64_t l = l_start + it.get_global_id(0);
-                    if (l >= l_end) return;
-
-                    uint64_t meta_l = d_sorted_meta[l];
-                    uint32_t target_l = pos2gpu::matching_target_smem(
-                                            keys_copy, 3u, match_key_r, meta_l, sT, 0)
-                                      & target_mask;
-
-                    uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-                    uint32_t fine_key   = target_l >> fine_shift;
-                    uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-                    uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-                    uint64_t lo         = pos2gpu::fine_bucket_lower_bound(
-                        d_sorted_mi, d_fine_offsets[fine_idx], fine_hi,
-                        target_l, target_mask);
-
-                    for (uint64_t r = lo; r < fine_hi; ++r) {
-                        uint32_t target_r = d_sorted_mi[r] & target_mask;
-                        if (target_r != target_l) break;
-
-                        auto const ci = reserve_match_slot(d_cand_count, cand_cap);
-                        if (ci >= cand_cap) {
-                            sycl::atomic_ref<uint32_t,
-                                             sycl::memory_order::relaxed,
-                                             sycl::memory_scope::device>
-                                ovf{ *d_overflow };
-                            ovf.store(1u);
-                            return;
-                        }
-                        d_cand_l[ci] = static_cast<uint32_t>(l);
-                        d_cand_r[ci] = static_cast<uint32_t>(r);
+                    uint32_t* sT = &sT_local[0];
+                    size_t local_id = it.get_local_id(0);
+                    if (batch && local_id == 0) group[0].used = 0;
+                    #pragma unroll 1
+                    for (size_t i = local_id; i < 4 * 256; i += threads) {
+                        sT[i] = d_aes_tables[i];
                     }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    uint64_t const l = l_start + it.get_global_id(0);
+                    uint64_t lo = 0, end = 0;
+                    uint32_t target = 0;
+                    if (l < l_end) {
+                        auto const meta = d_sorted_meta[l];
+                        target = matching_target_smem(keys_copy, 3u, match_key_r, meta, sT, 0) & target_mask;
+                        uint64_t const fine = (uint64_t(r_bucket) << fine_bits) |
+                            (target >> (num_match_target_bits - fine_bits));
+                        end = d_fine_offsets[fine + 1];
+                        lo = fine_bucket_lower_bound(d_sorted_mi, d_fine_offsets[fine], end, target, target_mask);
+                    }
+                    store_match_candidates(it, group[0], batch, l, lo, end, d_sorted_mi, target_mask, target,
+                                           d_cand_l, d_cand_r, d_cand_count, cand_cap, d_overflow);
                 });
         });
 
@@ -210,11 +196,21 @@ namespace {
             h.depends_on(e_phase_a);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
+            sycl::local_accessor<MatchGroupReservation, 1> group{sycl::range<1>{1}, h};
             h.parallel_for(
                 sycl::nd_range<1>{ b_blocks_max * threads, threads },
                 [=, keys_copy = keys, fk_copy = fk](sycl::nd_item<1> it) {
+                    // Read this bucket's candidate count from the device
+                    // counter. Phase A's writes are visible because Phase
+                    // B depends on e_phase_a.
+                    uint64_t cand_n = *d_cand_count;
+                    if (cand_n > cand_cap) cand_n = cand_cap;
+                    // Only whole groups may leave before the shared-table barrier.
+                    if (it.get_group(0) * threads >= cand_n) return;
+
                     uint32_t* sT = &sT_local[0];
                     size_t local_id = it.get_local_id(0);
+                    if (batch && local_id == 0) group[0].used = 0;
                     #pragma unroll 1
                     for (size_t i = local_id; i < 4 * 256; i += threads) {
                         sT[i] = d_aes_tables[i];
@@ -222,38 +218,19 @@ namespace {
                     it.barrier(sycl::access::fence_space::local_space);
 
                     uint64_t idx = it.get_global_id(0);
-                    // Read this bucket's candidate count from the device
-                    // counter. Phase A's writes are visible because Phase
-                    // B depends on e_phase_a.
-                    uint64_t cand_n = *d_cand_count;
-                    if (cand_n > cand_cap) cand_n = cand_cap;
-                    if (idx >= cand_n) return;
-
-                    uint32_t l = d_cand_l[idx];
-                    uint32_t r = d_cand_r[idx];
-
-                    uint64_t meta_l = d_sorted_meta[l];
-                    uint32_t xb_l   = d_sorted_xbits[l];
-                    uint64_t meta_r = d_sorted_meta[r];
-                    uint32_t xb_r   = d_sorted_xbits[r];
-
-                    uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
-                                                                : ((1u << num_test_bits) - 1u);
-
-                    pos2gpu::Result128 res = pos2gpu::pairing_smem(
-                        keys_copy, meta_l, meta_r, sT, 0);
-                    uint32_t test_result = res.r[3] & test_mask;
-                    if (test_result != 0) return;
-
-                    uint64_t all_x_bits = (uint64_t(xb_l) << k) | uint64_t(xb_r);
-                    uint64_t fragment   = pos2gpu::feistel_encrypt(fk_copy, all_x_bits);
-
-                    auto const out_idx = reserve_match_slot(d_out_count, out_capacity);
+                    uint32_t l = 0, r = 0;
+                    bool keep = false;
+                    if (idx < cand_n) {
+                        l = d_cand_l[idx];
+                        r = d_cand_r[idx];
+                        auto const res = pairing_smem(keys_copy, d_sorted_meta[l], d_sorted_meta[r], sT, 0);
+                        uint32_t const mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
+                        keep = !(res.r[3] & mask);
+                    }
+                    auto const out_idx = reserve_tested_match(it, group[0], batch, keep, d_out_count, out_capacity);
                     if (out_idx >= out_capacity) return;
-
-                    T3PairingGpu p;
-                    p.proof_fragment = fragment;
-                    d_out_pairings[out_idx] = p;
+                    uint64_t const bits = (uint64_t(d_sorted_xbits[l]) << k) | d_sorted_xbits[r];
+                    d_out_pairings[out_idx].proof_fragment = feistel_encrypt(fk_copy, bits);
                 });
         });
 
@@ -326,6 +303,7 @@ namespace {
         (l_count_max + threads - 1) / threads);
 
     bool const dbg = pos2gpu::plot_runtime_options().gpu_trace;
+    bool const batch = k == 28 && batch_match_slots(q, num_test_bits);
 
     uint64_t const cand_cap = twophase_candidate_capacity(out_capacity, num_buckets_in_range, num_match_keys);
     auto* scratch_p = sycl_backend::acquire_twophase_scratch(q, cand_cap);
@@ -358,17 +336,10 @@ namespace {
             h.depends_on(e_memset);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
+            sycl::local_accessor<MatchGroupReservation, 1> group{sycl::range<1>{1}, h};
             h.parallel_for(
                 sycl::nd_range<1>{ blocks_x * threads, threads },
                 [=, keys_copy = keys](sycl::nd_item<1> it) {
-                    uint32_t* sT = &sT_local[0];
-                    size_t local_id = it.get_local_id(0);
-                    #pragma unroll 1
-                    for (size_t i = local_id; i < 4 * 256; i += threads) {
-                        sT[i] = d_aes_tables[i];
-                    }
-                    it.barrier(sycl::access::fence_space::local_space);
-
                     uint32_t bucket_id   = b;
                     uint32_t section_l   = bucket_id / num_match_keys;
                     uint32_t match_key_r = bucket_id % num_match_keys;
@@ -378,40 +349,30 @@ namespace {
                     uint64_t l_start = d_offsets[section_l * num_match_keys];
                     uint64_t l_end   = d_offsets[(section_l + 1) * num_match_keys];
                     uint32_t r_bucket = section_r * num_match_keys + match_key_r;
+                    if (l_start + it.get_group(0) * threads >= l_end) return;
 
-                    uint64_t l = l_start + it.get_global_id(0);
-                    if (l >= l_end) return;
-
-                    // Sliced l-side meta read.
-                    uint64_t meta_l = d_meta_l_slice[l - section_l_row_start];
-                    uint32_t target_l = pos2gpu::matching_target_smem(
-                                            keys_copy, 3u, match_key_r, meta_l, sT, 0)
-                                      & target_mask;
-
-                    uint32_t fine_shift = static_cast<uint32_t>(num_match_target_bits - fine_bits);
-                    uint32_t fine_key   = target_l >> fine_shift;
-                    uint64_t fine_idx   = (uint64_t(r_bucket) << fine_bits) | fine_key;
-                    uint64_t fine_hi    = d_fine_offsets[fine_idx + 1];
-                    uint64_t lo         = pos2gpu::fine_bucket_lower_bound(
-                        d_sorted_mi, d_fine_offsets[fine_idx], fine_hi,
-                        target_l, target_mask);
-
-                    for (uint64_t r = lo; r < fine_hi; ++r) {
-                        uint32_t target_r = d_sorted_mi[r] & target_mask;
-                        if (target_r != target_l) break;
-
-                        auto const ci = reserve_match_slot(d_cand_count, cand_cap);
-                        if (ci >= cand_cap) {
-                            sycl::atomic_ref<uint32_t,
-                                             sycl::memory_order::relaxed,
-                                             sycl::memory_scope::device>
-                                ovf{ *d_overflow };
-                            ovf.store(1u);
-                            return;
-                        }
-                        d_cand_l[ci] = static_cast<uint32_t>(l);
-                        d_cand_r[ci] = static_cast<uint32_t>(r);
+                    uint32_t* sT = &sT_local[0];
+                    size_t local_id = it.get_local_id(0);
+                    if (batch && local_id == 0) group[0].used = 0;
+                    #pragma unroll 1
+                    for (size_t i = local_id; i < 4 * 256; i += threads) {
+                        sT[i] = d_aes_tables[i];
                     }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    uint64_t const l = l_start + it.get_global_id(0);
+                    uint64_t lo = 0, end = 0;
+                    uint32_t target = 0;
+                    if (l < l_end) {
+                        auto const meta = d_meta_l_slice[l - section_l_row_start];
+                        target = matching_target_smem(keys_copy, 3u, match_key_r, meta, sT, 0) & target_mask;
+                        uint64_t const fine = (uint64_t(r_bucket) << fine_bits) |
+                            (target >> (num_match_target_bits - fine_bits));
+                        end = d_fine_offsets[fine + 1];
+                        lo = fine_bucket_lower_bound(d_sorted_mi, d_fine_offsets[fine], end, target, target_mask);
+                    }
+                    store_match_candidates(it, group[0], batch, l, lo, end, d_sorted_mi, target_mask, target,
+                                           d_cand_l, d_cand_r, d_cand_count, cand_cap, d_overflow);
                 });
         });
 
@@ -420,11 +381,18 @@ namespace {
             h.depends_on(e_phase_a);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
+            sycl::local_accessor<MatchGroupReservation, 1> group{sycl::range<1>{1}, h};
             h.parallel_for(
                 sycl::nd_range<1>{ b_blocks_max * threads, threads },
                 [=, keys_copy = keys, fk_copy = fk](sycl::nd_item<1> it) {
+                    uint64_t cand_n = *d_cand_count;
+                    if (cand_n > cand_cap) cand_n = cand_cap;
+                    // Only whole groups may leave before the shared-table barrier.
+                    if (it.get_group(0) * threads >= cand_n) return;
+
                     uint32_t* sT = &sT_local[0];
                     size_t local_id = it.get_local_id(0);
+                    if (batch && local_id == 0) group[0].used = 0;
                     #pragma unroll 1
                     for (size_t i = local_id; i < 4 * 256; i += threads) {
                         sT[i] = d_aes_tables[i];
@@ -432,36 +400,19 @@ namespace {
                     it.barrier(sycl::access::fence_space::local_space);
 
                     uint64_t idx = it.get_global_id(0);
-                    uint64_t cand_n = *d_cand_count;
-                    if (cand_n > cand_cap) cand_n = cand_cap;
-                    if (idx >= cand_n) return;
-
-                    uint32_t l = d_cand_l[idx];
-                    uint32_t r = d_cand_r[idx];
-
-                    // Sliced reads on both sides; xbits stays full-cap.
-                    uint64_t meta_l = d_meta_l_slice[l - section_l_row_start];
-                    uint32_t xb_l   = d_sorted_xbits[l];
-                    uint64_t meta_r = d_meta_r_slice[r - section_r_row_start];
-                    uint32_t xb_r   = d_sorted_xbits[r];
-
-                    uint32_t test_mask = (num_test_bits >= 32) ? 0xFFFFFFFFu
-                                                                : ((1u << num_test_bits) - 1u);
-
-                    pos2gpu::Result128 res = pos2gpu::pairing_smem(
-                        keys_copy, meta_l, meta_r, sT, 0);
-                    uint32_t test_result = res.r[3] & test_mask;
-                    if (test_result != 0) return;
-
-                    uint64_t all_x_bits = (uint64_t(xb_l) << k) | uint64_t(xb_r);
-                    uint64_t fragment   = pos2gpu::feistel_encrypt(fk_copy, all_x_bits);
-
-                    auto const out_idx = reserve_match_slot(d_out_count, out_capacity);
+                    uint32_t l = 0, r = 0;
+                    bool keep = false;
+                    if (idx < cand_n) {
+                        l = d_cand_l[idx];
+                        r = d_cand_r[idx];
+                        auto const res = pairing_smem(keys_copy, d_meta_l_slice[l - section_l_row_start], d_meta_r_slice[r - section_r_row_start], sT, 0);
+                        uint32_t const mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
+                        keep = !(res.r[3] & mask);
+                    }
+                    auto const out_idx = reserve_tested_match(it, group[0], batch, keep, d_out_count, out_capacity);
                     if (out_idx >= out_capacity) return;
-
-                    T3PairingGpu p;
-                    p.proof_fragment = fragment;
-                    d_out_pairings[out_idx] = p;
+                    uint64_t const bits = (uint64_t(d_sorted_xbits[l]) << k) | d_sorted_xbits[r];
+                    d_out_pairings[out_idx].proof_fragment = feistel_encrypt(fk_copy, bits);
                 });
         });
 

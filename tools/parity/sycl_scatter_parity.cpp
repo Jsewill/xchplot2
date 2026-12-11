@@ -71,7 +71,7 @@ bool run_case(uint32_t seed, uint64_t count)
     uint32_t* d_dst_u32_s     = sycl::malloc_device<uint32_t>(count, q);
     uint64_t* d_dst_meta_g    = sycl::malloc_device<uint64_t>(count, q);
     uint64_t* d_dst_meta_s    = sycl::malloc_device<uint64_t>(count, q);
-    uint32_t* d_dst_xbits_g   = sycl::malloc_device<uint32_t>(count, q);
+    uint32_t* d_dst_xbits_g   = d_indices; // pooled T2 reuses the consumed index
     uint32_t* d_dst_xbits_s   = sycl::malloc_device<uint32_t>(count, q);
 
     // q.wait() (not .wait() on the last copy): out-of-order queue — these
@@ -141,7 +141,7 @@ bool run_case(uint32_t seed, uint64_t count)
     sycl::free(d_dst_u64_g, q);   sycl::free(d_dst_u64_s, q);
     sycl::free(d_dst_u32_g, q);   sycl::free(d_dst_u32_s, q);
     sycl::free(d_dst_meta_g, q);  sycl::free(d_dst_meta_s, q);
-    sycl::free(d_dst_xbits_g, q); sycl::free(d_dst_xbits_s, q);
+    sycl::free(d_dst_xbits_s, q);
 
     bool const u64_ok = std::memcmp(h_dst_u64_g.data(), h_dst_u64_s.data(),
                                     sizeof(uint64_t) * count) == 0;

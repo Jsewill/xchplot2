@@ -4,6 +4,159 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Ten-plot GPU tier benchmarks at k28 strength 2
+
+Times are **seconds per completed single-member plot**. In the December 10,
+2026 tier sweep, each host ran the same Linux SYCL source revision of
+0.15.1 with one GPU, CPU plot workers disabled and a 24 GiB host RAM
+ceiling, subject to available memory. Each run measured ten publications
+to local RAM after one excluded warmup. The NVIDIA and Radeon runs started
+concurrently. The Arc ran separately once its rendering workload finished.
+
+| GPU memory tier | RTX 4090 | RX 6700 XT | RTX 3070 | Arc B580 |
+|---|---:|---:|---:|---:|
+| Pool | **1.816** (four-run mean), 2.23 (tier sweep) | 9.81 | 6.30 | 11.69 |
+| Plain | 2.84 | 9.64 | 8.32 | 13.05 |
+| Compact | 3.85 | 10.50 | 9.90 | 14.98 |
+| Minimal | 12.92 | 18.51 | 18.01 | 30.77 |
+| Tiny | 20.44 | 22.93 | 27.69 | 28.72 |
+| Pinned | 20.56 | 22.96 | 26.62 | 26.48 |
+
+The four RTX 4090 Pool repeats ran on the same driver using a rebuild of
+the same source revision. Their ten-plot averages ranged from **1.707 to
+1.880 s/plot**. The sweep logged GPU kernel compilation. The repeats had
+a warmed kernel cache and used the default device selection and host RAM
+limit. Two more runs restored the sweep's explicit GPU selection and
+24 GiB host RAM limit and averaged **1.821** and **1.812 s/plot**.
+All used three output slots and kept plot data in RAM. Over the last eight
+plots of each run, the GPU producer still averaged **2.15 s** in the sweep
+and **1.77 s** in the four repeats. The cause of the sustained difference
+remains unresolved. [RTX 4090 Pool comparison](#comparing-rtx-4090-pool-runs-across-builds)
+
+Pool keeps the plotting tables in GPU memory. An output slot buffers a
+member in host RAM while the writer publishes it.
+
+The RX 6700 XT and RTX 3070 kept temporary data in GPU or host RAM on
+all six tiers. On the RTX 4090, Pool, Plain and Compact also stayed in RAM.
+Minimal used local NVMe scratch and three output slots. Tiny and Pinned
+used one output slot to limit SSD writes. Tiny fit in RAM and Pinned used
+a 2.03 GiB NVMe buffer.
+Across the three RTX 4090 reruns with local scratch available, the
+Lexar NM790 reported 150.86 GiB of writes across the whole drive.
+
+With spill disabled, RTX 4090 Minimal fit two output slots in RAM and ran
+at **9.36 s/plot**. When the same workstation used scratch in another
+machine's RAM over 10 GbE, Minimal, Tiny and Pinned took **21.94, 56.38
+and 53.38 s/plot**, respectively, with two output slots each. Both scratch
+placement and buffering changed between runs.
+
+The Arc B580 had about 11 GiB of host RAM available to the plotter.
+Pool and Plain kept their temporary data in memory with three output slots.
+Compact used two slots. Minimal, Tiny and Pinned used one each. Those four
+tiers used the local WD PC SN810 NVMe for scratch. The plotter reported about
+2 GiB of scratch writes per Compact plot, 4 GiB per Minimal plot and
+12 GiB per Tiny or Pinned plot.
+
+### Comparing RTX 4090 Pool runs across builds
+
+On December 3, 2026, the 0.15.0 candidate averaged **1.633 s/plot** at
+k28 strength 2. That was ten completed single-member plots after one
+warmup, using the Pool tier and RAM output. The driver was 615.78.08,
+with 18,823 MiB of VRAM free before launch.
+
+On December 10, the archived executable and a current 0.15.1 build ran
+on the same RTX 4090 with driver 620.85.02. The first four runs used the
+order old, new, new, old. The next four reversed it. Both builds used a
+warmed kernel cache, three output slots and RAM output, with no scratch
+traffic.
+
+| Build | Ten-plot runs | Mean seconds per completed plot | Range of ten-plot averages |
+|---|---:|---:|---:|
+| Archived 0.15.0 candidate | 4 | 1.805 | 1.714–1.843 s |
+| 0.15.1 development build | 4 | 1.816 | 1.707–1.880 s |
+
+In the December 10 comparison, the current build averaged **0.6% longer**
+than the archived build. Across dates, the GPU producer averaged 1.68 s
+in the December 3 run (1.633 s/plot) and 2.25 s in the December 10 tier
+sweep (2.23 s/plot). Both kept plot data in RAM. The driver version and
+available VRAM changed between December 3 and December 10, so their
+individual effects remain unknown.
+
+The December 3 executable already included the shared matching work and
+radix-sort storage reuse. A separate GPU trace of ten measured plots per
+build confirmed that both used cooperative matching for T1 and two-phase
+matching for T2 and T3 on every plot. Mean matching times for T1, T2 and
+T3 were **487, 430 and 450 ms** on the archived build and **488, 429 and
+451 ms** on the current build.
+[GPU matching and memory reuse](#gpu-matching-with-limited-vram)
+
+## RTX 4090 with a 14 GiB host RAM limit
+
+At k28 strength 2 on the Minimal tier, the previous SYCL build averaged
+**17.66 s/plot** and the revised build averaged **14.23 s/plot**. Both workers
+received exactly 14 GiB. Each published one warmup and ten measured
+single-member plots to Linux tmpfs, with a local Lexar NM790 NVMe for scratch.
+CPU plot workers were off. The timing includes compression and publication.
+
+| Scratch and output behavior | Previous | Revised |
+|---|---:|---:|
+| Output slots | 3 | 2 |
+| Scratch-engine writes per member | 4 GiB | 4 GiB |
+| Scratch-engine reads per member | 4 GiB | 4 GiB |
+| Additional file-backed fragment buffer | 2.03 GiB | None |
+
+Two output slots kept the writer and GPU working concurrently while allowing
+the final fragment buffer to stay in RAM. The scratch-engine counters exclude
+writeback of mapped pages. A separate 15 GiB cap trial averaged 15.01 and
+10.08 s/plot, respectively. Available RAM gave the workers different grants
+in that trial, so the 14 GiB comparison is the closer match.
+
+A smaller k22 batch illustrates what happens when scratch is slow. With a
+1,520 MiB RAM grant and HDD scratch over 10 GbE SSHFS, the worker started
+with two slots and two scratch tables. In a 36-member batch it switched to
+one slot and one scratch table after nine publications. A 16-member batch
+kept its two slots through the last publication. All 52 files matched the
+independent CPU reference. Resuming each batch recognized every completed
+file and wrote zero new files.
+
+With more memory available, the same workstation showed smaller differences.
+At k28 strength 2, two Pool comparisons in reversed build order averaged
+2.30 and 2.30 s/plot before, and 2.23 and 2.25 s/plot after. Both builds
+used three output slots. At strength 3 on Compact, the builds averaged
+5.81 and 5.82 s/plot in a single comparison. Each result measured ten
+publications to local RAM after one warmup, with a 24 GiB host RAM ceiling
+and CPU plot workers disabled. These pairs were taken on a shared system.
+
+## Matching time by GPU at k28 strength 2
+
+The Linux SYCL plotter can reserve matching rows in batches on NVIDIA GPUs.
+At strength 2 this reduced contention on the RTX cards tested. On the RX 6700 XT,
+the existing per-lane reservation was faster in the same test. The plotter
+chooses the reservation method automatically.
+
+| GPU and timed work | Original, ms | Skip empty workgroups, ms | Also batch reservations, ms |
+|---|---:|---:|---:|
+| RTX 4090, one T2 bucket | 26.16 | 26.41 | 24.87 |
+| RTX 4090, one T3 bucket | 27.36 | 26.52 | 26.11 |
+| RX 6700 XT, one T2 bucket | 115.52 | 115.33 | 116.67 |
+| RX 6700 XT, one T3 bucket | 115.71 | 115.46 | 116.80 |
+| RTX 3070, all 16 T3 buckets from one CPU-generated plot | — | 2,775.00 | 2,768.09 |
+
+The RTX 4090 and Radeon bucket measurements on December 10, 2026 used synthetic full-density input
+and timed the matching call through queue completion. The RTX 4090 medians
+used 12 warm samples per variant and the Radeon medians used six. The RTX
+3070 comparison used six full-table samples per variant and reproduced every
+one of the 268,505,756 reference fragments. Input preparation, output
+verification, compression and publication were outside these timers.
+On the Arc B580, a T3-only experiment timed the same bucket at 160.17 ms
+with the normal reservation and 152.81 ms with batched reservations across
+12 warm samples per version. Blender resumed before the complete-plot
+comparison. The Intel backend keeps its existing reservation method.
+Its normal k22 and k28 Pool files matched the independent CPU references
+and passed full proof checks.
+
+For end-to-end figures, use the [ten-plot tier benchmarks](#ten-plot-gpu-tier-benchmarks-at-k28-strength-2).
+
 ## Adaptive matching at k28
 
 On December 10, 2026, an Intel Arc B580 used the in-memory pool to publish

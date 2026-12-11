@@ -9718,10 +9718,22 @@ void prepared_producer(fs::path const& root, Members input)
     construction.release_external(); construction.publish();
     require(contents(path) == contents(reference), "prepared fixture producer changed canonical group bytes");
     auto const prefix_path = root / "prepared-producer-prefix.gplot", prefix_reference = root / "prepared-producer-prefix-reference.gplot";
+    Backend cpu; cpu.cpu_scheduler = scheduler;
+    Producer prefix_producer{requested, nullptr, cpu, args, args.max_ram, fixed, fixed};
     { Engine engine(prefix_reference.string(), reference_cfg, false, identity()); engine.confirm_identity();
-      require(engine.append(input.subspan(0, 2)).accepted, "prepared producer prefix reference rejected"); }
+      std::array<std::vector<uint64_t>, 2> owned;
+      for (uint16_t i = 0; i < owned.size(); ++i)
+          owned[i] = pos2gpu::cpu::generate(requested.params.get_plot_params_for_index(i),
+              unsigned(args.workers), cpu_peak(requested.params, unsigned(args.workers)));
+      std::vector<Member> compact; MemberBatchHash hash(owned.size());
+      require(prefix_producer.fill(compact, 0, owned.size(), 0, &hash, nullptr, "test compact CPU member ") == owned.size(),
+          "compact CPU producer did not fill its batch");
+      auto const k = uint8_t(requested.params.get_k());
+      auto const digest = members_digest(k, owned, nullptr, [] {});
+      require(hash.digest_for(compact) == digest && members_digest(k, compact, nullptr, [] {}) == digest,
+          "compact CPU export changed the fragments or their recovery hash");
+      require(engine.append(owned).accepted, "prepared producer prefix reference rejected"); }
     Construction prefix(prefix_path.string(), cfg, false, identity(), "external", ext); prefix.confirm_identity();
-    Producer prefix_producer{requested, &fixture, backend, args, args.max_ram, fixed, fixed};
     auto prefix_input = prefix.external->prepare_input(4, fragment_bound(requested.params) / sizeof(uint64_t));
     require(bool(prefix_input), "prepared producer prefix reservation rejected"); size_t polls = 0;
     auto const generated = prefix_producer.fill_input(*prefix_input, 0, 0, "test bounded prefix member ", [&] { return ++polls == 2; });

@@ -178,7 +178,11 @@ struct WorkerOptions
         }
         else if (option == "--offer-ram") config.capacity.host_bytes = pos2gpu::compute_byte_size(value, option);
         else if (option == "--offer-vram") config.capacity.gpu_bytes = pos2gpu::compute_byte_size(value, option);
-        else if (option == "--generation-threads") config.generation_threads = number32(value, option);
+        else if (option == "--generation-threads")
+        {
+            config.generation_threads = number32(value, option);
+            config.fixed_generation_threads = config.generation_threads != 0;
+        }
         else if (option == "--offer-backend") config.backend = value;
         else if (option == "--tier") config.tier = value;
         else if (option == "--device")

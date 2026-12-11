@@ -1,5 +1,4 @@
-// HostRamPolicy.hpp — the host-RAM disk-offload budget policy, as a pure
-// function over integers.
+// HostRamPolicy.hpp — the host-RAM disk-offload budget policy, for a fixed memory grant.
 //
 // This decides which pinned host tables get redirected to a TempFile and how
 // many D2H drain slots survive, so that a streaming tier's modelled host peak
@@ -22,6 +21,7 @@
 
 #pragma once
 
+#include "host/GpuDrainPolicy.hpp"
 #include "host/GpuPipeline.hpp"   // StreamingPinnedScratch::SpillPlan
 
 #include <cstdint>
@@ -62,16 +62,20 @@ struct HostRamSpillInputs {
 
     // Slot count `host_required` was modelled at (GpuBufferPool::
     // kNumPinnedBuffers in the real caller). Every slot below this frees one
-    // 8-B table. `pinned_slots` must not exceed it — the env parser clamps
+    // 8-B table. `pinned_slots` must not exceed it — the option parser clamps
     // to [1, baseline] precisely so this cannot go negative and wrap the
     // unsigned credit into a peak of zero.
     int baseline_slots = 0;
+
+    // Remaining rows for this worker. A single final row needs no overlap.
+    size_t pending = SIZE_MAX;
+    GpuDrainTiming const* timing = nullptr;
 };
 
 struct HostRamSpillPlan {
     StreamingPinnedScratch::SpillPlan tables;
 
-    int pinned_slots = 0;        // slots left after the walk
+    int pinned_slots = 0;        // selected output slot count
 
     uint64_t resident      = 0;  // modelled unswappable peak under this plan
     uint64_t reclaimable   = 0;  // of which file-backed mmap (add for RSS)
@@ -122,7 +126,7 @@ uint64_t host_bytes_with_drain_slots(uint64_t baseline_bytes, uint64_t cap_entri
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_disk = true);
 // Each selected table must fit its full extent within the worker's usable scratch.
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp_space, bool can_map);
-// Smallest worker grant supportable by the normal spill order or a RAM-only ring.
+// Smallest worker grant supportable by the permitted scratch extents and output slots.
 uint64_t minimum_host_ram_for_temp_space(HostRamSpillInputs in, uint64_t temp_space, bool can_map = true);
 
 struct SpillSpaceRequest {

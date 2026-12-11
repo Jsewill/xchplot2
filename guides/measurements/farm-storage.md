@@ -4,6 +4,47 @@ Use these results to distinguish scratch bandwidth, durable publication and harv
 
 [Find a measurement by topic](../../BENCHMARKS.md#farm-storage-measurements) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Publishing the same group over 10 GbE
+
+On December 10, 2026, a workstation RTX 4090 ran a k28, strength-2 `fill`
+to empty directories on a storage host. Each test published one two-member
+group. The remote directories used SSHFS over 10 Gb Ethernet. Both disks
+used Btrfs. The RAM row used local Linux tmpfs. The timed interval ran from
+job start to the last new publication and included assembly and sync.
+Each file matched the same SHA-256 digest and passed a full proof check.
+
+| Destination from the 4090 | Previous, seconds per new durable member | Revised, seconds per new durable member |
+|---|---:|---:|
+| Local RAM | 2.95 | 3.00 |
+| Storage host’s HDD over SSHFS | 14.94 | 15.93 |
+| Storage host’s SSD over SSHFS | 15.37 | 14.71 |
+
+There was one job per cell and no separate warmup. In both builds the remote
+publication took substantially longer than the local RAM publication.
+The similar HDD and SSD times include the SSHFS path. A direct local-disk
+fill can behave differently. The test disabled compute pooling and automatic
+harvester monitoring. It did not measure farming lookup latency.
+
+## CPU fills on local HDD and SSD
+
+The Ryzen 7 5800X storage host also ran `fill --devices cpu` locally. Each
+job generated four k28, strength-2 members and published two groups of two
+members to a single Btrfs destination. The measured interval ran from
+job start through the second publication. Each disk received the same two
+files in each run. The files matched their full-proof-verified digests.
+
+| Destination | Previous, seconds per new durable member | Final, seconds per new durable member |
+|---|---:|---:|
+| HDD, one run per build | 24.83 | 23.91 |
+| SSD, two runs per build | 21.68, 22.19 | 21.63, 21.88 |
+
+The SSD ranges overlap. An earlier version averaged 22.49 and 22.54 s/member
+on that SSD. It tried eight physical cores on two consecutive members, even
+though using all 16 logical CPUs had generated a member faster. The final
+build used 16, 8, 16 and 16 logical CPUs across each four-member job.
+Another processor favored physical cores in a longer run. [Ten-plot Ryzen
+9 5950X comparison](processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
+
 ## Grouped plots on HDDs
 
 On November 17, 2026, a Linux storage host with a Ryzen 7 5800X used one
