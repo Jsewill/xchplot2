@@ -156,6 +156,8 @@ An ordinary `fill` automatically watches the local Chia log when a selected
 destination is also one of the harvester's plot directories. On Linux it can
 also recognize different directories on the same mounted filesystem or a known
 shared disk. Automatic monitoring skips catalog files on unrelated mounts.
+If a drive disconnects, `fill` keeps watching the harvester log. It resumes
+forecasts on drives it can still identify when it receives a fresh filter window.
 Use `--harvester local` to select the reader explicitly and use its profile for planning.
 Add `--chia-root DIR` for another Chia installation, or use
 `--harvester off` to turn off optional local lookup monitoring for this run.

@@ -145,6 +145,9 @@ public:
         // as many checked headers as fit; other rows can still be observed.
         auto const cache_limit = budget / 2 / (sizeof(Binding) + 8 * sizeof(void*));
         auto const until = Clock::now() + farming_log_poll_interval;
+#ifdef __linux__
+        if (scope) scope->refresh(until);
+#endif
         std::optional<std::pair<FarmingHash, uint32_t>> last_score;
         for (size_t n = 0; n < plots.size(); ++n)
         {

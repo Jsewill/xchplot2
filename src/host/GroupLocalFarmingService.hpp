@@ -158,7 +158,12 @@ private:
         uint64_t room = forecast_budget - std::min(forecast_budget, Scope::initial_bytes());
         auto admit = [&](Scope::Location const& value) {
             auto const cost = Scope::location_bytes(value);
-            if (cost <= room && allowed.insert(value).second) room -= cost;
+            if (cost > room) return;
+#ifdef __linux__
+            if (allowed.try_emplace(value).second) room -= cost;
+#else
+            if (allowed.insert(value).second) room -= cost;
+#endif
         };
         // The owner has already inspected these exact output paths. This also
         // works on Windows without traversing drive mappings or reparse points.
@@ -233,6 +238,7 @@ private:
                 }
                 catch (std::runtime_error const&) {} // Exact paths and confirmed mount IDs still apply.
             }
+            Scope::identify_mounts(allowed, until);
             if (Scope::current(generation.fd)) selected.merge(detected);
             else allowed.clear();
         }
