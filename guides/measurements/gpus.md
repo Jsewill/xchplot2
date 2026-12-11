@@ -37,6 +37,23 @@ virtual machine averaged about 1.8 CPU cores during the first Compact run.
 The last file of every run passed full CPU proof verification.
 [CPU-only results on the same workstation](processors.md#december-11-workstation-rerun)
 
+### Where SYCL and native CUDA spend time
+
+Pool was the fastest tier in both builds on this RTX 4090. A separate
+GPU trace used the same k28, strength-2 member and RAM destination.
+Each run timed two publication intervals after one warmup. Pool and Tiny
+each ran twice per build in opposite orders. The final files matched the
+CPU reference SHA-256.
+
+In Pool, the three matching stages took **1.69 s/member** on native CUDA
+and **1.26–1.29 s/member** on SYCL. In Tiny, both spent about **1.7 s**
+matching. Native CUDA groups each block’s rows by bucket and writes them
+to adjacent addresses in host RAM. That operation took **1.09 s/member**
+on native CUDA and **12.36–12.40 s/member** with the SYCL implementation’s
+per-row writes. Tiny published a plot every **11.93–12.04 s** on native
+CUDA and **19.92–19.98 s** on SYCL.
+[Comparison across all five shared tiers](https://github.com/Jsewill/xchplot2/blob/main/guides/measurements/gpus.md#where-sycl-and-native-cuda-spend-time)
+
 ## Ten-plot RTX 4090 tier comparison at k28 strength 2
 
 On December 10, 2026, a Linux RTX 4090 plotted one warmup and ten measured
