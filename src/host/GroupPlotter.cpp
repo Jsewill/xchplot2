@@ -27705,6 +27705,28 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     for (size_t i = 0; i < farming_samples.size(); ++i) (void)sample_farming(i);
     effective.parent_progress = migration_progress.state;
     auto last_remaining = replot_inventory_counts(inventory);
+    auto wait_for_resources = [&](Stage const& stage)
+    {
+        std::optional<std::string> previous_activity;
+        gate.wait(stage, std::max<uint64_t>(1, request.adapter_timeout_us / 1000), [&]
+            { if (refresh_controls) refresh_controls(); return args.cancelled && args.cancelled(); },
+            [&](Admission const& admission)
+            {
+                if (!previous_activity)
+                {
+                    previous_activity = activity;
+                    publish_activity("waiting-host-resources");
+                    farming_io->observe_pressure(true);
+                }
+                if (!args.quiet) std::cerr << "[fill] migration paused: " << replot_pause_reason(admission) << '\n';
+            });
+        farming_io->observe_pressure(false);
+        if (previous_activity)
+        {
+            if (activity == "waiting-host-resources") publish_activity(*previous_activity);
+            if (!args.quiet) std::cerr << "[fill] migration resource admission resumed\n";
+        }
+    };
     // Before reading a journal, any previously published prefix is possible.
     // The immutable plan has already certified restart supervision for each;
     // probe each distinct native cohort, with the complete old-farm arrivals.
@@ -27719,8 +27741,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         if (cohorts.insert(size_t(at - replot_resources(inputs).native.cohorts.begin())).second) pre_read_members.insert(members);
     }
     for (auto prefix_members : pre_read_members) for (bool future : {false, true})
-        gate.wait(replot_stage(replot_resources(inputs), request, last_remaining, prefix_members, false, false, future, "prepare-private-journal"),
-            std::max<uint64_t>(1, request.adapter_timeout_us / 1000), args.cancelled);
+        wait_for_resources(replot_stage(replot_resources(inputs), request, last_remaining, prefix_members, false, false, future, "prepare-private-journal"));
     }
     auto index_limits = replot_inventory_limits(args);
     index_limits.memory_bytes = std::max(index_limits.memory_bytes, RegistryScopeIndex::memory_bound(inventory));
@@ -28164,8 +28185,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     auto prepare_services = [&](bool fresh)
     {
         for (bool future : {false, true})
-            gate.wait(replot_stage(replot_resources(inputs), request, last_remaining, service_members(), false, false, future,
-                "prepare-target-farming-services"), std::max<uint64_t>(1, request.adapter_timeout_us / 1000), args.cancelled);
+            wait_for_resources(replot_stage(replot_resources(inputs), request, last_remaining, service_members(), false, false, future,
+                "prepare-target-farming-services"));
         if (fresh) registry_scope({});
         auto const until = replot_operation_deadline(request.adapter_timeout_us);
         auto const prerequisites = observe_target_prerequisites(bounded_adapter(target_options, until), inventory.network, keys.k, keys.strength, service);
@@ -29136,17 +29157,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     };
     auto admit = [&](bool building, bool verifying, uint64_t ready)
     {
-        auto wait = [&](Stage const& stage)
-        {
-          bool paused = false;
-          gate.wait(stage, std::max<uint64_t>(1, request.adapter_timeout_us / 1000), [&]
-              { if (refresh_controls) refresh_controls(); return args.cancelled && args.cancelled(); },
-              [&](auto const& admission) { paused = true; publish_activity("waiting-host-resources"); effective.disk_io->observe_pressure(true);
-                  if (!args.quiet) std::cerr << "[fill] migration paused: " << replot_pause_reason(admission) << '\n'; });
-          effective.disk_io->observe_pressure(false);
-          if (paused && !args.quiet) std::cerr << "[fill] migration resource admission resumed\n"; };
         for (bool future : {false, true})
-            wait(replot_stage(replot_resources(inputs), request, last_remaining, ready, false, false, future, "observe-live-farm-resources"));
+            wait_for_resources(replot_stage(replot_resources(inputs), request, last_remaining, ready, false, false, future, "observe-live-farm-resources"));
         auto counts = remaining();
         auto fits = [&]
         {
@@ -29169,7 +29181,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         for (bool future : {false, true})
         {
             auto stage = replot_stage(replot_resources(inputs), request, counts, ready, building, verifying, future);
-            wait(stage);
+            wait_for_resources(stage);
         }
     };
     std::unique_ptr<TargetReadinessSnapshot> target_snapshot;

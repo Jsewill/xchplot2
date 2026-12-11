@@ -1003,18 +1003,29 @@ int main() try
             [&](auto const&) { paused = true; });
         require(admitted.allowed && paused && Clock::now() - began > std::chrono::milliseconds(1),
             "resource wait expired instead of recovering after its old aggregate deadline");
-        bool healthy = false;
-        gate.farming_health([&] { return healthy ? std::string{} : "unavailable-farming-health"; });
+        unsigned observations = 0;
+        gate.farming_health([&]() -> std::string {
+            ++observations;
+            if (observations <= 3) return "unavailable-farming-health";
+            if (observations <= 6) return "degraded-farming-response";
+            return {};
+        });
         auto const lost = Clock::now();
         auto unavailable = gate.poll(stage);
         require(!unavailable.allowed && unavailable.paused && std::find(unavailable.assessment.reasons.begin(),
             unavailable.assessment.reasons.end(), "unavailable-farming-health") != unavailable.assessment.reasons.end(),
             "unavailable farming health admitted another native phase");
-        healthy = true;
+        std::vector<std::string> reported;
         auto const recovered = Clock::now();
-        require(gate.wait(stage, 1, [&] { return Clock::now() - recovered > std::chrono::seconds(5); }).allowed &&
+        require(gate.wait(stage, 1, [&] { return Clock::now() - recovered > std::chrono::seconds(5); },
+            [&](Admission const& current) {
+                if (!current.assessment.reasons.empty()) reported.push_back(current.assessment.reasons.front());
+            }).allowed &&
             Clock::now() - lost >= std::chrono::milliseconds(waiting.gate.recovery_hold_ms),
             "farming health recovery bypassed the resource gate's cooldown");
+        require(std::count(reported.begin(), reported.end(), "unavailable-farming-health") == 1 &&
+            std::count(reported.begin(), reported.end(), "degraded-farming-response") == 1,
+            "resource wait must report each change in farming health once");
         auto blocked = stage; blocked.supervision[1].transient_units = profile_detail::physical_memory();
         waiting.resources[1].capacity = UINT64_MAX;
         ReplotGate cancellation(waiting, host); auto const stopped = Clock::now(); bool cancelled = false;
