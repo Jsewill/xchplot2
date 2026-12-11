@@ -31,6 +31,8 @@ On the Ryzen 9 5950X, one thread per physical core reduced the same ten-plot ave
 
 On the same Core Ultra workstation and local Btrfs destination, the RTX 4090 averaged **2.09 s per completed plot** with xchplot2 and 7.21 s with cpos v0.3.0. Both wrote one warmup and ten measured k28, strength-2 files, with 16.3 GiB of VRAM free before the comparison. [Matched GPU comparison](guides/measurements/processors.md#ten-plot-cpu-benchmark)
 
+Using the RTX 4090’s in-memory pool and RAM-backed output, the updated SYCL build averaged **2.38 and 2.50 s per plot** in two runs at k28 strength 2. Native CUDA averaged **2.28 s** in one run. Each run wrote ten measured files after one warmup. [Earlier builds and streaming tiers](guides/measurements/gpus.md#ten-plot-rtx-4090-tier-comparison-at-k28-strength-2)
+
 ## Find a measurement
 
 | Question | Results |
@@ -50,6 +52,9 @@ On the same Core Ultra workstation and local Btrfs destination, the RTX 4090 ave
 
 ### GPU plotting measurements
 
+- [Adaptive matching at k28](guides/measurements/gpus.md#adaptive-matching-at-k28)
+- [Ten-plot RTX 4090 tier comparison at k28 strength 2](guides/measurements/gpus.md#ten-plot-rtx-4090-tier-comparison-at-k28-strength-2)
+- [Publishing 128 Compact members to an SSD at k28 strength 3](guides/measurements/gpus.md#publishing-128-compact-members-to-an-ssd-at-k28-strength-3)
 - <a name="gpu-matching-with-limited-vram"></a>[GPU matching with limited VRAM](guides/measurements/gpus.md#gpu-matching-with-limited-vram)
 - <a name="reusing-gpu-memory-across-stages"></a>[Reusing GPU memory across stages](guides/measurements/gpus.md#reusing-gpu-memory-across-stages)
 - <a name="native-windows-grouped-plotting"></a>[Native Windows grouped plotting](guides/measurements/gpus.md#native-windows-grouped-plotting)

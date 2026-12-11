@@ -4,6 +4,98 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Adaptive matching at k28
+
+On December 10, 2026, an Intel Arc B580 used the in-memory pool to publish
+one member at strength 2 in **16.97 seconds** and one at strength 6 in
+**106.94 seconds**. The plotter selected fused matching for both T2 and T3
+at each strength. Both files matched independently generated CPU plots.
+
+These were single runs with phase timing enabled, a 4 GiB host RAM limit,
+generation overlap off and a RAM-backed destination. The strength-2 run
+included kernel compilation. The B580 used the original short calibration.
+For a sustained rate, measure several plots
+after warmup. For a group fill, use the seconds per new durable member
+in the final summary.
+
+On a shared RTX 4090 at strength 6, sampling across four sections of each
+table reduced combined T2 and T3 matching time after warmup in both run
+orders. Each run published the same fixed plot twice to RAM with one output
+slot, a 9,500 MiB GPU limit and a 7 GiB host limit. The first plot calibrated
+the pool. Each file matched the independent CPU reference.
+
+| Run order | T2 + T3 after warmup, s | Interval between publications, s | Both plots including calibration, s |
+|---|---:|---:|---:|
+| Earlier build first | 17.59 → 17.04 | 29.24 → 25.34 | 56.12 → 54.01 |
+| Updated build first | 18.47 → 17.12 | 25.58 → 26.17 | 51.82 → 51.59 |
+
+The unchanged T1 stage varied across runs. Both two-plot batches finished
+sooner with the broader calibration. The interval between publications
+improved in one order and increased in the other.
+
+## Ten-plot RTX 4090 tier comparison at k28 strength 2
+
+On December 10, 2026, a Linux RTX 4090 ran one warmup and ten measured
+single-member plots per build and tier. Each run used the GPU alone for
+plotting, wrote to RAM and had a 24 GiB host RAM limit with disk spill off.
+The desktop and farm stayed active. The table gives seconds per completed
+plot after warmup.
+
+| Tier | SYCL before | SYCL after | Native CUDA before | Native CUDA after |
+|---|---:|---:|---:|---:|
+| Pool | 2.22, 1.96 | 2.38, 2.50 | 3.02 | 2.28 |
+| Plain | 3.01 | 2.98 | 3.29 | 3.34 |
+| Compact | 4.10 | 3.92 | 4.52 | 4.37 |
+| Minimal | 12.88 | 10.44 | 10.44 | 9.05 |
+| Tiny | — | — | 29.67 | 12.94 |
+| Pinned | — | — | n/a | n/a |
+
+SYCL Pool used three output slots. The updated build took longer in both
+ten-plot runs, including the second run with the build order reversed. A
+separate GPU trace recorded the same two-phase matcher on T2 and T3 for
+all ten measured plots in each build. During that trace, T1 also ran faster
+on the updated build, and publication took **2.63 → 2.11 s/plot**. On this
+shared GPU the results did not isolate a strength-2 matching penalty.
+
+The SYCL Minimal pair used one output slot and native CUDA Tiny used two.
+With automatic sizing, native CUDA Tiny used two slots before and three
+after and took 28.62 → 12.52 s/plot. Both SYCL Tiny and Pinned required more
+available host RAM than the workstation had during the sweep, even with one
+slot. Native CUDA has no separate Pinned tier.
+
+### One SYCL plot with SSD scratch
+
+With a 14 GiB host grant and one output slot, a separate SYCL comparison
+spilled T1 metadata and T3 to an SSD over SSHFS and published one fixed
+plot to RAM. Tiny took **45.83 → 39.94 s** and Pinned took **44.75 → 39.74 s**.
+Each run wrote 6 GiB and read 8 GiB of scratch, matched the CPU reference
+and passed full proof verification. These figures include startup.
+
+### Groups published to RAM
+
+For two-member SYCL groups with the same 24 GiB host limit, Compact took
+**8.53 → 7.68 s per durable member** and Minimal took **16.85 → 15.11 s**.
+Each build published one group to RAM with four CPU threads, incremental
+construction and generation overlap off. Each file matched the independent
+CPU reference and passed full proof verification.
+
+On a farming RTX 3070, native CUDA Tiny published a ten-member group in
+**53.23 → 41.95 s per durable member**. Both builds used four CPU threads,
+a RAM destination and generation overlap off. Their files were byte-identical.
+
+## Publishing 128 Compact members to an SSD at k28 strength 3
+
+On December 10, 2026, a Linux RTX 4090 using the SYCL Compact tier
+published 128 new members as one 117.796 GiB group. The run took
+**3,951.90 seconds through publication, or 30.87 seconds per durable member**.
+External construction used four CPU threads, a 12 GiB host RAM limit and
+136.746 GiB of peak scratch on the same SSD as the destination. The plotter
+accessed the SSD over a 10 GbE SSHFS connection.
+
+CPU verification validated 597 full proofs. For the final member, 16,412
+decoded fragments from 256 evenly spaced chunks matched an independently
+generated CPU reference.
+
 ## Streaming tiers at k28 strength 3
 
 The times below include writing the completed plot to a RAM-backed destination.
