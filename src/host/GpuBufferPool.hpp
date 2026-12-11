@@ -83,6 +83,8 @@ struct GpuBufferPool {
     bool testnet = false;
     MatchRoute t2_route = MatchRoute::unmeasured;
     MatchRoute t3_route = MatchRoute::unmeasured;
+    // Scratch used while comparing routes, even if both later use fused matching.
+    uint64_t match_trial_bytes = 0;
 
     // Derived sizes (for diagnostics / assertions).
     uint64_t total_xs           = 0;

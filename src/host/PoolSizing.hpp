@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "host/PlotParameters.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +41,39 @@ inline std::uint64_t match_phase_capacity(int k, int num_section_bits) noexcept
 inline constexpr std::uint64_t match_index_bytes(std::uint64_t buckets, int fine_bits)
 {
     return (buckets + (buckets << fine_bits) + 2) * sizeof(std::uint64_t);
+}
+
+// A size query, a full table and a sliced launch must agree about
+// the same offsets. Reject an inconsistent split before shifting.
+struct MatchLayout {
+    std::uint32_t num_match_keys;
+    std::uint32_t num_buckets;
+    std::size_t temp_needed;
+    std::uint32_t target_mask;
+    std::uint64_t l_count_max;
+};
+
+template<class Params>
+inline MatchLayout match_layout(Params const& p, int key_bits)
+{
+    validate_plot_parameters(p.k, p.strength);
+    if ((key_bits != 2 && key_bits != p.strength) ||
+        p.num_section_bits != 2 || p.num_match_key_bits != key_bits ||
+        p.num_match_target_bits != p.k - p.num_section_bits - key_bits ||
+        p.fine_bits < 0 || p.fine_bits > p.num_match_target_bits)
+        throw std::invalid_argument("invalid match index width");
+
+    auto const keys = 1u << key_bits;
+    auto const buckets = keys << p.num_section_bits;
+    return {keys, buckets, match_index_bytes(buckets, p.fine_bits),
+            (1u << p.num_match_target_bits) - 1u, max_pairs_per_section(p.k, p.num_section_bits)};
+}
+
+// A quarter section covers one T1 bucket and the same number of
+// targets across adjacent T2/T3 buckets at higher strengths.
+inline constexpr std::size_t match_target_bytes(int k)
+{
+    return ((std::size_t{1} << (k - 4)) + 1) * sizeof(std::uint32_t);
 }
 
 // Compact parks the first of two T3 passes. The other stays on the device.

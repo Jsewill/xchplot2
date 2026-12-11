@@ -1,4 +1,4 @@
-// T1Kernel.cu — port of pos2-chip Table1Constructor.
+// T1Kernel.cpp — port of pos2-chip Table1Constructor.
 //
 // Algorithm (mirrors pos2-chip/src/plot/TableConstructorGeneric.hpp):
 //
@@ -17,6 +17,7 @@
 //             { meta = (x_l << k) | x_r, match_info = pair.r[0] mask k }
 
 #include "host/PoolSizing.hpp"
+#include "gpu/MatchCandidatesSycl.hpp"
 #include "host/PlotParameters.hpp"
 
 #include "gpu/AesGpu.cuh"
@@ -42,41 +43,6 @@ T1MatchParams make_t1_params(int k, int strength)
     return p;
 }
 
-// All T1 kernels (compute_bucket_offsets, compute_fine_bucket_offsets,
-// match_all_buckets) and the previously-unused matching_section helper
-// have moved to T1Offsets.cuh / T1OffsetsSycl.cpp on the cross-backend path.
-
-namespace {
-
-struct T1Derived {
-    uint32_t num_sections;
-    uint32_t num_match_keys;
-    uint32_t num_buckets;
-    size_t   temp_needed;
-    uint32_t target_mask;
-    uint64_t l_count_max;
-};
-
-T1Derived derive_t1(T1MatchParams const& params)
-{
-    if (params.fine_bits < 0 || params.fine_bits > params.num_match_target_bits ||
-        params.num_section_bits + params.num_match_key_bits + params.fine_bits >= 32)
-        throw std::invalid_argument("invalid match index width");
-    T1Derived d{};
-    d.num_sections    = 1u << params.num_section_bits;
-    d.num_match_keys  = 1u << params.num_match_key_bits;
-    d.num_buckets     = d.num_sections * d.num_match_keys;
-    d.temp_needed     = match_index_bytes(d.num_buckets, params.fine_bits);
-    d.target_mask     = (params.num_match_target_bits >= 32)
-                          ? 0xFFFFFFFFu
-                          : ((1u << params.num_match_target_bits) - 1u);
-    d.l_count_max =
-        static_cast<uint64_t>(max_pairs_per_section(params.k, params.num_section_bits));
-    return d;
-}
-
-} // namespace
-
 void launch_t1_match_prepare(
     uint8_t const* plot_id_bytes,
     T1MatchParams const& params,
@@ -88,9 +54,8 @@ void launch_t1_match_prepare(
     sycl::queue& q)
 {
     if (!plot_id_bytes || !temp_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    validate_plot_parameters(params.k, params.strength);
 
-    T1Derived const d = derive_t1(params);
+    auto const d = match_layout(params, 2);
 
     if (d_temp_storage == nullptr) {
         *temp_bytes = d.temp_needed;
@@ -125,16 +90,15 @@ void launch_t1_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q)
+    sycl::queue& q, uint32_t* d_targets)
 {
     (void)total;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_sorted_xs || !d_out_meta || !d_out_mi || !d_out_count)
         throw std::invalid_argument("invalid argument to launch wrapper");
 
-    T1Derived const d = derive_t1(params);
+    auto const d = match_layout(params, 2);
     if (bucket_end > d.num_buckets) throw std::invalid_argument("invalid argument to launch wrapper");
     if (bucket_end <= bucket_begin) return;
 
@@ -162,7 +126,7 @@ void launch_t1_match_range(
                 extra_rounds_bits, d.target_mask,
                 num_test_bits, num_info_bits,
                 d_out_meta, d_out_mi, d_out_count, capacity,
-                left_group, groups, first, end, q);
+                left_group, groups, first, end, q, d_targets);
         });
 }
 
@@ -186,12 +150,13 @@ void launch_t1_match(
         d_out_count, d_temp_storage, temp_bytes, q);
     if (d_temp_storage == nullptr) return;  // size-query path
 
-    T1Derived const d = derive_t1(params);
+    auto const d = match_layout(params, 2);
     launch_t1_match_range(
         plot_id_bytes, params, d_sorted_xs, total,
         d_out_meta, d_out_mi, d_out_count,
         capacity, d_temp_storage,
-        /*bucket_begin=*/0, /*bucket_end=*/d.num_buckets, q);
+        /*bucket_begin=*/0, /*bucket_end=*/d.num_buckets, q,
+        pooled_match_targets(q, params.k, total, d, d_temp_storage, *temp_bytes));
 }
 
 } // namespace pos2gpu

@@ -53,7 +53,7 @@ void launch_t3_match_all_buckets(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, MatchRoute* pooled_route = nullptr);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr, uint32_t* d_targets = nullptr);
 
 // Sliced variant: same algorithm as launch_t3_match_all_buckets but with
 // d_sorted_meta accessed via two per-section slices instead of a full
@@ -129,6 +129,6 @@ void launch_t3_match_section_pair_split(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 } // namespace pos2gpu

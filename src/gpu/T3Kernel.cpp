@@ -1,4 +1,4 @@
-// T3Kernel.cu — port of pos2-chip Table3Constructor.
+// T3Kernel.cpp — port of pos2-chip Table3Constructor.
 //
 // Differences from T2:
 //   - Input is T2Pairing { meta(64), match_info(32), x_bits(32) }.
@@ -16,6 +16,7 @@
 #include "gpu/T3Kernel.cuh"
 #include "gpu/T3Offsets.cuh"
 #include "host/PoolSizing.hpp"
+#include "gpu/MatchCandidatesSycl.hpp"
 #include "host/PlotParameters.hpp"
 
 #include <climits>
@@ -40,47 +41,6 @@ T3MatchParams make_t3_params(int k, int strength)
     return p;
 }
 
-// T3's three kernels (compute_bucket_offsets, compute_fine_bucket_offsets,
-// match_all_buckets) have moved to the cross-backend path. The two offset
-// kernels are bit-identical to T2's and reuse T2Offsets.cuh's wrappers; the
-// match kernel — Feistel-encrypted output — has its own wrapper in
-// T3Offsets.cuh. The previously-unused matching_section helper went with
-// them.
-
-
-namespace {
-
-struct T3Derived {
-    uint32_t num_sections;
-    uint32_t num_match_keys;
-    uint32_t num_buckets;
-    size_t   temp_needed;
-    uint32_t target_mask;
-    int      num_test_bits;
-    uint64_t l_count_max;
-};
-
-T3Derived derive_t3(T3MatchParams const& params)
-{
-    if (params.fine_bits < 0 || params.fine_bits > params.num_match_target_bits ||
-        params.num_section_bits + params.num_match_key_bits + params.fine_bits >= 32)
-        throw std::invalid_argument("invalid match index width");
-    T3Derived d{};
-    d.num_sections    = 1u << params.num_section_bits;
-    d.num_match_keys  = 1u << params.num_match_key_bits;
-    d.num_buckets     = d.num_sections * d.num_match_keys;
-    d.temp_needed     = match_index_bytes(d.num_buckets, params.fine_bits);
-    d.target_mask     = (params.num_match_target_bits >= 32)
-                          ? 0xFFFFFFFFu
-                          : ((1u << params.num_match_target_bits) - 1u);
-    d.num_test_bits   = params.num_match_key_bits;
-    d.l_count_max =
-        static_cast<uint64_t>(max_pairs_per_section(params.k, params.num_section_bits));
-    return d;
-}
-
-} // namespace
-
 void launch_t3_match_prepare(
     uint8_t const* plot_id_bytes,
     T3MatchParams const& params,
@@ -92,9 +52,8 @@ void launch_t3_match_prepare(
     sycl::queue& q)
 {
     if (!plot_id_bytes || !temp_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    validate_plot_parameters(params.k, params.strength);
 
-    T3Derived const d = derive_t3(params);
+    auto const d = match_layout(params, params.strength);
 
     if (d_temp_storage == nullptr) {
         *temp_bytes = d.temp_needed;
@@ -131,16 +90,15 @@ void launch_t3_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, MatchRoute* pooled_route)
+    sycl::queue& q, MatchRoute* pooled_route, uint32_t* d_targets)
 {
     (void)t2_count;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_sorted_meta || !d_sorted_xbits || !d_sorted_mi
         || !d_out_pairings || !d_out_count) throw std::invalid_argument("invalid argument to launch wrapper");
 
-    T3Derived const d = derive_t3(params);
+    auto const d = match_layout(params, params.strength);
 
     if (bucket_end > d.num_buckets) throw std::invalid_argument("invalid argument to launch wrapper");
     if (bucket_end <= bucket_begin) return;
@@ -163,11 +121,11 @@ void launch_t3_match_range(
         d.num_match_keys, d.num_buckets,
         params.k, params.num_section_bits,
         params.num_match_target_bits, params.fine_bits,
-        d.target_mask, d.num_test_bits,
+        d.target_mask, params.num_match_key_bits,
         d_out_pairings, d_out_count,
         capacity, d.l_count_max,
         bucket_begin, bucket_end,
-        q, pooled_route);
+        q, pooled_route, d_targets);
 }
 
 void launch_t3_match_section_pair_range(
@@ -190,13 +148,12 @@ void launch_t3_match_section_pair_range(
 {
     (void)t2_count;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_meta_l_slice || !d_meta_r_slice
         || !d_sorted_xbits || !d_sorted_mi
         || !d_out_pairings || !d_out_count) throw std::invalid_argument("invalid argument to launch wrapper");
 
-    T3Derived const d = derive_t3(params);
+    auto const d = match_layout(params, params.strength);
 
     if (bucket_end > d.num_buckets) throw std::invalid_argument("invalid argument to launch wrapper");
     if (bucket_end <= bucket_begin) return;
@@ -221,7 +178,7 @@ void launch_t3_match_section_pair_range(
         d.num_match_keys, d.num_buckets,
         params.k, params.num_section_bits,
         params.num_match_target_bits, params.fine_bits,
-        d.target_mask, d.num_test_bits,
+        d.target_mask, params.num_match_key_bits,
         d_out_pairings, d_out_count,
         capacity, d.l_count_max,
         bucket_begin, bucket_end,
@@ -247,13 +204,12 @@ void launch_t3_match_section_pair_split_range(
     sycl::queue& q)
 {
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
-    validate_plot_parameters(params.k, params.strength);
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_meta_l_slice || !d_xbits_l_slice
         || !d_meta_r_slice || !d_xbits_r_slice || !d_mi_r_slice
         || !d_out_pairings || !d_out_count) throw std::invalid_argument("invalid argument to launch wrapper");
 
-    T3Derived const d = derive_t3(params);
+    auto const d = match_layout(params, params.strength);
 
     if (bucket_end > d.num_buckets) throw std::invalid_argument("invalid argument to launch wrapper");
     if (bucket_end <= bucket_begin) return;
@@ -277,7 +233,7 @@ void launch_t3_match_section_pair_split_range(
         d.num_match_keys, d.num_buckets,
         params.k, params.num_section_bits,
         params.num_match_target_bits, params.fine_bits,
-        d.target_mask, d.num_test_bits,
+        d.target_mask, params.num_match_key_bits,
         d_out_pairings, d_out_count,
         capacity, d.l_count_max,
         bucket_begin, bucket_end,
@@ -305,13 +261,14 @@ void launch_t3_match(
         d_out_count, d_temp_storage, temp_bytes, q);
     if (d_temp_storage == nullptr) return;  // size-query path
 
-    T3Derived const d = derive_t3(params);
+    auto const d = match_layout(params, params.strength);
     launch_t3_match_range(
         plot_id_bytes, params,
         d_sorted_meta, d_sorted_xbits, d_sorted_mi, t2_count,
         d_out_pairings, d_out_count,
         capacity, d_temp_storage,
-        /*bucket_begin=*/0, /*bucket_end=*/d.num_buckets, q, pooled_route);
+        /*bucket_begin=*/0, /*bucket_end=*/d.num_buckets, q, pooled_route,
+        pooled_match_targets(q, params.k, t2_count, d, d_temp_storage, *temp_bytes));
 }
 
 } // namespace pos2gpu

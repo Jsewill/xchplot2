@@ -27,6 +27,18 @@ int main()
     assert(discrete.device_budget(3 * GiB, 3 * GiB) == 6 * GiB);
     std::array tiers{StreamingTier::Plain, StreamingTier::Compact,
                      StreamingTier::Minimal, StreamingTier::Tiny, StreamingTier::Pinned};
+    struct MatchParams {
+        int k, strength, num_section_bits, num_match_key_bits, num_match_target_bits, fine_bits;
+    };
+    static_assert(match_target_bytes(28) == 64 * MiB + sizeof(std::uint32_t));
+    for (auto p : {MatchParams{28, 3, 2, 3, 23, -1}, MatchParams{28, 3, 2, 3, 23, 24},
+                   MatchParams{28, 3, 2, 3, 22, 8}, MatchParams{28, 3, 2, 2, 24, 8},
+                   MatchParams{28, 32, 2, 32, -6, 0}}) {
+        try {
+            (void)match_layout(p, p.strength);
+            assert(false && "inconsistent match layout accepted");
+        } catch (std::invalid_argument const&) {}
+    }
     for (int k = 18; k <= 28; k += 2) {
         auto const baseline = streaming_base_peak_bytes(k, StreamingTier::Tiny);
         uint64_t previous = baseline;
@@ -35,6 +47,12 @@ int main()
             auto const buckets = uint64_t{1} << bucket_bits;
             int const bits = streaming_match_index_bits(bucket_bits, k - bucket_bits);
             auto const index = match_index_bytes(buckets, bits);
+            auto const layout = match_layout(MatchParams{k, strength, 2, strength, k - bucket_bits, bits},
+                                             strength);
+            assert(layout.num_buckets == buckets && layout.temp_needed == index);
+            assert(layout.target_mask + 1 == (1u << (k - bucket_bits)));
+            auto const first = match_layout(MatchParams{k, strength, 2, 2, k - 4, 8}, 2);
+            assert(first.num_buckets == 16 && first.temp_needed == match_index_bytes(16, 8));
             assert(bits <= k - bucket_bits && bits <= 8);
             assert(index <= std::max(match_index_budget, match_index_bytes(buckets, 0)));
             auto const peak = streaming_base_peak_bytes(k, StreamingTier::Tiny, strength);

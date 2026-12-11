@@ -4,6 +4,37 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## RTX 4090 matching at k28
+
+On December 11, 2026, an RTX 4090 on Linux (driver 620.85.02) wrote
+single-member k28 plots to tmpfs. Each entry is the **average seconds per
+completed plot** over ten plots after one warmup, including compression and
+publication. Lower is faster. CPU plotting was off, host RAM was capped at
+24 GiB and automatic spill was disabled. The desktop remained in use.
+
+Automatic tier selection chose Pool. The strength-2 runs used the updated
+build, then the original, then the updated build again.
+
+| SYCL Pool | Before | After |
+|---|---:|---:|
+| Strength 2 | 1.447 | 1.141, 1.140 |
+| Strength 3 | 2.485 | 1.857 |
+
+At k28 the CUDA backend can use spare sort space to look up a range of
+matching rows directly. When space is tight, it narrows the search by
+key prefix. The first member also compares the one-pass and two-pass
+matchers on real work. On this GPU both later tables chose the one-pass
+matcher. That freed **780 MiB** of GPU scratch for the remaining members.
+If the trial buffers do not fit, plotting continues with one pass.
+
+To compare on your own GPU, keep the output filesystem, tier and other
+GPU activity the same across runs. Replace `gpu0` and the path as needed.
+
+```bash
+xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
+  --tier auto --max-host-ram 24G --no-auto-spill -o /dev/shm
+```
+
 ## Four-GPU comparison after the streaming changes
 
 Each entry is **seconds per completed plot** on Linux on December 11, 2026.

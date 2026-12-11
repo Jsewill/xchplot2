@@ -109,7 +109,7 @@ void launch_t2_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, MatchRoute* pooled_route = nullptr);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr, uint32_t* d_targets = nullptr);
 
 // Fully-sliced T2 match range (tiny tier). Same range constraint as
 // launch_t2_match_range but the input streams are read via per-section

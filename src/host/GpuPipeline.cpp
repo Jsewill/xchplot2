@@ -629,6 +629,8 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     end_phase(p_t1_sort);
 
     // ---------- Phase T2 ----------
+    bool const comparing_routes = cfg.k == 28 && (pool.t2_route == MatchRoute::unmeasured ||
+                                                 pool.t3_route == MatchRoute::unmeasured);
     auto t2p = make_t2_params(cfg.k, cfg.strength);
     t2p.fine_bits = index_bits(t2p);
     int p_t2 = begin_phase("T2 match");
@@ -665,6 +667,15 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     uint64_t const t3_count = read_match_count(q, d_count, "T3 match count");
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
+    // The match count readback completes both trials. Only discard the
+    // shared candidates when neither table can use them again in this pool.
+    if (comparing_routes && pool.t2_route == MatchRoute::fused && pool.t3_route == MatchRoute::fused) {
+        pool.match_trial_bytes = sycl_backend::twophase_bytes_held(q);
+        sycl_backend::set_twophase_budget(q, 0);
+        if (phase_timing)
+            std::fprintf(stderr, "[pooled-match] released %.0f MiB of trial scratch\n",
+                         pool.match_trial_bytes / double(1ULL << 20));
+    }
     if (phase_timing && cfg.k == 28) {
         std::fprintf(stderr, "[pooled-match] preferred T2=%s T3=%s\n",
                      match_route_name(pool.t2_route), match_route_name(pool.t3_route));
@@ -703,7 +714,9 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         }
         end_phase(wait);
     }
-    int p_d2h = begin_phase("D2H copy T3 fragments (pinned)");
+    auto const output_phase = sink ? (sink->consume_device ? "T3 device fragment sink" : "T3 host fragment sink")
+                                   : device_output ? "T3 device output" : "D2H copy T3 fragments (pinned)";
+    int const p_output = begin_phase(output_phase);
     GpuPipelineResult result;
     result.t1_count = t1_count;
     result.t2_count = t2_count;
@@ -722,7 +735,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         sycl_backend::finish_queue(q);
         check_gpu_output("final fragment transfer to the writer");
     }
-    end_phase(p_d2h);
+    end_phase(p_output);
 
     if (!sink && !device_output && t3_count > 0) {
         // Borrow: caller (batch producer) promises to finish consuming this

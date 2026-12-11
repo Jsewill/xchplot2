@@ -99,6 +99,6 @@ void launch_t1_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 } // namespace pos2gpu

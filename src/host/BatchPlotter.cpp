@@ -2675,8 +2675,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     vram.stop();
     if (vram.available() && declared_base_bytes > 0 && !producer_failed && !plots_failed_consumer.load()
         && !cancel_requested()) {
-        uint64_t const held     = twophase_bytes_held();
-        uint64_t const declared = declared_base_bytes + held + vram_safety_margin();
+        // The sample includes the pooled match trial, even if both
+        // tables selected the fused kernel and returned its scratch.
+        auto const scratch_peak = std::max(twophase_bytes_held(), pool_ptr ? pool_ptr->match_trial_bytes : 0);
+        uint64_t const declared = declared_base_bytes + scratch_peak + vram_safety_margin();
         uint64_t const peak     = vram.peak();
         auto to_mib = [](uint64_t b) { return b / double(1ULL << 20); };
 
@@ -2687,7 +2689,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 "driver free-memory delta, min free %.0f MiB)\n",
                 log_prefix.c_str(),
                 to_mib(peak), to_mib(vram.baseline()),
-                to_mib(declared_base_bytes), to_mib(held),
+                to_mib(declared_base_bytes), to_mib(scratch_peak),
                 to_mib(vram_safety_margin()), to_mib(declared),
                 to_mib(vram.baseline() - peak));
         }

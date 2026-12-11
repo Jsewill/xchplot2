@@ -111,11 +111,10 @@ void launch_t1_match_all_buckets(
     uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q)
+    sycl::queue& q, uint32_t* d_targets)
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
-    uint32_t const num_buckets_in_range = bucket_end - bucket_begin;
 
     uint32_t* d_aes_tables = sycl_backend::aes_tables_device(q);
 
@@ -124,47 +123,40 @@ void launch_t1_match_all_buckets(
 
     using Pair = MatchPair<uint32_t>;
     bool const compact = local_match_pairs_fit<uint32_t>(q.get_device());
-    auto const grid = sycl::nd_range<2>{
-        sycl::range<2>{num_buckets_in_range, size_t{groups} * threads},
-        sycl::range<2>{1, threads}};
     uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
     uint32_t const info_mask = num_match_info_bits >= 32 ? UINT32_MAX : (1u << num_match_info_bits) - 1;
-    auto emit = [=](Pair pair, uint32_t const* tables) {
-        auto const hash = pairing_smem(keys, pair.left, pair.right, tables, extra_rounds_bits);
-        if (hash.r[3] & test_mask) return;
-        auto const idx = reserve_match_slot(d_out_count, out_capacity);
-        if (idx < out_capacity) {
-            d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
-            d_out_mi[idx] = hash.r[0] & info_mask;
-        }
-    };
-    auto find_candidates = [=](sycl::nd_item<2> it, uint32_t const* tables, auto visit) {
-        uint32_t const bucket = bucket_begin + it.get_group(0);
-        uint32_t const section = bucket / num_match_keys;
-        uint32_t const key = bucket % num_match_keys;
-        uint64_t const l = d_offsets[section * num_match_keys] +
-            (left_group + it.get_group(1)) * uint64_t(threads) + it.get_local_id(1);
-        if (l >= d_offsets[(section + 1) * num_match_keys]) return;
+    submit_match_buckets(q, bucket_begin, bucket_end, groups, d_sorted_xs, d_offsets, d_fine_offsets,
+                         d_targets, num_match_keys, num_section_bits, num_match_target_bits,
+                         [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
+        constexpr bool exact = std::is_same_v<decltype(index), uint32_t const*>;
+        auto emit = [=](Pair pair, uint32_t const* tables) {
+            auto const hash = pairing_smem<exact>(keys, pair.left, pair.right, tables, extra_rounds_bits);
+            if (hash.r[3] & test_mask) return;
+            auto const idx = reserve_match_slot(d_out_count, out_capacity);
+            if (idx < out_capacity) {
+                d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
+                d_out_mi[idx] = hash.r[0] & info_mask;
+            }
+        };
+        auto find_candidates = [=](sycl::nd_item<2> it, uint32_t const* tables, auto visit) {
+            uint32_t const bucket = first + it.get_group(0);
+            uint32_t const section = bucket / num_match_keys;
+            uint32_t const key = bucket % num_match_keys;
+            uint64_t const l = d_offsets[section * num_match_keys] +
+                (left_group + it.get_group(1)) * uint64_t(threads) + it.get_local_id(1);
+            if (l >= d_offsets[(section + 1) * num_match_keys]) return;
 
-        uint32_t const x_l = d_sorted_xs[l].x;
-        uint32_t const target = matching_target_smem(keys, 1u, key, x_l, tables, extra_rounds_bits) & target_mask;
-        auto const r_bucket = matching_section_r(section, num_section_bits) * num_match_keys + key;
-        uint64_t const fine = (uint64_t(r_bucket) << fine_bits) | (target >> (num_match_target_bits - fine_bits));
-        uint64_t lo = d_fine_offsets[fine];
-        uint64_t const end = d_fine_offsets[fine + 1];
-        uint64_t hi = end;
-        while (lo < hi) {
-            uint64_t const mid = lo + ((hi - lo) >> 1);
-            if ((d_sorted_xs[mid].match_info & target_mask) < target) lo = mid + 1;
-            else hi = mid;
-        }
-        for (uint64_t r = lo; r < end && (d_sorted_xs[r].match_info & target_mask) == target; ++r)
-            visit(Pair{x_l, d_sorted_xs[r].x});
-    };
+            uint32_t const x_l = d_sorted_xs[l].x;
+            uint32_t const target = matching_target_smem<exact>(keys, 1u, key, x_l, tables, extra_rounds_bits) & target_mask;
+            auto const r_bucket = matching_section_r(section, num_section_bits) * num_match_keys + key;
+            visit_matching_rows(index, d_sorted_xs, 0, r_bucket,
+                                it.get_group(0), num_match_target_bits, fine_bits, target,
+                                [&](uint64_t r) { visit(Pair{x_l, d_sorted_xs[r].x}); });
+        };
 
-    q.submit([&](sycl::handler& h) {
-        submit_match_candidates<uint32_t>(h, grid, compact, d_aes_tables, find_candidates, emit);
-    }).wait();
+        sycl::nd_range<2> grid{sycl::range<2>{count, size_t{groups} * threads}, sycl::range<2>{1, threads}};
+        submit_match_candidates<uint32_t, exact>(h, grid, compact, d_aes_tables, find_candidates, emit);
+    });
 }
 
 } // namespace pos2gpu

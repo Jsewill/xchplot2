@@ -17,19 +17,6 @@
 
 namespace pos2gpu {
 
-// Each supported T2/T3 left section fits one base-round dispatch. Split
-// the bucket rows while preserving the output cursor across submissions.
-template<class Submit>
-void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t left_groups,
-                          Submit submit)
-{
-    auto const limits = match_dispatch_limits(left_groups, 0,
-        q.get_device().get_backend() == sycl::backend::level_zero);
-    for_match_buckets(begin, end, limits.buckets, [&](uint32_t first, uint32_t count) {
-        q.submit([&](sycl::handler& h) { submit(h, first, count); }).wait();
-    });
-}
-
 void launch_t2_compute_bucket_offsets(
     uint32_t const* d_sorted_mi,
     uint64_t total,
@@ -88,7 +75,7 @@ void launch_t2_match_all_buckets(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, MatchRoute* pooled_route = nullptr);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr, uint32_t* d_targets = nullptr);
 
 // Single-pass matcher for full columns (row origins zero) or for slices.
 // The supplied columns must cover all rows in the selected bucket range:
@@ -123,6 +110,6 @@ void launch_t2_match_section_pair_split(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 } // namespace pos2gpu

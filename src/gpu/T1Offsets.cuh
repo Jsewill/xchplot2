@@ -74,6 +74,6 @@ void launch_t1_match_all_buckets(
     uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 } // namespace pos2gpu

@@ -21,6 +21,7 @@
 #include "gpu/SyclBackend.hpp"
 #include "gpu/XsKernel.cuh"
 #include "gpu/T1Kernel.cuh"
+#include "host/PoolSizing.hpp"
 
 #include "plot/PlotLayout.hpp"
 #include "plot/TableConstructorGeneric.hpp"
@@ -97,7 +98,8 @@ bool run_for_id(sycl::queue& q,
                 char const* label,
                 int k,
                 int strength,
-                bool skewed = false)
+                bool skewed = false,
+                bool exact = false)
 {
     auto const params = PlotProofParams::create_raw(PlotId(plot_id),
         static_cast<uint8_t>(k), static_cast<uint8_t>(strength));
@@ -180,10 +182,22 @@ bool run_for_id(sycl::queue& q,
     pos2gpu::launch_t1_match(plot_id.data(), t1p, d_xs, total,
                              nullptr, nullptr, d_t1_count, capacity,
                              nullptr, &t1_temp_bytes, q);
-    void* d_t1_temp = sycl_alloc_device<unsigned char>(q, t1_temp_bytes, "d_t1_temp");
-    pos2gpu::launch_t1_match(plot_id.data(), t1p, d_xs, total,
-                             d_t1_meta, d_t1_mi, d_t1_count, capacity,
-                             d_t1_temp, &t1_temp_bytes, q);
+    auto const extra = exact ? pos2gpu::match_target_bytes(k) : 0;
+    auto* d_t1_temp = sycl_alloc_device<unsigned char>(q, t1_temp_bytes + extra, "d_t1_temp");
+    if (exact) {
+        // Exercise the k28 lookup on a small table with empty buckets
+        // and a long run of equal keys, without requiring a k28 GPU.
+        auto* targets = reinterpret_cast<uint32_t*>(d_t1_temp + t1_temp_bytes);
+        pos2gpu::launch_t1_match_prepare(plot_id.data(), t1p, d_xs, total, d_t1_count,
+                                         d_t1_temp, &t1_temp_bytes, q);
+        pos2gpu::launch_t1_match_range(plot_id.data(), t1p, d_xs, total,
+                                       d_t1_meta, d_t1_mi, d_t1_count, capacity, d_t1_temp,
+                                       0, pos2gpu::match_layout(t1p, 2).num_buckets, q, targets);
+    } else {
+        pos2gpu::launch_t1_match(plot_id.data(), t1p, d_xs, total,
+                                 d_t1_meta, d_t1_mi, d_t1_count, capacity,
+                                 d_t1_temp, &t1_temp_bytes, q);
+    }
     q.wait();
 
     uint64_t gpu_count = 0;
@@ -304,6 +318,10 @@ int main(int argc, char** argv)
 
     bool all_ok = run_for_id(q, derive_plot_id(1u), "skewed T1 bucket",
                              /*k=*/18, /*strength=*/2, /*skewed=*/true);
+    if (q.get_device().get_backend() == sycl::backend::cuda) {
+        all_ok &= run_for_id(q, derive_plot_id(1u), "skewed T1 bucket, exact index",
+                             /*k=*/18, /*strength=*/2, /*skewed=*/true, /*exact=*/true);
+    }
 
     if (k_override > 0) {
         int const s = (strength_override > 0) ? strength_override : 2;

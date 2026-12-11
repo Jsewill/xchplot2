@@ -344,7 +344,7 @@ void launch_t2_match_all_buckets(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, MatchRoute* pooled_route)
+    sycl::queue& q, MatchRoute* pooled_route, uint32_t* d_targets)
 {
     if (bucket_end <= bucket_begin) return;
 
@@ -365,7 +365,7 @@ void launch_t2_match_all_buckets(
         launch_t2_match_section_pair_split(keys, d_sorted_meta, 0, d_sorted_meta, d_sorted_mi, 0,
             d_offsets, d_fine_offsets, num_match_keys, num_buckets, k, num_section_bits, num_match_target_bits,
             fine_bits, target_mask, num_test_bits, num_match_info_bits, half_k, d_out_meta, d_out_mi,
-            d_out_xbits, d_out_count, out_capacity, l_count_max, first, last, q);
+            d_out_xbits, d_out_count, out_capacity, l_count_max, first, last, q, d_targets);
     };
     dispatch_match_routes(pooled_route, bucket_begin, bucket_end, split, fused);
 }
@@ -397,7 +397,7 @@ void launch_t2_match_section_pair_split(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q)
+    sycl::queue& q, uint32_t* d_targets)
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
@@ -411,20 +411,23 @@ void launch_t2_match_section_pair_split(
     uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
     uint32_t const info_mask = num_match_info_bits >= 32 ? UINT32_MAX : (1u << num_match_info_bits) - 1;
     uint64_t const meta_mask = 2 * k == 64 ? UINT64_MAX : (uint64_t{1} << (2 * k)) - 1;
-    auto emit = [=](Pair pair, uint32_t const* tables) {
-        auto const hash = pairing_smem(keys, pair.left, pair.right, tables);
-        if (hash.r[3] & test_mask) return;
-        auto const idx = reserve_match_slot(d_out_count, out_capacity);
-        if (idx >= out_capacity) return;
-        uint64_t const meta = uint64_t(hash.r[1]) | (uint64_t(hash.r[2]) << 32);
-        d_out_meta[idx] = meta & meta_mask;
-        d_out_mi[idx] = hash.r[0] & info_mask;
-        auto const left = uint32_t((pair.left >> k) >> half_k);
-        auto const right = uint32_t((pair.right >> k) >> half_k);
-        d_out_xbits[idx] = (left << half_k) | right;
-    };
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks, d_mi_r_slice, d_offsets, d_fine_offsets,
+                         d_targets, num_match_keys, num_section_bits, num_match_target_bits,
+                         [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
+        constexpr bool exact = std::is_same_v<decltype(index), uint32_t const*>;
+        auto emit = [=](Pair pair, uint32_t const* tables) {
+            auto const hash = pairing_smem<exact>(keys, pair.left, pair.right, tables);
+            if (hash.r[3] & test_mask) return;
+            auto const idx = reserve_match_slot(d_out_count, out_capacity);
+            if (idx >= out_capacity) return;
+            uint64_t const meta = uint64_t(hash.r[1]) | (uint64_t(hash.r[2]) << 32);
+            d_out_meta[idx] = meta & meta_mask;
+            d_out_mi[idx] = hash.r[0] & info_mask;
+            auto const left = uint32_t((pair.left >> k) >> half_k);
+            auto const right = uint32_t((pair.right >> k) >> half_k);
+            d_out_xbits[idx] = (left << half_k) | right;
+        };
 
-    submit_match_buckets(q, bucket_begin, bucket_end, blocks, [&](sycl::handler& h, uint32_t first, uint32_t count) {
         auto find_candidates = [=](sycl::nd_item<2> it, uint32_t const* tables, auto visit) {
             uint32_t const bucket = first + it.get_group(0);
             uint32_t const section = bucket / num_match_keys;
@@ -433,17 +436,14 @@ void launch_t2_match_section_pair_split(
             if (l >= d_offsets[(section + 1) * num_match_keys]) return;
             auto const left = l - section_l_row_start;
             auto const meta = d_meta_l_slice[left];
-            auto const target = matching_target_smem(keys, 2u, key, meta, tables) & target_mask;
+            auto const target = matching_target_smem<exact>(keys, 2u, key, meta, tables) & target_mask;
             auto const r_bucket = matching_section_r(section, num_section_bits) * num_match_keys + key;
-            uint64_t const fine = (uint64_t(r_bucket) << fine_bits) | (target >> (num_match_target_bits - fine_bits));
-            auto const end = d_fine_offsets[fine + 1] - section_r_row_start;
-            auto const lo = fine_bucket_lower_bound(d_mi_r_slice, d_fine_offsets[fine] - section_r_row_start,
-                                                    end, target, target_mask);
-            for (uint64_t r = lo; r < end && (d_mi_r_slice[r] & target_mask) == target; ++r)
-                visit(Pair{meta, d_meta_r_slice[r]});
+            visit_matching_rows(index, d_mi_r_slice, section_r_row_start, r_bucket,
+                                it.get_group(0), num_match_target_bits, fine_bits, target,
+                                [&](uint64_t r) { visit(Pair{meta, d_meta_r_slice[r]}); });
         };
         sycl::nd_range<2> grid{sycl::range<2>{count, size_t{blocks} * threads}, sycl::range<2>{1, threads}};
-        submit_match_candidates<uint64_t>(h, grid, compact, d_aes_tables, find_candidates, emit);
+        submit_match_candidates<uint64_t, exact>(h, grid, compact, d_aes_tables, find_candidates, emit);
     });
 }
 
