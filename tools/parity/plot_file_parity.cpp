@@ -424,6 +424,9 @@ int main()
         all_ok = run_one("k18s4",   seed, 18, 4, false) && all_ok;
     }
 
+    // One lane at k=20 produces 512-row query blocks. Check multiple
+    // probe batches in a block and the partially filled bucket tails.
+    all_ok = run_one("k20s2", 1, 20, 2, false, 1) && all_ok;
     // Within one member, T1 can partition queries while T2/T3 share an index.
     const pos2gpu::cpu::Layout mixed(20, 3);
     if (mixed.peak_bytes(5) >= mixed.peak_bytes(2)) return 1;

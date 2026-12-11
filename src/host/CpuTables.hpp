@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -233,9 +234,15 @@ struct alignas(64) PairBatch {
             states[i] = rx_set_int_vec_i128(int32_t(r >> 32), int32_t(r), int32_t(l >> 32), int32_t(l));
         }
         hashes.hash(states, rounds);
-        for (unsigned i = 0; i < count; ++i) {
+        // Decide the whole batch before scattering any rows. A partial
+        // batch must never emit the unused states, even if they pass.
+        static_assert(HashBatch::width <= 32);
+        uint32_t passing = 0;
+        for (unsigned i = 0; i < count; ++i)
+            passing |= uint32_t((uint32_t(rx_vec_i128_w(states[i])) & filter) == 0) << i;
+        for (; passing; passing &= passing - 1) {
+            const unsigned i = std::countr_zero(passing);
             const auto state = states[i];
-            if (uint32_t(rx_vec_i128_w(state)) & filter) continue;
             if constexpr (Stage == 3) {
                 emit((uint64_t(left[i].xbits) << k) | right[i].xbits);
             } else {
@@ -302,6 +309,38 @@ public:
             }
         });
         if (filled) consume();
+    }
+
+    // Probe independent targets together. Walk one link per query per
+    // pass, retaining only queries with more matches in this tile.
+    template<class F>
+    void probe(std::span<const Row> rows, F&& emit) const
+    {
+        struct Match { unsigned left; uint32_t right; };
+        constexpr unsigned width = 128;
+        Match pending[width];
+        const auto mask = heads_.size() - 1;
+        while (!rows.empty()) {
+            const auto count = std::min<size_t>(width, rows.size());
+            unsigned live = 0;
+            for (unsigned i = 0; i < count; ++i) {
+                const auto id = heads_[rows[i].info & mask];
+                pending[live] = {i, id};
+                live += id != 0;
+            }
+            while (live) {
+                unsigned next = 0;
+                for (unsigned i = 0; i < live; ++i) {
+                    const auto entry = pending[i];
+                    const auto& row = nodes_[entry.right - 1];
+                    pending[next] = {entry.left, row.info};
+                    next += row.info != 0;
+                    emit(rows[entry.left], row);
+                }
+                live = next;
+            }
+            rows = rows.subspan(count);
+        }
     }
 
     template<class F>
@@ -422,8 +461,7 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
                         unsigned blocks_seen = 0;
                         queries->visit(unsigned(bin), [&](auto block) {
                             if (!(blocks_seen++ % 16)) work.poll();
-                            for (auto row : block)
-                                index.visit(row.info, [&](Row right) { add_pair(lane, row, right); });
+                            index.probe(block, [&](Row row, Row right) { add_pair(lane, row, right); });
                         });
                     });
                 });

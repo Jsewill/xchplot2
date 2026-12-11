@@ -40,6 +40,23 @@ to Linux tmpfs. GPU devices were hidden from the plotting process.
 
 The final measured file from each run passed full proof verification on the CPU.
 
+### Batched CPU lookups on six cores
+
+The CPU plotter can look up several matches at once. It also filters
+eight candidate pairs together before writing the results. Both
+distributions use the same CPU code.
+
+| CPU lookup method | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
+|---|---:|---:|---:|
+| One query at a time | 23.376 s | 23.209–23.518 s | 7.83 GiB |
+| Batched queries | 22.429 s | 22.325–22.575 s | 7.83 GiB |
+
+On December 11, 2026, a Ryzen 7 5800X ran the native CUDA distribution
+with the GPU hidden. One low-priority CPU worker used six physical
+cores. Each average covers ten k28 strength-2 plots after one warmup,
+including compression and publication to Linux tmpfs. The full-machine
+runs above used different CPU allowances.
+
 ### Ten-plot CPU benchmark
 
 On a shared Intel Core Ultra 7 270K Plus, the main CLI ran
