@@ -794,12 +794,21 @@ public:
             if (on_pause) on_pause(refused);
             throw std::runtime_error("migration stage does not fit its reviewed resource envelopes");
         }
-        bool reported = false;
+        std::optional<std::string> reported_reason;
         for (;;)
         {
             resource_detail::require(!cancelled || !cancelled(), "migration resource wait cancelled");
             auto current = poll(stage); if (current.allowed) return current;
-            if (!reported && on_pause) { on_pause(current); reported = true; }
+            if (on_pause)
+            {
+                auto const& reasons = current.assessment.reasons;
+                std::string_view const reason = reasons.empty() ? std::string_view{} : reasons.front();
+                if (!reported_reason || *reported_reason != reason)
+                {
+                    on_pause(current);
+                    reported_reason.emplace(reason);
+                }
+            }
             // Resource pressure has no aggregate expiry. Individual work and
             // RPC attempts retain their own bounded watchdogs after admission.
             std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint64_t>(timeout_ms, 50)));

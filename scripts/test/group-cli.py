@@ -5625,19 +5625,31 @@ def check_replot(binary, root, reference=None):
     health_log = directory / "automatic-health.log"
     with health_log.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(command("fill", automatic), stdout=output, stderr=output, env={**os.environ, **other_chia})
-        try:
+        def inject_until(message):
             until = time.monotonic() + 120
             while time.monotonic() < until:
                 text = health_log.read_text(encoding="utf-8")
                 assert process.poll() is None, text
+                if any(message in line and "degraded-farming-response" in line for line in text.splitlines()):
+                    return
                 with reader_log.open("a", encoding="utf-8") as native_log:
                     native_log.write(time.strftime("%Y-%m-%dT%H:%M:%S") +
                                      ".000 harvester harvester.harvester: INFO 1 plots were eligible for farming. Time: 120.0 s.\n")
-                if "protected construction drained" in text and "degraded-farming-response" in text:
-                    break
                 time.sleep(0.05)
-            else:
-                raise AssertionError(("slow farming observations did not pause construction", text))
+            raise AssertionError((message, text))
+
+        try:
+            # Slow lookups before admission should explain the wait without starting a replacement.
+            inject_until("migration paused")
+            assert (automatic / "legacy.plot").is_file() and not list(automatic.glob("*.gplot"))
+            private_stage = ".xchplot2/replot-*/stage-0.building"
+            assert not any(automatic.glob(private_stage)), "a replacement started while farming was degraded"
+            # Once the incremental writer opens its private stage, another slow lookup must drain it.
+            until = time.monotonic() + 120
+            while not any(automatic.glob(private_stage)):
+                assert process.poll() is None and time.monotonic() < until, health_log.read_text(encoding="utf-8")
+                time.sleep(0.05)
+            inject_until("protected construction drained")
             try:
                 status = process.wait(timeout=180)
             except subprocess.TimeoutExpired as error:
