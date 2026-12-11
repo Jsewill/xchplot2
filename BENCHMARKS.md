@@ -35,7 +35,7 @@ In a separate build comparison on the Ryzen 9 5950X, automatic CPU plotting aver
 
 The latest ten-plot comparison covers every supported tier on the RTX 4090, RTX 3070, RX 6700 XT and Arc B580, including matched RTX 4090 measurements before and after the streaming changes. [GPU tier timings](guides/measurements/gpus.md#four-gpu-comparison-after-the-streaming-changes)
 
-With automatic tier selection, the Intel Arc B580 improved from **11.69 to 9.67 s/plot** at k28 strength 2 in both run orders. Each run measured ten completed plots written to RAM. [Arc B580 measurements](guides/measurements/gpus.md#arc-b580-at-k28-strength-2)
+With automatic tier selection, the Intel Arc B580 improved from **11.69 to 9.67 s/plot** at k28 strength 2 in both run orders. With NVMe scratch and an 11,904 MiB host RAM grant, the updated buffer policy brought Minimal from **31.92 to 19.06 s/plot**. Each run measured ten completed plots written to RAM. [Arc B580 measurements across all six tiers](guides/measurements/gpus.md#arc-b580-at-k28-strength-2)
 
 In an earlier comparison writing to local Btrfs, the Core Ultra workstation’s RTX 4090 averaged **2.09 s per completed plot** with xchplot2 and 7.21 s with cpos v0.3.0. Both wrote one warmup and ten measured k28, strength-2 files, with 16.3 GiB of VRAM free before the comparison. [Matched GPU comparison](guides/measurements/processors.md#ten-plot-cpu-benchmark)
 

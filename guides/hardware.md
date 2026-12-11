@@ -311,8 +311,10 @@ tables T2 and T3.
 
 On streaming tiers, two slots let generation overlap with publication. A
 third can absorb variation in write time. Under memory pressure, xchplot2
-compares the scratch traffic needed at each depth. A long batch can adjust
-that depth using measured generation, publication and scratch times.
+compares the scratch traffic needed at each depth. It can start with one
+slot to keep an active table in RAM when a second slot would push its pages
+to disk. A long batch can adjust the depth using measured generation,
+publication and scratch times.
 
 Use `--drain-slots N` to fix the depth. To keep the batch in RAM, omit
 `--max-host-ram` and pass `--no-auto-spill`. An explicit host RAM limit

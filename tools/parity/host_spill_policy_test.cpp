@@ -156,6 +156,15 @@ void test_output_overlap_and_scratch_cost()
     compact.tier_tiled_gather = false;
     auto c = pos2gpu::plan_host_ram_spill(compact);
     check(c.pinned_slots == 2 && c.spilled_bytes == kTable4, "half-table Compact parks are eligible with a full ring slot reclaimed");
+    auto minimal = minimal_at(kMinNeed - 3 * kTable8 - kTable4);
+    auto const resident = pos2gpu::plan_host_ram_spill(minimal);
+    minimal.pinned_slots = 2;
+    minimal.forced_slots = true;
+    auto const mapped = pos2gpu::plan_host_ram_spill(minimal);
+    check(resident.meets_budget && resident.pinned_slots == 1 && !resident.reclaimable &&
+          mapped.meets_budget && mapped.pinned_slots == 2 && mapped.reclaimable == kTable8 &&
+          resident.traffic_written == mapped.traffic_written && resident.traffic_read == mapped.traffic_read,
+          "automatic planning keeps the fragment table resident when both layouts have the same scratch traffic");
     auto const all_tables = kTinyNeed - 3 * kTable8 - kTable4;
     auto const floor = pos2gpu::plan_host_ram_spill(tiny_at(all_tables - kTable8 - 1));
     check_eq(floor.pinned_slots, 1, "single slot supports a grant below the two-slot floor");

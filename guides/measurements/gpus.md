@@ -62,20 +62,40 @@ xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
 
 With automatic tier selection, the 12 GiB Arc B580 averaged **9.671 seconds
 per completed plot**, down from **11.688**. Each run used one GPU to publish
-ten single-member files to tmpfs after one warmup on Linux. Scratch also
-used tmpfs. The runs included compression and publication, with CPU plotting
-disabled and a 24 GiB host RAM ceiling subject to available memory. The
-two Pool comparisons reversed the build order.
+ten single-member files to tmpfs after one warmup on Linux. The times
+include compression and publication, with CPU plotting disabled. Pool,
+Plain and Compact also kept scratch in tmpfs. Minimal, Tiny and Pinned
+used local NVMe scratch on this 16 GiB host.
 
 | Tier | Before, s/plot | Updated, s/plot |
 |---|---:|---:|
 | Pool (automatic) | 11.687, 11.689 | 9.670, 9.672 |
 | Plain | 13.000 | 11.775 |
 | Compact | 15.469 | 15.218 |
+| Minimal | 31.915 | 19.062 |
+| Tiny | 27.005 | 25.083 |
+| Pinned | 26.449 | 25.307 |
 
-Plain and Compact each had one comparison. Both builds selected three
-output slots for Plain and one for Compact. The original build ran first
-on Plain and second on Compact.
+The Pool comparisons reversed the build order. Plain and Compact each
+had one comparison. Both builds selected three output slots for Plain
+and one for Compact. The original build ran first on Plain and second on
+Compact. These three tiers used a 24 GiB host RAM ceiling, subject to
+available memory.
+
+**Minimal** compares the previous and updated output-buffer policies with
+the same updated Intel sort and exactly 11,904 MiB of host RAM per run.
+The previous policy chose two output buffers and mapped a 2.03 GiB
+fragment table to disk. The updated policy chose one buffer and kept the
+table in RAM. Both recorded 4 GiB written and 4 GiB read through the
+scratch engine per member. Those counters exclude mapped-page writeback.
+The previous policy ran first. Its ten completion intervals ranged from
+24.31 to 56.42 seconds. With the update they ranged from 19.01 to 19.10.
+
+**Tiny and Pinned** each used one output buffer. Their earlier measurements
+come from the four-GPU comparison above. More host RAM was available for
+the repeat, so both tiers kept an additional table in RAM. Measured scratch
+traffic fell from 29 to 24 GiB per member. The timing differences include
+both the Intel changes and the change in scratch traffic.
 
 On this GPU, the radix sort now ranks rows within consecutive bands. At
 k28 strength 2, Pool also uses more of its existing sort workspace to
