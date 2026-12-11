@@ -31,6 +31,9 @@ stopped. The RTX 4090 runs finished before its farm recompute service
 started. A farm fill also has to assemble and publish its plot groups.
 [CPU-only controls on the same hosts](processors.md#four-machine-cpu-comparison-with-ram-output)
 
+The Arc row predates the updated Intel sort and Pool match index.
+[Matched Arc B580 timings](#arc-b580-at-k28-strength-2)
+
 With one output slot for both versions, the RTX 4090 averaged
 **9.927 → 6.850 s/plot** on Minimal and
 **21.086 → 9.196 s/plot** on Tiny. Both pairs used the same
@@ -54,6 +57,38 @@ single output slot keeps the amount of work in flight equal across builds.
 xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
   --tier tiny --drain-slots 1 --max-host-ram 24G --no-auto-spill -o /dev/shm
 ```
+
+## Arc B580 at k28 strength 2
+
+With automatic tier selection, the 12 GiB Arc B580 averaged **9.671 seconds
+per completed plot**, down from **11.688**. Each run used one GPU to publish
+ten single-member files to tmpfs after one warmup on Linux. Scratch also
+used tmpfs. The runs included compression and publication, with CPU plotting
+disabled and a 24 GiB host RAM ceiling subject to available memory. The
+two Pool comparisons reversed the build order.
+
+| Tier | Before, s/plot | Updated, s/plot |
+|---|---:|---:|
+| Pool (automatic) | 11.687, 11.689 | 9.670, 9.672 |
+| Plain | 13.000 | 11.775 |
+| Compact | 15.469 | 15.218 |
+
+Plain and Compact each had one comparison. Both builds selected three
+output slots for Plain and one for Compact. The original build ran first
+on Plain and second on Compact.
+
+On this GPU, the radix sort now ranks rows within consecutive bands. At
+k28 strength 2, Pool also uses more of its existing sort workspace to
+narrow the search for matching rows. Peak measured GPU memory was
+8,093 MiB in both fixed-plot runs.
+
+With one output slot and phase timing enabled, the last two generations
+of the same plot averaged 11.60 seconds before the changes and 9.58 after.
+The sort change alone removed about 1.23 seconds and the deeper index
+alone removed 0.79 seconds. Matching still took 6.88 seconds per member.
+Copying the final fragments to the host took 0.25 seconds. The fixed files
+matched the independently generated CPU plot and passed full CPU proof
+verification.
 
 ## December 11 RTX 4090 tier benchmarks
 
@@ -149,7 +184,10 @@ The final file from every run matched the CPU reference SHA-256.
   inside device synchronization, and **0.19 s** inside pinned host
   allocation and release. On Plain, device synchronization accounted
   for **0.38 of 0.44 s/member** outside recorded GPU operations.
-  [Native CUDA allocator experiments](https://github.com/Jsewill/xchplot2/blob/cuda-only/guides/measurements/gpus.md#cuda-memory-pool-experiments-on-the-rtx-4090)
+  Trying to release idle allocator pages first left the same eight
+  device-wide waits on Plain and ten on Compact, with no repeatable
+  speedup on the RTX 4090 or RTX 3070.
+  [CUDA synchronization results on both GPUs](https://github.com/Jsewill/xchplot2/blob/cuda-only/guides/measurements/gpus.md#deferring-cuda-synchronization)
 - In **Minimal**, SYCL spent **3.29 s/member** in a GPU kernel merging
   sorted rows. Native CUDA merges sorted tiles on the CPU. With one
   output slot for both builds, publication averaged **9.56 s/plot** on

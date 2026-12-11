@@ -1,6 +1,5 @@
-// SortSycl.cpp — stable LSD radix sort in SYCL with parallel scan +
-// per-tile parallel-across-tiles scatter. Used when XCHPLOT2_BUILD_CUDA=OFF;
-// the CUDA build uses SortCuda.cu (CUB).
+// Stable SYCL radix sort for devices using the portable sort backend.
+// SortDispatch.cpp selects CUB on NVIDIA when the build includes it.
 //
 // Why hand-rolled? oneDPL's sort_by_key segfaults on AdaptiveCpp's CUDA
 // backend, and AdaptiveCpp's bitonic_sort is O(N log² N) and unstable
@@ -20,16 +19,9 @@
 //     because the bucket-major layout means the scan accumulates each
 //     bucket's tiles in order, then rolls over to the next bucket. Stable
 //     by construction: tile t < t' always lands earlier within bucket d.
-//   Phase 3 — parallel-across-tiles scatter: each WG loads its tile into
-//     local memory, then thread 0 sequentially walks the tile and emits
-//     each item to out[tile_offsets[d * num_tiles + t] + pos[d]++]. Stable
-//     within each tile (sequential walk preserves input order).
-//
-// Performance vs CUB: significantly slower (single-thread scatter per WG
-// is ~32× under-utilized vs CUB's warp-cooperative scatter), but parallel
-// across tiles. Future work: cooperative intra-tile scatter using per-WG
-// per-bucket prefix scans. For now, correct and parallel beats fast and
-// wrong.
+//   Phase 3 — stable scatter within each tile. Discrete Level Zero GPUs
+//     rank digits in consecutive bands of rows. Other devices scan the
+//     per-thread counts for each digit.
 
 #include "host/PlotRuntimeOptions.hpp"
 #include "gpu/Sort.cuh"
@@ -47,9 +39,11 @@
 // something upstream actually supports and documents.
 #include <AdaptiveCpp/algorithms/numeric.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -59,7 +53,6 @@ namespace {
 
 constexpr int  RADIX_BITS       = 4;
 constexpr int  RADIX            = 1 << RADIX_BITS;
-constexpr int  RADIX_MASK       = RADIX - 1;
 constexpr int  WG_SIZE          = 256;
 constexpr int  ITEMS_PER_THREAD = 4;
 constexpr int  TILE_SIZE        = WG_SIZE * ITEMS_PER_THREAD;  // 1024
@@ -280,13 +273,82 @@ uint32_t wg_exclusive_scan(sycl::nd_item<1> const& it,
     return excl;
 }
 
+bool use_banded_scatter(sycl::device const& device)
+{
+    return device.get_backend() == sycl::backend::level_zero &&
+           !device.get_info<sycl::info::device::host_unified_memory>();
+}
+
+// Each lane ranks one digit in one band of consecutive input rows. A row's
+// output index is its band's start for that digit plus its rank in the band.
+// The 32-bit keys carry a row payload. Each 64-bit key is a complete fragment.
+template<class Key>
+void scatter_ranked_bands(sycl::queue& q, Key const* keys, uint32_t const* values,
+                          Key* out_keys, uint32_t* out_values, uint32_t const* offsets,
+                          uint64_t count, uint64_t tiles, int bit, unsigned digit_mask)
+{
+    constexpr unsigned bands = WG_SIZE / RADIX;
+    constexpr unsigned band_rows = TILE_SIZE / bands;
+    static_assert(WG_SIZE % RADIX == 0 && TILE_SIZE % bands == 0 && band_rows <= 256);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<uint8_t, 1> digits{sycl::range<1>{TILE_SIZE}, h};
+        sycl::local_accessor<uint8_t, 1> ranks{sycl::range<1>{TILE_SIZE}, h};
+        sycl::local_accessor<uint32_t, 1> starts{sycl::range<1>{WG_SIZE}, h};
+        h.parallel_for(sycl::nd_range<1>{size_t{tiles} * WG_SIZE, WG_SIZE}, [=](sycl::nd_item<1> it) {
+            unsigned const lane = it.get_local_linear_id();
+            uint64_t const tile = it.get_group_linear_id();
+            uint64_t const first = tile * TILE_SIZE;
+            Key items[ITEMS_PER_THREAD];
+            uint32_t payload[ITEMS_PER_THREAD];
+            for (unsigned i = 0; i < ITEMS_PER_THREAD; ++i) {
+                unsigned const row = lane + i * WG_SIZE;
+                if (first + row < count) {
+                    items[i] = keys[first + row];
+                    if constexpr (std::is_same_v<Key, uint32_t>) payload[i] = values[first + row];
+                    digits[row] = static_cast<uint8_t>((items[i] >> bit) & digit_mask);
+                } else {
+                    digits[row] = RADIX;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            unsigned const digit = lane % RADIX;
+            unsigned const band = lane / RADIX;
+            unsigned used = 0;
+            for (unsigned j = 0; j < band_rows; ++j) {
+                unsigned const row = band * band_rows + j;
+                if (digits[row] == digit) ranks[row] = static_cast<uint8_t>(used++);
+            }
+            starts[lane] = used;
+            it.barrier(sycl::access::fence_space::local_space);
+            if (lane < RADIX) {
+                uint32_t start = offsets[lane * tiles + tile];
+                for (unsigned b = 0; b < bands; ++b) {
+                    unsigned const slot = b * RADIX + lane;
+                    auto const n = starts[slot];
+                    starts[slot] = start;
+                    start += n;
+                }
+            }
+            it.barrier(sycl::access::fence_space::local_space);
+            for (unsigned i = 0; i < ITEMS_PER_THREAD; ++i) {
+                unsigned const row = lane + i * WG_SIZE;
+                if (first + row < count) {
+                    uint32_t const position = starts[row / band_rows * RADIX + digits[row]] + ranks[row];
+                    out_keys[position] = items[i];
+                    if constexpr (std::is_same_v<Key, uint32_t>) out_values[position] = payload[i];
+                }
+            }
+        });
+    }).wait();
+}
+
 void radix_pass_pairs_u32(
     sycl::queue& q,
     uint32_t const* in_keys, uint32_t const* in_vals,
     uint32_t* out_keys,      uint32_t* out_vals,
     uint32_t* tile_hist,     uint32_t* tile_offsets,
     uint32_t* block_sums,
-    uint64_t count, int bit)
+    uint64_t count, int bit, unsigned digit_mask, bool banded)
 {
     uint64_t const num_tiles = tile_count_for(count);
     uint64_t const grid      = num_tiles * WG_SIZE;
@@ -306,7 +368,7 @@ void radix_pass_pairs_u32(
                 for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
                     uint64_t const idx = base + static_cast<uint64_t>(i) * WG_SIZE + tid;
                     if (idx < count) {
-                        uint32_t const d = (in_keys[idx] >> bit) & RADIX_MASK;
+                        uint32_t const d = (in_keys[idx] >> bit) & digit_mask;
                         local_atomic_u32(local_hist[d]).fetch_add(1u);
                     }
                 }
@@ -341,6 +403,11 @@ void radix_pass_pairs_u32(
         }
     }
 
+    if (banded) {
+        scatter_ranked_bands(q, in_keys, in_vals, out_keys, out_vals, tile_offsets, count, num_tiles, bit, digit_mask);
+        return;
+    }
+
     // Phase 3: per-tile stable scatter, cooperative across the WG.
     // Items are laid out in local memory CONTIGUOUSLY-PER-THREAD so that
     // the per-digit prefix scan (one per bucket; 16 iterations) yields
@@ -371,7 +438,7 @@ void radix_pass_pairs_u32(
                         uint32_t const k = in_keys[base + local_pos];
                         local_keys  [local_pos] = k;
                         local_vals  [local_pos] = in_vals[base + local_pos];
-                        local_digits[local_pos] = static_cast<uint8_t>((k >> bit) & RADIX_MASK);
+                        local_digits[local_pos] = static_cast<uint8_t>((k >> bit) & digit_mask);
                     }
                 }
 
@@ -416,7 +483,7 @@ void radix_pass_keys_u64(
     uint64_t* out_keys,
     uint32_t* tile_hist, uint32_t* tile_offsets,
     uint32_t* block_sums,
-    uint64_t count, int bit)
+    uint64_t count, int bit, unsigned digit_mask, bool banded)
 {
     uint64_t const num_tiles = tile_count_for(count);
     uint64_t const grid      = num_tiles * WG_SIZE;
@@ -436,7 +503,7 @@ void radix_pass_keys_u64(
                     uint64_t const idx = base + static_cast<uint64_t>(i) * WG_SIZE + tid;
                     if (idx < count) {
                         uint32_t const d =
-                            static_cast<uint32_t>((in_keys[idx] >> bit) & uint64_t{RADIX_MASK});
+                            static_cast<uint32_t>((in_keys[idx] >> bit) & digit_mask);
                         local_atomic_u32(local_hist[d]).fetch_add(1u);
                     }
                 }
@@ -470,6 +537,11 @@ void radix_pass_keys_u64(
         }
     }
 
+    if (banded) {
+        scatter_ranked_bands(q, in_keys, nullptr, out_keys, nullptr, tile_offsets, count, num_tiles, bit, digit_mask);
+        return;
+    }
+
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<uint64_t, 1> local_keys  (sycl::range<1>(TILE_SIZE), h);
         sycl::local_accessor<uint8_t,  1> local_digits(sycl::range<1>(TILE_SIZE), h);
@@ -490,7 +562,7 @@ void radix_pass_keys_u64(
                         uint64_t const k = in_keys[base + local_pos];
                         local_keys  [local_pos] = k;
                         local_digits[local_pos] =
-                            static_cast<uint8_t>((k >> bit) & uint64_t{RADIX_MASK});
+                            static_cast<uint8_t>((k >> bit) & digit_mask);
                     }
                 }
 
@@ -569,9 +641,11 @@ void launch_sort_pairs_u32_u32_sycl(
     uint32_t* dst_keys = keys_out;
     uint32_t* dst_vals = vals_out;
 
+    bool const banded = use_banded_scatter(q.get_device());
     for (int bit = begin_bit; bit < end_bit; bit += RADIX_BITS) {
+        unsigned const digit_mask = (1u << std::min(RADIX_BITS, end_bit - bit)) - 1u;
         radix_pass_pairs_u32(q, cur_keys, cur_vals, dst_keys, dst_vals,
-                             tile_hist, tile_offsets, block_sums, count, bit);
+                             tile_hist, tile_offsets, block_sums, count, bit, digit_mask, banded);
         std::swap(cur_keys, dst_keys);
         std::swap(cur_vals, dst_vals);
     }
@@ -615,9 +689,11 @@ void launch_sort_keys_u64_sycl(
     uint64_t* cur = keys_in;
     uint64_t* dst = keys_out;
 
+    bool const banded = use_banded_scatter(q.get_device());
     for (int bit = begin_bit; bit < end_bit; bit += RADIX_BITS) {
+        unsigned const digit_mask = (1u << std::min(RADIX_BITS, end_bit - bit)) - 1u;
         radix_pass_keys_u64(q, cur, dst, tile_hist, tile_offsets,
-                            block_sums, count, bit);
+                            block_sums, count, bit, digit_mask, banded);
         std::swap(cur, dst);
     }
     q.wait();

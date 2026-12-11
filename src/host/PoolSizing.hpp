@@ -57,8 +57,14 @@ inline constexpr int match_index_bits(std::uint64_t buckets, int desired, std::u
 }
 
 // The pooled SYCL match can use a deeper index when radix scratch has room.
-inline constexpr int pooled_match_index_bits(int target_bits, std::uint64_t buckets, std::uint64_t bytes)
+inline constexpr int pooled_match_index_bits(int target_bits, std::uint64_t buckets, std::uint64_t bytes,
+                                            bool use_full_radix_scratch = false)
 {
+    if (use_full_radix_scratch) {
+        // Six unindexed target bits give about 64 rows per lookup at k28.
+        // Only use the workspace already admitted for the radix sort.
+        return match_index_bits(buckets, target_bits - 6, bytes);
+    }
     int const desired = std::min(target_bits - 1, std::max(8, target_bits - 8));
     return match_index_bits(buckets, desired, std::min(bytes, match_index_budget));
 }

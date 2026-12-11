@@ -62,29 +62,29 @@ bool run_merge(uint32_t left, uint32_t right)
     return ok;
 }
 
-bool run_pairs(uint32_t seed, uint64_t count)
+bool run_pairs(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 32)
 {
     auto& q = pos2gpu::sycl_backend::queue();
 
-    // Use unique keys (shuffled 0..count-1) so stable and unstable sorts
-    // produce byte-identical output — lets us test both CUB (stable) and
-    // the hand-rolled SYCL radix (unstable within equal keys) the same way.
     std::mt19937_64 rng(seed);
     std::vector<uint32_t> h_keys(count), h_vals(count);
+    uint32_t const mask = (UINT32_MAX >> (32 - (end_bit - begin_bit))) << begin_bit;
     for (uint64_t i = 0; i < count; ++i) {
-        h_keys[i] = static_cast<uint32_t>(i);
+        // Partial ranges mix equal sort keys with unrelated bits on either side.
+        h_keys[i] = mask == UINT32_MAX ? static_cast<uint32_t>(i) :
+            (static_cast<uint32_t>(rng()) & ~mask) | ((static_cast<uint32_t>(i % 5) << begin_bit) & mask);
         h_vals[i] = static_cast<uint32_t>(i);
     }
     std::shuffle(h_keys.begin(), h_keys.end(), rng);
 
-    // Reference: std::sort over indices by key.
+    auto less = [mask](uint32_t a, uint32_t b) { return (a & mask) < (b & mask); };
     std::vector<uint32_t> ref_keys = h_keys;
     std::vector<uint32_t> ref_vals = h_vals;
     {
         std::vector<uint32_t> idx(count);
         for (uint64_t i = 0; i < count; ++i) idx[i] = static_cast<uint32_t>(i);
-        std::sort(idx.begin(), idx.end(),
-            [&](uint32_t a, uint32_t b) { return h_keys[a] < h_keys[b]; });
+        std::stable_sort(idx.begin(), idx.end(),
+            [&](uint32_t a, uint32_t b) { return less(h_keys[a], h_keys[b]); });
         for (uint64_t i = 0; i < count; ++i) {
             ref_keys[i] = h_keys[idx[i]];
             ref_vals[i] = h_vals[idx[i]];
@@ -106,7 +106,7 @@ bool run_pairs(uint32_t seed, uint64_t count)
     pos2gpu::launch_sort_pairs_u32_u32(
         nullptr, scratch_bytes,
         nullptr, nullptr, nullptr, nullptr,
-        count, 0, 32, q);
+        count, begin_bit, end_bit, q);
 
     void* d_scratch = scratch_bytes ? sycl::malloc_device(scratch_bytes, q) : nullptr;
 
@@ -116,7 +116,7 @@ bool run_pairs(uint32_t seed, uint64_t count)
         scratch_bytes,
         d_keys_in, d_keys_out,
         d_vals_in, d_vals_out,
-        count, 0, 32, q);
+        count, begin_bit, end_bit, q);
     q.wait();
     auto const t1 = std::chrono::steady_clock::now();
     double const ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -136,11 +136,10 @@ bool run_pairs(uint32_t seed, uint64_t count)
                                      sizeof(uint32_t) * count) == 0;
     bool const vals_ok = std::memcmp(ref_vals.data(), h_sorted_vals.data(),
                                      sizeof(uint32_t) * count) == 0;
-    bool const sorted = std::is_sorted(h_sorted_keys.begin(),
-                                       h_sorted_keys.end());
+    bool const sorted = std::is_sorted(h_sorted_keys.begin(), h_sorted_keys.end(), less);
     bool const ok = keys_ok && vals_ok;
-    std::printf("%s  pairs  seed=%u count=%llu  [keys=%d vals=%d sorted=%d  %.2fms]\n",
-                ok ? "PASS" : "FAIL", seed, (unsigned long long)count,
+    std::printf("%s  pairs  seed=%u count=%llu bits=[%d,%d)  [keys=%d vals=%d sorted=%d  %.2fms]\n",
+                ok ? "PASS" : "FAIL", seed, (unsigned long long)count, begin_bit, end_bit,
                 keys_ok, vals_ok, sorted, ms);
     if (!ok) {
         uint64_t const show = std::min<uint64_t>(count, 16);
@@ -155,18 +154,20 @@ bool run_pairs(uint32_t seed, uint64_t count)
     return ok;
 }
 
-bool run_keys(uint32_t seed, uint64_t count)
+bool run_keys(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 48)
 {
     auto& q = pos2gpu::sycl_backend::queue();
 
     std::mt19937_64 rng(seed);
     std::vector<uint64_t> h_keys(count);
+    uint64_t const mask = (UINT64_MAX >> (64 - (end_bit - begin_bit))) << begin_bit;
     for (uint64_t i = 0; i < count; ++i) {
-        h_keys[i] = rng() & 0x0000FFFFFFFFFFFFull;  // ~48-bit keys
+        h_keys[i] = begin_bit == 0 ? rng() : (rng() & ~mask) | ((i % 5 << begin_bit) & mask);
     }
 
+    auto less = [mask](uint64_t a, uint64_t b) { return (a & mask) < (b & mask); };
     std::vector<uint64_t> ref = h_keys;
-    std::sort(ref.begin(), ref.end());
+    std::stable_sort(ref.begin(), ref.end(), less);
 
     uint64_t* d_in  = sycl::malloc_device<uint64_t>(count, q);
     uint64_t* d_out = sycl::malloc_device<uint64_t>(count, q);
@@ -174,14 +175,14 @@ bool run_keys(uint32_t seed, uint64_t count)
 
     size_t scratch_bytes = 0;
     pos2gpu::launch_sort_keys_u64(nullptr, scratch_bytes, nullptr, nullptr,
-                                  count, 0, 48, q);
+                                  count, begin_bit, end_bit, q);
     void* d_scratch = scratch_bytes ? sycl::malloc_device(scratch_bytes, q) : nullptr;
     auto const t0 = std::chrono::steady_clock::now();
     pos2gpu::launch_sort_keys_u64(
         d_scratch ? d_scratch : reinterpret_cast<void*>(uintptr_t{1}),
         scratch_bytes,
         d_in, d_out,
-        count, 0, 48, q);
+        count, begin_bit, end_bit, q);
     q.wait();
     auto const t1 = std::chrono::steady_clock::now();
     double const ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -195,9 +196,9 @@ bool run_keys(uint32_t seed, uint64_t count)
 
     bool const ok = std::memcmp(ref.data(), h_sorted.data(),
                                 sizeof(uint64_t) * count) == 0;
-    bool const sorted = std::is_sorted(h_sorted.begin(), h_sorted.end());
-    std::printf("%s  keys   seed=%u count=%llu  [match=%d sorted=%d  %.2fms]\n",
-                ok ? "PASS" : "FAIL", seed, (unsigned long long)count,
+    bool const sorted = std::is_sorted(h_sorted.begin(), h_sorted.end(), less);
+    std::printf("%s  keys   seed=%u count=%llu bits=[%d,%d)  [match=%d sorted=%d  %.2fms]\n",
+                ok ? "PASS" : "FAIL", seed, (unsigned long long)count, begin_bit, end_bit,
                 ok, sorted, ms);
     return ok;
 }
@@ -214,6 +215,10 @@ int main()
     for (auto [left, right] : {std::pair{0u, 0u}, {0u, 2053u}, {1031u, 0u},
                                {9u, 3113u}, {1768u, 1875u}})
         all_pass &= run_merge(left, right);
+    for (uint64_t n : {63u, 64u, 65u, 1023u, 1024u, 1025u, 131073u}) {
+        all_pass &= run_pairs(7, n, 3, 8);
+        all_pass &= run_keys(7, n, 29, 38);
+    }
     // The powers of two all make scan_n (= RADIX * ceil(count/1024)) an exact
     // multiple of the parallel scan's SCAN_TILE, so they only ever exercise
     // clean block boundaries. The trailing non-power-of-two sizes force a

@@ -535,9 +535,13 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // The T2 match fills the last live column. Its index and all radix
     // working storage are charged to the same separate allocation.
     size_t match_bytes = pool.sort_scratch_bytes;
+    auto const device = q.get_device();
+    bool const wider_index = cfg.k == 28 && cfg.strength == 2 &&
+                             device.get_backend() == sycl::backend::level_zero &&
+                             !device.get_info<sycl::info::device::host_unified_memory>();
     auto index_bits = [&](auto const& params) {
         auto const buckets = uint64_t{1} << (params.num_section_bits + params.num_match_key_bits);
-        return pooled_match_index_bits(params.num_match_target_bits, buckets, pool.sort_scratch_bytes);
+        return pooled_match_index_bits(params.num_match_target_bits, buckets, pool.sort_scratch_bytes, wider_index);
     };
 
     // ---- per-phase wall-time profiling ----
