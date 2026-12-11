@@ -1,0 +1,9 @@
+--- a/src/host/GpuPipeline.cu
++++ b/src/host/GpuPipeline.cu
+@@ -303,3 +303,5 @@
+     if (s.pool) {
+-        uint64_t spare = (s.budget > expected_peak) ? s.budget - expected_peak : 0;
++        // Trial: retain admitted pages across phase synchronizations only in
++        // the private benchmark process. The normal physical cap still applies.
++        uint64_t spare = s.budget;
+         CHECK(cudaMemPoolSetAttribute(s.pool, cudaMemPoolAttrReleaseThreshold, &spare));

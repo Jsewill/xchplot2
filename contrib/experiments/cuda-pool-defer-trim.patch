@@ -1,0 +1,22 @@
+--- a/src/host/GpuPipeline.cu
++++ b/src/host/GpuPipeline.cu
+@@ -312,5 +312,5 @@
+ inline void s_trim_async_pool(cudaMemPool_t pool)
+ {
+-    if (pool) {
++    if (pool && s_pool_reserved_now(pool)) {
+         CHECK(cudaDeviceSynchronize());
+         CHECK(cudaMemPoolTrimTo(pool, 0));
+@@ -359,7 +359,10 @@
+     // once it no longer fits, and take the exact memory instead.
+     if (use_async && !vram_fits(s.budget, physical_live(), bytes)) {
+-        s_trim_async_pool(s.pool);
++        // Completed frees can already be returned to the driver. Wait for
++        // pending frees only if trimming idle pages leaves too little room.
++        CHECK(cudaMemPoolTrimTo(s.pool, 0));
+         if (!vram_fits(s.budget, physical_live(), bytes)) {
+-            use_async = false;
++            s_trim_async_pool(s.pool);
++            if (!vram_fits(s.budget, physical_live(), bytes)) use_async = false;
+         }
+     }

@@ -4,6 +4,54 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## Two-GPU native CUDA comparison
+
+On December 11, 2026, each Linux GPU published one warmup and ten measured
+k28, strength-2 single-member plots to tmpfs with CPU plotting off. Each
+entry is **seconds per completed plot**, including compression and
+publication. The RTX 3070 host ran a Chia node with farming stopped. The
+RTX 4090 runs finished before its farm recompute service started.
+
+| GPU | Pool (auto) | Plain | Compact | Minimal | Tiny |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090 | 2.084 | 2.612 | 3.833 | 8.810 | 12.614 |
+| RTX 3070 | 7.687 | 8.260 | 9.940 | 19.506 | 27.677 |
+
+Both GPUs selected Pool automatically. Each had a 24 GiB host RAM ceiling,
+subject to availability. All scratch stayed in RAM. Tiny used one output
+slot. The other tiers chose their own depth. The RTX 4090 Pool, Plain and
+Compact entries use a repeat after compilation on the workstation finished. [Matched SYCL results on these GPUs](https://github.com/Jsewill/xchplot2/blob/main/guides/measurements/gpus.md#four-gpu-comparison-after-the-streaming-changes)
+
+### CUDA memory pool experiments on the RTX 4090
+
+Keeping freed CUDA memory pool pages up to the admitted VRAM budget gave
+no measured improvement at k28, strength 2. Both builds published one
+warmup and ten measured plots to RAM with physical VRAM checks enabled.
+
+| Tier | Current allocator, s/plot | Retain freed pages, s/plot |
+|---|---:|---:|
+| Plain | 2.604 | 2.634 |
+| Compact | 3.815 | 3.820 |
+
+A separate trace found that the native Compact tier spent 0.54 s/member
+in device synchronization outside recorded kernels and transfers. Plain
+spent 0.38 s/member there. Some of that time can be necessary for the GPU
+to finish using memory. A second prototype skips synchronization for an
+empty pool. Under memory pressure it first releases idle pages and waits
+for pending frees only if the allocation still exceeds the budget. This
+prototype built successfully. Its performance and output still need testing.
+
+To repeat the allocator comparison on a Linux machine with enough RAM,
+start each build at `8894beb` on the `cuda-only` branch. Build one copy
+unchanged. Apply one patch at a time with `git apply` to build each
+prototype. Run the same command on each build, then repeat with
+`--tier compact`. [Retain freed pages](../../contrib/experiments/cuda-pool-retain-pages.patch) · [Defer pool synchronization](../../contrib/experiments/cuda-pool-defer-trim.patch)
+
+```bash
+xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
+  --tier plain --max-host-ram 24G --no-auto-spill --check-vram on -o /dev/shm
+```
+
 ## December 11 RTX 4090 tier benchmarks
 
 Two passes on a shared Linux workstation with an RTX 4090 and driver
@@ -49,7 +97,7 @@ In Pool, the three matching stages took **1.69 s/member** on native CUDA
 and **1.26–1.29 s/member** on SYCL. In Tiny, both spent about **1.7 s**
 matching. Native CUDA groups each block’s rows by bucket and writes them
 to adjacent addresses in host RAM. That operation took **1.09 s/member**
-on native CUDA and **12.36–12.40 s/member** with the SYCL implementation’s
+on native CUDA and **12.36–12.40 s/member** with the earlier SYCL implementation’s
 per-row writes. Tiny published a plot every **11.93–12.04 s** on native
 CUDA and **19.92–19.98 s** on SYCL.
 [Comparison across all five shared tiers](https://github.com/Jsewill/xchplot2/blob/main/guides/measurements/gpus.md#where-sycl-and-native-cuda-spend-time)
