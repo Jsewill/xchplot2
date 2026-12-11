@@ -367,6 +367,7 @@ void launch_t2_match_all_buckets(
             fine_bits, target_mask, num_test_bits, num_match_info_bits, half_k, d_out_meta, d_out_mi,
             d_out_xbits, d_out_count, out_capacity, l_count_max, first, last, q, d_targets);
     };
+    if (d_targets && !pooled_route) return fused(bucket_begin, bucket_end);
     dispatch_match_routes(pooled_route, bucket_begin, bucket_end, split, fused);
 }
 
@@ -411,7 +412,7 @@ void launch_t2_match_section_pair_split(
     uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
     uint32_t const info_mask = num_match_info_bits >= 32 ? UINT32_MAX : (1u << num_match_info_bits) - 1;
     uint64_t const meta_mask = 2 * k == 64 ? UINT64_MAX : (uint64_t{1} << (2 * k)) - 1;
-    submit_match_buckets(q, bucket_begin, bucket_end, blocks, d_mi_r_slice, d_offsets, d_fine_offsets,
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks, d_mi_r_slice, section_r_row_start, d_offsets, d_fine_offsets,
                          d_targets, num_match_keys, num_section_bits, num_match_target_bits,
                          [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
         constexpr bool exact = std::is_same_v<decltype(index), uint32_t const*>;

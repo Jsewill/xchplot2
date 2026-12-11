@@ -93,7 +93,7 @@ void launch_t3_match_section_pair(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 // Single-pass matcher for full columns (row origins zero) or for slices.
 // The supplied columns must cover all rows in the selected bucket range:

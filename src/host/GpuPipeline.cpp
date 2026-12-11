@@ -26,6 +26,7 @@
 #include "gpu/AesGpu.cuh"
 #include "gpu/XsKernel.cuh"
 #include "gpu/XsKernels.cuh"   // launch_xs_gen / launch_xs_pack (stage 4e)
+#include "gpu/MatchCandidatesSycl.hpp"
 #include "gpu/T1Kernel.cuh"
 #include "gpu/T2Kernel.cuh"
 #include "gpu/T3Kernel.cuh"
@@ -481,6 +482,16 @@ void copy_pinned_fragments(sycl::queue& q, uint64_t* dest, uint64_t const* sourc
     }
 }
 
+// A streaming phase or a pool with a small radix workspace can borrow
+// one index from the optional match grant. The fused matches then own
+// that grant exclusively through T3. Refusal leaves both old paths usable.
+uint32_t* optional_match_targets(sycl::queue& q, int k, uint64_t capacity, size_t reusable = 0)
+{
+    if (capacity > UINT32_MAX || !supports_match_targets(q.get_device(), k) ||
+        reusable >= match_target_bytes(k)) return nullptr;
+    return sycl_backend::acquire_match_targets(q, match_target_bytes(k) / sizeof(uint32_t));
+}
+
 GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                                         GpuBufferPool& pool,
                                         int pinned_index,
@@ -490,9 +501,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 {
 
     sycl::queue& q = sycl_backend::queue();
-    // Grant the T2/T3 two-phase match its VRAM budget for this queue before
-    // any match runs. Nothing else bounds that allocation, and it is not
-    // covered by the pool sizing — see SyclBackend.hpp.
+    // Bound optional match scratch separately from the pool allocation.
     ActiveGpuOutput active(sycl_backend::backend_name(q.get_device().get_backend()));
     sycl_backend::set_twophase_budget(q, cfg.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
@@ -605,10 +614,17 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // ---------- Phase T1 ----------
     auto t1p = make_t1_params(cfg.k, cfg.strength);
     t1p.fine_bits = index_bits(t1p);
+    auto t2p = make_t2_params(cfg.k, cfg.strength);
+    t2p.fine_bits = index_bits(t2p);
+    // T2 and T3 share a layout. If all three fit, use radix scratch
+    // and keep the candidate grant available for the normal comparison.
+    auto const prefix = std::max(match_layout(t1p, 2).temp_needed, match_layout(t2p, cfg.strength).temp_needed);
+    auto* const d_targets = optional_match_targets(q, cfg.k, cap, vram_scratch_budget(match_bytes, prefix, 0));
+    bool const adaptive = cfg.k == 28 && !d_targets;
     int p_t1 = begin_phase("T1 match");
     launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
                           d_meta, d_t1_mi, d_count, cap,
-                          d_sort_scratch, &match_bytes, q);
+                          d_sort_scratch, &match_bytes, q, d_targets);
     end_phase(p_t1);
 
     uint64_t const t1_count = read_match_count(q, d_count, "T1 match count");
@@ -629,14 +645,12 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     end_phase(p_t1_sort);
 
     // ---------- Phase T2 ----------
-    bool const comparing_routes = cfg.k == 28 && (pool.t2_route == MatchRoute::unmeasured ||
-                                                 pool.t3_route == MatchRoute::unmeasured);
-    auto t2p = make_t2_params(cfg.k, cfg.strength);
-    t2p.fine_bits = index_bits(t2p);
+    bool const comparing_routes = adaptive && (pool.t2_route == MatchRoute::unmeasured ||
+                                                pool.t3_route == MatchRoute::unmeasured);
     int p_t2 = begin_phase("T2 match");
     launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count,
                     d_meta, d_t2_mi, d_t2_xbits, d_count, cap,
-                    d_sort_scratch, &match_bytes, q, cfg.k == 28 ? &pool.t2_route : nullptr);
+                    d_sort_scratch, &match_bytes, q, adaptive ? &pool.t2_route : nullptr, d_targets);
     end_phase(p_t2);
 
     uint64_t const t2_count = read_match_count(q, d_count, "T2 match count");
@@ -662,7 +676,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     int p_t3 = begin_phase("T3 match + Feistel");
     launch_t3_match(cfg.plot_id.data(), t3p, d_t2_meta_sorted, d_t2_xbits_sorted,
                     d_t2_mi_sorted, t2_count, d_t3, d_count, cap,
-                    d_sort_scratch, &match_bytes, q, cfg.k == 28 ? &pool.t3_route : nullptr);
+                    d_sort_scratch, &match_bytes, q, adaptive ? &pool.t3_route : nullptr, d_targets);
     end_phase(p_t3);
 
     uint64_t const t3_count = read_match_count(q, d_count, "T3 match count");
@@ -676,7 +690,9 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
             std::fprintf(stderr, "[pooled-match] released %.0f MiB of trial scratch\n",
                          pool.match_trial_bytes / double(1ULL << 20));
     }
-    if (phase_timing && cfg.k == 28) {
+    if (phase_timing && d_targets) {
+        std::fprintf(stderr, "[pooled-match] direct lookup using optional match scratch\n");
+    } else if (phase_timing && adaptive) {
         std::fprintf(stderr, "[pooled-match] preferred T2=%s T3=%s\n",
                      match_route_name(pool.t2_route), match_route_name(pool.t3_route));
     }
@@ -1159,6 +1175,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     stats.cap = stats.cap ? std::min(stats.cap, limit) : limit;
 
     auto const device = q.get_device();
+    auto* const d_targets = optional_match_targets(q, cfg.k, cap);
 #ifdef __linux__
     bool const use_host_keys = scratch.tiny_mode && device.get_backend() == sycl::backend::level_zero &&
                                !device.get_info<sycl::info::device::host_unified_memory>();
@@ -1796,7 +1813,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         q.memset(d_counter, 0, sizeof(uint64_t)).wait();
         launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
                               d_t1_meta, d_t1_mi, d_counter, cap,
-                              d_t1_match_temp, &t1_temp_bytes, q);
+                              d_t1_match_temp, &t1_temp_bytes, q, d_targets);
         end_phase(p_t1);
 
         t1_count = read_match_count(q, d_counter, "T1 match count");
@@ -2011,7 +2028,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     launch_t1_match_range(
                         cfg.plot_id.data(), t1p, d_xs_pair, total_for_pass,
                         d_t1_meta_stage, d_t1_mi_stage, d_counter, t1_stage_cap,
-                        d_t1_match_temp, bucket_begin, bucket_end, q);
+                        d_t1_match_temp, bucket_begin, bucket_end, q, d_targets);
 
                     uint64_t const pass_count = read_match_count(q, d_counter, "T1 match count");
                     if (pass_count > t1_stage_cap) {
@@ -2085,7 +2102,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 launch_t1_match_range(
                     cfg.plot_id.data(), t1p, d_xs, total_xs,
                     d_t1_meta_stage, d_t1_mi_stage, d_counter, t1_stage_cap,
-                    d_t1_match_temp, bucket_begin, bucket_end, q);
+                    d_t1_match_temp, bucket_begin, bucket_end, q, d_targets);
 
                 uint64_t const pass_count = read_match_count(q, d_counter, "T1 match count");
                 if (pass_count > t1_stage_cap) {
@@ -2623,7 +2640,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                         d_t1_meta_sorted, d_t1_keys_merged, t1_count,
                         d_t2_meta, d_t2_mi, d_t2_xbits,
                         d_counter, cap,
-                        d_t2_match_temp, &t2_temp_bytes, q);
+                        d_t2_match_temp, &t2_temp_bytes, q, nullptr, d_targets);
         end_phase(p_t2);
 
         t2_count = read_match_count(q, d_counter, "T2 match count");
@@ -2881,7 +2898,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                   d_t1_meta_sorted, d_t1_keys_merged, t1_count,
                                   d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
                                   d_counter, t2_stage_cap, d_t2_match_temp,
-                                  bucket_begin, bucket_end, q);
+                                  bucket_begin, bucket_end, q, nullptr, d_targets);
             uint64_t const pass_count = read_match_count(q, d_counter, "T2 match count");
             if (pass_count > t2_stage_cap) {
                 throw std::runtime_error(
@@ -2935,7 +2952,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                             d_t2_meta_r_slice, d_t2_mi_r_slice, r_row_start,
                             d_t2_meta_stage, d_t2_mi_stage, d_t2_xbits_stage,
                             d_counter, t2_stage_cap, d_t2_match_temp,
-                            bucket_id, bucket_id + 1, q);
+                            bucket_id, bucket_id + 1, q, d_targets);
                         pass_count = read_match_count(q, d_counter, "T2 match count");
                         if (pass_count > cap - t2_count) throw std::runtime_error("T2 overflow (staged accumulation)");
                         if (pass_count <= t2_stage_cap) break;
@@ -3630,7 +3647,7 @@ t3_match_entry:
                         d_t2_meta_sorted, d_t2_xbits_sorted,
                         d_t2_keys_merged, t2_count,
                         d_t3, d_counter, cap,
-                        d_t3_match_temp, &t3_temp_bytes, q);
+                        d_t3_match_temp, &t3_temp_bytes, q, nullptr, d_targets);
         end_phase(p_t3);
 
         t3_count = read_match_count(q, d_counter, "T3 match count");
@@ -3848,7 +3865,7 @@ t3_match_entry:
                         d_meta_l_slice, d_xbits_l_slice, cur_l_row_start,
                         d_meta_r_slice, d_xbits_r_slice, d_mi_r_slice, r_row_start,
                         output, d_counter, std::min(t3_section_cap, remaining),
-                        d_t3_match_temp, bucket_id, bucket_id + 1, q);
+                        d_t3_match_temp, bucket_id, bucket_id + 1, q, d_targets);
 
                     uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
                     if (pass_count > t3_section_cap) {
@@ -3907,7 +3924,7 @@ t3_match_entry:
                     d_meta_r_slice, section_r_row_start,
                     d_t2_xbits_sorted, d_t2_keys_merged, t2_count,
                     d_t3_stage, d_counter, t3_section_cap,
-                    d_t3_match_temp, bucket_begin, bucket_end, q);
+                    d_t3_match_temp, bucket_begin, bucket_end, q, d_targets);
 
                 uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
                 if (pass_count > t3_section_cap) {
@@ -4017,7 +4034,7 @@ t3_match_entry:
                                   d_t2_meta_sorted, d_t2_xbits_sorted,
                                   d_t2_keys_merged, t2_count,
                                   d_t3_stage, d_counter, t3_half_cap,
-                                  d_t3_match_temp, bucket_begin, bucket_end, q);
+                                  d_t3_match_temp, bucket_begin, bucket_end, q, nullptr, d_targets);
             uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
             if (pass_count > t3_half_cap) {
                 throw std::runtime_error(

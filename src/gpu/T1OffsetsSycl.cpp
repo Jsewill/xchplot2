@@ -125,7 +125,7 @@ void launch_t1_match_all_buckets(
     bool const compact = local_match_pairs_fit<uint32_t>(q.get_device());
     uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
     uint32_t const info_mask = num_match_info_bits >= 32 ? UINT32_MAX : (1u << num_match_info_bits) - 1;
-    submit_match_buckets(q, bucket_begin, bucket_end, groups, d_sorted_xs, d_offsets, d_fine_offsets,
+    submit_match_buckets(q, bucket_begin, bucket_end, groups, d_sorted_xs, 0, d_offsets, d_fine_offsets,
                          d_targets, num_match_keys, num_section_bits, num_match_target_bits,
                          [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
         constexpr bool exact = std::is_same_v<decltype(index), uint32_t const*>;

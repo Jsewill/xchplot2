@@ -124,19 +124,21 @@ bool local_match_pairs_fit(sycl::device const& device)
             4 * 256 * sizeof(uint32_t) + match_pair_capacity * sizeof(MatchPair<Word>) + sizeof(uint32_t);
 }
 
+inline bool supports_match_targets(sycl::device const& device, int k)
+{
+    auto const backend = device.get_backend();
+    return k == 28 && (backend == sycl::backend::cuda || backend == sycl::backend::hip) &&
+        device.get_info<sycl::info::device::local_mem_size>() >=
+            16 * 256 * sizeof(uint32_t) + match_pair_capacity * sizeof(MatchPair<uint64_t>) + sizeof(uint32_t);
+}
+
 // Keep the normal prefix table for the adaptive two-phase comparison.
-// Only the fused CUDA path uses the unused tail of radix scratch. Neither
-// the admission floor nor the requested allocation needs to increase.
+// The pooled matcher uses the unused tail of radix scratch.
 inline uint32_t* pooled_match_targets(sycl::queue& q, int k, uint64_t rows, MatchLayout const& layout,
                                       void* storage, size_t available)
 {
-    if (k != 28 || rows > UINT32_MAX || available < layout.temp_needed ||
+    if (!supports_match_targets(q.get_device(), k) || rows > UINT32_MAX || available < layout.temp_needed ||
         available - layout.temp_needed < match_target_bytes(k)) return nullptr;
-    auto const device = q.get_device();
-    if (device.get_backend() != sycl::backend::cuda ||
-        device.get_info<sycl::info::device::local_mem_size>() <
-            16 * 256 * sizeof(uint32_t) + match_pair_capacity * sizeof(MatchPair<uint64_t>) + sizeof(uint32_t))
-        return nullptr;
     return reinterpret_cast<uint32_t*>(static_cast<char*>(storage) + layout.temp_needed);
 }
 
@@ -153,7 +155,7 @@ inline uint32_t match_key_at(Row const* rows, uint64_t i)
 // row writes the trailing gap and sentinel, including for empty ranges.
 template<class Row, class Submit>
 void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t left_groups,
-                          Row const* rows, uint64_t const* coarse, uint64_t const* fine,
+                          Row const* rows, uint64_t row_start, uint64_t const* coarse, uint64_t const* fine,
                           uint32_t* targets, uint32_t keys, int section_bits, int target_bits, Submit submit)
 {
     auto const limits = match_dispatch_limits(left_groups, 0,
@@ -173,9 +175,12 @@ void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t
         auto built = q.parallel_for(sycl::range<1>{size}, [=](sycl::id<1> tid) {
             auto const lo = coarse[bucket], hi = coarse[bucket + count];
             for (uint64_t j = lo + tid[0]; j <= hi; j += size) {
-                auto const first = j == lo ? 0 : match_key_at(rows, j - 1) - base + 1;
-                auto const last = j == hi ? size : match_key_at(rows, j) - base;
-                for (uint32_t i = first; i <= last; ++i) targets[i] = static_cast<uint32_t>(j);
+                // Coarse offsets belong to the full table. The keys, metadata
+                // and exact offsets all use the start of this right slice.
+                auto const row = j - row_start;
+                auto const first = j == lo ? 0 : match_key_at(rows, row - 1) - base + 1;
+                auto const last = j == hi ? size : match_key_at(rows, row) - base;
+                for (uint32_t i = first; i <= last; ++i) targets[i] = static_cast<uint32_t>(row);
             }
         });
         q.submit([&](sycl::handler& h) {

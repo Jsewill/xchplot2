@@ -49,7 +49,7 @@ void launch_t3_match(
     uint64_t capacity,
     void* d_temp_storage,
     size_t* temp_bytes,
-    sycl::queue& q, MatchRoute* pooled_route = nullptr);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr, uint32_t* d_targets = nullptr);
 
 // Two-step entry point for callers that want to run T3 match in multiple
 // bucket-range passes (stage 4d — parallel to the T2 prepare/range split).
@@ -115,7 +115,7 @@ void launch_t3_match_section_pair_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 // Fully-sliced variant (tiny tier). Same range constraint as
 // launch_t3_match_section_pair_range but every per-row stream is also
@@ -142,6 +142,6 @@ void launch_t3_match_section_pair_split_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 } // namespace pos2gpu

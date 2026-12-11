@@ -47,17 +47,9 @@ struct GpuPipelineConfig {
     // Group construction shares these permits with active destination writers.
     std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
 
-    // Device bytes the T2/T3 two-phase match may spend on its candidate
-    // scratch. The match is a VRAM-for-speed trade that the peak models do
-    // not account for (see the budget notes in SyclBackend.hpp), so the
-    // caller — which is the only party that knows free VRAM and the tier's
-    // modelled peak — grants it explicitly as free - peak - margin. 0
-    // disables two-phase: the match then runs single-kernel, which is
-    // correct for any input and allocates nothing.
-    //
-    // Default 0 is deliberate. A caller that has not reasoned about VRAM
-    // gets the safe, slower path rather than a silent multi-gigabyte
-    // allocation it never budgeted for.
+    // Optional device memory for a direct target index or two-phase
+    // candidates. The caller grants at most (free - peak - safety margin).
+    // With a zero grant, the matcher uses only the tier's own workspace.
     uint64_t twophase_budget_bytes = 0;
 };
 
@@ -500,13 +492,8 @@ struct StreamingPinnedScratch {
     // Zero uses the ordinary live device and process limits.
     uint64_t max_device_bytes = 0;
 
-    // Device bytes the T2/T3 two-phase match may spend on its candidate
-    // scratch — see the identical field on GpuPipelineConfig. Set by
-    // BatchPlotter to (free VRAM - tier peak - margin), so that
-    // peak + scratch + margin <= free holds by construction for any tier
-    // and any k. 0 disables two-phase (single-kernel path: correct, no
-    // allocation, ~5-9% slower on plain/compact and ~10% FASTER on
-    // minimal, where the scratch was a net pessimisation).
+    // Same grant as GpuPipelineConfig. Streaming shares one allocation
+    // across match stages. Zero keeps the prefix path available at the floor.
     uint64_t twophase_budget_bytes = 0;
 
     // Host-RAM disk-offload plan: which cold, spillable tables to redirect

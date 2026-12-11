@@ -133,6 +133,11 @@ inline void retire_worker_twophase_scratch(sycl::queue& q) noexcept
     release(s.d_overflow, sizeof(uint32_t));
 }
 
+// A streaming plot can use the grant for one exact index instead of two
+// candidate columns and their counters. Both bindings are exclusive. Switch
+// only between completed matches, just as when growing the candidate arrays.
+enum class MatchScratch { candidates, targets };
+
 // Returns nullptr when the scratch will not fit this queue's grant, or when
 // the allocation fails outright. Neither is fatal: the caller rewinds the
 // output counter and runs the single-kernel path, which allocates nothing and
@@ -140,26 +145,26 @@ inline void retire_worker_twophase_scratch(sycl::queue& q) noexcept
 // how a Tesla P4 with a perfectly valid plot configuration died with
 // "T3 two-phase: candidate buffer alloc failed" instead of quietly taking the
 // slower path.
-inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q,
-                                                 uint64_t cand_cap)
+inline TwoPhaseScratch* acquire_match_scratch(sycl::queue& q, uint64_t count, MatchScratch kind)
 {
     std::lock_guard<std::mutex> lk(twophase_mutex());
     auto& st = twophase_map()[&q];
     auto& s  = st.scratch;
-    constexpr uint64_t fixed = sizeof(uint64_t) + sizeof(uint32_t);
-    constexpr uint64_t per_candidate = sizeof(uint32_t) * 2;
-    if (cand_cap == 0 || st.limit < fixed ||
-        cand_cap > (st.limit - fixed) / per_candidate) return nullptr;
-    uint64_t const want = cand_cap * per_candidate + fixed;
-    if (s.bytes && s.cap >= cand_cap && s.bytes <= st.limit) return &s;
+    bool const pairs = kind == MatchScratch::candidates;
+    uint64_t const fixed = pairs ? sizeof(uint64_t) + sizeof(uint32_t) : 0;
+    uint64_t const stride = sizeof(uint32_t) * (pairs ? 2 : 1);
+    if (count == 0 || st.limit < fixed || count > (st.limit - fixed) / stride) return nullptr;
+    uint64_t const want = count * stride + fixed;
+    if (s.bytes && s.cap >= count && s.bytes <= st.limit && pairs == (s.d_cand_r != nullptr)) return &s;
 
     free_twophase_scratch(s, q);
-    s.cap = cand_cap; // Also sizes partial allocations if the driver fails during cleanup.
+    s.cap = count; // Also sizes partial allocations if the driver fails during cleanup.
     try {
         if (try_allocation(q, sycl::usm::alloc::device, [&] {
-            s.d_cand_l = allocate_device<uint32_t>(cand_cap, q);
+            s.d_cand_l = allocate_device<uint32_t>(count, q);
             if (!s.d_cand_l) return false;
-            s.d_cand_r = allocate_device<uint32_t>(cand_cap, q);
+            if (!pairs) return true;
+            s.d_cand_r = allocate_device<uint32_t>(count, q);
             if (!s.d_cand_r) return false;
             s.d_cand_count = allocate_device<uint64_t>(1, q);
             if (!s.d_cand_count) return false;
@@ -180,6 +185,17 @@ inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q,
     deliver_async_errors(q);
     check_gpu_output();
     return nullptr;
+}
+
+inline TwoPhaseScratch* acquire_twophase_scratch(sycl::queue& q, uint64_t cand_cap)
+{
+    return acquire_match_scratch(q, cand_cap, MatchScratch::candidates);
+}
+
+inline uint32_t* acquire_match_targets(sycl::queue& q, uint64_t count)
+{
+    auto* s = acquire_match_scratch(q, count, MatchScratch::targets);
+    return s ? s->d_cand_l : nullptr;
 }
 
 // Fail on errors from the preceding kernels before submitting a counter copy.

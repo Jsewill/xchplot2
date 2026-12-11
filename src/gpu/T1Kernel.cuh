@@ -63,7 +63,7 @@ void launch_t1_match(
     uint64_t capacity,
     void* d_temp_storage,
     size_t* temp_bytes,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 // Two-step entry point for callers that want to run T1 match in
 // multiple bucket-range passes (parallel to T3's prepare/range plumbing).

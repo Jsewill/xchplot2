@@ -14,6 +14,44 @@ namespace {
 using namespace pos2gpu;
 namespace rt = hipsycl::rt;
 
+void sliced_match_targets(sycl::queue& q)
+{
+    using namespace sycl_backend;
+    // Left section zero maps to right section two. Its first bucket
+    // contains duplicate keys and gaps. The following bucket is empty.
+    constexpr uint64_t origin = 37;
+    auto* offsets = sycl::malloc_shared<uint64_t>(17, q);
+    auto* keys = sycl::malloc_shared<uint32_t>(4, q);
+    auto* result = sycl::malloc_shared<uint32_t>(18, q);
+    offsets[8] = origin;
+    offsets[9] = offsets[10] = origin + 4;
+    keys[0] = keys[1] = 65;
+    keys[2] = 68;
+    keys[3] = 70;
+    set_twophase_budget(q, 9 * sizeof(uint32_t));
+    assert(!acquire_match_targets(q, 10));
+    auto* targets = acquire_match_targets(q, 9);
+    assert(targets && twophase_bytes_held(q) == 9 * sizeof(uint32_t));
+    assert(acquire_match_targets(q, 9) == targets);
+    submit_match_buckets(q, 0, 2, 1, keys, origin, offsets, nullptr, targets, 4, 2, 3,
+        [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
+            assert(count == 1);
+            h.memcpy(result + first * 9, index, 9 * sizeof(uint32_t));
+        });
+    constexpr std::array<uint32_t, 18> expected{0, 0, 2, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4};
+    assert(std::equal(expected.begin(), expected.end(), result));
+    sycl::free(result, q);
+    sycl::free(keys, q);
+    sycl::free(offsets, q);
+    // A switch back to two-phase must allocate both columns and counters,
+    // even if the cached index alone has more than enough entries.
+    auto* pairs = acquire_twophase_scratch(q, 3);
+    assert(pairs && pairs->d_cand_r && pairs->d_overflow && pairs->d_cand_count);
+    assert(acquire_match_targets(q, 3) && twophase_bytes_held(q) == 12);
+    set_twophase_budget(q, 11);
+    assert(twophase_bytes_held(q) == 0);
+}
+
 void group_reservations(sycl::queue& q)
 {
     if (!q.get_device().is_cpu() && q.get_device().get_backend() != sycl::backend::cuda) return;
@@ -198,6 +236,7 @@ int main()
     using namespace pos2gpu::sycl_backend;
     sycl::queue q;
     group_reservations(q);
+    sliced_match_targets(q);
     set_twophase_budget(q, 812);
     auto* scratch = acquire_twophase_scratch(q, 100);
     assert(scratch && twophase_bytes_held(q) == 812);

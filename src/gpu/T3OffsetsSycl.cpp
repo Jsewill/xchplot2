@@ -486,6 +486,7 @@ void launch_t3_match_all_buckets(
             k, num_section_bits, num_match_target_bits, fine_bits, target_mask, num_test_bits,
             d_out_pairings, d_out_count, out_capacity, l_count_max, first, last, q, d_targets);
     };
+    if (d_targets && !pooled_route) return fused(bucket_begin, bucket_end);
     dispatch_match_routes(pooled_route, bucket_begin, bucket_end, split, fused);
 }
 
@@ -514,7 +515,7 @@ void launch_t3_match_section_pair(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q)
+    sycl::queue& q, uint32_t* d_targets)
 {
     if (bucket_end <= bucket_begin) return;
 
@@ -522,7 +523,7 @@ void launch_t3_match_section_pair(
 
     // Two-phase split, on by default (Minimal-tier path). u32 gate and
     // overflow fallback — see launch_t3_match_all_buckets.
-    if (out_capacity <= UINT32_MAX && run_t3_match_section_pair_twophase(
+    if (!d_targets && out_capacity <= UINT32_MAX && run_t3_match_section_pair_twophase(
             keys, fk, d_meta_l_slice, section_l_row_start,
             d_meta_r_slice, section_r_row_start,
             d_sorted_xbits, d_sorted_mi, d_offsets, d_fine_offsets,
@@ -539,7 +540,7 @@ void launch_t3_match_section_pair(
         section_l_row_start, d_meta_r_slice, d_sorted_xbits + section_r_row_start,
         d_sorted_mi + section_r_row_start, section_r_row_start, d_offsets, d_fine_offsets,
         num_match_keys, num_buckets, k, num_section_bits, num_match_target_bits, fine_bits, target_mask,
-        num_test_bits, d_out_pairings, d_out_count, out_capacity, l_count_max, bucket_begin, bucket_end, q);
+        num_test_bits, d_out_pairings, d_out_count, out_capacity, l_count_max, bucket_begin, bucket_end, q, d_targets);
 }
 
 void launch_t3_match_section_pair_split(
@@ -580,7 +581,7 @@ void launch_t3_match_section_pair_split(
     using Pair = MatchPair<uint64_t>;
     bool const compact = local_match_pairs_fit<uint64_t>(q.get_device());
     uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
-    submit_match_buckets(q, bucket_begin, bucket_end, blocks, d_mi_r_slice, d_offsets, d_fine_offsets,
+    submit_match_buckets(q, bucket_begin, bucket_end, blocks, d_mi_r_slice, section_r_row_start, d_offsets, d_fine_offsets,
                          d_targets, num_match_keys, num_section_bits, num_match_target_bits,
                          [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
         constexpr bool exact = std::is_same_v<decltype(index), uint32_t const*>;

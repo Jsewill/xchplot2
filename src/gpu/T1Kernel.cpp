@@ -141,7 +141,7 @@ void launch_t1_match(
     uint64_t capacity,
     void* d_temp_storage,
     size_t* temp_bytes,
-    sycl::queue& q)
+    sycl::queue& q, uint32_t* d_targets)
 {
     // Single-shot wrapper: prepare + one full-range match. Preserves
     // the original API for pool path, test mode, and parity tests.
@@ -156,7 +156,7 @@ void launch_t1_match(
         d_out_meta, d_out_mi, d_out_count,
         capacity, d_temp_storage,
         /*bucket_begin=*/0, /*bucket_end=*/d.num_buckets, q,
-        pooled_match_targets(q, params.k, total, d, d_temp_storage, *temp_bytes));
+        d_targets ? d_targets : pooled_match_targets(q, params.k, total, d, d_temp_storage, *temp_bytes));
 }
 
 } // namespace pos2gpu

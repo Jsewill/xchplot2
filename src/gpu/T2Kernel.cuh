@@ -68,7 +68,7 @@ void launch_t2_match(
     uint64_t capacity,
     void* d_temp_storage,
     size_t* temp_bytes,
-    sycl::queue& q, MatchRoute* pooled_route = nullptr);
+    sycl::queue& q, MatchRoute* pooled_route = nullptr, uint32_t* d_targets = nullptr);
 
 // Two-step entry point for callers that want to run the match kernel
 // in multiple bucket-range passes (e.g. the streaming pipeline's N=2
@@ -139,6 +139,6 @@ void launch_t2_match_section_pair_split_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q);
+    sycl::queue& q, uint32_t* d_targets = nullptr);
 
 } // namespace pos2gpu

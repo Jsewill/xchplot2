@@ -1788,9 +1788,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     // VRAM and is still overlapped via the Channel between the producer
     // thread's streaming call and the consumer thread's FSE compression
     // + plot-file write.
-    // Device bytes the T2/T3 two-phase match may spend on its candidate
-    // scratch, granted below once we know which path (pool or streaming tier)
-    // we are on. See SyclBackend.hpp for what this is guarding against.
+    // Optional target index or candidate columns, granted after tier selection.
     uint64_t twophase_budget_bytes = 0;
 
     // Modelled device footprint of whichever path we end up on — the tier's
@@ -2685,7 +2683,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
         if (opts.verbose) {
             std::fprintf(stderr,
                 "%s vram: peak %.0f MiB of %.0f free "
-                "(model %.0f + two-phase %.0f + margin %.0f = %.0f declared; "
+                "(model %.0f + match scratch %.0f + margin %.0f = %.0f declared; "
                 "driver free-memory delta, min free %.0f MiB)\n",
                 log_prefix.c_str(),
                 to_mib(peak), to_mib(vram.baseline()),

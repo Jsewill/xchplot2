@@ -38,6 +38,11 @@ strength 2 with the new matcher, down from **1.447 s/plot**. At strength
 3 it averaged **1.857 s/plot**, down from **2.485**. These are ten-plot
 runs to RAM after one warmup. [Matched RTX 4090 runs](guides/measurements/gpus.md#rtx-4090-matching-at-k28)
 
+On 8 GiB GPUs, compare the streaming tiers as well. In a three-plot
+check on an RTX 3070, Plain took **4.13 s/plot** and Compact took
+**4.75 s/plot** with direct matching. Automatic selection fit Pool at
+**3.56 s/plot**. [Direct matching by tier](guides/measurements/gpus.md#direct-matching-by-tier)
+
 An earlier ten-plot comparison covers every supported tier on the RTX 4090, RTX 3070, RX 6700 XT and Arc B580, including matched RTX 4090 measurements before and after the streaming changes. [GPU tier timings](guides/measurements/gpus.md#four-gpu-comparison-after-the-streaming-changes)
 
 With automatic tier selection, the Intel Arc B580 improved from **11.69 to 9.67 s/plot** at k28 strength 2 in both run orders. With NVMe scratch and an 11,904 MiB host RAM grant, the updated buffer policy brought Minimal from **31.92 to 19.06 s/plot**. Each run measured ten completed plots written to RAM. [Arc B580 measurements across all six tiers](guides/measurements/gpus.md#arc-b580-at-k28-strength-2)

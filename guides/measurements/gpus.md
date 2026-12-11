@@ -35,6 +35,39 @@ xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
   --tier auto --max-host-ram 24G --no-auto-spill -o /dev/shm
 ```
 
+## Direct matching by tier
+
+At k28, the SYCL build can use a table of offsets to find matching rows
+directly on NVIDIA and AMD GPUs. Pool first tries to reuse its sorting
+workspace. When that is too small, Pool and the streaming tiers can use
+about 64 MiB of spare VRAM. If that space is unavailable, the original
+lookup paths still work. You can leave tier selection on `auto`.
+
+These Linux runs on December 11, 2026 compare **seconds per completed
+plot before → after** extending direct matching to streaming and smaller
+Pool workspaces. Each run wrote one warmup followed by the indicated
+number of single-member k28 strength-2 plots to RAM. The earlier build
+already supported direct matching in Pool on both NVIDIA GPUs.
+
+| Tier | RTX 4090, 10 plots | RTX 3070, 3 plots | RX 6700 XT, 3 plots |
+|---|---:|---:|---:|
+| Pool (auto) | 1.346 → 1.352 | 3.557 → 3.559 | 9.419 → 7.837 |
+| Plain | 2.392 → 1.410 | 8.276 → 4.127 | 10.017 → 8.062 |
+| Compact | 3.331 → 2.441 | 9.829 → 4.752 | 10.922 → 8.684 |
+| Minimal | 7.368 → 6.404 | 14.771 → 9.672 | 15.054 → 12.962 |
+| Tiny | 9.897 → 9.313 | 19.289 → 15.384 | 16.044 → 14.450 |
+| Pinned | 9.575 → 8.608 | 19.182 → 15.042 | 16.082 → 14.324 |
+
+Pool on NVIDIA was effectively unchanged. The RTX 4090 Tiny intervals
+overlapped (9.10–11.24 s before and 8.38–11.65 s after). The three-plot
+checks are short samples. Compare within a row on the same GPU, since
+other work on these machines varied.
+
+The runs used the benchmark command above with the indicated tier and
+plot count. Minimal, Tiny and Pinned used `--drain-slots 1`. Phase timing
+was on for the Radeon and the RTX 3070 Pool and Compact pairs. It was
+off for the other pairs. CPU plotting and automatic spill were off.
+
 ## Four-GPU comparison after the streaming changes
 
 Each entry is **seconds per completed plot** on Linux on December 11, 2026.
