@@ -29,9 +29,10 @@ a warmed kernel cache and used the default device selection and host RAM
 limit. Two more runs restored the sweep's explicit GPU selection and
 24 GiB host RAM limit and averaged **1.821** and **1.812 s/plot**.
 All used three output slots and kept plot data in RAM. Over the last eight
-plots of each run, the GPU producer still averaged **2.15 s** in the sweep
-and **1.77 s** in the four repeats. The cause of the sustained difference
-remains unresolved. [RTX 4090 Pool comparison](#comparing-rtx-4090-pool-runs-across-builds)
+plots of each run, the GPU producer averaged **2.15 s** in the sweep
+and **1.77 s** in the four repeats. A later comparison with the updated
+0.15.1 build averaged **1.734 s/plot**.
+[RTX 4090 Pool comparison](#comparing-rtx-4090-pool-runs-across-builds)
 
 Pool keeps the plotting tables in GPU memory. An output slot buffers a
 member in host RAM while the writer publishes it.
@@ -89,6 +90,20 @@ matching for T2 and T3 on every plot. Mean matching times for T1, T2 and
 T3 were **487, 430 and 450 ms** on the archived build and **488, 429 and
 451 ms** on the current build.
 [GPU matching and memory reuse](#gpu-matching-with-limited-vram)
+
+A second December 10 comparison tested the updated 0.15.1 build against
+the same archived executable on driver 620.85.02. Each run completed one
+warmup and ten measured k28 strength-2 plots with three output slots, RAM
+output and CPU plot workers off. GPU activity before each run was 5–7%.
+In archived, updated, updated, archived order, the runs averaged **1.737,
+1.726, 1.743 and 1.732 s/plot**. Both builds averaged **1.734 s/plot**.
+
+In the updated build, GPU generation averaged **1.69–1.71 s** over the
+last eight plots of each run. It took **2.20–2.22 s** over the same part
+of the earlier 2.23–2.25 s/plot runs, which also kept all plot data in
+RAM. Those earlier runs did not record other processes' GPU use. A separate
+trace of the updated build measured **1.27 s/plot** in table matching
+across ten plots, with 468 ms in T1, 398 ms in T2 and 406 ms in T3.
 
 ## RTX 4090 with a 14 GiB host RAM limit
 
