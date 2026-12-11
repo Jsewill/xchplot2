@@ -1739,7 +1739,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     std::vector<NativePinnedBuffer<uint64_t>> stream_pinned;
     size_t const stream_pinned_cap = match_phase_capacity(k, k < 28 ? 2 : k - 26);
     int num_pinned_slots = 0;
-    uint64_t model = 0;
+    uint64_t model = 0, match_extra = 0;
 
     auto pool_inputs = tier_host_inputs(k, StreamingTier::Plain, strength);
     pool_inputs.budget = budget;
@@ -2073,6 +2073,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     acquire_slot();
                     item.result = run_gpu_pipeline_streaming(
                         cfg, stream_pinned[slot].get(), stream_pinned_cap, workspace->scratch());
+                    match_extra = std::max(match_extra, item.result.match_extra_bytes);
                 }
                 if (observe_layout)
                     item.generate_seconds = std::chrono::duration<double>(Clock::now() - generating - output_wait).count();
@@ -2129,11 +2130,12 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     vram.stop();
     if (vram.available() && !producer_failed && !plots_failed_consumer.load() && !cancel_requested()) {
         auto const peak = vram.peak();
-        auto const declared = vram_peak_with_margin(model, margin);
+        auto const declared = vram_peak_with_margin(model + match_extra, margin);
         if (verbose) std::fprintf(stderr,
-            "%s vram: peak %llu MiB of %llu MiB free (%s model %llu MiB, margin %llu MiB)\n",
+            "%s vram: peak %llu MiB of %llu MiB free (%s model %llu MiB, extra match scratch %llu MiB, margin %llu MiB)\n",
             log_prefix.c_str(), (unsigned long long)(peak >> 20), (unsigned long long)(vram.baseline() >> 20),
-            res.pipeline.c_str(), (unsigned long long)(model >> 20), (unsigned long long)(margin >> 20));
+            res.pipeline.c_str(), (unsigned long long)(model >> 20),
+            (unsigned long long)(match_extra >> 20), (unsigned long long)(margin >> 20));
         auto const result = check_sampled_vram_peak(peak, declared, check_vram);
         if (result == VramPeakResult::Warning)
             std::fprintf(stderr, "%s vram: WARNING: driver free memory fell by %llu MiB, above the %llu MiB "

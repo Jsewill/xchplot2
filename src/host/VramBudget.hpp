@@ -59,4 +59,15 @@ inline std::uint64_t vram_scratch_budget(std::uint64_t free,
     return vram_fits(free, peak, buffer) ? free - buffer - peak : 0;
 }
 
+// Keep the tier floor and safety margin intact. When the current phase
+// cannot hold a whole target index, a partial grant buys no direct lookup.
+inline std::uint64_t streaming_match_extra_bytes(int k, std::uint64_t buckets,
+                                                  std::uint64_t room, std::uint64_t spare)
+{
+    if (k != 28) return 0;
+    auto const index = exact_match_index_bytes(k, buckets);
+    if (room >= index || index - room > spare) return 0;
+    return index - room;
+}
+
 } // namespace pos2gpu

@@ -265,7 +265,7 @@ constexpr uint64_t kStreamSafetyBytes = 128ULL << 20;
 //
 // Spare bytes above the tier's working set determine the pool's release
 // threshold. The allocator also checks reservations before and after allocating.
-inline void s_init_budget(StreamingStats& s, int k, int strength, StreamingTier tier)
+inline uint64_t s_init_budget(StreamingStats& s, int k, int strength, StreamingTier tier)
 {
     size_t free_b = 0, total_b = 0;
     CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -304,6 +304,7 @@ inline void s_init_budget(StreamingStats& s, int k, int strength, StreamingTier 
         uint64_t spare = (s.budget > expected_peak) ? s.budget - expected_peak : 0;
         CHECK(cudaMemPoolSetAttribute(s.pool, cudaMemPoolAttrReleaseThreshold, &spare));
     }
+    return vram_scratch_budget(have, expected_peak, buffer);
 }
 
 // Hand every block the pool is caching back to the driver. cudaFreeAsync
@@ -1200,17 +1201,41 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     auto const tier = scratch.tiny_mode ? StreamingTier::Tiny :
         scratch.gather_tile_count > 1 ? StreamingTier::Minimal :
         have_h_meta ? StreamingTier::Compact : StreamingTier::Plain;
-    s_init_budget(stats, cfg.k, cfg.strength, tier);
+    auto const spare = s_init_budget(stats, cfg.k, cfg.strength, tier);
+    uint64_t match_extra = 0;
     auto const tier_peak = streaming_base_peak_bytes(cfg.k, tier, cfg.strength);
 
-    // Stay below the admitted peak. Reserve space for Tiny's largest
-    // pair of slices and keep any host prefix table within its RAM grant.
+    // Reserve Tiny's largest pair of slices first. Each phase may use
+    // spare VRAM for a direct index, but the stages never coexist. Charge
+    // only the largest shortfall, leaving the pool retention limit alone.
     auto allocate_index = [&](auto& params, void*& storage, size_t& bytes,
                               char const* name, uint64_t slices = 0) {
         auto const available = vram_scratch_budget(tier_peak, stats.live, slices);
-        if (available >= bytes)
-            bytes = select_match_index(params, available, slices ? bytes : match_index_budget);
-        s_malloc(stats, storage, bytes, name);
+        auto const prefix_bytes = bytes;
+        uint64_t increase = 0;
+        if (available >= prefix_bytes) {
+            auto const buckets = uint64_t{1} << (params.num_section_bits + params.num_match_key_bits);
+            auto const extra = streaming_match_extra_bytes(cfg.k, buckets, available, spare);
+            bytes = select_match_index(params, available + extra, slices ? prefix_bytes : match_index_budget);
+            if (extra > match_extra) increase = extra - match_extra;
+        }
+        stats.cap += increase;
+        stats.budget += increase;
+        try {
+            s_malloc(stats, storage, bytes, name);
+            match_extra += increase;
+        } catch (CudaError const& error) {
+            // A competing allocation can consume the grant after admission.
+            // Retry only a refused allocation, before any match has run.
+            if (error.code != cudaErrorMemoryAllocation || storage || !params.exact_index ||
+                bytes <= prefix_bytes) throw;
+            (void)cudaGetLastError();
+            stats.cap -= increase;
+            stats.budget -= increase;
+            params.exact_index = false;
+            bytes = prefix_bytes;
+            s_malloc(stats, storage, bytes, name);
+        }
     };
 
     // --- pipeline-wide tiny allocations ---
@@ -1297,6 +1322,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         CHECK(cudaStreamSynchronize(stream)); // receiver may reuse the boundary on another device
         s_free(stats, d_counter);
         GpuPipelineResult result;
+        result.match_extra_bytes = match_extra;
         result.t1_count = t1_count;
         result.t2_count = t2_count;
         return result;
@@ -3456,6 +3482,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     stats.phase = "D2H";
     GpuPipelineResult result;
+    result.match_extra_bytes = match_extra;
     result.t1_count = t1_count;
     result.t2_count = t2_count;
     result.t3_count = t3_count;
@@ -3500,14 +3527,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // a wider stage — is tens or hundreds of MB, nowhere near this.
     constexpr uint64_t kAssertSlackBytes = 16ULL << 20;
     if ((scratch.check_vram || plot_runtime_options().check_vram) && scratch.expected_peak_bytes
-        && stats.peak > scratch.expected_peak_bytes + kAssertSlackBytes) {
+        && stats.peak > scratch.expected_peak_bytes + match_extra + kAssertSlackBytes) {
         PoolHighWater hw;
         bool const have_hw = s_pool_highwater(stats.pool, hw);
         throw std::runtime_error(
             std::string("CUDA VRAM check failed: streaming tier outgrew its "
                         "declared peak — logical peak ") +
             fmt_alloc_bytes(stats.peak) + " > declared " +
-            fmt_alloc_bytes(scratch.expected_peak_bytes) +
+            fmt_alloc_bytes(scratch.expected_peak_bytes + match_extra) +
             (have_hw ? " (pool reserved_high " + fmt_alloc_bytes(hw.reserved) + ")"
                      : "") +
             ". The tier floor is derived from the declared peak, so it is now "

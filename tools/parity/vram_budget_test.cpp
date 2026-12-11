@@ -37,6 +37,10 @@ int main()
             auto const exact = exact_match_index_bytes(k, buckets);
             assert(exact == (buckets + 1) * 8ULL + (targets + 1) * 4ULL);
             assert(select_match_index(p, exact) == exact && p.exact_index);
+            assert(streaming_match_extra_bytes(k, buckets, exact, 1) == 0);
+            assert(streaming_match_extra_bytes(k, buckets, exact - 2, 1) == 0);
+            assert(streaming_match_extra_bytes(k, buckets, exact - 2, 2) == (k == 28 ? 2 : 0));
+            assert(streaming_match_extra_bytes(k, buckets, exact - 2, GiB) == (k == 28 ? 2 : 0));
             auto const minimum = match_index_bytes(buckets, 0);
             if (minimum < exact) {
                 auto const prefix = select_match_index(p, exact - 1);

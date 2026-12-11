@@ -38,6 +38,10 @@ k28 strength 2 with the new matcher, down from **1.733 s/plot**. At
 strength 3 it averaged **1.801 s/plot**, down from **2.400**. These are
 ten-plot runs to RAM after one warmup. [Matched RTX 4090 runs](guides/measurements/gpus.md#rtx-4090-matching-at-k28)
 
+With spare VRAM available for matching, the RTX 4090 averaged
+**1.796 s/plot on Plain** and **3.033 on Compact** in a separate
+k28 strength-2 comparison. [Direct matching with spare VRAM](guides/measurements/gpus.md#direct-matching-with-spare-vram)
+
 An earlier ten-plot native CUDA comparison covers all five tiers on the RTX 4090 and RTX 3070. [Native CUDA tier timings](guides/measurements/gpus.md#two-gpu-native-cuda-comparison)
 
 On December 11 the RTX 4090 averaged **2.127 and 2.122 s/plot** on native CUDA Pool in the first pass and **1.975 and 1.974 s/plot** in the repeat. Each average covers ten k28 strength-2 plots after one warmup, including compression and RAM publication. [All five RTX 4090 tiers and memory use](guides/measurements/gpus.md#december-11-rtx-4090-tier-benchmarks) · [RTX 3070 grouped plotting while farming](guides/measurements/gpus.md#ten-member-groups-on-the-rtx-3070)

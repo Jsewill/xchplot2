@@ -47,6 +47,36 @@ xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
 For the matched Tiny comparison, replace `--tier auto` with
 `--tier tiny --drain-slots 1`.
 
+## Direct matching with spare VRAM
+
+The native CUDA build can use spare VRAM to finish a direct lookup
+table when a stage would otherwise need a smaller index. The tier
+minimum and safety margin stay the same. If you set a tight VRAM limit,
+xchplot2 can still use direct lookup in the stages that fit.
+
+On December 11, 2026, the Linux RTX 4090 wrote one warmup and ten
+measured k28 strength-2 plots per run to RAM. These averages include
+compression and publication. The first build limited matching to the
+tier's base memory. The second could use spare VRAM. The host limit was
+24 GiB, with CPU plotting and automatic spill off. Plain and Compact
+used three output slots and Tiny used one.
+
+| Tier | Before (s/plot) | After (s/plot) |
+|---|---:|---:|
+| Plain | 1.935 | 1.796 |
+| Compact | 3.255 | 3.033 |
+| Tiny, first pair | 13.534 | 13.964 |
+| Tiny, reverse order | 13.974 | 13.253 |
+
+The two Tiny comparisons point in opposite directions. The desktop
+remained in use, and the first comparison overlapped CPU builds. Treat
+Tiny's change as inconclusive on this machine.
+
+In separate memory checks, Plain used about 54 MiB of extra VRAM,
+Compact used 32 MiB and Tiny used 29 MiB. Minimal already fit its index.
+Plain and Compact also produced the reference file at their original
+limits with no extra memory.
+
 ## Two-GPU native CUDA comparison
 
 On December 11, 2026, each Linux GPU published one warmup and ten measured
