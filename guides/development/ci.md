@@ -121,12 +121,19 @@ Hosted WSL2 jobs also lack GPUs; actual WSL GPU support depends on the card
 and its Windows driver. Vendor kernel execution and production plotting use
 the GPU suites below.
 
-Apple Silicon qualification is pending. On a Mac with the experimental
-AdaptiveCpp Metal backend, build the generic SYCL target, check the matching
-kernels against the CPU reference, then generate and verify a full plot
-member. Record peak unified memory and time per completed member.
-The upstream build requirements are in the
-[AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md).
+### Apple Silicon
+
+The full CLI still needs a macOS port. Its CMake link group uses `RESCAN`,
+which CMake rejects for Darwin. The build also enables `plan`, `fill`, and
+`compute` only on Linux and Windows.
+
+Once a native test build is available, use an M-series Mac with macOS 26,
+the version tested by AdaptiveCpp's experimental Metal backend. Record the
+chip, unified memory, and macOS version. Check that `xchplot2 devices -v`
+lists the Apple GPU, generate a k28 strength-2 member with a fixed identity,
+compare it with the CPU reference, and run `verify --full`. Measure peak
+unified memory and seconds per completed member. The matching kernels use
+64-bit atomics that Metal currently emulates. [AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md)
 
 ## GPU CI
 

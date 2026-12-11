@@ -15,6 +15,10 @@ Download the `-sycl` archive for your operating system and CPU architecture, tog
 | Windows x86-64 | `windows-x86_64-sycl.zip` | Windows 10 22H2, Windows 11 or Server 2022/2025 and AES, SSSE3, SSE4.1 |
 | Windows ARM64 | `windows-aarch64-sycl.zip` | Windows 11 ARM64 with crypto extensions |
 
+**Apple Silicon Macs.** xchplot2 has no native macOS CLI or release archive.
+This applies to both CPU and Apple GPU plotting. The ARM64 downloads above
+require their listed operating system. [Apple Silicon development status](guides/development/ci.md#apple-silicon)
+
 ### Verify the download and start the CLI
 
 **Linux.** In the download directory, enter the full filename when prompted. Extraction runs only if the checksum matches.
@@ -80,11 +84,6 @@ compatible ARM64 graphics driver. OpenCL has the same SPIR-V, USM/SVM, 64-bit
 atomic and live free-memory requirements described above. AMD's Windows HIP SDK does not supply
 an ARM64 runtime, so this archive does not include HIP. GPU plotting remains
 experimental.
-
-Apple Silicon GPU builds are not available. AdaptiveCpp's experimental
-[Metal backend](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/develop/doc/install-metal.md)
-emulates the 64-bit atomics used by the matching kernels. Plot correctness,
-performance and unified-memory budgeting still need testing on Apple Silicon.
 
 Dependency notices are in `licenses/`. To compile locally or use a container, clone this branch first.
 
