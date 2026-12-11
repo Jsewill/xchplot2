@@ -33,13 +33,25 @@ warmup and ten measured plots to RAM with physical VRAM checks enabled.
 | Plain | 2.604 | 2.634 |
 | Compact | 3.815 | 3.820 |
 
-A separate trace found that the native Compact tier spent 0.54 s/member
-in device synchronization outside recorded kernels and transfers. Plain
-spent 0.38 s/member there. Some of that time can be necessary for the GPU
-to finish using memory. A second prototype skips synchronization for an
-empty pool. Under memory pressure it first releases idle pages and waits
-for pending frees only if the allocation still exceeds the budget. This
-prototype built successfully. Its performance and output still need testing.
+### Deferring CUDA synchronization
+
+A second experiment tried releasing idle pages before waiting for the GPU
+to finish using memory. Each entry averages two ten-plot runs, with the
+build order reversed on the second pass. Both machines had farming stopped.
+
+| GPU | Tier | Current allocator, s/plot | Defer the wait, s/plot |
+|---|---|---:|---:|
+| RTX 4090 | Plain | 2.498 | 2.502 |
+| RTX 4090 | Compact | 3.684 | 3.758 |
+| RTX 3070 | Plain | 8.254 | 8.256 |
+| RTX 3070 | Compact | 9.943 | 9.943 |
+
+On the RTX 4090, both builds still issued eight device-wide waits per
+Plain member and ten per Compact member. Time inside those waits outside
+recorded GPU work averaged 0.38 and 0.53 seconds per member respectively.
+The additional trim calls yielded no repeatable speedup. Both builds
+produced the CPU reference plot at the documented VRAM limits on both
+GPUs and declined a limit one MiB lower.
 
 To repeat the allocator comparison on a Linux machine with enough RAM,
 start each build at `8894beb` on the `cuda-only` branch. Build one copy
