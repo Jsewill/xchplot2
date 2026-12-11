@@ -76,6 +76,34 @@ fused, fused, two-phase. Both routes kept the same scratch allocation.
 Sorting T2 took about **2.9 s/member** in all four runs. These timings
 used phase tracing and describe this RTX 4090.
 
+### Where SYCL and native CUDA spend time
+
+Both builds chose Pool automatically on this RTX 4090. It was the fastest
+tier in each ten-plot benchmark. A separate GPU trace explains why the
+faster build changes with the tier. Each run generated the same k28,
+strength-2 member three times in RAM and timed the last two publication
+intervals. Pool and Tiny each ran twice per build, reversing the order.
+The final file from every run matched the CPU reference SHA-256.
+
+- In **Pool**, SYCL selected two-phase matching for T2 and T3. The three
+  matching stages together took **1.26–1.29 s/member** on SYCL and
+  **1.69 s/member** on native CUDA. Completed plots averaged **1.63–1.66 s**
+  and **1.97 s**, respectively.
+- In **Plain** and **Compact**, the native build spent more time between
+  GPU operations. In Compact, **0.86 s/member** of generation had neither
+  a kernel nor a transfer active, compared with **0.10 s** on SYCL. The
+  trace does not identify the host operation responsible for each gap.
+- In **Minimal**, SYCL spent **3.29 s/member** in a GPU kernel merging
+  sorted rows. Native CUDA merges sorted tiles on the CPU. With one
+  output slot for both builds, publication averaged **9.56 s/plot** on
+  SYCL and **8.35 s/plot** on native CUDA.
+- In **Tiny**, both builds spent about **1.7 s/member** matching rows.
+  Arranging those rows into buckets took **12.36–12.40 s/member** on
+  SYCL and **1.09 s/member** on native CUDA. SYCL reserves one position
+  per row and scatters writes across host RAM. Native CUDA collects each
+  block’s rows by bucket and writes them to adjacent addresses. Completed
+  plots averaged **19.92–19.98 s** and **11.93–12.04 s**, respectively.
+
 ## Ten-plot GPU tier benchmarks at k28 strength 2
 
 Times are **seconds per completed single-member plot**. In the December 10,
