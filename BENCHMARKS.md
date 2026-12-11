@@ -29,6 +29,8 @@ published one warmup and ten measured single-member files to RAM. The Ryzen
 
 On December 11 the Core Ultra averaged **7.631** and **6.931 s/plot** in two CPU-only ten-plot runs to RAM. [Workstation CPU repeats](guides/measurements/processors.md#december-11-workstation-rerun)
 
+On six cores of a Ryzen 7 5800X, the CPU plotter averaged **22.429 s/plot** with batched lookups, down from **23.376 s/plot**. [Six-core CPU comparison](guides/measurements/processors.md#batched-cpu-lookups-on-six-cores)
+
 In a separate build comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
 ## Single-GPU plotting
