@@ -89,18 +89,24 @@ The native generator sizes its thread team from the available CPUs and
 its input size. Each worker reserves its own table memory before generation.
 The writer uses the existing shared compression pool.
 
-During repeated Linux CPU generation, the first member uses the assigned
-CPU mask and system page policy. Subsequent members of the same size,
-strength and CPU allowance compare that placement with one allowed hardware
-thread per physical core when SMT siblings are available. On hosts with
-transparent huge pages set to `always`, the generator can also try small
-pages for its private table rows. If a trial runs slower, the next member
-returns to the baseline. A longer job can retry that setting, and the generator
-keeps a change after two faster samples. Batch plots, grouped plots and
-compute workers share this behavior.
-An explicit compute `--generation-threads` preserves the granted lane count.
-Use `--phase-timing on` to see the lanes, affinity and table page policy for
-each completed generation.
+CPU workers tune themselves during batch plots, grouped plots and compute
+pool jobs. On Linux, the first member uses the assigned CPUs. For later
+members with the same k, strength and CPU allowance, xchplot2 can also
+try one thread per physical core. This can speed up plotting even when CPU
+usage falls. An explicit `compute join --generation-threads` setting
+preserves the granted thread count.
+
+The plotter also checks the Linux transparent huge page policy. With
+`madvise`, it first requests large pages for private k28 tables and compares
+them with the system default. With `always`, it starts with the default
+and can try small pages. If page advice is unavailable, it uses the system
+default. These requests leave system settings unchanged.
+
+The CPU plotter keeps a new setting after two faster samples. It returns
+to the best confirmed setting after a slower trial and can retry that
+trial later in a long job. Use `--phase-timing on` to see the thread count,
+CPU affinity and page policy for each member. `table_pages=prefer-large`
+means Linux accepted the request. The kernel decides which pages to supply.
 
 ```text
 [cpu1#0] pinned to NUMA node 1 (cpus 32-63)

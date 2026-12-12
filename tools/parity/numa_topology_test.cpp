@@ -105,43 +105,73 @@ int main()
 
     {
         using namespace pos2gpu::cpu;
+        // The last lane consumes the short final run, then wraps to the
+        // first two ranges. Reusing the table must release every claim.
+        BlockRun runs[3];
+        constexpr unsigned capacity = 3 * BlockRun::length + 5;
+        for (unsigned lane : {2u, 0u}) {
+            BlockRun::reset(runs, capacity, 1024);
+            bool seen[capacity]{};
+            for (unsigned i = 0; i < capacity; ++i) {
+                const auto block = runs[lane].take(runs);
+                if (block >= capacity || seen[block]) return 1;
+                seen[block] = true;
+            }
+            bool rejected = false;
+            try { runs[lane].take(runs); }
+            catch (std::length_error const&) { rejected = true; }
+            all_ok = check(rejected, "tables: a busy lane can claim every block exactly once") && all_ok;
+        }
+    }
+
+    {
+        using namespace pos2gpu::cpu;
         using Ms = std::chrono::milliseconds;
-        PlacementTrials trials(true, true);
+        PlacementTrials trials(true, TablePages::small);
         auto sample = [&](PlacementTrials& trials, Placement expected, int ms) {
             all_ok = check(trials.next() == expected, "placement: expected trial order") && all_ok;
             auto const sequence = trials.sequence();
             trials.observe(sequence, Ms(ms));
             trials.observe(sequence, Ms(1));  // An overlapping member cannot fill the next trial.
         };
-        Placement const cores{true, false}, pages{false, true}, both{true, true};
-        sample(trials, {}, 20); sample(trials, cores, 15); sample(trials, pages, 17); sample(trials, both, 14);
-        sample(trials, both, 14); sample(trials, pages, 17); sample(trials, cores, 15); sample(trials, {}, 20);
-        all_ok = check(trials.next() == Placement{true, true}, "placement: choose reproducibly faster cores and pages") && all_ok;
-        PlacementTrials losing(true, false);
+        Placement const cores{true}, pages{false, TablePages::small}, both{true, TablePages::small};
+        sample(trials, {}, 20); sample(trials, cores, 15); sample(trials, cores, 15); sample(trials, {}, 20);
+        sample(trials, cores, 15); sample(trials, both, 14); sample(trials, both, 14); sample(trials, cores, 15);
+        sample(trials, both, 14); sample(trials, pages, 17);
+        all_ok = check(trials.next() == both, "placement: choose reproducibly faster cores and pages") && all_ok;
+        PlacementTrials losing(true, TablePages::system);
         sample(losing, {}, 15); sample(losing, cores, 18); sample(losing, {}, 15); sample(losing, {}, 16);
-        sample(losing, cores, 18); sample(losing, {}, 15);
+        sample(losing, {}, 15); sample(losing, cores, 18);
         all_ok = check(losing.next() == Placement{}, "placement: separated losses keep the inherited baseline") && all_ok;
-        PlacementTrials recovered(true, true);
+        PlacementTrials recovered(true, TablePages::small);
         sample(recovered, {}, 20); sample(recovered, cores, 25); sample(recovered, {}, 20);
-        sample(recovered, pages, 18); sample(recovered, both, 17);
-        sample(recovered, both, 17); sample(recovered, pages, 18); sample(recovered, {}, 20);
+        sample(recovered, pages, 18); sample(recovered, pages, 18); sample(recovered, {}, 20);
+        sample(recovered, pages, 18); sample(recovered, both, 17); sample(recovered, both, 17); sample(recovered, pages, 18);
+        const auto first_pass = recovered.sequence();
+        for (unsigned i = 0; i < first_pass; ++i) sample(recovered, both, 17);
         sample(recovered, both, 17); sample(recovered, cores, 15); sample(recovered, cores, 14); sample(recovered, both, 16);
         all_ok = check(recovered.next() == cores, "placement: a deferred candidate can beat the confirmed winner") && all_ok;
-        PlacementTrials noisy(false, true);
+        PlacementTrials noisy(false, TablePages::small);
         for (int ms : {10, 6, 15, 10}) noisy.observe(noisy.sequence(), Ms(ms));
         all_ok = check(noisy.next() == Placement{}, "placement: one fast sample preserves the inherited default") && all_ok;
-        PlacementTrials unsupported(true, false);
+        PlacementTrials unsupported(true, TablePages::system);
         unsupported.observe(unsupported.sequence(), Ms(10));
         unsupported.observe(unsupported.sequence(), PlacementTrials::Clock::duration::max());
         unsupported.observe(unsupported.sequence(), Ms(1));
         unsupported.observe(unsupported.sequence(), Ms(10));
         all_ok = check(unsupported.next() == Placement{}, "placement: a failed pin cannot win") && all_ok;
-        bool small = true;
-        auto rows = table_rows<unsigned>(8192, small);
-        rows[0] = 11;
-        rows[8191] = 31;
-        all_ok = check(rows[0] == 11 && rows[8191] == 31 && small == bool(rows.get_deleter().bytes),
-                       "pages: mapped and fallback rows retain their own allocation lifetime") && all_ok;
+        PlacementTrials large(false, TablePages::prefer_large);
+        Placement const advised{false, TablePages::prefer_large};
+        sample(large, advised, 20); sample(large, {}, 15); sample(large, {}, 14); sample(large, advised, 20);
+        all_ok = check(large.next() == Placement{}, "pages: revert to system pages after two faster samples") && all_ok;
+        for (auto policy : {TablePages::system, TablePages::small, TablePages::prefer_large}) {
+            auto rows = table_rows<unsigned>(8192, policy);
+            rows[0] = 11;
+            rows[8191] = 31;
+            all_ok = check(rows[0] == 11 && rows[8191] == 31 &&
+                           (policy != TablePages::system) == bool(rows.get_deleter().bytes),
+                           "pages: mapped and fallback rows retain their own allocation lifetime") && all_ok;
+        }
     }
 
     // Ascending and deduplicated, whatever order sysfs used.

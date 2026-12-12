@@ -6,6 +6,30 @@ Compare CPU-only generation on the same k, strength, output device and worker co
 
 ## Native CPU plotting
 
+### k28 matching and automatic CPU placement
+
+Two Linux machines took about 10% less time per completed plot with the
+updated CPU generator. It keeps each thread's writes close together in
+memory and looks up the first matching row directly. The CPU tuner compares
+each new setting with the fastest one it has confirmed.
+
+| CPU | Before (s/plot) | After (s/plot) | Time saved | Peak process RAM, before → after |
+|---|---:|---:|---:|---:|
+| Ryzen 7 5800X | 16.116 | 14.487 | 10.1% | 7.86 → 7.99 GiB |
+| Ryzen 9 5950X | 13.211 | 11.909 | 9.9% | 7.89 → 8.08 GiB |
+
+On December 11, 2026, a CPU-only test called the production generator and
+file writer directly. Both versions used the same plot IDs and gave one
+worker access to all logical CPUs. Each average covers ten k28 strength-2 plots
+after one warmup, including tuning, compression and publication of
+single-member files to Linux tmpfs. Both hosts used the `madvise` policy
+for transparent huge pages.
+
+The 5800X finished the run using all 16 logical CPUs. The 5950X finished
+using 16 of 32, one thread per physical core. See
+[CPU worker count and NUMA](../hardware.md#cpu-worker-count-and-numa)
+to check which settings your machine uses.
+
 ### Four-machine CPU comparison with RAM output
 
 On December 11, 2026, the SYCL distribution’s native C++ CPU plotter ran
