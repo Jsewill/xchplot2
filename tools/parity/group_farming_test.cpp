@@ -1493,8 +1493,17 @@ void test_cached_search_boundary()
     config = {}; config.group_members_override = 2;
     auto bounded = hdd(10000000000ull); bounded.max_total_members = 2;
     auto single = farming_plan(config, {bounded});
-    check(single.feasible && single.candidates_evaluated == 2,
-          "unchanged complete singleton sweep repeated its coordinate pass");
+    check(single.feasible && single.candidates_evaluated == 1,
+          "a fixed layout repeated its initial assessment");
+    std::vector<FarmingDestination> fixed(256, bounded);
+    for (size_t i = 0; i < fixed.size(); ++i) fixed[i].resource = i;
+    config.harvester_cores = config.lookup_workers = 64;
+    config.memory_bytes = 8ull << 30;
+    auto fleet = farming_plan(config, fixed);
+    check(fleet.feasible && fleet.candidates_evaluated == 1 && fleet.all_layout_combinations == true &&
+              std::all_of(fleet.destinations.begin(), fleet.destinations.end(), [](auto const& layout)
+              { return layout.total_members == 2 && layout.files == 1; }),
+          "fixed drives were reassessed or had their layout changed");
 }
 void test_independent_schedule()
 {

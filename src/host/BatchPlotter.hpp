@@ -341,12 +341,9 @@ std::uint64_t cpu_worker_peak_bytes(int k, int strength);
 // as-given, cpu_workers → append that many kCpuDeviceId entries;
 // empty → default selector).
 //
-// NOT pure: it probes host RAM and caps cpu_workers at what actually fits
-// using cpu_worker_peak_bytes. The result is deterministic
-// within a process, though, because the free-RAM probe is taken once and
-// cached: run_batch and the bench's own sizing call must agree on the worker
-// count, and re-probing would let the CPU workers' own RSS change the answer
-// underneath them. Callers that need the list cannot drift from run_batch.
+// Both bench sizing and execution use the same placement policy. Available
+// RAM, affinity and CPU quota are live observations, so execution may narrow
+// the team if another application has taken resources since the preview.
 //
 // `gate_note`, if non-null, receives a human-readable line whenever the gate
 // changed the count — so run_batch can print it exactly once rather than

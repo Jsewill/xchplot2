@@ -11,6 +11,7 @@
 #include "host/GpuBufferPool.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/BatchPlotter.hpp"
+#include "host/CpuPlotMemory.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/HostPinnedPool.hpp"
 #include "host/HostRamPolicy.hpp"
@@ -366,7 +367,7 @@ static bool check_pinned_host_admission(int device, char const* executable)
     };
     auto const plain = resident_floor(StreamingTier::Plain, streaming_plain_host_bytes(k));
     auto const pinned = resident_floor(StreamingTier::Pinned, streaming_tiny_host_bytes(k, strength));
-    auto const joint = pinned + cpu_worker_peak_bytes(k, strength);
+    auto const joint = pinned + cpu::worker_peak(k, 1, strength);
     auto check = [&](uint64_t budget, bool want_gpu, bool want_cpu) {
         opts.max_host_ram = budget;
         auto const devices = resolve_batch_devices(opts, k, strength);

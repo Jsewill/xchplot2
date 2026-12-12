@@ -2520,7 +2520,15 @@ struct Backend
             threads = unsigned(std::min<uint64_t>(threads, args.pool_offer_cpu_limit));
         return args.producer_cpu_affinity.empty() ? threads : std::min(threads, unsigned(args.producer_cpu_affinity.size()));
     }
-    uint64_t generation_peak(Identity const& identity, Arguments const& args, bool borrow = false) const
+    unsigned cpu_grant(Identity const& identity, Arguments const& args, uint64_t bytes) const
+    {
+        if (mode != "cpu") return 0;
+        auto const threads = cpu_threads(args);
+        require(threads, "CPU producer has no plotting CPU allowance");
+        return pos2gpu::cpu::worker_grant(identity.params.get_k(), identity.params.get_strength(), threads,
+            bytes - std::min(bytes, fallback_retained)).first;
+    }
+    uint64_t generation_peak(Identity const& identity, Arguments const& args, bool borrow = false, unsigned lanes = 0) const
     {
         if (mode == "idle") return 0;
         auto const k = uint8_t(identity.params.get_k());
@@ -2549,7 +2557,7 @@ struct Backend
 #endif
         // Compact CPU export fits its destination inside the sort grant.
         // A skewed window can fall back to converting a complete owned member.
-        return sum(std::max(cpu_peak(identity.params, cpu_threads(args)), sum(raw, compact)), fallback_retained);
+        return sum(std::max(cpu_peak(identity.params, lanes ? lanes : cpu_threads(args)), sum(raw, compact)), fallback_retained);
     }
     uint64_t retained() const
     {
@@ -2569,11 +2577,11 @@ struct Backend
         return 0;
     }
     template<class F>
-    auto generate_cpu(Identity const& identity, uint16_t index, Arguments const& args, F&& finish)
+    auto generate_cpu(Identity const& identity, uint16_t index, Arguments const& args, unsigned lanes, F&& finish)
     {
         require(mode == "cpu", "member producer was not initialized");
-        unsigned const threads = cpu_threads(args);
-        require(threads, "CPU producer has no plotting CPU allowance");
+        unsigned const threads = lanes ? lanes : cpu_threads(args);
+        require(threads && threads <= cpu_threads(args), "invalid CPU producer grant");
         // The native producer normally owns the full CPU gate for one member.
         // Keep that admission when a saved offer gives it fewer working threads.
         auto const grant = cpu_scheduler && args.plotting_worker_identity && args.pool_offer_cpu_limit ? cpu_scheduler->workers() : threads;
@@ -2600,7 +2608,7 @@ struct Backend
     }
     group_grow::Member generate(Identity const& identity, uint16_t index,
                                 Arguments const& args, MemberLease* lease,
-                                group_grow::MemberBatchHash* hash)
+                                group_grow::MemberBatchHash* hash, unsigned lanes = 0)
     {
         check_cancel(args);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -2630,7 +2638,7 @@ struct Backend
 #else
         (void)lease;
 #endif
-        return generate_cpu(identity, index, args, [&](auto& buckets, auto const& check, auto without_compute)
+        return generate_cpu(identity, index, args, lanes, [&](auto& buckets, auto const& check, auto without_compute)
         {
             if (args.member_storage == "compact")
             {
@@ -2667,6 +2675,16 @@ struct Producer
     uint64_t generation_peak = 0;
     uint64_t overlap_members = 0;
     FillStop fill_stop = FillStop::full;
+    // Keep a grant on the individual producer. Concurrent group probes
+    // share a backend but can have different engine and prefix allocations.
+    unsigned cpu_lanes = 0;
+    void size_cpu(uint64_t retained, std::optional<uint64_t> available, uint64_t pending = 0)
+    {
+        if (backend.mode != "cpu") return;
+        auto room = budget - std::min(budget, sum(fixed, retained));
+        if (available) room = std::min(room, sum(backend.retained(), *available - std::min(*available, pending)));
+        cpu_lanes = backend.cpu_grant(identity, args, room);
+    }
 
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     struct Generated
@@ -3600,15 +3618,16 @@ struct Producer
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (backend.gpu) return backend.gpu->host_tiled_generation_peak_bytes();
 #endif
-        return sum(cpu_peak(identity.params, backend.cpu_threads(args)), backend.fallback_retained);
+        return sum(cpu_peak(identity.params, cpu_lanes ? cpu_lanes : backend.cpu_threads(args)), backend.fallback_retained);
     }
     bool fits_input(uint16_t index, uint64_t retained)
     {
         backend.initialize(args, identity, sum(fixed, retained), fixture != nullptr, true);
+        auto const available = fixture ? std::nullopt : available_host_bytes();
+        size_cpu(retained, available);
         uint64_t const generation = input_peak(index), held = backend.retained();
         uint64_t const planned = sum(sum(fixed, retained), std::max(generation, held));
         if (planned > budget) return false;
-        auto const available = fixture ? std::nullopt : available_host_bytes();
         if (available && generation > held && generation - held > *available) return false;
         peak = std::max(peak, planned); return true;
     }
@@ -3701,7 +3720,7 @@ struct Producer
 #endif
             if (!fixture && backend.mode == "cpu")
             {
-                backend.generate_cpu(identity, index, args, [&](auto& buckets, auto const& check, auto without_compute)
+                backend.generate_cpu(identity, index, args, cpu_lanes, [&](auto& buckets, auto const& check, auto without_compute)
                 {
                     input.begin_member(member, buckets.size());
                     buckets.visit(buckets.window_bins(), check, [&](auto tile)
@@ -3752,13 +3771,15 @@ struct Producer
     }
     uint64_t next_peak(uint16_t index, bool borrow = false) const
     {
-        if (!fixture) return backend.generation_peak(identity, args, borrow);
+        if (!fixture) return backend.generation_peak(identity, args, borrow, cpu_lanes);
         require(index < fixture->paths.size(), "fixture member unavailable");
         return fixture_peak(inspect_raw(fixture->paths[index], identity, index));
     }
     bool fits(uint16_t index, uint64_t retained, bool borrow = false, uint64_t pending_allocation = 0)
     {
         backend.initialize(args, identity, sum(fixed, retained), fixture != nullptr);
+        auto const available = fixture ? std::nullopt : available_host_bytes();
+        size_cpu(retained, available, pending_allocation);
         uint64_t const generation = next_peak(index, borrow), held = backend.retained();
         // Switching GPU handoff modes releases the old pinned output before
         // allocating the new one. Admit both the current and the next state.
@@ -3766,7 +3787,6 @@ struct Producer
         if (planned > budget) return false;
         if (!fixture)
         {
-            auto const available = available_host_bytes();
             // An asynchronous consumer may not have allocated its compact
             // destination yet. Conservatively reserve that full allocation in
             // the live-headroom check as well as in the app-budget calculation.
@@ -3794,14 +3814,14 @@ struct Producer
         }
         else
         {
-            predicted = next_peak(index, lease != nullptr);
             require(fits(index, retained, lease != nullptr),
                     "member producer exceeds --max-host-ram or available host memory");
+            predicted = next_peak(index, lease != nullptr);
             auto const available = available_host_bytes();
             uint64_t const already_resident = backend.retained();
             require(!available || predicted <= already_resident || predicted - already_resident <= *available,
                     "available host memory is below the producer generation model");
-            values = backend.generate(identity, index, args, lease, hash);
+            values = backend.generate(identity, index, args, lease, hash, cpu_lanes);
         }
         generation_peak = std::max(generation_peak, predicted);
         if (args.member_storage == "compact" && !values.compact())
@@ -16213,9 +16233,6 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
         producer.pool_retained = Backend::pool_client_bytes(bounded);
     }
 #endif
-    uint64_t const generation = !effective.pool_broker.empty() || request.backend == "cpu" ? producer.generation_peak(identity, bounded) :
-        sum(gpu_host_bytes, member_storage_bound(bounded, identity));
-    request.generation_peak_bytes = generation;
     uint64_t const retained = sum(sum(path_metadata(bounded.temporary), path_metadata(temporary)),
         sum(group_grow::CodecScheduler::memory_bytes(unsigned(request.cpu_threads)),
             sum(sizeof(group_grow::ConstructionHistory), scratch_validation ? scratch_validation->memory_bytes() : 0)));
@@ -16234,7 +16251,13 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
             workspace = std::max({workspace, prefetch_memory(bounded, identity, config, 1, false), prefetch_memory(bounded, identity, config, 1, true)});
         else workspace = std::max(workspace, prefetch_memory(bounded, identity, config, 1, group_grow::storage_device(path).nonrotating));
     }
-    uint64_t const minimum = sum(generation, sum(sum(retained, mib), workspace));
+    auto const standing = sum(sum(retained, mib), workspace);
+    auto const room = request.ram_bytes - std::min(request.ram_bytes, sum(standing, 1));
+    auto const generation = !effective.pool_broker.empty() || request.backend == "cpu" ?
+        producer.generation_peak(identity, bounded, false, producer.cpu_grant(identity, bounded, room)) :
+        sum(gpu_host_bytes, member_storage_bound(bounded, identity));
+    request.generation_peak_bytes = generation;
+    uint64_t const minimum = sum(generation, standing);
     if (minimum >= request.ram_bytes && observe_resources && request.ram_bytes < static_resources.ram_bytes)
         throw ReplotResourcesUnavailable("migration is waiting for enough RAM to hold one generated member and its engine workspace");
     require(minimum < request.ram_bytes, "migration cannot admit one generated member and its actual engine workspace before reclaiming sources");
@@ -18614,9 +18637,11 @@ std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(
 #endif
         auto const config = configuration(args, d.capacity_bytes, 0, producer.cpu_scheduler, {}, 1);
         auto const workspace = prefetch_memory(args, identity, config, 1, d.storage.nonrotating);
-        auto generation = producer.generation_peak(identity, args);
+        // The scheduler keeps its full allowance. Only one generation
+        // lane has to fit for the local producer to make progress.
+        auto generation = producer.generation_peak(identity, args, false, 1);
         if (producer.mode == "cpu" && args.member_storage == "compact" && (args.construction == "auto" || args.construction == "external"))
-            generation = std::min(generation, cpu_peak(identity.params, producer.cpu_threads(args)));
+            generation = std::min(generation, cpu_peak(identity.params, 1));
         ram.minimum = std::max(ram.minimum, sum(fixed, sum(workspace, generation)));
     }
     return ram.minimum ? std::optional{ram} : std::nullopt;
@@ -22136,7 +22161,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 (pooled_generation && other->scratch && other->pool_encoded && !other->needs_finish && other->metrics.members < other->maximum)))
         {
             preserve_fallback = true;
-            fallback_generation = std::max(fallback_generation, backend->generation_peak(other->requested, args));
+            fallback_generation = std::max(fallback_generation, backend->generation_peak(other->requested, args, false, 1));
         }
         auto fits_fallback = [&](uint64_t workspace)
         { return !preserve_fallback || group_grow::execution_singleton_fallback(args.max_ram,

@@ -1234,7 +1234,11 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     };
     uint64_t generated = 0;
     bool sampled_tables = false;
-    std::map<std::pair<FarmingDestination, FarmingConstruction::Lane>, size_t> table_by_destination;
+    // Link equal independent tables while looking them up. Searching all
+    // remaining lanes for each new table is quadratic on mixed farms.
+    struct TableLanes { size_t first, last; };
+    std::map<std::pair<FarmingDestination, FarmingConstruction::Lane>, TableLanes> table_by_destination;
+    std::vector<size_t> next_equal(destinations.size(), destinations.size());
     for (size_t lane = 0; lane < destinations.size(); ++lane)
     {
         if (lane < frozen.size())
@@ -1248,7 +1252,9 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         if (topology_value.lanes[lane] == 1)
         {
             auto shape = destinations[lane]; shape.resource = UINT64_MAX;
-            before = table_by_destination.try_emplace(std::pair{shape, publication(lane)}, lane).first->second;
+            auto& group = table_by_destination.try_emplace(std::pair{shape, publication(lane)}, TableLanes{lane, lane}).first->second;
+            before = group.first;
+            if (before != lane) { next_equal[group.last] = lane; group.last = lane; }
         }
         farming_require(schedule <= UINT64_MAX - topology_value.resource[lane], "farming schedule exhausted");
         if (before != lane) tables[lane] = tables[before];
@@ -1500,23 +1506,26 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         {
             improved = false;
             for (size_t lane = frozen.size(); lane < destinations.size(); ++lane)
-                if (search({lane})) improved = true;
+                if (tables[lane]->size() > 1 && search({lane})) improved = true;
         } while (improved);
     };
     // Match each lane's capacity forecast at a common file count. Small
     // capacity differences must not split a nearly identical fleet onto
     // a dominated coordinate-search plateau.
-    if (independent.size() > 1) search(independent);
+    // Keep fixed lanes in a common-count search when another lane has
+    // alternatives. A unit with no alternatives is already assessed.
+    auto variable_lane = [&](size_t lane) { return tables[lane]->size() > 1; };
+    if (independent.size() > 1 && std::any_of(independent.begin(), independent.end(), variable_lane)) search(independent);
     std::vector<bool> swept(destinations.size());
     bool initial_improved = false, initial_coordinates = true;
     for (size_t lane = frozen.size(); lane < destinations.size(); ++lane)
         if (topology_value.lanes[lane] != 1) initial_coordinates = false;
     for (size_t first = frozen.size(); first < destinations.size(); ++first)
     {
-        if (swept[first] || topology_value.lanes[first] != 1) continue;
+        if (swept[first] || topology_value.lanes[first] != 1 || !variable_lane(first)) continue;
         std::vector<size_t> unit;
-        for (size_t next = first; next < destinations.size(); ++next)
-            if (tables[first] == tables[next]) { unit.push_back(next); swept[next] = true; }
+        for (size_t next = first; next < destinations.size(); next = next_equal[next])
+        { unit.push_back(next); swept[next] = true; }
         if (unit.size() != 1) initial_coordinates = false;
         if (search(unit)) initial_improved = true;
     }

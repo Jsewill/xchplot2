@@ -57,21 +57,31 @@ and their tiers. Storage, CPU compression, and PCIe bandwidth are shared.
 ## CPU worker count and NUMA
 
 `--cpu-workers auto|max|N|off` sets the count **per selected NUMA node**.
-Selecting a nonzero count also opts in to CPU plotting. `auto` starts from
-four workers per node when CPU-only, or one per node beside a GPU, then
-reduces the count to fit available RAM and CPUs. `max` allows one worker
+Selecting a nonzero count also opts in to CPU plotting. By default, `auto`
+uses up to four workers per node for CPU-only jobs and one per node
+alongside a GPU. When RAM is tight, `auto` prefers fewer workers if that
+lets it use more CPU threads. `max` allows one worker
 per available logical CPU on each selected node, subject to RAM. An explicit
 `N` requests up to that many workers per node. Available host RAM and the
 Linux CPU quota limit their combined count.
 `0` or `off` disables CPU workers even with `--devices all`.
 
-Each CPU worker needs its own working set. Before each new plot, it checks
-available RAM again and waits for a peer to free memory if necessary. It
-retires after five minutes if memory stays unavailable.
-Use `--reserve-ram SIZE` to keep RAM available for other work.
+Each CPU worker generates one plot at a time. Workers on the same node
+divide its available CPUs and reserve RAM for their own tables. For example,
+two workers on a four-core allocation can use two cores each. If RAM is
+tight, the plotter can use fewer threads per plot. Use `--reserve-ram SIZE`
+to leave RAM for other applications.
 
-CPU workers run at nice +10 by default and are pinned to their selected NUMA
-node on Linux. Device enumeration and worker placement honor the inherited
+Before each new plot, a batch worker checks available RAM again. If even
+one thread cannot fit, it waits for memory to return. After five minutes
+without enough RAM and no other CPU plot in progress, the worker retires.
+A CPU-only job reports the problem. GPU workers can continue.
+
+CPU-only batches keep the priority they started with. On Linux, CPU workers
+running alongside GPUs increase their nice value by 10, up to the system
+limit of 19, to give GPU work priority. Workers use their assigned CPUs on
+the selected NUMA node.
+Device enumeration and worker placement honor the inherited
 affinity mask, including `taskset` and cpuset limits. Automatic thread budgets
 and worker offers also honor the tightest Linux cgroup CPU quota. They use
 whole CPU lanes, rounded down, with one lane for a positive quota below one CPU.
@@ -79,7 +89,7 @@ The native generator sizes its thread team from the available CPUs and
 its input size. Each worker reserves its own table memory before generation.
 The writer uses the existing shared compression pool.
 
-During repeated Linux CPU generation, the first member uses the inherited
+During repeated Linux CPU generation, the first member uses the assigned
 CPU mask and system page policy. Subsequent members of the same size,
 strength and CPU allowance compare that placement with one allowed hardware
 thread per physical core when SMT siblings are available. On hosts with

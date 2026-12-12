@@ -9,6 +9,7 @@
 
 #include "host/NumaTopology.hpp"
 #include "host/CpuPlotTuning.hpp"
+#include "host/CpuWorkerPlan.hpp"
 
 #include <cstdio>
 #include <vector>
@@ -32,6 +33,49 @@ int main()
 {
     using pos2gpu::parse_cpu_list;
     bool all_ok = true;
+
+    {
+        using namespace pos2gpu::cpu;
+        std::vector<pos2gpu::NumaNode> nodes{{3, {2, 4, 6, 8}}};
+        std::vector<unsigned> limits{2};
+        auto const one = worker_peak(22, 1, 2), two = worker_peak(22, 2, 2);
+        auto team = plan_batch_workers(22, 2, nodes, limits, 4, 2, 2 * two, true);
+        all_ok = check(team.workers.size() == 2 && team.bytes == 2 * two &&
+                       team.workers[0].lanes == 2 && team.workers[1].lanes == 2 &&
+                       eq(team.workers[0].cpus, {2, 6}) && eq(team.workers[1].cpus, {4, 8}),
+                       "two workers split one node and charge their own tables") && all_ok;
+        team = plan_batch_workers(22, 2, nodes, limits, 4, 2, 2 * two - 1);
+        all_ok = check(team.workers.size() == 2 && team.bytes == one + two &&
+                       team.workers[0].lanes == 2 && team.workers[1].lanes == 1,
+                       "a partial round of lanes stays inside the RAM cap") && all_ok;
+        team = plan_batch_workers(22, 2, nodes, limits, 4, 2, 2 * one, true);
+        all_ok = check(team.workers.size() == 1 && team.lanes == 4 && team.bytes == worker_peak(22, 4, 2),
+                       "auto avoids idling cores to fit a second set of tables") && all_ok;
+        team = plan_batch_workers(22, 2, nodes, limits, 4, 2, 2 * one);
+        all_ok = check(team.workers.size() == 2 && team.lanes == 2 && team.bytes == 2 * one,
+                       "two requested workers can use one lane each") && all_ok;
+        team = plan_batch_workers(22, 2, nodes, limits, 4, 1, UINT64_MAX);
+        all_ok = check(team.workers.size() == 1 && team.workers.front().lanes == 4,
+                       "one pending plot keeps the whole available node") && all_ok;
+        auto const floor = worker_peak(28, 1, 2);
+        team = plan_batch_workers(28, 2, nodes, limits, 4, 2, floor);
+        all_ok = check(team.workers.size() == 1 && team.bytes == floor && team.workers[0].lanes == 1 &&
+                       plan_batch_workers(28, 2, nodes, limits, 4, 2, floor - 1).workers.empty(),
+                       "one k28 lane fits at the exact minimum") && all_ok;
+        nodes.push_back({5, {9}});
+        limits.push_back(2);
+        team = plan_batch_workers(28, 3, nodes, limits, 4, 10, UINT64_MAX);
+        all_ok = check(team.workers.size() == 3 && team.workers[0].node == 3 &&
+                       team.workers[1].node == 5 && team.workers[2].node == 3 &&
+                       team.workers[0].lanes == 2 && team.workers[1].lanes == 1 && team.workers[2].lanes == 1 &&
+                       team.bytes == worker_peak(28, 2, 3) + 2 * worker_peak(28, 1, 3),
+                       "unequal sockets share the process CPU quota in round-robin order") && all_ok;
+        nodes = {{0, {}}};
+        limits = {4};
+        team = plan_batch_workers(28, 2, nodes, limits, 3, 20, UINT64_MAX);
+        all_ok = check(team.workers.size() == 3 && team.bytes == 3 * floor && team.workers[0].cpus.empty(),
+                       "a host without NUMA masks still respects the thread limit") && all_ok;
+    }
 
     // The two forms this dev box emits — verified against its real sysfs.
     all_ok = check(eq(parse_cpu_list("0"), {0}), "cpulist: single id") && all_ok;

@@ -318,7 +318,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    --cpu-workers auto|max|N|off    : how many CPU plots run concurrently\n"
         << "                                      ON EACH selected node. Naming any count\n"
         << "                                      but 0 also opts the CPU in.\n"
-        << "                                        auto (default) — 4 per node CPU-only,\n"
+        << "                                        auto (default) — up to 4 per node CPU-only,\n"
         << "                                            1 beside a GPU, trimmed to host RAM.\n"
         << "                                        max            — as many as fit in RAM,\n"
         << "                                                         capped at core count.\n"
