@@ -743,6 +743,23 @@ void native_cpu_budget()
     Backend backend; backend.mode = "cpu";
     backend.cpu_scheduler = std::make_shared<CodecScheduler>(1);
     auto const requested = identity_from(identity());
+    {
+        Backend local; local.mode = "cpu";
+        local.cpu_scheduler = std::make_shared<CodecScheduler>(12, CodecScheduler::Execution::preview);
+        auto const minimum = cpu_peak(requested.params, 1);
+        auto const wide = cpu_peak(requested.params, 12);
+        Producer probe{requested, nullptr, local, args, minimum + 1024, 1024};
+        require(wide > minimum && probe.fits(0, 0) && probe.next_peak(0) == minimum && probe.cpu_lanes == 1 &&
+                probe.fits_input(0, 0) && probe.input_peak(0) == minimum,
+                "a one-lane RAM grant must cover ordinary and prepared input generation");
+        require(!probe.fits(0, 1) && !probe.fits_input(0, 1), "CPU grant ignored retained member data");
+        probe.budget = wide + probe.fixed;
+        require(probe.fits(0, 0) && probe.cpu_lanes == 12 && probe.next_peak(0) == wide,
+                "CPU producer did not expand again after pressure cleared");
+        probe.size_cpu(0, minimum + 1, 1);
+        require(probe.cpu_lanes == 1 && probe.next_peak(0) == minimum,
+                "a pending allocation failed to narrow live CPU generation");
+    }
     std::thread::id producer;
     std::atomic<bool> started{false}, escaped{false}, released{false};
     std::atomic<unsigned> generation_checks{0};
@@ -9779,9 +9796,12 @@ int main(int argc, char** argv) try
     {
         group_farm_membership_test::run(root); return 0;
     }
+    // Saved roots and native ownership records must agree even when the
+    // test executable was invoked through a relative path such as ./test.
+    auto const parent = fs::canonical(fs::absolute(argv[0]).parent_path());
     if (argc == 2 && std::string(argv[1]) == "--farming-rebinding-only")
     {
-        auto const parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(parent);
+        require_disk_scratch(parent);
         auto name = (parent / "farming-rebinding-XXXXXX").string();
         require(::mkdtemp(name.data()), "cannot create farming rebinding test directory"); Cleanup bound_cleanup{fs::path(name)};
         farming_path_rebinding(bound_cleanup.root, input, cfg);
@@ -9790,7 +9810,7 @@ int main(int argc, char** argv) try
     }
     if (argc == 1 || std::string(argv[1]) == "--cancellation-only")
     {
-        auto const parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(parent);
+        require_disk_scratch(parent);
         auto cancellation_name = (parent / "construction-cancellation-XXXXXX").string();
         require(::mkdtemp(cancellation_name.data()), "cannot create construction cancellation fixture");
         Cleanup cancellation_cleanup{fs::path(cancellation_name)};
@@ -9808,7 +9828,7 @@ int main(int argc, char** argv) try
     {
         replot_single_member_workspace(root, input, cfg);
         // Automatic destination scratch must be on disk, even when TMPDIR is in RAM.
-        auto const parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(parent);
+        require_disk_scratch(parent);
         auto name = (parent / "replot-external-projection-XXXXXX").string();
         require(::mkdtemp(name.data()), "cannot create migration scratch projection test directory");
         Cleanup projection_cleanup{fs::path(name)};
@@ -9828,7 +9848,7 @@ int main(int argc, char** argv) try
     joined_worker_cpu(input);
     if (argc == 1 || (argc == 2 && std::string(argv[1]) == "--prepared-input-only"))
     {
-        auto const parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(parent);
+        require_disk_scratch(parent);
         auto name = (parent / "prepared-producer-XXXXXX").string();
         require(::mkdtemp(name.data()), "cannot create prepared producer test directory");
         Cleanup external_cleanup{fs::path(name)}; prepared_producer(external_cleanup.root, input);
@@ -9836,7 +9856,7 @@ int main(int argc, char** argv) try
     }
     if (farming_audit_only)
     {
-        auto const parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(parent);
+        require_disk_scratch(parent);
         auto name = (parent / "farming-audit-XXXXXX").string();
         require(::mkdtemp(name.data()), "cannot create farming audit test directory");
         Cleanup external_cleanup{fs::path(name)};
@@ -9876,7 +9896,7 @@ int main(int argc, char** argv) try
     {
         // External scratch needs physical allocation, while the existing
         // same-file cases may keep using a RAM-backed temporary directory.
-        auto const parent = fs::absolute(argv[0]).parent_path(); require_disk_scratch(parent);
+        require_disk_scratch(parent);
         auto name = (parent / "external-observation-XXXXXX").string();
         require(::mkdtemp(name.data()), "cannot create external observation test directory");
         Cleanup external_cleanup{fs::path(name)};

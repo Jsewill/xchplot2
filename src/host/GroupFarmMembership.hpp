@@ -180,56 +180,89 @@ inline FarmingAssessment expand_farming_grants(FarmingState& state, uint64_t mem
         return total >= state.max_total_members || grant[file] >= bound ? grant[file] :
             uint16_t(grant[file] + std::min<uint64_t>(bound - grant[file], state.max_total_members - total));
     };
-    auto extend = [&](size_t lane, size_t file, uint16_t high)
+    // Try the complete expansion in one assessment. Every partial grant
+    // has at most that many files, lookups and members, and no colder
+    // index cache. If the joint proposal fails, admit in priority order.
+    auto expand = [&](bool together)
     {
-        auto& grant = members[lane]; auto low = grant[file];
-        auto const& config = *state.directories[lane].grant_config;
-        while (low < high)
+        bool changed = false;
+        auto admit = [&]
         {
-            auto const candidate = uint16_t(unsigned(low) + (unsigned(high) - low + 1) / 2);
-            grant[file] = candidate;
-            if (!farming_detail::shape(config, candidate)) { high = uint16_t(candidate - 1); continue; }
+            changed = true;
+            if (together) return true;
             auto result = assess();
-            if (result.feasible) { low = candidate; accepted = std::move(result); }
-            else high = uint16_t(candidate - 1);
-        }
-        grant[file] = low;
-    };
-    auto extend_terminal = [&](size_t lane, bool minimum)
-    {
-        auto const& directory = state.directories[lane];
-        if (directory.extents.empty() || directory.extents.size() <= directory.sealed_files ||
-            directory.extents.size() <= directory.policy_files) return;
-        auto const file = directory.extents.size() - 1;
-        auto const high = maximum(lane, file);
-        extend(lane, file, minimum ? uint16_t(std::min<unsigned>(high, unsigned(members[lane][file]) + 1)) : high);
-    };
-    // Reserve a next member before another ordinal so a partial terminal keeps
-    // priority under a total-member limit. Its saved group limit, format,
-    // shape and joint admission still govern how much can be added.
-    for (size_t lane = 0; lane < state.directories.size(); ++lane)
-        if (eligible(lane)) extend_terminal(lane, true);
-    // Admit every feasible lane's next ordinal before maximizing automatic
-    // groups, so one lane cannot spend the peers' minimum future rights.
-    for (size_t lane = 0; lane < state.directories.size(); ++lane)
-    {
-        if (!eligible(lane)) continue;
-        auto const& directory = state.directories[lane]; auto& grant = members[lane];
-        uint64_t total = 0; for (auto value : grant) total = grow_add(total, value);
-        if (grant.size() <= directory.extents.size() && grant.size() < state.max_groups &&
-            total < state.max_total_members)
+            if (!result.feasible) return false;
+            accepted = std::move(result);
+            return true;
+        };
+        auto extend = [&](size_t lane, size_t file, uint16_t high)
         {
-            grant.push_back(1); auto result = assess();
-            if (!result.feasible) grant.pop_back();
-            else accepted = std::move(result);
+            auto& grant = members[lane]; auto low = grant[file];
+            auto const& config = *state.directories[lane].grant_config;
+            while (low < high)
+            {
+                auto const candidate = uint16_t(unsigned(low) + (unsigned(high) - low + 1) / 2);
+                grant[file] = candidate;
+                if (!farming_detail::shape(config, candidate)) { high = uint16_t(candidate - 1); continue; }
+                if (admit()) low = candidate;
+                else high = uint16_t(candidate - 1);
+            }
+            grant[file] = low;
+        };
+        auto extend_terminal = [&](size_t lane, bool minimum)
+        {
+            auto const& directory = state.directories[lane];
+            if (directory.extents.empty() || directory.extents.size() <= directory.sealed_files ||
+                directory.extents.size() <= directory.policy_files) return;
+            auto const file = directory.extents.size() - 1;
+            auto const high = maximum(lane, file);
+            extend(lane, file, minimum ? uint16_t(std::min<unsigned>(high, unsigned(members[lane][file]) + 1)) : high);
+        };
+        // Reserve a next member before another ordinal so a partial terminal keeps
+        // priority under a total-member limit. Its saved group limit, format,
+        // shape and joint admission still govern how much can be added.
+        for (size_t lane = 0; lane < state.directories.size(); ++lane)
+            if (eligible(lane)) extend_terminal(lane, true);
+        // Admit every feasible lane's next ordinal before maximizing automatic
+        // groups, so one lane cannot spend the peers' minimum future rights.
+        for (size_t lane = 0; lane < state.directories.size(); ++lane)
+        {
+            if (!eligible(lane)) continue;
+            auto const& directory = state.directories[lane]; auto& grant = members[lane];
+            uint64_t total = 0; for (auto value : grant) total = grow_add(total, value);
+            if (grant.size() <= directory.extents.size() && grant.size() < state.max_groups &&
+                total < state.max_total_members)
+            {
+                grant.push_back(1);
+                if (!admit()) grant.pop_back();
+            }
         }
-    }
-    for (size_t lane = 0; lane < state.directories.size(); ++lane)
+        for (size_t lane = 0; lane < state.directories.size(); ++lane)
+        {
+            if (!eligible(lane)) continue;
+            extend_terminal(lane, false);
+            auto& grant = members[lane];
+            if (grant.size() > state.directories[lane].extents.size()) extend(lane, grant.size() - 1, maximum(lane, grant.size() - 1));
+        }
+        return changed;
+    };
+    if (expand(true))
     {
-        if (!eligible(lane)) continue;
-        extend_terminal(lane, false);
-        auto& grant = members[lane];
-        if (grant.size() > state.directories[lane].extents.size()) extend(lane, grant.size() - 1, maximum(lane, grant.size() - 1));
+        bool fits = false;
+        try
+        {
+            auto joint = assess();
+            if (joint.feasible) { accepted = std::move(joint); fits = true; }
+        }
+        catch (FarmingResourceError const& error)
+        {
+            if (!error.memory_budget) throw;
+        }
+        if (!fits)
+        {
+            for (size_t lane = 0; lane < members.size(); ++lane) members[lane] = state.directories[lane].grant_extents;
+            expand(false);
+        }
     }
     for (size_t lane = 0; lane < state.directories.size(); ++lane) state.directories[lane].grant_extents = std::move(members[lane]);
     return accepted;

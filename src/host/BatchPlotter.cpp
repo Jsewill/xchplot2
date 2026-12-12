@@ -10,7 +10,7 @@
 #include "host/GroupPublication.hpp"
 #include "host/WindowsFile.hpp"
 #include "host/CpuPlotter.hpp"
-#include "host/CpuPlotMemory.hpp"
+#include "host/CpuWorkerPlan.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/VramBudget.hpp"
 #include "host/GpuPipeline.hpp"
@@ -352,11 +352,9 @@ std::optional<std::uint64_t> host_free_bytes_now()
 // external pressure — and their share was already subtracted from the budget.)
 class CpuMemoryGate {
 public:
-    enum class Verdict { Admitted, Denied };
-
-    CpuMemoryGate(std::uint64_t per_worker, std::uint64_t physical_at_start, std::uint64_t ceiling,
+    CpuMemoryGate(unsigned k, unsigned strength, std::uint64_t physical_at_start, std::uint64_t ceiling,
                   std::optional<std::uint64_t> available)
-        : per_worker_(per_worker)
+        : k_(k), strength_(strength), minimum_(cpu::worker_peak(k, 1, strength))
         , physical_at_start_(physical_at_start)
         , ceiling_(ceiling)
         // Both halves probed at the same instant, or their sum means nothing.
@@ -374,7 +372,7 @@ public:
     //
     // Two ways to be woken, and they are not the same:
     //
-    //   a peer finishing   — notifies, and is GUARANTEED to free per_worker bytes.
+    //   a peer finishing   — returns the bytes it actually reserved and notifies.
     //   the box relenting  — sends no notification at all. So poll for it, on a
     //                        1 s tick. This is the case the whole gate exists for,
     //                        and an earlier version of this function got it badly
@@ -388,8 +386,8 @@ public:
     // the grace period (five minutes) with nobody of ours
     // holding anything — that is a box that has genuinely shrunk, not a compile
     // that will end.
-    Verdict acquire(char const* who, bool quiet,
-                    std::function<bool()> const& still_wanted)
+    std::pair<unsigned, uint64_t> acquire(unsigned lanes, char const* who, bool quiet,
+                                          std::function<bool()> const& still_wanted)
     {
         using clock = std::chrono::steady_clock;
         std::unique_lock<std::mutex> lk(m_);
@@ -397,33 +395,31 @@ public:
         std::optional<clock::time_point> starved_since;
 
         for (;;) {
-            std::int64_t const budget = budget_now_locked();
-            if (static_cast<std::int64_t>(committed_ + per_worker_) <= budget) {
-                committed_ += per_worker_;
+            auto const budget = uint64_t(budget_now_locked());
+            auto const spare = budget - std::min(budget, committed_);
+            auto const grant = cpu::worker_grant(k_, strength_, lanes, spare);
+            if (grant.second <= spare) {
+                committed_ += grant.second;
                 ++holders_;
                 if (announced && !quiet) {
                     std::fprintf(stderr, "%s resumed — memory came back\n", who);
                 }
-                return Verdict::Admitted;
+                return grant;
             }
 
             // Nothing left to plot (or we are being cancelled)? Then stop waiting
             // for the memory to plot it with.
-            if (still_wanted && !still_wanted()) return Verdict::Denied;
+            if (still_wanted && !still_wanted()) return {};
 
             if (!announced && !quiet) {
                 announced = true;
-                std::int64_t const spare =
-                    budget - static_cast<std::int64_t>(committed_);
                 std::fprintf(stderr,
                     "%s waiting for memory: its next plot needs %.1f GiB, the host "
                     "has %.1f GiB to spare",
-                    who, gib(per_worker_),
-                    spare > 0 ? gib(static_cast<std::uint64_t>(spare)) : 0.0);
+                    who, gib(minimum_), gib(spare));
                 if (holders_ > 0) {
                     std::fprintf(stderr,
-                        " (%d peer%s plotting — each one finishing frees %.1f GiB)\n",
-                        holders_, holders_ == 1 ? "" : "s", gib(per_worker_));
+                        " (%d peer%s plotting)\n", holders_, holders_ == 1 ? "" : "s");
                 } else {
                     std::fprintf(stderr,
                         " and no peer of ours is holding any. Waiting up to %lld s "
@@ -437,7 +433,7 @@ public:
                 if (!starved_since) {
                     starved_since = now;
                 } else if (now - *starved_since > grace_) {
-                    return Verdict::Denied;   // the box really has shrunk
+                    return {};   // the box really has shrunk
                 }
             } else {
                 starved_since.reset();  // a peer is running; it WILL free memory
@@ -447,19 +443,19 @@ public:
         }
     }
 
-    void release()
+    void release(uint64_t bytes)
     {
         {
             std::lock_guard<std::mutex> lk(m_);
-            committed_ = committed_ > per_worker_ ? committed_ - per_worker_ : 0;
+            committed_ -= bytes;
             if (holders_ > 0) --holders_;
         }
         cv_.notify_all();  // a waiter can now re-ask
     }
 
-    std::uint64_t per_worker() const { return per_worker_; }
+    std::uint64_t minimum() const { return minimum_; }
 
-    // Only meaningful for the error message on a Denied verdict.
+    // Report the current budget if a worker times out.
     double budget_gib_now()
     {
         std::lock_guard<std::mutex> lk(m_);
@@ -495,7 +491,8 @@ private:
         return std::chrono::seconds(300);
     }
 
-    std::uint64_t const        per_worker_;
+    unsigned const             k_, strength_;
+    std::uint64_t const        minimum_;
     std::uint64_t const        physical_at_start_;
     std::uint64_t const        ceiling_;
     std::optional<std::uint64_t> baseline_sum_;
@@ -509,24 +506,13 @@ private:
 // Releases on every path out of the loop body — including the throw.
 class CpuMemoryLease {
 public:
-    CpuMemoryLease() = default;
-    explicit CpuMemoryLease(CpuMemoryGate* g) : gate_(g) {}
-    CpuMemoryLease(CpuMemoryLease&& o) noexcept : gate_(o.gate_) { o.gate_ = nullptr; }
-    CpuMemoryLease& operator=(CpuMemoryLease&& o) noexcept
-    {
-        if (this != &o) { reset(); gate_ = o.gate_; o.gate_ = nullptr; }
-        return *this;
-    }
-    CpuMemoryLease(CpuMemoryLease const&)            = delete;
+    CpuMemoryLease(CpuMemoryGate* gate, uint64_t bytes) : bytes_(bytes), gate_(gate) {}
+    CpuMemoryLease(CpuMemoryLease const&) = delete;
     CpuMemoryLease& operator=(CpuMemoryLease const&) = delete;
-    ~CpuMemoryLease() { reset(); }
-
-    void reset()
-    {
-        if (gate_) { gate_->release(); gate_ = nullptr; }
-    }
+    ~CpuMemoryLease() { if (bytes_) gate_->release(bytes_); }
 
 private:
+    uint64_t bytes_;
     CpuMemoryGate* gate_ = nullptr;
 };
 
@@ -554,6 +540,7 @@ struct LiveWorker {
     std::atomic<double>      work_start{0.0};
     std::atomic<double>      first_done{0.0};
     std::atomic<double>      last_done{0.0};
+    cpu::BatchWorker         cpu_worker{};
     std::optional<uint64_t>  gpu_host_share;
     uint64_t gpu_temp_share = UINT64_MAX;
 
@@ -1544,25 +1531,15 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
         // Pin before allocating tables or creating lanes so first-touch memory
         // and workers stay on the selected node. Restore the caller's mask on exit.
         ScopedThreadAffinity affinity_restore;
-        auto const nodes = available_numa_nodes();
-        if (nodes.size() > 1) {
-            int const want = cpu_numa_node(device_id);
-            for (auto const& n : nodes) {
-                if (n.node_id != want) continue;
-                if (!pin_thread_to_cpus(n.cpus)) {
-                    std::fprintf(stderr,
-                        "%s could not pin to NUMA node %d — running unpinned "
-                        "(slower on a multi-socket host, but not wrong)\n",
-                        log_prefix.c_str(), want);
-                } else if (opts.verbose) {
-                    // Report the effective set, including any enclosing CPU affinity restriction.
-                    auto const got = current_thread_cpus();
-                    std::fprintf(stderr, "%s pinned to NUMA node %d (cpus %s)\n",
-                                 log_prefix.c_str(), want,
-                                 got.empty() ? "unreadable"
-                                             : format_cpu_list(got).c_str());
-                }
-                break;
+        auto const& worker = live.workers[worker_id].cpu_worker;
+        if (!worker.cpus.empty() && worker.cpus != current_thread_cpus()) {
+            if (!pin_thread_to_cpus(worker.cpus)) {
+                std::fprintf(stderr, "%s could not pin to NUMA node %d — keeping the assigned lane limit\n",
+                             log_prefix.c_str(), worker.node);
+            } else if (opts.verbose) {
+                auto const got = current_thread_cpus();
+                std::fprintf(stderr, "%s pinned to NUMA node %d (cpus %s)\n", log_prefix.c_str(), worker.node,
+                             got.empty() ? "unreadable" : format_cpu_list(got).c_str());
             }
         }
 
@@ -1631,39 +1608,19 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 }
             }
 
-            CpuMemoryLease lease;
-            if (live.cpu_gate) {
-                if (live.cpu_gate->acquire(log_prefix.c_str(), opts.quiet,
-                                           still_wanted) ==
-                    CpuMemoryGate::Verdict::Admitted) {
-                    lease = CpuMemoryLease(live.cpu_gate.get());
-                } else if (!still_wanted()) {
-                    break;  // the batch is over, or cancelled — nothing to fund
-                } else {
-                    // Denied: the box has been too small for a single plot,
-                    // continuously, for the whole grace period, with no peer of
-                    // ours holding anything it could give back.
-                    if (live.gpu_peer_present) {
-                        // The GPUs are fine and still have a queue to drain. Leave
-                        // quietly rather than taking the whole batch down.
-                        std::fprintf(stderr,
-                            "%s retiring: the host no longer has room for a %.1f "
-                            "GiB plot (%.1f GiB free to us). The GPU workers "
-                            "continue.\n",
-                            log_prefix.c_str(),
-                            static_cast<double>(live.cpu_gate->per_worker()) /
-                                (1024.0 * 1024.0 * 1024.0),
-                            live.cpu_gate->budget_gib_now());
-                        break;
-                    }
-                    // Nothing else can make progress. Say so instead of spinning.
-                    throw std::runtime_error(
-                        "CPU worker: the host no longer has room for a plot at "
-                        "this k — something else on this machine took the memory "
-                        "since the batch started, and there is no GPU worker to "
-                        "fall back on. Lower --cpu-workers, lower -k, or free "
-                        "memory.");
+            auto const [lanes, bytes] = live.cpu_gate->acquire(worker.lanes, log_prefix.c_str(), opts.quiet, still_wanted);
+            CpuMemoryLease lease(live.cpu_gate.get(), bytes);
+            if (!lanes) {
+                if (!still_wanted()) break;
+                if (live.gpu_peer_present) {
+                    std::fprintf(stderr,
+                        "%s retiring: one CPU lane needs %.1f GiB (%.1f GiB available). GPU workers continue.\n",
+                        log_prefix.c_str(), double(live.cpu_gate->minimum()) / (1024.0 * 1024.0 * 1024.0),
+                        live.cpu_gate->budget_gib_now());
+                    break;
                 }
+                throw std::runtime_error("CPU worker: insufficient host RAM for one CPU lane after waiting five minutes. "
+                                         "Free memory and resume the batch.");
             }
 
             std::size_t const i = shared_idx
@@ -1675,7 +1632,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             try {
                 if (skip_existing(i, res, t_start)) continue;
                 std::uint64_t const plot_bytes =
-                    run_one_plot_cpu(entries[i], opts);
+                    run_one_plot_cpu(entries[i], opts, lanes);
                 ++res.plots_written;
                 double const completion_offset = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_start).count();
@@ -2675,11 +2632,8 @@ struct GpuHostReservations {
 
 // How many bytes the CPU workers may collectively hold, at batch start.
 //
-// One expression, two users: the start-of-batch gate divides it by the per-worker
-// peak to pick N, and CpuMemoryGate carries it as the baseline it tracks external
-// pressure against. If they disagreed about what "budget" means, the live gate
-// would spend the batch either denying workers the static gate had already
-// approved, or approving ones it had not.
+// Use the same GPU reservation and process ceiling when selecting CPU
+// workers and when checking live memory before each plot.
 std::uint64_t cpu_budget_ceiling(BatchOptions const& opts, int k, int strength, GpuHostReservations const& gpus)
 {
     if (!opts.has_max_host_ram) return INT64_MAX;
@@ -2751,9 +2705,10 @@ int cpu_target_for_gpu_rate(double s_gpu_seconds)
 //   N > 0               : up to N per node, within host RAM and CPU quota.
 //
 int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostReservations const& gpus,
-                         std::vector<NumaNode> const& nodes, std::vector<int>& node_limits,
+                         std::vector<NumaNode> const& nodes, size_t jobs, cpu::BatchTeam& team,
                          std::string* note)
 {
+    team = {};
     int const asked = opts.cpu_workers;
     if (asked == 0 || nodes.empty()) return 0;  // --cpu-workers 0, or no CPU selected
 
@@ -2761,33 +2716,29 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
     bool const is_max  = (asked == kCpuWorkersMax);
     if (asked < 0 && !is_auto && !is_max) return 0;  // unknown sentinel: be safe
 
-    int const host_cores = int(std::max(1u, available_cpu_threads()));
-    // A node only reports an empty cpu list when the kernel has no NUMA sysfs at
-    // all (host_numa_nodes then synthesises one node meaning "the machine"). A
-    // single-node CONFIG_NUMA host — the common case — DOES list its cpus, so
-    // this fallback is for the sysfs-less host, not the single-socket one.
-    auto node_cores = [&](NumaNode const& n) {
-        return n.cpus.empty() ? host_cores : std::min(host_cores, static_cast<int>(n.cpus.size()));
-    };
-
-    // Only `auto` is GPU-aware. `max` and an exact N are the caller saying what
-    // they want; this is the one setting that asked US to choose, so it is the
-    // only one entitled to change its mind about the answer.
+    unsigned const host_cores = std::max(1u, available_cpu_threads());
     auto const gpu_count = gpus.floors.size();
     bool const gpu_peer = gpu_count > 0;
-    int knee = 0;
+    std::vector<unsigned> node_limits;
+    unsigned knee = 0;
     uint64_t total = 0;
     for (auto const& node : nodes) {
-        auto const cores = node_cores(node);
-        auto const automatic = cpu_worker_auto_count(cores, gpu_peer);
+        auto const cores = node.cpus.empty() ? host_cores : std::min(host_cores, unsigned(node.cpus.size()));
+        unsigned const automatic = cpu_worker_auto_count(cores, gpu_peer);
         knee += automatic;
-        node_limits.push_back(is_auto ? automatic : is_max ? cores : asked);
-        total += unsigned(node_limits.back());
+        node_limits.push_back(is_auto ? automatic : is_max ? cores : std::min(cores, unsigned(asked)));
+        total += node_limits.back();
     }
-    auto const concurrency = is_auto || is_max ? unsigned(host_cores) :
-        group_grow::profile_detail::cgroup_cpu_limit(INT_MAX);
-    int const target = int(std::min<uint64_t>(total, concurrency));
-    knee = std::min(knee, target);
+    auto const concurrency = host_cores;
+    if (opts.has_max_host_ram && !opts.max_host_ram) jobs = std::min<size_t>(jobs, 1);
+    auto const available = host_free_bytes_now();
+    if (!available && !opts.has_max_host_ram && is_max) jobs = std::min<size_t>(jobs, knee);
+    auto const target = std::min<uint64_t>({total, concurrency, jobs});
+    auto const ceiling = cpu_budget_ceiling(opts, k, strength, gpus);
+    auto const budget = cpu_budget_bytes(available, ceiling, gpus);
+    team = cpu::plan_batch_workers(k, strength, nodes, node_limits, host_cores, jobs, budget, is_auto);
+    auto const fits = team.workers.size();
+    auto const minimum = cpu::worker_peak(k, 1, strength);
 
     auto gib = [](std::uint64_t b) {
         char buf[32];
@@ -2796,29 +2747,8 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
         return std::string(buf);
     };
 
-    std::uint64_t const per_worker = cpu_worker_peak_bytes(k, strength);
-    auto const available = host_free_bytes_now();
-    auto const free_now = available.value_or(0);
-    if (!available && !opts.has_max_host_ram) {
-        // The probe failed (no /proc/meminfo? a kernel older than 3.14?). Do not
-        // silently drop the CPU over a failure to READ memory — grant the knee
-        // (auto/max) or the exact N, and say so.
-        int const n = (is_auto || is_max) ? knee : target;
-        if (note) {
-            *note = "could not read host memory — running " + std::to_string(n) +
-                    " CPU worker(s) ungated (each needs ~" +
-                    std::to_string(per_worker >> 30) + " GiB at k=" +
-                    std::to_string(k) + ")";
-        }
-        return n;
-    }
-
-    auto const ceiling = cpu_budget_ceiling(opts, k, strength, gpus);
-    auto const budget = cpu_budget_bytes(available, ceiling, gpus);
-    int const ram_fits = int(std::min<uint64_t>(budget / per_worker, INT_MAX));
-    int const fits = std::min(target, ram_fits);
-
     if (note) {
+        auto const host = available ? ", host has " + gib(*available) + " GiB available" : ", available host RAM unknown";
         auto reserves = [&](std::string& s) {
             if (opts.has_max_host_ram) s += ", --max-host-ram " + (opts.max_host_ram ? std::to_string(opts.max_host_ram) + " bytes" : "min");
             if (gpu_count > 0) {
@@ -2831,68 +2761,29 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
             }
         };
 
-        if ((is_auto || is_max) && fits > 0) {
-            // A new opt-OUT default, so say what it picked and why, once.
-            *note = (is_max ? "filling RAM: " : "auto: ") + std::to_string(fits) +
-                    " CPU worker" + (fits == 1 ? "" : "s") + " (each " +
-                    gib(per_worker) + " GiB at k=" + std::to_string(k) +
-                    ", host has " + gib(free_now) + " GiB available";
-            reserves(*note);
-            *note += ")";
-            if (is_auto && ram_fits < knee) {
-                *note += " — RAM holds " + std::to_string(fits) + " of the ~" +
-                         std::to_string(knee) + " that help here";
+        std::string detail;
+        if (fits) {
+            auto const lanes = team.lanes;
+            detail = std::to_string(fits) + " CPU worker" + (fits == 1 ? "" : "s") +
+                " sharing " + std::to_string(lanes) + " CPU lane" + (lanes == 1 ? "" : "s") +
+                ", " + gib(team.bytes) + " GiB total at k=" + std::to_string(k);
+            if (fits < target) {
+                if (is_auto && fits < budget / minimum)
+                    detail += " (auto chose fewer workers to use more CPU threads)";
+                else
+                    detail += " (RAM fits " + std::to_string(fits) + " of " + std::to_string(target) + " workers)";
             }
-            // Why this is not the ~4 the CPU-only tuning would predict. Said
-            // here rather than left to the release notes because the number
-            // visibly disagrees with the knee documented on --cpu-workers, and
-            // a user who reads both without this deserves to think it is a bug.
-            if (is_auto && gpu_peer && pos2gpu::plot_runtime_options().adaptive_cpu) {
-                *note += " — spawned beside a GPU for the adaptive governor to "
-                         "throttle: only as many run as the GPU's measured plot "
-                         "rate justifies (1 on a fast card, up to the knee on a "
-                         "slow one)";
-            } else if (is_auto && gpu_peer) {
-                *note += " — held to 1 per node beside a GPU: the CPU-only knee "
-                         "(~4) measures what extra workers add, not what they "
-                         "cost the GPU's FSE consumer (4 of them ran 2.39x "
-                         "slower than the GPU alone on a 4090)";
-            }
-            *note += is_auto && gpu_peer
-                         ? ". --cpu-workers N to override, 0 to disable"
-                         : ". --cpu-workers 0 to disable";
-        // Auto used to stay silent here, because auto was the DEFAULT and
-        // declining to add CPU workers nobody asked for is not news. Under the
-        // opt-in it is: reaching auto at all means the CPU was requested, so
-        // resolving to zero is a request going unhonoured and has to be said —
-        // not least because the "nothing to plot on" throw quotes this note.
-        } else if ((is_max || is_auto) && fits == 0) {
-            *note = "no CPU worker fits: each needs " + gib(per_worker) +
-                    " GiB at k=" + std::to_string(k) + ", host has " +
-                    gib(free_now) + " GiB available";
-            reserves(*note);
-        // `target`, not `asked`: both sides must be host-wide totals. asked is
-        // per node, so on a 2-node box `--cpu-workers 4` that trimmed to 5 would
-        // compare 5 < 4, call it a success, and never mention losing 3 workers.
-        } else if (!is_auto && !is_max && fits < target) {
-            *note = "asked for " + std::to_string(target) + " CPU worker" +
-                    (target == 1 ? "" : "s") +
-                    (nodes.size() > 1 ? " (" + std::to_string(asked) + " on each of " +
-                                            std::to_string(nodes.size()) + " nodes)"
-                                      : "") +
-                    " but " +
-                    (fits == 0 ? std::string("none fit")
-                               : "only " + std::to_string(fits) +
-                                     (fits == 1 ? " fits" : " fit")) +
-                    ": each needs " + gib(per_worker) + " GiB at k=" +
-                    std::to_string(k) + ", host has " + gib(free_now) +
-                    " GiB available";
-            reserves(*note);
+            if (is_auto && gpu_peer && pos2gpu::plot_runtime_options().adaptive_cpu)
+                detail += " — active count follows GPU throughput";
+        } else {
+            detail = "no CPU worker fits: one lane needs at least " + std::to_string(minimum) +
+                " bytes at k=" + std::to_string(k);
         }
-        if (total > concurrency) {
-            if (!note->empty()) *note += "; ";
-            *note += "process CPU capacity limits the job to " + std::to_string(concurrency) + " CPU worker(s)";
-        }
+        if (!note->empty()) *note += "; ";
+        *note += detail + host;
+        reserves(*note);
+        if (total > concurrency)
+            *note += "; process CPU capacity limits the job to " + std::to_string(concurrency) + " CPU worker(s)";
     }
     return fits;
 }
@@ -2971,7 +2862,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 strength,
                                        std::string*        gate_note,
                                        std::vector<std::string>* rejected,
-                                       GpuHostReservations& gpus, bool multiple_rows = true,
+                                       GpuHostReservations& gpus, cpu::BatchTeam& cpus, size_t jobs = SIZE_MAX,
                                        BatchResult const& prior = {})
 {
     validate_plot_parameters(k, strength);
@@ -3114,21 +3005,16 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
         }
     }
 
-    // Every CPU worker is one more CPU-node id in the list — the work-queue needs
-    // no idea several of them share a socket, because what they share (cores,
-    // memory bandwidth) is not something it arbitrates. Resolved per node
-    // (auto/max/exact) and RAM-trimmed host-wide.
+    // A change to the admitted GPU set also changes CPU headroom.
     auto const candidates = device_ids;
     auto const hardware_rejections = rejected ? rejected->size() : 0;
     auto const node_note = gate_note ? *gate_note : std::string{};
-    std::vector<int> node_limits;
     auto place_workers = [&] {
         gpus = {};
         if (rejected) rejected->resize(hardware_rejections);
         if (gate_note) *gate_note = node_note;
         device_ids = admit_gpu_host_floors(candidates, host_floors, opts, k, gpus, rejected);
-        node_limits.clear();
-        return cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, node_limits, gate_note);
+        return cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, jobs, cpus, gate_note);
     };
     int cpu_count = place_workers();
 
@@ -3137,7 +3023,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     std::map<int, uint64_t> temp_limits;
     for (auto const& [id, input] : disk_floor_inputs) temp_limits.emplace(id, UINT64_MAX);
     if (!disk_floor_inputs.empty() && gpus.floors.size() + cpu_count > 1) {
-        auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_count * cpu_worker_peak_bytes(k, strength)));
+        auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpus.bytes));
         std::vector<int> users;
         std::vector<SpillSpaceRequest> requests;
         bool check_mapping = false;
@@ -3149,7 +3035,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             input.budget = shares.at(id);
             auto const memory = plan_host_ram_spill(input, /*allow_disk=*/false);
             bool const required = memory.floor_bytes > input.budget;
-            auto const plan = opts.has_max_host_ram || multiple_rows || required ? plan_host_ram_spill(input) : memory;
+            auto const plan = opts.has_max_host_ram || jobs > 1 || required ? plan_host_ram_spill(input) : memory;
             users.push_back(id);
             requests.push_back({plan.disk_extent, required, input});
             // Rebalancing can make a mapped table useful even if the first grant did not need it.
@@ -3181,18 +3067,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     }
     gpus.temp_limits = std::move(temp_limits);
 
-    // Round-robin across the selected nodes rather than filling one at a time:
-    // the RAM trim is host-wide, so when it cuts the total the survivors should
-    // still be spread over the sockets instead of piling onto node 0 — which is
-    // the arrangement the pinning exists to avoid.
-    int placed = 0;
-    for (int round = 0; placed < cpu_count; ++round) {
-        for (size_t i = 0; i < cpu_nodes.size() && placed < cpu_count; ++i) {
-            if (round >= node_limits[i]) continue;
-            device_ids.push_back(cpu_device_id(cpu_nodes[i].node_id));
-            ++placed;
-        }
-    }
+    for (auto const& worker : cpus.workers) device_ids.push_back(cpu_device_id(worker.node));
     return device_ids;
 }
 
@@ -3200,10 +3075,11 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts, int k, int stre
     std::string* gate_note, std::vector<std::string>* rejected)
 {
     GpuHostReservations gpus;
-    if (opts.pci_device_tiers.empty()) return resolve_batch_devices(opts, k, strength, gate_note, rejected, gpus);
+    cpu::BatchTeam cpus;
+    if (opts.pci_device_tiers.empty()) return resolve_batch_devices(opts, k, strength, gate_note, rejected, gpus, cpus);
     auto bound = opts;
     bind_batch_pci_devices(bound, list_gpu_devices());
-    return resolve_batch_devices(bound, k, strength, gate_note, rejected, gpus);
+    return resolve_batch_devices(bound, k, strength, gate_note, rejected, gpus, cpus);
 }
 
 // Drop selected GPUs that cannot actually run kernels, so one bad device does
@@ -3493,8 +3369,9 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     std::string gate_note;
     std::vector<std::string> rejected;
     GpuHostReservations gpus;
+    cpu::BatchTeam cpus;
     std::vector<int> device_ids =
-        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, entries.size() > 1, prior);
+        resolve_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, cpus, entries.size(), prior);
     if (device_ids.empty() && !prior.lost_gpu_devices.empty() && !opts.cpu_selected()) return {};
     for (auto const& reason : rejected)
         std::fprintf(stderr, "[batch] device dropped — %s\n", reason.c_str());
@@ -3613,17 +3490,18 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     // caller thread — identical control flow to pre-multi-GPU except
     // for the optional thread-local device bind at the top of the
     // slice.
-    // The live memory gate, shared by every CPU worker. Re-asks at each plot
-    // boundary what the start-of-batch gate could only ask once — see
-    // CpuMemoryGate. Only built when there is a CPU worker to gate, and skipped
-    // whenever a CPU worker can take a member.
-    auto make_cpu_gate = [&]()
+    // Bind the same placement used to divide RAM between CPUs and GPUs.
+    // The shared gate can narrow a plot's team under live memory pressure.
+    auto make_cpu_gate = [&](BatchProgress& live)
         -> std::unique_ptr<CpuMemoryGate> {
         if (cpu_workers_placed == 0) return nullptr;
         auto const ceiling = std::min<uint64_t>(INT64_MAX, cpu_budget_ceiling(opts, pool_k, pool_strength, gpus));
         auto const available = host_free_bytes_now();
         auto const physical = cpu_budget_bytes(available, INT64_MAX, gpus);
-        return std::make_unique<CpuMemoryGate>(cpu_worker_peak_bytes(pool_k, pool_strength), physical, ceiling, available);
+        size_t index = 0;
+        for (size_t i = 0; i < device_ids.size(); ++i)
+            if (is_cpu_device(device_ids[i])) live.workers[i].cpu_worker = std::move(cpus.workers.at(index++));
+        return std::make_unique<CpuMemoryGate>(pool_k, pool_strength, physical, ceiling, available);
     };
     auto run_selected_cpus = [&] {
         auto cpu_opts = requested;
@@ -3636,7 +3514,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     if (device_ids.size() <= 1) {
         int const dev = device_ids.empty() ? kDefaultGpuId : device_ids[0];
         BatchProgress live(1, total, prior);
-        live.cpu_gate = make_cpu_gate();
+        live.cpu_gate = make_cpu_gate(live);
         BatchResult r;
         try { r = run_batch_slice(entries, opts, dev, 0, live, nullptr, &t_start); }
         catch (std::exception const& e) {
@@ -3697,10 +3575,10 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
                                      : kGpuPlotSecondsPrior * scale;
     }
 
-    live.cpu_gate = make_cpu_gate();
+    live.cpu_gate = make_cpu_gate(live);
     // Reserve each GPU's selected tier before dividing spare RAM. Equal total
     // shares can starve one tier while its lighter peer has unused headroom.
-    auto const cpu_bytes = cpu_workers_placed * cpu_worker_peak_bytes(pool_k, pool_strength);
+    auto const cpu_bytes = cpus.bytes;
     auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_bytes));
     for (size_t i = 0; i < N; ++i) {
         auto it = shares.find(device_ids[i]);
