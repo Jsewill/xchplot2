@@ -59,6 +59,8 @@ On December 11 the RTX 4090 averaged **2.127 and 2.122 s/plot** on native CUDA P
 ### CPU plotting measurements
 
 - <a name="native-cpu-plotting"></a>[Native CPU plotting](guides/measurements/processors.md#native-cpu-plotting)
+- [Batched CPU lookups on six cores](guides/measurements/processors.md#batched-cpu-lookups-on-six-cores)
+- [Farm planning on one CPU core](guides/measurements/processors.md#farm-planning-on-one-cpu-core)
 - <a name="batched-cpu-matching"></a>[Batched CPU matching](guides/measurements/processors.md#batched-cpu-matching)
 - <a name="initial-native-cpu-measurements"></a>[Initial native CPU measurements](guides/measurements/processors.md#initial-native-cpu-measurements)
 

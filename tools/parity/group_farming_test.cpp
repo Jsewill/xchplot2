@@ -697,6 +697,19 @@ void test_frozen_expansion()
     rejects([&] { farming_plan(config, {a, b, added}, 64ull << 20, exhausted); },
         "reused candidate table bypassed identity schedule exhaustion");
 }
+void test_chunk_shapes()
+{
+    FarmingConfig config;
+    for (config.k = 18; config.k <= 28; config.k += 2)
+        for (unsigned members = 1; members <= UINT16_MAX; ++members)
+        {
+            auto const rice = std::round(std::log2(std::floor(std::sqrt(357.0L * members))));
+            auto const center = std::floor(60301.0L * members / 256);
+            auto const chunk = 8 * (config.k + 1.45L) * members;
+            auto const bits = rice + std::floor(std::fabs(chunk - center) / std::ldexp(1.0L, int(rice))) + 2;
+            check(farming_detail::shape(config, members) == (bits <= 64), "modeled chunk boundary changed");
+        }
+}
 void test_extent_admission()
 {
     FarmingConfig c;
@@ -741,16 +754,22 @@ void test_extent_admission()
     auto cold = farming_assess(c, {hdd()}, plan.destinations, counts);
     check(cold.response_bound_seconds >= warm.response_bound_seconds, "cache growth reduced bound");
     counts[0].resize(farming_detail::maximum_files + 1, 2);
+    auto large = farming_assess(c, {hdd()}, plan.destinations, counts, 1024 * 1024);
+    check(large.max_eligible_families_per_resource == 1025, "large extent lost its partial final family");
     bool bounded = false;
     try
     {
-        farming_assess(c, {hdd()}, plan.destinations, counts, 1024 * 1024);
+        farming_assess(c, {hdd()}, plan.destinations, counts, large.planning_memory_bytes - 1);
     }
     catch (FarmingResourceError const& error)
     {
         bounded = error.memory_budget;
     }
     check(bounded, "a complete large extent escaped its event memory grant");
+    c.k = 18;
+    farming_assess(c, {hdd()}, plan.destinations, {{93, 93, 93}});
+    rejects([&] { farming_assess(c, {hdd()}, plan.destinations, {{93, 92, 93}}); },
+            "a larger file in the same family hid an invalid chunk shape");
     c = {};
     c.deadline_seconds = 20;
     c.challenge_seconds = 0.1L;
@@ -1477,6 +1496,39 @@ void test_cached_search_boundary()
     check(single.feasible && single.candidates_evaluated == 2,
           "unchanged complete singleton sweep repeated its coordinate pass");
 }
+void test_independent_schedule()
+{
+    FarmingConfig config;
+    config.max_eligible_families_per_resource = 10;
+    auto drive = hdd();
+    drive.resource = 7;
+    FarmingDrivePlan plan;
+    // Short opening, full groups and a shorter run can all meet in
+    // the same family, or straddle the end of different families.
+    plan.files = 9; plan.total_members = 2 + 8 * 71 + 2; plan.opening_members = 2; plan.group_members = 72;
+    for (uint16_t slots : {1, 2, 3, 4, 8, 9})
+    {
+        plan.collection_slots = slots;
+        auto single = forecast(config, {drive}, {plan});
+        auto counts = extents({plan});
+        auto recorded = farming_assess(config, {drive}, {plan}, counts);
+        // An empty second lane with twice the slots forces the shared
+        // schedule sweep while preserving every occupied family.
+        auto shared = plan;
+        shared.collection_slots *= 2; shared.resource_lanes = 2;
+        auto empty = shared;
+        empty.resource_rank = 1;
+        counts.emplace_back();
+        auto swept = farming_assess(config, {drive, drive}, {shared, empty}, counts);
+        for (auto const* assessment : {&single, &recorded})
+            check(assessment->feasible == swept.feasible &&
+                      assessment->max_eligible_families_per_resource == swept.max_eligible_families_per_resource &&
+                      assessment->response_bound_seconds == swept.response_bound_seconds &&
+                      assessment->dynamic_work_seconds_per_sp == swept.dynamic_work_seconds_per_sp &&
+                      assessment->reader_memory_bytes == swept.reader_memory_bytes,
+                  "independent schedule differs from a shared family sweep");
+    }
+}
 void test_extent_member_churn()
 {
     FarmingConfig config;
@@ -1719,6 +1771,7 @@ int main()
         test_filter_exclusion();
         test_storage_profiles();
         test_frozen_expansion();
+        test_chunk_shapes();
         test_extent_admission();
         test_planning_memory_boundaries();
         test_cohort_costs();
@@ -1734,6 +1787,7 @@ int main()
         test_cached_search_boundary();
         test_cached_comparison_bound();
         test_large_automatic_layout();
+        test_independent_schedule();
         test_extent_member_churn();
         test_explicit_family_tradeoff();
         test_sparse_automatic_search();

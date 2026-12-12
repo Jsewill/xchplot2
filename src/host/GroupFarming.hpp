@@ -2,6 +2,7 @@
 // The certificate covers every modeled filter sequence, not unmeasured hardware.
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <compare>
 #include <cstdint>
@@ -431,10 +432,15 @@ inline uint64_t construction_extent(FarmingConstruction const& construction, siz
 inline bool shape(FarmingConfig const& config, unsigned members)
 {
     if (!members) return true;
-    long double const rice = std::round(std::log2(std::floor(std::sqrt(357.0L * members))));
-    long double const center = std::floor(60301.0L * members / 256);
-    long double const chunk = 8 * (config.k + 1.45L) * members;
-    return rice + std::floor(std::fabs(chunk - center) / std::ldexp(1.0L, int(rice))) + 2 <= 64;
+    // Rounding log2(root) switches at odd powers of two in root squared.
+    auto const root = uint64_t(std::sqrt(357.0 * members));
+    auto const rice = std::bit_width(root * root) / 2;
+    // Express the modeled chunk and its integer center in fifths of a
+    // byte. The quotient must fit in the remaining 64 - rice - 2 bits.
+    auto const center = 5 * (60301ull * members / 256);
+    auto const chunk = (40ull * config.k + 58) * members;
+    auto const distance = chunk > center ? chunk - center : center - chunk;
+    return distance < (5ull * (63 - rice) << rice);
 }
 inline void validate(FarmingConfig const& config, std::vector<FarmingDestination> const& destinations)
 {
@@ -602,6 +608,69 @@ struct CohortServices
     bool individual(size_t lane) const { return legacy.empty() || !legacy[lane]; }
     FarmingConfig const& cost(size_t lane) const { return individual(lane) ? configs[lane] : *legacy[lane]; }
 };
+// A recorded lane can issue at most one lookup per family. Keep a
+// separate interval for each family so that different lanes and cohorts
+// still meet at exactly the same boundaries in the service calculation.
+inline uint64_t assessment_events(FarmingDrivePlan const& plan, uint64_t files, bool recorded)
+{
+    if (plan.resource_lanes > plan.collection_slots) return product(files, 2);
+    if (!recorded) return plan.opening_members ? 6 : 4;
+    return files ? product(plan.family(files - 1) + 1, 2) : 0;
+}
+template<class Emit>
+inline void assessment_intervals(FarmingConfig const& config, FarmingDrivePlan const& plan,
+    std::vector<uint16_t> const* extents, uint64_t& total, Emit emit)
+{
+    auto check = [&](uint16_t members)
+    {
+        farming_require(members && shape(config, members), "farming extent has an invalid modeled chunk shape");
+    };
+    auto interval = [&](uint64_t first, uint64_t last, uint16_t members)
+    {
+        if (first == last) return;
+        check(members);
+        auto const begin = plan.family(first), end = plan.family(last - 1);
+        farming_require(end != UINT64_MAX, "farming family extent overflows");
+        emit(begin, end + 1, members);
+    };
+    if (!extents)
+    {
+        if (plan.resource_lanes > plan.collection_slots)
+            for (uint64_t file = 0; file < plan.files; ++file)
+            {
+                auto const members = plan.file_members(file);
+                interval(file, file + 1, members); add(total, members);
+            }
+        else if (plan.files)
+        {
+            add(total, plan.total_members);
+            plan.member_runs(interval);
+        }
+        return;
+    }
+    // All costs within one lane increase with the member count. Only
+    // the largest group can set the family bound, but every group still
+    // contributes to total work and must have an encodable shape.
+    uint16_t previous = 0;
+    for (uint64_t first = 0; first < extents->size();)
+    {
+        auto const position = plan.resource_file(first);
+        auto const family = position / plan.collection_slots;
+        auto const remaining = plan.collection_slots - 1 - position % plan.collection_slots;
+        auto const count = std::min<uint64_t>(extents->size() - first, 1 + remaining / plan.resource_lanes);
+        farming_require(family != UINT64_MAX, "farming family extent overflows");
+        uint16_t largest = 0;
+        for (auto members : std::span(*extents).subspan(first, count))
+        {
+            if (!members || members != previous) check(members);
+            previous = members;
+            largest = std::max(largest, members);
+            add(total, members);
+        }
+        emit(family, family + 1, largest);
+        first += count;
+    }
+}
 inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector<FarmingDestination> const& destinations,
     std::vector<FarmingDrivePlan> const& layouts, std::vector<std::vector<uint16_t>> const* extents,
     PlanningMemory& memory, AssessmentTopology const* prepared, CohortServices services)
@@ -624,9 +693,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     {
         validate(services.configs[lane], {});
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
-        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots)
-            add(event_count, product(count, 2));
-        else add(event_count, layouts[lane].opening_members ? 6 : 4);
+        add(event_count, assessment_events(layouts[lane], count, extents != nullptr));
         indexes += count * std::ldexp(8.0L, services.cost(lane).k - 6);
     }
     uint64_t bytes = 64 * 1024;
@@ -670,26 +737,12 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
         item.chunk_per_member = 4 * 64 * (cost.k + 1.45L) / 8;
         item.files = extents ? (*extents)[lane].size() : plan.files;
         add(resources[resource].files, item.files);
-        auto interval = [&](uint64_t begin_file, uint64_t end_file, uint16_t members)
-        {
-            if (begin_file == end_file) return;
-            farming_require(members && shape(parameters, members), "farming extent has an invalid modeled chunk shape");
-            uint64_t const begin = plan.family(begin_file), end = plan.family(end_file - 1);
-            farming_require(end != UINT64_MAX, "farming family extent overflows");
-            events.push_back({begin, plan.schedule, resource, lane, members, false});
-            events.push_back({end + 1, plan.schedule, resource, lane, members, true});
-        };
-        if (extents || plan.resource_lanes > plan.collection_slots)
-            for (uint64_t file = 0; file < item.files; ++file)
+        assessment_intervals(parameters, plan, extents ? &(*extents)[lane] : nullptr, item.members,
+            [&](uint64_t begin, uint64_t end, uint16_t members)
             {
-                uint16_t const members = extents ? (*extents)[lane][size_t(file)] : plan.file_members(file);
-                interval(file, file + 1, members); add(item.members, members);
-            }
-        else if (item.files)
-        {
-            item.members = plan.total_members;
-            plan.member_runs(interval);
-        }
+                events.push_back({begin, plan.schedule, resource, lane, members, false});
+                events.push_back({end, plan.schedule, resource, lane, members, true});
+            });
     }
     std::sort(events.begin(), events.end(), [](CohortEvent const& a, CohortEvent const& b)
     { return std::tie(a.resource, a.schedule, a.family, a.lane, a.members, a.end) <
@@ -815,8 +868,8 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     {
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
         add(files, count);
-        if (extents || layouts[lane].resource_lanes > layouts[lane].collection_slots) add(event_count, product(count, 2));
-        else add(event_count, layouts[lane].opening_members ? 6 : 4);
+        if (layouts[lane].resource_lanes > 1)
+            add(event_count, assessment_events(layouts[lane], count, extents != nullptr));
     }
     uint64_t bytes = 64 * 1024;
     add(bytes, product(event_count, sizeof(Event) + 8));
@@ -855,27 +908,32 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
         auto& resource = resources[resource_index];
         uint64_t const count = extents ? (*extents)[lane].size() : plan.files;
         add(resource.files, count);
-        auto interval = [&](uint64_t first, uint64_t last, uint16_t members)
-        {
-            if (first == last) return;
-            farming_require(members && shape(parameters, members), "farming extent has an invalid modeled chunk shape");
-            uint64_t const begin = plan.family(first), end = plan.family(last - 1);
-            farming_require(end != UINT64_MAX, "farming family extent overflows");
-            events.push_back({begin, plan.schedule, resource_index, members, false});
-            events.push_back({end + 1, plan.schedule, resource_index, members, true});
-            resource.largest = std::max(resource.largest, members);
-        };
-        if (extents || plan.resource_lanes > plan.collection_slots)
-            for (uint64_t file = 0; file < count; ++file)
+        uint64_t previous_end = 0;
+        uint16_t previous_max = 0;
+        assessment_intervals(parameters, plan, extents ? &(*extents)[lane] : nullptr, resource.members,
+            [&](uint64_t begin, uint64_t end, uint16_t members)
             {
-                uint16_t const members = extents ? (*extents)[lane][size_t(file)] : plan.file_members(file);
-                interval(file, file + 1, members); add(resource.members, members);
-            }
-        else if (count)
-        {
-            add(resource.members, plan.total_members);
-            plan.member_runs(interval);
-        }
+                resource.largest = std::max(resource.largest, members);
+                if (plan.resource_lanes > 1)
+                {
+                    events.push_back({begin, plan.schedule, resource_index, members, false});
+                    events.push_back({end, plan.schedule, resource_index, members, true});
+                    return;
+                }
+                // An independent schedule is already ordered. Adjacent
+                // member runs can share only the family at their boundary.
+                if (begin < previous_end)
+                {
+                    if (members > previous_max) add(resource.family_members, members - previous_max);
+                    previous_max = std::max(previous_max, members);
+                    ++begin;
+                }
+                if (begin == end) return;
+                add(resource.families, end - begin);
+                add(resource.family_members, product(end - begin, members));
+                previous_end = end;
+                previous_max = members;
+            });
     }
     std::sort(events.begin(), events.end(), [](Event const& a, Event const& b)
     { return std::tie(a.resource, a.schedule, a.family, a.members, a.end) < std::tie(b.resource, b.schedule, b.family, b.members, b.end); });
@@ -1150,7 +1208,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     auto const publication = [&](size_t lane) { return construction.lanes.empty() ? FarmingConstruction::Lane{} : construction.lanes[lane]; };
     PlanningMemory memory{planning_memory_limit};
     // The per-lane working allowance includes selected/seed/retained-original
-    // layouts, the search's chosen/original copies and topology/sweep scratch.
+    // layouts, the search's chosen layout and topology/sweep scratch.
     memory.add(64 * 1024); memory.add(product(destinations.size(), 1024));
     auto topology_value = topology(destinations, frozen.size());
     uint64_t schedule = 0;
@@ -1387,28 +1445,49 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     bool comparison_limited = false;
     auto search = [&](std::vector<size_t> const& unit)
     {
-        auto chosen = selected; auto original = selected;
+        auto chosen = selected;
         bool improved = false;
         for (auto const& option : *tables[unit.front()])
         {
             if (result.candidates_evaluated == maximum_candidates) { comparison_limited = true; break; }
-            bool matched = true;
-            auto const key = search_key(option);
-            for (auto lane : unit)
+            if (unit.size() == 1)
             {
-                auto const& table = *tables[lane];
-                auto found = std::lower_bound(table.begin(), table.end(), key,
-                    [&](auto const& entry, auto const& value) { return search_key(entry) < value; });
-                if (found == table.end() || search_key(*found) != key) { matched = false; break; }
-                selected[lane] = *found;
+                auto const lane = unit.front();
+                ++result.candidates_evaluated;
+                // Only this lane changes. Against a feasible layout, a loss
+                // on either leading objective cannot be offset by faster reads.
+                auto const& current = chosen[lane];
+                if (best.feasible && (construction.file_bytes || auto_k28))
+                {
+                    if (option.total_members < current.total_members) continue;
+                    if (auto_k28 && option.total_members == current.total_members &&
+                        lane_sizing_cost(lane, option) > lane_sizing_cost(lane, current)) continue;
+                }
+                selected[lane] = option;
                 selected[lane].schedule = schedule + topology_value.resource[lane];
             }
-            if (!matched) { selected = original; continue; }
-            auto proposed = assess(config, destinations, selected, nullptr, memory, &assessment); ++result.candidates_evaluated;
+            else
+            {
+                // A complete match overwrites every lane in the unit. No
+                // partial assignment is assessed or copied into the winner.
+                bool matched = true;
+                auto const key = search_key(option);
+                for (auto lane : unit)
+                {
+                    auto const& table = *tables[lane];
+                    auto found = std::lower_bound(table.begin(), table.end(), key,
+                        [&](auto const& entry, auto const& value) { return search_key(entry) < value; });
+                    if (found == table.end() || search_key(*found) != key) { matched = false; break; }
+                    selected[lane] = *found;
+                    selected[lane].schedule = schedule + topology_value.resource[lane];
+                }
+                if (!matched) continue;
+                ++result.candidates_evaluated;
+            }
+            auto proposed = assess(config, destinations, selected, nullptr, memory, &assessment);
             if (prefer(proposed, selected, best, chosen)) { best = std::move(proposed); chosen = selected; improved = true; }
-            selected = original;
         }
-        selected = chosen;
+        selected = std::move(chosen);
         return improved;
     };
     std::vector<size_t> independent;

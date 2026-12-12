@@ -396,6 +396,12 @@ int main()
         (void)pos2gpu::cpu::Layout(28, 2).peak_bytes(18);
         return 1;
     } catch (std::invalid_argument const&) {}
+    // Block padding must fit the per-bucket row offset before allocation.
+    try {
+        const pos2gpu::cpu::Layout layout(28, 2);
+        (void)layout.blocks(UINT32_MAX, layout.buckets);
+        return 1;
+    } catch (std::length_error const&) {}
     try {
         pos2gpu::native_cpu_fragments(id.data(), 18, 2, 2, ram - 1, {});
         return 1;
