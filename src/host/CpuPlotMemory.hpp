@@ -4,9 +4,12 @@
 
 #include "host/PlotParameters.hpp"
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <limits>
+#include <numeric>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -28,17 +31,62 @@ inline uint32_t member_bound(unsigned k)
     return n + (uint32_t{4} << (k - (8 - (28 - k) / 2)));
 }
 
-// A lane claims consecutive blocks so its first writes stay on nearby pages.
-// Separate cursors keep other lanes' allocations off the same cache line.
+// Start each writer in a separate contiguous range. A busy lane can claim
+// spare blocks from any other range, so skew never needs a larger RAM grant.
 struct alignas(64) BlockRun {
     static constexpr uint32_t length = 16;
-    uint32_t next = 0, end = 0;
+
+    static void reset(std::span<BlockRun> runs, uint32_t capacity, uint32_t block_bytes)
+    {
+        // Keep large ranges on separate 2 MiB boundaries even for 12-byte
+        // rows. Avoid rounding away a material part of a small lane's share.
+        constexpr uint32_t page = 2u << 20;
+        const auto blocks = page / std::gcd(page, block_bytes);
+        const auto alignment = capacity / runs.size() >= 4 * blocks ? blocks : 1u;
+        uint32_t start = 0;
+        for (unsigned i = 0; i < runs.size(); ++i) {
+            auto& run = runs[i];
+            run.next = run.end = 0;
+            run.source = i;
+            run.available.store(start, std::memory_order_relaxed);
+            start = uint32_t(uint64_t(capacity) * (i + 1) / runs.size());
+            if (i + 1 < runs.size()) start -= start % alignment;
+            run.limit = start;
+        }
+    }
+
+    uint32_t take(std::span<BlockRun> runs)
+    {
+        if (next == end) refill(runs);
+        return next++;
+    }
+
+private:
+    uint32_t next = 0, end = 0, source = 0, limit = 0;
+    std::atomic<uint32_t> available{0};
+
+    void refill(std::span<BlockRun> runs)
+    {
+        for (unsigned i = 0; i < runs.size(); ++i) {
+            auto& range = runs[source];
+            const auto start = range.available.fetch_add(length, std::memory_order_relaxed);
+            if (start < range.limit) {
+                next = start;
+                end = std::min(next + length, range.limit);
+                return;
+            }
+            if (++source == runs.size()) source = 0;
+        }
+        throw std::length_error("CPU table exceeds admitted capacity");
+    }
 };
+
+enum class TablePages { system, small, prefer_large };
 
 struct Layout {
     unsigned k, lanes, bucket_bits;
     uint32_t n, bound, buckets, block, query_rows, right_tile, heads;
-    bool small_pages = false;
+    TablePages pages = TablePages::system;
 
     Layout(unsigned size, unsigned threads) : k(size), bound(member_bound(k))
     {

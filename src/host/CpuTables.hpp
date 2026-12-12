@@ -35,23 +35,19 @@ class Table {
 public:
     Table(Layout& layout, uint32_t rows, uint32_t bins)
         : block_(layout.block), limit_(rows), bins_(bins), lanes_(layout.lanes),
-          capacity_(layout.blocks(rows, bins)), data_(table_rows<T>(size_t(capacity_) * block_, layout.small_pages)),
+          capacity_(layout.blocks(rows, bins)), data_(table_rows<T>(size_t(capacity_) * block_, layout.pages)),
           next_(std::make_unique_for_overwrite<uint32_t[]>(capacity_)), directory_(size_t(lanes_) * bins),
           runs_(lanes_)
-    {}
+    {
+        BlockRun::reset(runs_, capacity_, block_ * sizeof(T));
+    }
 
     void append(unsigned lane, unsigned bin, T value)
     {
         auto& dest = directory_[size_t(lane) * bins_ + bin];
         const uint32_t offset = dest.count & (block_ - 1);
         if (offset == 0) {
-            auto& run = runs_[lane];
-            if (run.next == run.end) {
-                run.next = allocated_.fetch_add(BlockRun::length, std::memory_order_relaxed);
-                run.end = run.next + BlockRun::length;
-            }
-            const auto id = run.next++;
-            if (id >= capacity_) throw std::length_error("CPU table exceeds admitted capacity");
+            const auto id = runs_[lane].take(runs_);
             if (dest.count) next_[dest.tail_offset / block_] = id;
             else dest.first = id;
             dest.tail_offset = id * block_;
@@ -63,8 +59,7 @@ public:
     void reset()
     {
         std::fill(directory_.begin(), directory_.end(), Bin{});
-        std::fill(runs_.begin(), runs_.end(), BlockRun{});
-        allocated_.store(0, std::memory_order_relaxed);
+        BlockRun::reset(runs_, capacity_, block_ * sizeof(T));
     }
 
     uint32_t size() const
@@ -103,7 +98,6 @@ private:
     std::unique_ptr<uint32_t[]> next_;
     std::vector<Bin> directory_;
     std::vector<BlockRun> runs_;
-    std::atomic<uint32_t> allocated_{0};
 };
 
 class Work {
@@ -245,18 +239,31 @@ private:
 // batch performs the rounds, and only passing pairs create an output row.
 template<unsigned Stage, class Row>
 struct alignas(64) PairBatch {
-    Row left[HashBatch::width], right[HashBatch::width];
+    HashBatch::States states{};
+    uint64_t xbits[HashBatch::width];
     unsigned count = 0;
+
+    // Pack the hash input while both rows are hot. Only the x bits are
+    // needed after the rounds overwrite the input states.
+    void add(Row left, Row right, unsigned k)
+    {
+        const uint64_t l = meta(left), r = meta(right);
+        states[count] = rx_set_int_vec_i128(int32_t(r >> 32), int32_t(r), int32_t(l >> 32), int32_t(l));
+        if constexpr (Stage == 1) {
+            xbits[count] = (l << k) | r;
+        } else if constexpr (Stage == 2) {
+            const unsigned half = k / 2;
+            xbits[count] = (uint32_t(l >> (k + half)) << half) | uint32_t(r >> (k + half));
+        } else {
+            xbits[count] = (uint64_t(left.xbits) << k) | right.xbits;
+        }
+        ++count;
+    }
 
     template<class F>
     void flush(HashBatch const& hashes, unsigned k, uint32_t filter,
                unsigned rounds, F&& emit)
     {
-        HashBatch::States states{};
-        for (unsigned i = 0; i < count; ++i) {
-            const uint64_t l = meta(left[i]), r = meta(right[i]);
-            states[i] = rx_set_int_vec_i128(int32_t(r >> 32), int32_t(r), int32_t(l >> 32), int32_t(l));
-        }
         hashes.hash(states, rounds);
         // Decide the whole batch before scattering any rows. A partial
         // batch must never emit the unused states, even if they pass.
@@ -267,18 +274,14 @@ struct alignas(64) PairBatch {
             const unsigned i = std::countr_zero(passing);
             const auto state = states[i];
             if constexpr (Stage == 3) {
-                emit((uint64_t(left[i].xbits) << k) | right[i].xbits);
+                emit(xbits[i]);
             } else {
                 const uint32_t info = uint32_t(rx_vec_i128_x(state)) & ((uint32_t{1} << k) - 1);
-                const uint64_t l = meta(left[i]), r = meta(right[i]);
                 if constexpr (Stage == 1) {
-                    const uint64_t xs = (l << k) | r;
-                    emit(First{info, uint32_t(xs), uint32_t(xs >> 32)});
+                    emit(First{info, uint32_t(xbits[i]), uint32_t(xbits[i] >> 32)});
                 } else {
-                    const unsigned half = k / 2;
-                    const uint32_t xs = (uint32_t(l >> (k + half)) << half) | uint32_t(r >> (k + half));
                     const uint32_t hi_mask = (uint32_t{1} << (2 * k - 32)) - 1;
-                    emit(Second{info, uint32_t(rx_vec_i128_y(state)), uint32_t(rx_vec_i128_z(state)) & hi_mask, xs});
+                    emit(Second{info, uint32_t(rx_vec_i128_y(state)), uint32_t(rx_vec_i128_z(state)) & hi_mask, uint32_t(xbits[i])});
                 }
             }
         }
@@ -304,16 +307,46 @@ struct alignas(64) FragmentBatch {
 template<class Row>
 class RightIndex {
 public:
+    // A query admitted by the exact bitmap has a match in this bin. Put
+    // that first row at the target itself, avoiding a dependent load for
+    // every query. Only duplicates need links into the rest of the tile.
+    bool build_direct(Table<Row> const& input, unsigned bin, uint32_t heads, uint32_t capacity, Work& work)
+    {
+        if (capacity <= heads) return false;
+        prepare(heads, capacity);
+        // Reuse the ordinary index as an occupancy bitmap during the build.
+        std::fill_n(heads_.begin(), (heads + 31) / 32, 0);
+        uint32_t filled = heads;
+        unsigned blocks_seen = 0;
+        bool overflow = false;
+        input.visit(bin, [&](auto block) {
+            if (overflow) return;
+            if (!(blocks_seen++ % 16)) work.poll();
+            for (auto row : block) {
+                const auto slot = row.info & (heads - 1);
+                auto& word = heads_[slot / 32];
+                const auto bit = uint32_t{1} << (slot % 32);
+                row.info = 0;
+                if (word & bit) {
+                    if (filled == capacity) { overflow = true; return; }
+                    nodes_[filled++] = nodes_[slot];
+                    row.info = filled;
+                }
+                word |= bit;
+                nodes_[slot] = row;
+            }
+        });
+        // Nothing has been emitted yet. A skewed bin can be replayed in tiles.
+        return !overflow;
+    }
+
     // Each tile retains all rows with the same target, including duplicates.
     template<class F>
     void tiles(Table<Row> const& input, unsigned bin, uint32_t base, uint32_t target_mask,
                uint32_t heads, uint32_t capacity, Work& work, F&& consume)
     {
-        heads_.assign(heads, 0);
-        if (capacity > capacity_) {
-            nodes_ = std::make_unique_for_overwrite<Row[]>(capacity);
-            capacity_ = capacity;
-        }
+        prepare(heads, capacity);
+        std::fill(heads_.begin(), heads_.end(), 0);
         uint32_t filled = 0;
         unsigned blocks_seen = 0;
         input.visit(bin, [&](auto block) {
@@ -337,7 +370,7 @@ public:
     // Probe independent targets together. Walk one link per query per
     // pass, retaining only queries with more matches in this tile.
     template<class F>
-    void probe(std::span<const Row> rows, F&& emit) const
+    void probe(std::span<const Row> rows, bool direct, F&& emit) const
     {
         struct Match { unsigned left; uint32_t right; };
         constexpr unsigned width = 128;
@@ -346,10 +379,22 @@ public:
         while (!rows.empty()) {
             const auto count = std::min<size_t>(width, rows.size());
             unsigned live = 0;
-            for (unsigned i = 0; i < count; ++i) {
-                const auto id = heads_[rows[i].info & mask];
-                pending[live] = {i, id};
-                live += id != 0;
+            if (direct) {
+                for (unsigned i = 0; i < count; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (i + 8 < count) __builtin_prefetch(&nodes_[rows[i + 8].info & mask]);
+#endif
+                    const auto& row = nodes_[rows[i].info & mask];
+                    pending[live] = {i, row.info};
+                    live += row.info != 0;
+                    emit(rows[i], row);
+                }
+            } else {
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto id = heads_[rows[i].info & mask];
+                    pending[live] = {i, id};
+                    live += id != 0;
+                }
             }
             while (live) {
                 unsigned next = 0;
@@ -376,6 +421,15 @@ public:
         }
     }
 private:
+    void prepare(uint32_t heads, uint32_t capacity)
+    {
+        heads_.resize(heads);
+        if (capacity > capacity_) {
+            nodes_ = std::make_unique_for_overwrite<Row[]>(capacity);
+            capacity_ = capacity;
+        }
+    }
+
     uint32_t capacity_ = 0;
     std::unique_ptr<Row[]> nodes_;
     std::vector<uint32_t> heads_;
@@ -414,8 +468,7 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
     };
     auto add_pair = [&](unsigned lane, Row left, Row right) {
         auto& batch = pairs[lane];
-        batch.left[batch.count] = left;
-        batch.right[batch.count++] = right;
+        batch.add(left, right, layout.k);
         if (batch.count == HashBatch::width) flush(lane);
     };
 
@@ -479,13 +532,17 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
                 });
                 work.parallel(query_bins, [&](unsigned lane, size_t bin) {
                     auto& index = scratch[lane];
-                    index.tiles(input, first_bin + unsigned(bin), base, mask, head_count, layout.right_tile, work, [&] {
+                    const auto right_bin = first_bin + unsigned(bin);
+                    const bool direct = index.build_direct(input, right_bin, head_count, layout.right_tile, work);
+                    auto probe = [&] {
                         unsigned blocks_seen = 0;
                         queries->visit(unsigned(bin), [&](auto block) {
                             if (!(blocks_seen++ % 16)) work.poll();
-                            index.probe(block, [&](Row row, Row right) { add_pair(lane, row, right); });
+                            index.probe(block, direct, [&](Row row, Row right) { add_pair(lane, row, right); });
                         });
-                    });
+                    };
+                    if (direct) probe();
+                    else index.tiles(input, right_bin, base, mask, head_count, layout.right_tile, work, probe);
                 });
             }
         }

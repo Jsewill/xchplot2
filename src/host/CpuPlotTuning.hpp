@@ -23,99 +23,107 @@
 namespace pos2gpu::cpu {
 
 struct Placement {
-    bool physical = false, small_pages = false;
+    bool physical = false;
+    TablePages pages = TablePages::system;
     bool operator==(Placement const&) const = default;
 };
 
-// Sample in forward and reverse order. Recheck the baseline after a loss
-// and defer that candidate so a short job avoids consecutive slow members.
+// Compare each challenger with the fastest confirmed placement in both
+// orders. A first loss returns to the winner on the very next member.
 class PlacementTrials {
 public:
     using Clock = std::chrono::steady_clock;
-    PlacementTrials(bool physical, bool small_pages)
+    PlacementTrials(bool physical, TablePages advice)
     {
-        if (physical) choices_[count_++].placement = {true, false};
-        if (small_pages) choices_[count_++].placement = {false, true};
-        if (physical && small_pages) choices_[count_++].placement = {true, true};
+        if (advice == TablePages::prefer_large) best_.pages = advice;
+        if (physical) trials_[count_++] = {true, best_.pages};
+        if (advice != TablePages::system) {
+            const auto other = advice == TablePages::small ? advice : TablePages::system;
+            trials_[count_++] = {false, other};
+            if (physical) trials_[count_++] = {true, other};
+        }
+        first_pass_ = count_;
     }
 
     unsigned sequence() const { return completed_; }
-    Placement next() const { return choices_[refresh_ ? 0 : index()].placement; }
+    Placement next() const
+    {
+        return phase_ == Phase::trial || phase_ == Phase::repeat ? trials_[index_] : best_;
+    }
+
     void observe(unsigned sequence, Clock::duration elapsed)
     {
         // Several workers with the same grant can start the same trial.
-        if (sequence != completed_ || count_ == 1) return;
+        if (sequence != completed_ || index_ == count_) return;
         ++completed_;
-        if (refresh_) { reference_ = elapsed; refresh_ = false; return; }
-        auto const i = index();
-        auto& choice = choices_[i];
-        if (step_ < count_) {
-            choice.first = elapsed;
-            if (i == 0) reference_ = elapsed;
-            else choice.deferred = elapsed >= reference_;
-        } else choice.second = elapsed;
-        ++step_;
-        while (step_ >= count_ && step_ < 2 * count_ - 1 && choices_[index()].deferred) ++step_;
-        // The last reverse sample is already a fresh baseline.
-        refresh_ = choice.deferred && step_ < 2 * count_ - 1;
-        if (step_ == 2 * count_) finish_round();
+        if (hold_) { --hold_; return; }
+        switch (phase_) {
+        case Phase::baseline:
+            reference_ = elapsed;
+            phase_ = Phase::trial;
+            return;
+        case Phase::trial:
+            if (elapsed < reference_) { phase_ = Phase::repeat; return; }
+            // A failed pin or mapping has no timing to reconsider.
+            if (index_ < first_pass_ && elapsed != Clock::duration::max())
+                trials_[count_++] = trials_[index_];
+            break;
+        case Phase::repeat:
+            reference_ = elapsed;
+            phase_ = Phase::confirm;
+            return;
+        case Phase::confirm:
+            if (reference_ < elapsed) best_ = trials_[index_];
+            break;
+        }
+
+        phase_ = Phase::baseline;
+        ++index_;
+        // Try the alternative page policy on the winning CPU mask first.
+        if (index_ == 1 && first_pass_ == 3 && best_.physical) std::swap(trials_[1], trials_[2]);
+        // Give short jobs the benefit of the winner. A long job can retry
+        // first losses once, after as many members as the initial pass took.
+        if (index_ == first_pass_ && index_ < count_) hold_ = completed_;
     }
 
 private:
-    unsigned index() const { return step_ < count_ ? step_ : 2 * count_ - step_ - 1; }
-    void finish_round()
-    {
-        unsigned best = 0;
-        for (unsigned i = 1; i < count_; ++i)
-            if (!choices_[i].deferred && choices_[i].first < choices_[best].first &&
-                choices_[i].second < choices_[best].second) best = i;
-        // A longer run can revisit a first loss against the confirmed winner.
-        // Require two wins again. A failed pin has no timing to reconsider.
-        std::array<Choice, 4> next{};
-        next[0].placement = choices_[best].placement;
-        unsigned n = 1;
-        if (!retry_) for (unsigned i = 1; i < count_; ++i)
-            if (choices_[i].deferred && choices_[i].first != Clock::duration::max())
-                next[n++].placement = choices_[i].placement;
-        choices_ = next;
-        count_ = n; step_ = 0; retry_ = true;
-    }
-    struct Choice {
-        Placement placement;
-        Clock::duration first{}, second{};
-        bool deferred = false;
-    };
-    std::array<Choice, 4> choices_{};
+    enum class Phase { baseline, trial, repeat, confirm };
+    Phase phase_ = Phase::baseline;
+    Placement best_;
+    // Two CPU masks and two page policies give at most three challengers.
+    std::array<Placement, 3 * 2> trials_{};
     Clock::duration reference_{};
-    unsigned count_ = 1, step_ = 0, completed_ = 0;
-    bool refresh_ = false, retry_ = false;
+    unsigned index_ = 0, count_ = 0, first_pass_ = 0, completed_ = 0, hold_ = 0;
 };
 
-inline bool automatic_table_huge_pages()
+inline TablePages table_page_advice(unsigned k)
 {
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE) && defined(PR_GET_THP_DISABLE)
-    // The measured Linux case allocates THPs for ordinary anonymous memory.
-    // A process that already disabled THP needs no allocation trial.
+    // Compare the host default with one alternative. Respect process and
+    // kernel opt-outs, and limit large-page requests to the k28 workload.
     auto const page = ::sysconf(_SC_PAGESIZE);
     std::string modes;
-    return page > 0 && uint64_t(page) <= table_page_bound && ::prctl(PR_GET_THP_DISABLE, 0L, 0L, 0L, 0L) == 0 &&
-        std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), modes) &&
-        modes.find("[always]") != modes.npos;
-#else
-    return false;
+    if (page > 0 && uint64_t(page) <= table_page_bound && ::prctl(PR_GET_THP_DISABLE, 0L, 0L, 0L, 0L) == 0 &&
+        std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), modes)) {
+        if (modes.find("[always]") != modes.npos) return TablePages::small;
+#ifdef MADV_HUGEPAGE
+        if (k == 28 && modes.find("[madvise]") != modes.npos) return TablePages::prefer_large;
 #endif
+    }
+#endif
+    return TablePages::system;
 }
 
 class ScopedPlotPlacement {
     using Clock = PlacementTrials::Clock;
     struct Scope {
         unsigned k, strength, lanes;
-        bool small_pages;
+        TablePages advice;
         std::vector<int> allowed, physical;
         bool operator==(Scope const&) const = default;
     };
     struct Profile {
-        explicit Profile(Scope s) : scope(std::move(s)), trials(!scope.physical.empty(), scope.small_pages) {}
+        explicit Profile(Scope s) : scope(std::move(s)), trials(!scope.physical.empty(), scope.advice) {}
         Scope scope;
         PlacementTrials trials;
         std::mutex mutex;
@@ -160,9 +168,9 @@ public:
         unsigned const width = std::min(layout.lanes, unsigned(physical.size()));
         if (physical == allowed || (fixed_threads && width < layout.lanes) ||
             (width && Layout(k, width).peak_bytes(strength) > ram_bytes)) physical.clear();
-        bool const small = automatic_table_huge_pages();
-        if (!physical.empty() || small) {
-            profile_ = profile({k, strength, layout.lanes, small, std::move(allowed), std::move(physical)});
+        auto const advice = table_page_advice(k);
+        if (!physical.empty() || advice != TablePages::system) {
+            profile_ = profile({k, strength, layout.lanes, advice, std::move(allowed), std::move(physical)});
             {
                 std::lock_guard lock(profile_->mutex);
                 sequence_ = profile_->trials.sequence();
@@ -174,7 +182,7 @@ public:
                     layout = Layout(k, width);
                 else affinity_.reset();
             }
-            layout.small_pages = requested_.small_pages;
+            layout.pages = requested_.pages;
         }
         started_ = Clock::now();
     }
@@ -183,12 +191,13 @@ public:
         auto const elapsed = Clock::now() - started_;
         if (profile_) {
             std::lock_guard lock(profile_->mutex);
-            bool const applied = requested_ == Placement{affinity_.has_value(), layout.small_pages};
+            bool const applied = requested_ == Placement{affinity_.has_value(), layout.pages};
             profile_->trials.observe(sequence_, applied ? elapsed : Clock::duration::max());
         }
         if (plot_runtime_options().phase_timing)
             std::fprintf(stderr, "[cpu-tables] k=%u strength=%u lanes=%u affinity=%s table_pages=%s generation_ms=%.3f\n",
-                layout.k, strength_, layout.lanes, affinity_ ? "physical" : "inherited", layout.small_pages ? "small" : "system",
+                layout.k, strength_, layout.lanes, affinity_ ? "physical" : "inherited",
+                layout.pages == TablePages::small ? "small" : layout.pages == TablePages::prefer_large ? "prefer-large" : "system",
                 std::chrono::duration<double, std::milli>(elapsed).count());
     }
 };
@@ -204,26 +213,29 @@ template<class T> struct TableRowDelete {
     }
 };
 
-template<class T> std::unique_ptr<T[], TableRowDelete<T>> table_rows(size_t count, bool& small_pages)
+template<class T> std::unique_ptr<T[], TableRowDelete<T>> table_rows(size_t count, TablePages& pages)
 {
     static_assert(std::is_trivial_v<T>);
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE)
-    if (small_pages) {
+    int advice = 0;
+    if (pages == TablePages::small) advice = MADV_NOHUGEPAGE;
+#ifdef MADV_HUGEPAGE
+    if (pages == TablePages::prefer_large) advice = MADV_HUGEPAGE;
+#endif
+    if (advice) {
         if (count > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
         size_t const bytes = count * sizeof(T);
         // A private mapping keeps the advice out of allocator arenas and
         // neighboring objects. Table rows remain first-touched by their lanes.
         void* region = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (region != MAP_FAILED) {
-            if (::madvise(region, bytes, MADV_NOHUGEPAGE) == 0)
+            if (::madvise(region, bytes, advice) == 0)
                 return {::new (region) T[count], TableRowDelete<T>{bytes}};
             ::munmap(region, bytes);
         }
-        small_pages = false;
     }
-#else
-    small_pages = false;
 #endif
+    pages = TablePages::system;
     return {new T[count], TableRowDelete<T>{}};
 }
 
