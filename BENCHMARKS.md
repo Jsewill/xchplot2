@@ -70,6 +70,8 @@ The archived build that originally reached **1.633 s/plot** and a later developm
 ### CPU plotting measurements
 
 - <a name="native-cpu-plotting"></a>[Native CPU plotting](guides/measurements/processors.md#native-cpu-plotting)
+- [Batched CPU lookups on six cores](guides/measurements/processors.md#batched-cpu-lookups-on-six-cores)
+- [Farm planning on one CPU core](guides/measurements/processors.md#farm-planning-on-one-cpu-core)
 - <a name="batched-cpu-matching"></a>[Batched CPU matching](guides/measurements/processors.md#batched-cpu-matching)
 - <a name="initial-native-cpu-measurements"></a>[Initial native CPU measurements](guides/measurements/processors.md#initial-native-cpu-measurements)
 - <a name="cpu-plotting-memory-experiment"></a>[CPU plotting memory experiment](guides/measurements/processors.md#cpu-plotting-memory-experiment)

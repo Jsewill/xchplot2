@@ -42,20 +42,29 @@ The final measured file from each run passed full proof verification on the CPU.
 
 ### Batched CPU lookups on six cores
 
-The CPU plotter can look up several matches at once. It also filters
-eight candidate pairs together before writing the results. Both
+The CPU plotter now checks eight targets together before writing
+matching queries. It also calculates the starting row of a block once
+and reuses it for later writes. Together these changes cut time per
+completed plot by 5.9% compared with batched queries alone. Both
 distributions use the same CPU code.
 
 | CPU lookup method | Seconds per completed plot | Fastest–slowest interval | Peak process RAM |
 |---|---:|---:|---:|
 | One query at a time | 23.376 s | 23.209–23.518 s | 7.83 GiB |
 | Batched queries | 22.429 s | 22.325–22.575 s | 7.83 GiB |
+| Batched queries, batched target checks and cached row offsets | 21.103 s | 21.011–21.567 s | 7.80 GiB |
 
 On December 11, 2026, a Ryzen 7 5800X ran the native CUDA distribution
 with the GPU hidden. One low-priority CPU worker used six physical
 cores. Each average covers ten k28 strength-2 plots after one warmup,
 including compression and publication to Linux tmpfs. The full-machine
 runs above used different CPU allowances.
+
+A shorter comparison on the same day used the SYCL distribution’s CPU
+worker on 12 efficiency cores of the Core Ultra 7 270K Plus. With the
+same plot settings and RAM output, the average fell from **11.27 to
+10.50 seconds per plot**. Each version completed one warmup and three
+measured plots. Other applications were running on this workstation.
 
 ### Ten-plot CPU benchmark
 
@@ -250,3 +259,33 @@ runs per variant measured two independent timing improvements. Skipping
 eager zeroing of the table arena reduced median time from 0.602 to
 0.574 s/member. Reserving matched-output space in batches took
 0.572 s/member. Their combined effect and their k=28 timings are unmeasured.
+
+## Farm planning on one CPU core
+
+Once an automatic k28 layout meets the farming limits, the planner can
+skip alternatives that would store fewer members. It checks independent
+drives in file order. When only one file in a set can qualify for a lookup,
+the largest one sets the cost bound. The planner still checks each recorded
+group size and counts every member.
+
+| Modeled farm | Plan before | Plan after | 100 updates before | 100 updates after |
+|---|---:|---:|---:|---:|
+| 16 HDDs | 8.41 ms | 0.29 ms | 62.83 ms | 0.42 ms |
+| 64 drives, one SSD in four | 664 ms | 51.19 ms | 229 ms | 1.52 ms |
+| 64 HDDs with replot limits | 649 ms | 2.92 ms | 273 ms | 2.08 ms |
+| 256 HDDs | 1,906 ms | 7.01 ms | 1,041 ms | 7.01 ms |
+
+These are median CPU timings from three runs per version on one efficiency
+core of a Core Ultra 7 270K Plus on December 11, 2026. The synthetic k28,
+strength-2 farms used 18 TB drives, or approximately 10–18 TB for the mixed
+farm. The model allowed 32 harvester cores, 32 lookup workers and 16 GiB of
+reader RAM. Each update changed the last group on one drive and reassessed
+the farm. Both versions chose the same layouts and reported the same
+farming costs.
+
+The table excludes drive discovery and filesystem checks. A separate
+end-to-end `plan` test used 64 empty directories on one local filesystem
+with a shared 1 TiB budget, CPU plotting selected and monitoring and
+network compute off. Median time over five runs per version fell from
+93 ms to 43 ms, including startup and JSON output. Only the planning
+memory estimate changed. Neither test generated plots.

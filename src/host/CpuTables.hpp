@@ -28,7 +28,9 @@ namespace detail {
 // one allocation so table destruction releases the whole stage at once.
 template<class T>
 class Table {
-    struct Bin { uint32_t first, last, count; };
+    // Keep the tail's row offset so appends only scale a block ID once
+    // per block. The first block and the links remain block IDs.
+    struct Bin { uint32_t first, tail_offset, count; };
     static_assert(sizeof(Bin) == 12);
 public:
     Table(Layout& layout, uint32_t rows, uint32_t bins)
@@ -50,11 +52,11 @@ public:
             }
             const auto id = run.next++;
             if (id >= capacity_) throw std::length_error("CPU table exceeds admitted capacity");
-            if (dest.count) next_[dest.last] = id;
+            if (dest.count) next_[dest.tail_offset / block_] = id;
             else dest.first = id;
-            dest.last = id;
+            dest.tail_offset = id * block_;
         }
-        data_[size_t(dest.last) * block_ + offset] = value;
+        data_[size_t(dest.tail_offset) + offset] = value;
         ++dest.count;
     }
 
@@ -169,6 +171,7 @@ inline uint64_t meta(Second row) { return row.lo | (uint64_t(row.hi) << 32); }
 class HashBatch {
 public:
     static constexpr unsigned width = 8;
+    static_assert(width <= 32);
     using States = rx_vec_i128[width];
 
     explicit HashBatch(PlotId const& id) : first_(key(id.bytes())), second_(key(id.bytes() + 16)) {}
@@ -180,8 +183,11 @@ public:
 
     template<unsigned Stage, class Row, class F>
     void targets(std::span<const Row> rows, ProofCore& proof, unsigned match_key,
-                 unsigned rounds, uint32_t mask, F&& emit) const
+                 unsigned rounds, uint32_t mask, std::span<const uint64_t> present, F&& emit) const
     {
+        auto contains = [&](uint32_t target) {
+            return (present[target / 64] >> (target % 64)) & 1;
+        };
         while (rows.size() >= width) {
             States states;
             for (unsigned i = 0; i < width; ++i) {
@@ -189,11 +195,29 @@ public:
                 states[i] = rx_set_int_vec_i128(int32_t(value >> 32), int32_t(value), int32_t(match_key), Stage);
             }
             hash(states, rounds);
-            for (unsigned i = 0; i < width; ++i)
-                emit(rows[i], uint32_t(rx_vec_i128_x(states[i])) & mask);
+            if (present.empty()) {
+                for (unsigned i = 0; i < width; ++i)
+                    emit(rows[i], uint32_t(rx_vec_i128_x(states[i])) & mask);
+            } else {
+                // Check independent bitmap words together, then append just
+                // the matching queries in their original order.
+                uint32_t targets[width];
+                uint32_t passing = 0;
+                for (unsigned i = 0; i < width; ++i) {
+                    targets[i] = uint32_t(rx_vec_i128_x(states[i])) & mask;
+                    passing |= uint32_t(contains(targets[i])) << i;
+                }
+                for (; passing; passing &= passing - 1) {
+                    const unsigned i = std::countr_zero(passing);
+                    emit(rows[i], targets[i]);
+                }
+            }
             rows = rows.subspan(width);
         }
-        for (auto row : rows) emit(row, proof.matching_target(Stage, meta(row), match_key));
+        for (auto row : rows) {
+            const auto target = proof.matching_target(Stage, meta(row), match_key);
+            if (present.empty() || contains(target)) emit(row, target);
+        }
     }
 
 private:
@@ -236,7 +260,6 @@ struct alignas(64) PairBatch {
         hashes.hash(states, rounds);
         // Decide the whole batch before scattering any rows. A partial
         // batch must never emit the unused states, even if they pass.
-        static_assert(HashBatch::width <= 32);
         uint32_t passing = 0;
         for (unsigned i = 0; i < count; ++i)
             passing |= uint32_t((uint32_t(rx_vec_i128_w(states[i])) & filter) == 0) << i;
@@ -412,7 +435,7 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
                 const auto start = task * blocks_per_task;
                 for (size_t i = start; i < std::min(count, start + blocks_per_task); ++i) {
                     if (i == start || (Stage == 1 && params.get_strength() > 8)) work.poll();
-                    hashes.targets<Stage>(left[first + i], proof, key, target_rounds, mask,
+                    hashes.targets<Stage>(left[first + i], proof, key, target_rounds, mask, present,
                                           [&](Row row, uint32_t target) { emit(lane, row, target); });
                 }
             });
@@ -451,7 +474,6 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
             for (size_t first = 0; first < left.size(); first += batch) {
                 queries->reset();
                 targets(first, std::min(batch, left.size() - first), key, [&](unsigned lane, Row row, uint32_t target) {
-                    if ((present[target / 64] & (uint64_t{1} << (target % 64))) == 0) return;
                     row.info = target;
                     queries->append(lane, target >> shift, row);
                 });

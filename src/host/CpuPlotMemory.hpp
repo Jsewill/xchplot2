@@ -58,7 +58,12 @@ struct Layout {
     uint32_t blocks(uint32_t rows, uint32_t bins) const
     {
         // Each other lane may still own an unused tail before the last live block.
-        return (rows + block - 1) / block + bins * lanes + (lanes - 1) * (BlockRun::length - 1);
+        const uint64_t count = (uint64_t(rows) + block - 1) / block + uint64_t(bins) * lanes
+                             + (lanes - 1) * (BlockRun::length - 1);
+        // Each bucket stores a 32-bit row offset for its last block.
+        if (count * block > std::numeric_limits<uint32_t>::max())
+            throw std::length_error("CPU table exceeds row offset range");
+        return uint32_t(count);
     }
 
     uint64_t table_bytes(uint32_t rows, uint32_t bins, unsigned stride) const
