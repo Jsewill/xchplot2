@@ -1,20 +1,44 @@
 # Join and manage a compute pool
 
-Lend a second machine’s CPU or GPU to a plotting job. The plotting machine owns the files, and workers send their results back over the network.
+The **plotting machine** owns the keys and writes the files. A **worker**
+lends CPU or GPU time and sends results back. The **broker** connects the
+two. An ordinary `fill` can run its own broker on the plotting machine.
 
-[Join a running fill](#start-the-pool-and-join-a-worker) · [Add another pool to a fill](#add-pools-to-a-plotting-machine) · [Limit a worker](#limit-the-resources-a-worker-lends) · [Stop lending](#pause-or-stop-lending) · [Run at login](#run-at-login)
+| What you want to do | Where to start |
+|---|---|
+| Speed up a fill with a second machine | [Join a running fill](#start-the-pool-and-join-a-worker) |
+| Use another pool's workers for your plots | [Add a pool on the plotting machine](#add-pools-to-a-plotting-machine) |
+| Lend only when idle or reserve RAM | [Limit the worker](#limit-the-resources-a-worker-lends) |
+| Check what a pool is contributing | [Read pool performance](#read-pool-performance) |
+| Leave a worker running between sessions | [Run at login](#run-at-login) |
+| Stop sharing compute | [Pause or stop lending](#pause-or-stop-lending) |
 
 ## Start the pool and join a worker
 
-Use two machines with xchplot2 installed on the same LAN. Default enrollment lets reachable machines join. If the LAN is shared, [set the enrollment policy](#set-enrollment-policy) you want before starting the first fill.
+Install xchplot2 on both machines on the same LAN. **By default, reachable
+machines can join.** On a shared network, [require approval](#set-enrollment-policy)
+before you start.
 
-1. **On the machine with the drives**, start the [ordinary fill in the quick start](../README.md#fill-drives-with-one-remote-worker). A fresh setup with enough RAM starts its own broker. You can add a worker while local plotting is already in progress.
-2. **On the worker**, run `xchplot2 compute join`. Select the intended pool if prompted and leave the command running. The worker needs no plotting keys.
-3. **On the plotting machine**, press **3** in the fill dashboard to open **Workers**. Registration shows the worker is connected to a broker. A delivered member shows the fill has received work from it. **Operations** counts members after their output reaches disk.
+1. **On the machine with the drives**, start the [ordinary fill in the quick start](../README.md#fill-drives-with-one-remote-worker). A fresh setup with enough RAM starts a broker. You can join while local plotting is in progress.
+2. **On the worker**, run `xchplot2 compute join`. Select the intended pool if prompted. Leave the command running. The worker needs no plotting keys.
+3. **On the plotting machine**, press **Enter** on an empty line, then **3** for **Workers**. If the dashboard is already open, press **3**.
 
-If the worker sees no pool, try the broker address shown on the plotting machine. If it registers but delivers nothing, check whether the job still has eligible work and whether the plotting machine can reach the worker’s port. [Connect by address and check both network paths](compute-network.md) · [Understand work assignment](scheduling.md#read-gpu-scheduling-decisions)
+Check the job on the plotting machine.
 
-Ctrl-C stops a foreground worker. To end background lending after accepted work finishes, run `xchplot2 compute leave` on that worker. [Worker controls](#pause-or-stop-lending)
+| What you see | What it means |
+|---|---|
+| Registered | The broker knows the worker. It may still be waiting for suitable work. |
+| Delivered members | The plotting machine has received results from the worker. |
+| Published members in **1 Operations** | The job has finished writing a file containing those members. |
+
+If the worker sees no pool, run `xchplot2 compute join --broker HOST:PORT`
+using the address shown by the broker. If the worker registers but delivers
+nothing, check [whether work is available](scheduling.md#read-gpu-scheduling-decisions)
+and [whether the plotting machine can reach the worker](compute-network.md).
+
+Press **Ctrl-C** on a foreground worker to stop lending. For background
+lending, run `xchplot2 compute leave` on the worker. Accepted work finishes
+and the worker keeps its credentials for next time.
 
 ### Reuse a pool after a fill
 
@@ -110,13 +134,23 @@ output of `compute discover` and `compute status`, `plotting_scope` is
 
 ### Set enrollment policy
 
-Both ends default to `open`. Any machine that can reach an enrollment-enabled
-broker can join automatically when both ends allow it. Choose the broker's
-minimum with `compute create --broker-policy MODE` or change it live with
-`compute configure --broker-policy MODE`. The plotting dashboard on the
-broker has the same setting under `a` (Add worker), then `p` (Change).
-On the joining machine use `--join-policy MODE` with `compute join` or
-`compute plotting add-pool`. The stricter setting applies.
+New brokers and workers default to `open`. If you want to approve workers
+for an ordinary fill, run this once on the plotting machine **before the
+first fill**. The next fill will start the broker.
+
+```bash
+xchplot2 compute create --no-start --broker-policy approve
+```
+
+For an existing pool, run `xchplot2 compute configure --broker-policy approve`
+on the broker, or press **a** (Add worker) then **p** (Change) in its
+plotting dashboard. When a worker requests access, run
+`xchplot2 compute approve` to list requests. Confirm the machine's identity,
+then run `xchplot2 compute approve REQUEST` with the listed request ID.
+
+For other policies, set `--broker-policy MODE` on `compute create` or
+`compute configure`. A joining machine can set `--join-policy MODE` on
+`compute join` or `compute plotting add-pool`. The stricter setting applies.
 
 | Minimum, from least to most restrictive | What happens on the first join |
 |---|---|
@@ -125,7 +159,7 @@ On the joining machine use `--join-policy MODE` with `compute join` or
 | `code` | Enter the code displayed on the joining machine in the broker's dashboard or run `compute approve CODE`. |
 | `invite` | Transfer a private invitation and supply it when joining. |
 
-`compute approve` lists pending requests. Decline one with `compute deny REQUEST`.
+To decline a request, use `compute deny REQUEST`.
 Requests expire after five minutes. Restarting with the same requirements
 resumes a pending request, including any stricter requirement it already
 negotiated. The worker saves its own key and signed membership
@@ -357,14 +391,11 @@ worker. During plotting, `--progress` reports members generated, bytes
 received, members assembled and files published by the current process.
 Received bytes include retry traffic and local executor transfers.
 
-```bash
-xchplot2 compute status --json
-xchplot2 compute status --broker 192.168.1.10:18444 --tui
-xchplot2 compute status --worker 192.168.1.12:18445 --tui
-xchplot2 compute pause
-xchplot2 compute drain
-xchplot2 compute resume
-```
+| What to inspect | Command with example addresses |
+|---|---|
+| Local status for scripts | `xchplot2 compute status --json` |
+| Broker dashboard | `xchplot2 compute status --broker 192.168.1.10:18444 --tui` |
+| Worker dashboard | `xchplot2 compute status --worker 192.168.1.12:18445 --tui` |
 
 For a standalone broker, use `compute status --broker auto --tui`. It looks
 up brokers for the selected enrollment using its saved route and LAN
@@ -403,8 +434,15 @@ using explicit TLS files, its detach message includes the `--worker`, `--ca`,
 
 ### Pause or stop lending
 
-`pause` stops new tasks while accepted tasks finish. `drain` also
-changes to `drained` after accepted work finishes; `resume` allows new tasks.
+Run the chosen command on the worker. Accepted tasks can finish.
+
+| Goal | Command |
+|---|---|
+| Stop accepting new tasks | `xchplot2 compute pause` |
+| Stop accepting tasks and report `drained` when work finishes | `xchplot2 compute drain` |
+| Accept tasks again after pause or drain | `xchplot2 compute resume` |
+| Stop lending and disable automatic reconnection | `xchplot2 compute leave` |
+
 Only the worker's own enrolled identity can control it. Enrolled workers save
 pause/drain/resume intent privately before acknowledging it. If the reply
 times out, use `compute status --worker HOST:PORT` to see whether the change
@@ -443,19 +481,18 @@ and `compute leave` to finish accepted work and disable the worker. Use
 `compute create` to start a persistent broker. The service commands give
 direct access to their user-service definitions and controls.
 
-```bash
-xchplot2 compute service print
-xchplot2 compute service install
-xchplot2 compute service status
-xchplot2 compute service restart
-xchplot2 compute service remove
-```
+Use `xchplot2 compute service ACTION`. The default role is `worker`.
+Add `--role broker` for a dedicated broker.
 
-The default role is `worker`; add `--role broker` for a dedicated broker.
-`print` displays the definition without installing or starting it. `install`
-starts the service and arranges subsequent startup. `start`, `stop`, `restart`
-and `remove` act only on the service generated for this identity. Use
-`compute drain` on workers and wait for `drained` before stopping if accepted
+| Action | Effect |
+|---|---|
+| `print` | Show the definition without starting or installing anything. |
+| `status` | Check the service. |
+| `install` | Install and start the service and enable future startup. |
+| `start`, `stop`, `restart` | Control the service created for this identity. |
+| `remove` | Remove the service created for this identity. |
+
+Use `compute drain` on workers and wait for `drained` before stopping if accepted
 tasks should finish first. This also applies to workers still running an
 older executable during an upgrade. Restart after changing saved defaults or replacing
 the executable. After restarting a drained worker, run `compute resume` to
@@ -492,13 +529,10 @@ that the worker has rejoined the pool.
 ## Renew or revoke a membership
 
 Enrollment files and invitations use owner-only permissions. The pool creator
-holds the signing authority. Inspect its registry and revoke a stable node ID:
-
-```bash
-xchplot2 compute members
-xchplot2 compute revoke NODE_ID
-xchplot2 compute policy-export pool.policy
-```
+holds the signing authority. On that machine, run `xchplot2 compute members`
+and confirm the stable node ID of the machine that should lose access.
+To revoke that node, run `xchplot2 compute revoke NODE_ID`. To distribute
+the new policy offline, export it with `xchplot2 compute policy-export pool.policy`.
 
 Revocation applies to that node, including replacement certificates. Signed
 policy updates propagate over authenticated connections and are checked on
@@ -510,16 +544,13 @@ created by an older build may be absent from the registry until renewal;
 the authority can still revoke their node IDs explicitly.
 
 To rotate a machine's certificate while preserving its node ID and seeded
-plot namespace, run these commands on the indicated machines:
+plot namespace, transfer the request and replacement between these steps.
 
-```bash
-# Machine being renewed:
-xchplot2 compute renew-request machine.request
-# Pool creator, after receiving that request:
-xchplot2 compute renew-sign machine.request machine.replacement
-# Original machine, after receiving the replacement:
-xchplot2 compute renew-import machine.replacement
-```
+| Step | Machine | Command |
+|---|---|---|
+| 1 | Machine being renewed | `xchplot2 compute renew-request machine.request` |
+| 2 | Pool creator, after receiving the request | `xchplot2 compute renew-sign machine.request machine.replacement` |
+| 3 | Original machine, after receiving the replacement | `xchplot2 compute renew-import machine.replacement` |
 
 The authority saves the replacement before it supersedes the current
 certificate. Restart the renewed machine's services to use the new credentials.

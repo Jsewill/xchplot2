@@ -8,7 +8,7 @@ Use the **SYCL** archive to start plotting on Linux or experimental native Windo
 
 Download the `-sycl` archive for your operating system and CPU architecture, together with its matching `.sha256` file. Keep them in the same directory. [Download a release](https://github.com/Jsewill/xchplot2/releases)
 
-| System | Package | CPU and operating system |
+| System | Filename ending | CPU and operating system |
 |---|---|---|
 | Linux x86-64 | `linux-x86_64-sycl.tar.gz` | glibc 2.39+ and AES, SSSE3, SSE4.1 |
 | Linux ARM64 | `linux-aarch64-sycl.tar.gz` | glibc 2.43+ and ARMv8-A crypto extensions |
@@ -22,6 +22,8 @@ on macOS 26. Official release downloads currently cover Linux and Windows.
 
 ### Verify the download and start the CLI
 
+Check the [driver and system library requirements](#gpu-drivers-and-platform-details) for your platform before running the program.
+
 **Linux.** In the download directory, enter the full filename when prompted. Extraction runs only if the checksum matches.
 
 ```bash
@@ -29,7 +31,15 @@ read -r -p 'Archive filename: ' archive
 sha256sum -c "$archive.sha256" && tar -xzf "$archive"
 ```
 
-Open the extracted directory containing `bin` and run `./bin/xchplot2 devices -v`. Keep the directory tree together. To run `xchplot2` by name, add the extracted `bin` directory to `PATH`.
+Open a terminal in the extracted directory that contains `bin`. Keep the
+archive contents together. To use the commands in these guides in this Bash
+session, run the following from that directory.
+
+```bash
+export PATH="$PWD/bin:$PATH"
+xchplot2 --version
+xchplot2 devices -v
+```
 
 **Windows.** In PowerShell, enter the downloaded ZIP filename. This checks the published hash before extraction.
 
@@ -40,7 +50,27 @@ if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
 Expand-Archive -LiteralPath $archive -DestinationPath .
 ```
 
-In the extracted directory containing `bin`, run `.\bin\xchplot2.exe devices -v`. Use `--version` to check the installed build on either platform. [Start a fill](README.md#fill-drives-with-one-remote-worker)
+In PowerShell, open the extracted directory that contains `bin`. Keep the
+files together. Add `bin` to this session's search path and check the build.
+
+```powershell
+$env:Path = "$PWD\bin;$env:Path"
+xchplot2 --version
+xchplot2 devices -v
+```
+
+### Check the installation
+
+Check that the version matches the archive. Find the intended GPU by
+model or PCI address in `devices -v`. Use the selector shown there even if
+another program numbers the GPUs differently. For CPU plotting, use
+`--devices cpu`. [Troubleshoot a GPU](guides/troubleshooting.md#troubleshoot-a-gpu)
+
+The search path change lasts until you close the terminal. In another
+session, repeat it from the extracted directory or run the executable by
+its full path.
+
+[Practice without keys on Linux](guides/first-plot.md) · [Fill with a remote worker](README.md#fill-drives-with-one-remote-worker) · [Select devices and memory limits](guides/hardware.md)
 
 ### GPU drivers and platform details
 

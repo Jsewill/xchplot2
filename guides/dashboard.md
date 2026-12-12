@@ -1,16 +1,25 @@
 # Monitor a live job
 
-Open the dashboard to see the latest durable member, the active worker, and the reason a drive or group is waiting.
+Press **Enter** on an empty line during an interactive fill to open the
+dashboard. Press **q** to return to normal output and **Enter** to reopen it.
+In a second terminal, use `xchplot2 status DIR --tui` with a directory in the job.
 
-| Action | Key or command |
+## Check whether plotting is progressing
+
+On the plotting machine, start with **1 Operations**. A durable member
+belongs to a finished file on disk. When one file holds many members,
+the published count can stay still while the workers generate them.
+
+| Question | Where to look |
 |---|---|
-| Open the dashboard during an interactive foreground fill or worker session | Press **Enter** on an empty input line. `--tui` opens it at startup. |
-| Return to normal output while plotting continues | Press **q**. Press **Enter** in the same terminal to reopen it. |
-| Inspect the same fill from another terminal | `xchplot2 status DIR --tui` |
-| Follow work from generation to disk | Press **4** for **Plot activity** on the plotting host. |
-| Check deliveries from a worker or pool | Press **3** for **Workers**. |
-| Inspect a drive or a long harvester lookup | Press **5** for **Farm**, then **o** for **Farm observations**. |
-| Read the selected row or return | Press **Enter** for details and **Esc** to go back. |
+| Is a file still being built? | **4 Plot activity** shows work in progress, waits and recent activity. |
+| Is the machine short of RAM or VRAM? | **2 Resources** shows readings and configured limits. |
+| Is the second machine helping? | **3 Workers** shows who has registered and who has delivered members. |
+| Is a drive or the harvester holding things up? | **5 Farm** shows destinations. Press **o** for **Farm observations**. |
+
+Select a row and press **Enter** for details. **Esc** takes you back.
+On a worker, **1 Operations** and **2 Activity** describe that machine's
+work. Check publication on the machine with the drives.
 
 ## Open and navigate the dashboard
 
@@ -39,10 +48,10 @@ mint for Instrument panel and amber for Farm explorer. Choose `light` for a
 light background, `terminal` to keep your terminal's colors, or `mono` for
 monochrome.
 
-```bash
-xchplot2 status /mnt/plots --tui --tui-layout explorer --tui-theme light
-xchplot2 compute join --tui --tui-theme terminal
-```
+| Example | Command |
+|---|---|
+| Inspect a job in Farm explorer on a light background | `xchplot2 status /mnt/plots --tui --tui-layout explorer --tui-theme light` |
+| Start lending with the terminal's own colors | `xchplot2 compute join --tui --tui-theme terminal` |
 
 You can set `tui-layout` and `tui-theme` in `[defaults]` or a command section
 such as `[fill]` or `[compute.join]` in your TOML config. Command-line values
