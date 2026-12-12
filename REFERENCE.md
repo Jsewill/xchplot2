@@ -2,116 +2,284 @@
 
 <a name="xchplot2-reference-cuda-only"></a>
 
-Choose a command by what you want to do. Examples below use `DIR` for a plot directory, `FILE` for an existing file, and `ID` for the pool or node identifier printed by xchplot2. Run `xchplot2 COMMAND --help` for syntax or `--help-all` for the full option list of commands that provide it.
+This is a lookup guide to common **xchplot2 0.15.1** commands and defaults.
+Run `xchplot2 COMMAND --help` for syntax. Where offered, `--help-all` lists
+the full option set. In usage lines, `[ ]` marks optional arguments, `|`
+separates alternatives and `...` means the argument can repeat. Replace `DIR`
+with a directory, `FILE` with a file path and `ID` with the identifier
+shown by xchplot2.
 
-| Task | Command | What you need |
+[Plot or resume a batch](#plotting-and-recovery) · [Plan and fill](#grouped-plotting-and-drive-filling) · [Job controls](#revising-a-running-fill) · [Compute](#shared-compute) · [Device and RAM limits](#devices-and-cpu-workers) · [Verify](#verification) · [Bench](#benchmarking)
+
+| Command | What it does | Required input |
 |---|---|---|
-| Fill free space on mounted drives | [`fill`](guides/fill.md) | A destination, farmer public key and one pool identity for a new job. |
-| Replace eligible old plots | [`fill --replot`](guides/replot.md) | Plotting keys and a compatible running farm. Reads configured directories by default. |
-| Preview a layout | [`plan`](guides/fill.md#preview-capacity-and-completion-time) | Optional. No keys required. Without a destination it lists candidate volumes. |
-| Inspect or continue saved work | [`status`, `fill`, `pause`, `drain`, `resume`, `retire`](guides/manage-a-fill.md) | An available member directory or the saved plan. |
-| Add a worker or another pool | [`compute`](guides/compute.md) | A reachable broker. The machine lending compute needs no plotting keys. |
-| Plot a fixed number of files | [`plot`, `batch`, `grow`](guides/plot.md) | Public plotting keys for a new job, or an existing manifest or group. |
-| Check a completed file | [`verify`](#verification) | An existing plot. Add `--full` to validate sampled proofs. |
-| Check hardware or performance | [`devices`](guides/hardware.md), [`bench`](guides/verify-and-bench.md#benchmark-a-device) | No keys. `-o DIR` selects the benchmark destination. |
+| [`plan`](guides/fill.md#preview-capacity-and-completion-time) | Preview a layout or list candidate volumes | No keys. Without a path or other selection, lists volumes. |
+| [`fill`](guides/fill.md) | Use available space across destinations | Destinations or a plan. Supply [plotting keys](#plotting-keys) for a new job. |
+| [`fill --replot`](guides/replot.md) | Replace eligible PoS1 files | Plotting keys for a new job and a [running farm](guides/replot.md#start-a-replot). Early deletion is possible. |
+| [`plot`](guides/plot.md) | Create a fixed number of files | Plotting keys for a new job. |
+| [`batch`](#batch-manifests) | Execute or resume a manifest | Private job manifest. |
+| [`grow`](#growing-an-existing-group) | Add members to one group | Existing ordinary group file. |
+| [`status`](guides/manage-a-fill.md) | Inspect a saved job | A directory in the job, a plan or a manifest. |
+| [`compute`](guides/compute.md) | Join, use or manage a compute pool | A [compute subcommand](#shared-compute). A worker needs no plotting keys. |
+| [`devices`](guides/hardware.md) | List device selectors | No keys or paths. |
+| [`bench`](#benchmarking) | Time synthetic plots | Writable output directory, default current directory. |
+| [`verify`](#verification) | Check a file | One existing plot file. |
 
-[Open the dashboard](guides/dashboard.md) · [Recover a drive, worker or interrupted job](guides/troubleshooting.md) · [Installation](INSTALL.md)
+[Dashboard](guides/dashboard.md) · [Troubleshooting](guides/troubleshooting.md) · [Installation](INSTALL.md)
 
 ## Plotting and recovery
 
-Create a `.gplot` with `plot`. To resume a saved job, pass its private manifest to `batch --resume`. [Plot files and resume jobs](guides/plot.md#create-and-resume-a-plot)
+### Plotting keys
+
+Supply `-f` and **exactly one** pool identity for a new plotting job.
+[Find the values in Chia](README.md#quick-start). Never enter a recovery phrase.
+
+| Option | Value |
+|---|---|
+| `-f`, `--farmer-pk HEX` | Required farmer public key, 96 hex characters. |
+| `-c`, `--pool-contract-address ADDRESS` | Plot NFT pool contract address, beginning with `xch1` or `txch1`. |
+| `--pool-ph HEX` | Pool contract puzzle hash, 64 hex characters. |
+| `-p`, `--pool-pk HEX` | OG pool public key, 96 hex characters. |
+
+`-S` / `--seed HEX` takes 64 hex characters. Omit it to generate a fresh seed.
+Keep saved manifests and private job state confidential. [Security](SECURITY.md)
+
+### Fixed file count
+
+```text
+xchplot2 plot -f FARMER_KEY (-c POOL_ADDRESS | --pool-ph HEX | -p POOL_KEY) [OPTIONS]
+```
+
+Defaults are one file (`-n 1`) in the current directory (`-o DIR` to change
+it), one member per file, k28 and strength 2. `-n 3 --group-members 10`
+requests three files containing ten members each.
+[Plot options and file naming](guides/plot.md#create-and-resume-a-plot)
 
 ### Batch manifests
 
-Use `batch` to execute or resume a job with recorded plot identities and output paths. [Plot files and resume jobs](guides/plot.md#batch-manifests)
+`xchplot2 batch MANIFEST [OPTIONS]` uses the identities and output paths in
+the manifest. `-r` / `--resume` preserves validated completed files and
+recovers unfinished work. Use the private manifest printed by `plot`.
+[Resume a manifest](guides/plot.md#resume-from-a-manifest) · [Manifest fields](guides/plot.md#batch-manifests)
 
 ## Grouped plotting and drive filling
 
-Run `fill` with a directory and your plotting keys to fill its eligible drives. It plans the job automatically. [Fill drives](guides/fill.md#group-construction-on-your-filesystem)
+```text
+xchplot2 plan [OPTIONS] [DIR... | PLAN]
+xchplot2 fill [OPTIONS] DIR...
+xchplot2 fill [OPTIONS] PLAN
+xchplot2 fill --replot [OPTIONS] [DIR...]
+```
+
+`plan` is optional. It previews work without plotting. `--save-plan FILE`
+exports a preview to a new file. `fill` plans automatically and starts work.
+`fill --plan-only` requests a preview instead.
+[Save and run a plan](guides/fill.md#save-a-plan-and-run-it-later)
 
 ### Choosing destinations
 
-A parent directory selects its eligible mounted drives. Use `--discover-drives DIR` to require mounted volumes, or `--directory-only` to target the directory itself. [Fill drives](guides/fill.md#select-destinations)
+| New ordinary job | Selection |
+|---|---|
+| `DIR` | Eligible mounted drives beneath the directory. With no child mounts, uses `DIR` itself. |
+| `--directory-only DIR` | The named directory itself, even when it contains mounts. |
+| `--discover-drives DIR` | Writable data volumes mounted at or below the path, at any depth. Repeat for multiple roots. |
+| `--paths-from FILE`, `--paths0-from FILE` | Exact directories separated by newlines or NUL bytes, respectively. `-` reads stdin. |
+| `--discover-farm` | Plot directories from the harvester configuration. A fresh replot includes them by default. |
 
-### Revising a running fill
-
-Use a member directory to inspect, pause or change a job. A revised limit applies to future work. [Manage a saved fill](guides/manage-a-fill.md#change-a-saved-plan)
-
-### Growing an existing group
-
-Use `grow` to add members to an existing ordinary group or recover interrupted growth. [Plot files and resume jobs](guides/plot.md#growing-an-existing-group)
-
-### Construction and recovery
-
-Automatic construction picks a layout that fits available RAM and storage. Offer another scratch directory with `--temp-dir DIR`. [Choose RAM and scratch for assembly](guides/construction.md#select-a-construction-method)
+A saved job keeps its selection. [Drive discovery and path lists](guides/fill.md#select-destinations) · [Add destinations](guides/fill.md#add-drives-to-an-existing-fill)
 
 ### Farming layout
 
-Use the intended harvester’s lookup costs to size files. Set `--collection N` for consecutive file numbers starting at N on each drive. [Choose group sizes and collections](guides/farm-layout.md#size-groups-for-your-harvester)
+These limits apply to ordinary `plan` and `fill`. Sizes use bytes or binary
+suffixes such as `M` for MiB, `G` for GiB and `T` for TiB.
+
+| Optional setting | Default | Scope |
+|---|---|---|
+| `-k N`, `-s N` | `28` and `2` | Plot size and strength. Only k28 is for farming. |
+| `--group-members auto\|N` | `auto` | Maximum members per file. The last file can be smaller. |
+| `-g N`, `--collection N` | Automatic order | Starting number, 0–255, on each physical drive. |
+| `--max-groups N` | No explicit cap | Files per destination directory. |
+| `--max-total-members N` | No explicit cap | Members across all files per destination directory. |
+| `--capacity-bytes SIZE` | Available capacity | Combined output budget per filesystem. |
+| `--leave-free SIZE` | `64M` | Free space reserved per filesystem. |
+
+[Harvester sizing and calibration](guides/farm-layout.md#size-groups-for-your-harvester) · [Shared storage and quotas](guides/fill.md#account-for-shared-storage-and-quotas)
 
 ### Replacing an existing farm
 
-Run `fill --replot` on the harvester. On a full drive the default can delete old plots before their replacement is ready. [Replot a full PoS1 farm](guides/replot.md#start-a-replot)
+**`fill --replot` can delete old plots before their replacements are ready.**
+A fresh scan includes configured plot directories and any additional paths.
+`plan --replot` previews the selection without deleting plots.
+
+| Optional setting | Default | Effect |
+|---|---|---|
+| `--replot-source-root ROOT` | All eligible roots | Restrict source files to exact inventoried roots. Repeat to select several. |
+| `--replot-max-source-files N` | All eligible files | Cap old files selected for replacement. `--max-groups` limits new output files. |
+| `--replot-delete-ahead auto\|off\|SIZE` | `auto` | Allow early deletion as needed, forbid it, or cap allocated bytes awaiting ready replacements across the job. |
+| `--chia-root DIR` | `CHIA_ROOT` then `~/.chia/mainnet` | Select Chia's data directory. |
+| `--chia-executable FILE` | `PATH` then common install locations | Select the Chia executable for a new local replot. |
+
+[Start or resume a replot](guides/replot.md) · [Validate replacements](guides/replot.md#validate-replacement-files) · [Configure farm services](guides/harvester-setup.md)
+
+### Revising a running fill
+
+`xchplot2 status [DIR | PLAN | --manifest FILE] [--tui] [--watch] [--inspect] [--live]`
+reads progress. Without a selector it uses the current directory.
+`--inspect` checks outputs and checkpoints. `--live` also queries services
+and compute. `--watch` refreshes the report.
+
+For an existing job, `DIR` can be any available destination. The
+`pause`, `drain`, `resume` and `retire` commands apply to the **whole
+job** unless you select destinations with `--destination DIR`.
+
+| Command | Effect |
+|---|---|
+| `fill DIR` | Continue the saved job. Explicit options can revise future work. |
+| `fill --resume DIR` | Continue with the saved policy. |
+| `fill --no-resume DIR` | Start a new job with plotting keys. Stop if the directory already belongs to a job. |
+| `pause DIR` | Stop at a safe checkpoint. |
+| `drain DIR` | Finish started files and avoid starting more. |
+| `resume DIR` | Allow paused or drained work to continue. Starts the job if idle. |
+| `retire DIR --destination PATH` | Detach a destination while keeping its files. `resume` cannot undo retirement. |
+
+[Change a saved plan](guides/manage-a-fill.md#change-a-saved-plan) · [Control a single drive](guides/manage-a-fill.md#pause-drain-or-resume-work) · [Recovery options](guides/troubleshooting.md)
+
+### Growing an existing group
+
+`xchplot2 grow FILE [OPTIONS]` recovers interrupted construction first.
+`--max-members N` sets a total member limit including existing members.
+[Grow a group](guides/plot.md#growing-an-existing-group)
+
+### Construction and recovery
+
+`--construction auto` selects a method that fits the available RAM and
+storage. `-t` / `--temp-dir DIR` is repeatable. Destination scratch defaults
+to on without a temporary directory and off with one. Set
+`--destination-temp on|off|ssd|hdd` to override that choice.
+[Construction methods](guides/construction.md#select-a-construction-method) · [Filesystem support](guides/fill.md#group-construction-on-your-filesystem)
+
+## Plot indices and collections
+
+| Command | `--collection N` | When omitted |
+|---|---|---|
+| `plot` | Same collection for every output file | Collection 0 |
+| `plan` or `fill` for a new job | Start at N on each drive and advance once per file | Automatic order |
+| Resume | Existing files keep their recorded identities | Saved order |
+
+All members of a file share its collection. [Read member indices](guides/plot.md#plot-indices-and-collections) · [Number files on each drive](guides/farm-layout.md#start-a-collection-sequence-on-each-drive)
 
 ## Shared compute
 
-An ordinary `fill` can start its own pool. Run `compute join` on another machine to lend compute to it. [Join and manage a compute pool](guides/compute.md#start-the-pool-and-join-a-worker)
-
-### Generation and delivery
-
-Follow generation, transfer, and publication to see when a worker shortens a fill. [Understand work assignment](guides/scheduling.md#trace-the-time-to-publication)
-
-#### How a fill uses additional GPUs
-
-Compare delivered members and seconds per newly published member in the dashboard. [Understand work assignment](guides/scheduling.md#read-gpu-scheduling-decisions)
+`xchplot2 compute COMMAND [OPTIONS]` manages pools. A new ordinary `fill`
+can start a broker automatically. The default enrollment policy is `open`.
+[Set up two machines](guides/compute.md#start-the-pool-and-join-a-worker)
 
 ### Enrolling workers
 
-Use `compute discover` to list pools. Use `compute join --pool ID` to select one. [Join and manage a compute pool](guides/compute.md#select-pools-and-set-enrollment-policies)
+| Run on | Command after `xchplot2 compute` | Effect |
+|---|---|---|
+| Either machine | `discover` | List nearby and saved pools. Add `--tui` to pick an ID. |
+| Worker | `join [--pool ID]` | Lend in the foreground. Add `--tui` for selection and live activity. |
+| Worker | `leave [--pool ID]` | Finish accepted work and stop lending. Keep credentials. |
+| Plotting machine | `plotting add-pool ID` | Use a pool's workers. Repeat for multiple pools. |
+| Plotting machine | `plotting remove-pool ID` | Stop assigning new work to that pool. |
+| Broker | `approve [REQUEST]` | List requests or approve the given one. |
+| Broker | `deny REQUEST` | Decline a pending request. |
 
-### Background workers and brokers
+<a name="background-workers-and-brokers"></a>
 
-Use `compute join --background` to lend across logins. `compute leave` ends lending after accepted work finishes. [Join and manage a compute pool](guides/compute.md#run-at-login)
+| Session | Command | Lifetime |
+|---|---|---|
+| Foreground worker | `compute join` | Until **Ctrl-C** or `compute leave` |
+| Background worker | `compute join --background` | Now and at login, until stopped |
+| Persistent broker | `compute create` | Runs between jobs |
+| Pool for ordinary fills | `compute create --no-start` | Saves settings now. A fill can start its broker when needed. |
+
+[Select a pool](guides/compute.md#select-pools-and-set-enrollment-policies) · [Run at login](guides/compute.md#run-at-login) · [Choose an enrollment policy](guides/compute.md#set-enrollment-policy)
 
 ### Networks and dedicated brokers
 
-Use `compute join --broker HOST:PORT` when a worker cannot discover the pool. The plotting host also needs a route to the worker. [Connect workers across a network](guides/compute-network.md#discover-a-broker-or-connect-by-address)
+`compute join --broker HOST:PORT` connects by address. The plotting
+machine also needs a route to the worker's port. [Discovery and network checks](guides/compute-network.md#discover-a-broker-or-connect-by-address)
 
 ### Overrides and interruption
 
-Use `--compute off` for local plotting or `--compute-local off` to generate members on pool workers. [Understand work assignment](guides/scheduling.md#tune-worker-and-transfer-limits)
+| Setting | Default | Applies to |
+|---|---|---|
+| `--compute off` | `auto` | Keep plotting local. |
+| `--compute-local off` | `on` | Generate members on pool workers. The plotting machine still writes files. |
+| `compute join --lend-when idle` | `available` | Accept work only while idle. |
+| `compute join --offer-cpus N` | Automatic | CPU threads offered by the worker. |
+| `compute join --offer-ram SIZE`, `--offer-vram SIZE` | Automatic | Host RAM and GPU memory offered by the worker. |
+
+[Limit a worker](guides/compute.md#limit-the-resources-a-worker-lends) · [Tune transfers](guides/scheduling.md#tune-worker-and-transfer-limits) · [When a worker leaves](guides/scheduling.md#recover-unfinished-work-when-a-worker-leaves)
+
+### Generation and delivery
+
+<a name="how-a-fill-uses-additional-gpus"></a>
+
+`compute status --tui` shows the local worker. `compute status --broker auto --tui`
+shows the broker. On the plotting machine, **Workers** shows delivered work
+and **Operations** shows seconds per newly published member.
+[Trace publication](guides/scheduling.md#trace-the-time-to-publication) · [How a fill uses additional GPUs](guides/scheduling.md#read-gpu-scheduling-decisions)
 
 ### Membership renewal and revocation
 
-Renew an enrolled machine’s credentials or revoke a machine that should lose access to the pool. [Join and manage a compute pool](guides/compute.md#renew-or-revoke-a-membership)
+`compute members` lists members. `compute revoke NODE_ID` removes access.
+To rotate credentials, use `renew-request`, `renew-sign` and `renew-import`
+on the [appropriate machines](guides/compute.md#renew-or-revoke-a-membership).
 
 ## Configuration and argument files
 
-Use `--config FILE` for reusable options. A missing optional default config uses built-in defaults. An unreadable or invalid supplied config stops the command. [Configure the CLI](guides/configuration.md#choose-a-configuration-file)
+Command-line options override configuration settings. If the default
+configuration file is absent, built-in defaults apply. A file named by
+`--config FILE` must exist. Unreadable or invalid configurations stop the
+command. [Locations and supported options](guides/configuration.md#choose-a-configuration-file)
 
 ### Argument files
 
 Pass `@FILE` to insert whitespace-separated arguments. Use `--paths-from` for destination names that include spaces. [Configure the CLI](guides/configuration.md#argument-files)
 
-## Plot indices and collections
-
-All members in a single group share a collection. In `plot`, `--collection N` selects it for every output in the command. [Plot files and resume jobs](guides/plot.md#plot-indices-and-collections)
-
 ## Devices and CPU workers
 
-Use `devices -v` to match an xchplot2 selector to a GPU model or PCI address. [Select devices and fit a job in memory](guides/hardware.md#identify-your-device)
+`xchplot2 devices -v` lists selectors, GPU models and PCI addresses. Use
+its numbering even if a GPU monitor lists the devices in a different order.
+
+| `-d` / `--devices` selector | Selection |
+|---|---|
+| `gpu0` or `0` | First GPU in the xchplot2 list |
+| `pci:0000:01:00.0` | GPU at this PCI address. Substitute the address shown on your machine. |
+| `gpu` | All eligible GPUs |
+| `cpu` or `cpu1` | All available CPU nodes or just node 1 |
+| `all` or `gpu,cpu` | Eligible GPUs and available CPU nodes |
+
+[Device selection and defaults](guides/hardware.md#identify-your-device)
 
 ### CPU worker count and NUMA
 
-Use `--devices cpu` for CPU plotting. `--cpu-workers` controls parallel plot workers per selected NUMA node. [Select devices and fit a job in memory](guides/hardware.md#cpu-worker-count-and-numa)
+A CPU worker generates one plot at a time using one or more threads.
+`--cpu-workers` controls parallelism for ordinary `plot`, `batch` and
+`bench`. For `fill`, set the CPU thread budget with `--workers`.
+
+| Option | What it controls |
+|---|---|
+| `--cpu-workers auto` | Up to four workers per selected CPU node for CPU-only work or one per node with GPUs, subject to RAM and CPU limits. |
+| `--cpu-workers N` | Up to N parallel plots per selected node, with N from 1 to 64. |
+| `--cpu-workers max` or `off` | Allow up to one per logical CPU or disable CPU workers. |
+| `fill --workers N` | Shared CPU thread budget for plotting. |
+| `fill --offer-cpus N` | Local generation thread limit within that budget. |
+
+[CPU worker placement, quotas and thread counts](guides/hardware.md#cpu-worker-count-and-numa)
 
 ### Batch completion and worker rates
 
-Use `--verbose` to see per-worker completion intervals, batch sizes and delivery rates. [Select devices and fit a job in memory](guides/hardware.md#batch-completion-and-worker-rates)
+`--verbose` adds per-worker counts and intervals. [Read the rates](guides/hardware.md#batch-completion-and-worker-rates)
 
 ### Per-GPU streaming tier
 
-Leave the tier on automatic or select one for an individual GPU. [Select devices and fit a job in memory](guides/hardware.md#per-gpu-streaming-tier)
+`--tier auto` selects a tier based on available VRAM. For a per-device
+override, `--devices gpu,2:tiny` includes all eligible GPUs and requires
+Tiny on GPU 2. [Tier precedence](guides/hardware.md#per-gpu-streaming-tier)
 
 ### Single-plot multi-GPU
 
@@ -119,15 +287,30 @@ Choose how multiple GPUs cooperate on one plot and check the supported strategie
 
 ## Benchmarking
 
-Use `bench` to measure synthetic plots with a chosen device and destination. It requires no farming keys. [Benchmark a device](guides/verify-and-bench.md#benchmark-a-device)
+`xchplot2 bench [OPTIONS]` writes synthetic plots. No keys are required.
+
+| Option | Default | Effect |
+|---|---|---|
+| `-n N` | `10` | Measured plots per worker used to size the shared queue. |
+| `--warmup N` | `1` | Exclude each worker's first N completions. |
+| `-o DIR` | Current directory | Write files here. |
+| `--keep` | Off | Retain completed files for inspection. |
+| `--compute-only` | Off | Add a comparison pass with RAM-backed output when available. |
+| `--json` | Off | Emit machine-readable measurements. |
+
+[Benchmark a device and interpret results](guides/verify-and-bench.md#benchmark-a-device)
 
 ## Memory requirements
 
-Compare the free VRAM, driver headroom and host RAM required by each tier. [Select devices and fit a job in memory](guides/hardware.md#memory-requirements)
+`-M` / `--max-host-ram SIZE` caps plotting RAM. GPU memory is separate.
+`fill --max-vram SIZE` caps GPU memory and `--vram-margin SIZE` leaves
+headroom above the modeled peak (default `256M`).
+[Memory by tier](guides/hardware.md#memory-requirements)
 
 ## Host RAM and disk-offload
 
-Set a host memory budget and provide scratch storage when a tier needs more memory than is available. [Select devices and fit a job in memory](guides/hardware.md#use-host-ram-and-disk-spill)
+`-t` / `--temp-dir DIR` supplies temporary storage. Check which workloads
+can [use disk when memory is tight](guides/hardware.md#use-host-ram-and-disk-spill).
 
 ## Lower-level subcommands
 

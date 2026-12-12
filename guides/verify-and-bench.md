@@ -2,12 +2,23 @@
 
 <a name="verify-plots-and-measure-performance"></a>
 
-Choose the device and output storage you want to measure. A benchmark uses synthetic plots and needs no farming keys.
+To check the installation with a small CPU plot, [try the practice run](first-plot.md).
+To measure farming-size plots, use k28 with the device and storage you intend
+to use. `bench` writes synthetic files, needs no plotting keys and removes
+the files by default.
+
+Run `xchplot2 devices -v` first. Replace the device selector and the output
+directory in **one** example below.
 
 | Measurement | Example |
 |---|---|
-| Ten measured plots on one GPU | `xchplot2 bench --devices gpu0 -n 10 --warmup 1 -o /mnt/plots` |
-| Ten measured plots on one CPU worker | `xchplot2 bench --devices cpu --cpu-workers 1 -n 10 --warmup 1 -o /mnt/plots` |
+| One GPU | `xchplot2 bench --devices gpu0 -n 10 --warmup 1 -o /mnt/plots` |
+| One CPU worker per selected NUMA node | `xchplot2 bench --devices cpu --cpu-workers 1 -n 10 --warmup 1 -o /mnt/plots` |
+
+With one worker, this measures ten plots after one warmup. With several,
+the workers share a queue. Use `-v` to see the count each one completed.
+For a real fill, compare [seconds per newly published member](dashboard.md#read-the-operations-view).
+That includes group assembly and publication.
 
 ## Verify a plot
 
@@ -15,26 +26,15 @@ For a file you already have, use `xchplot2 verify FILE --full`. [Check a finishe
 
 ## Benchmark a device
 
-`bench` measures how fast your hardware plots by writing synthetic
-unfarmable `.gplot` files (random group IDs, no keys), then reports
-steady-state throughput in TiB/s, TiB/hour, TiB/day, and TiB/month
-(30-day basis):
-
-```bash
-# Quick smoke (k=18 finishes in seconds on most GPUs)
-xchplot2 bench -k 18 -n 3 -o /tmp
-
-# Measure one GPU at k=28 after two warmup plots
-xchplot2 bench -k 28 -n 10 --warmup 2 --devices 0 -o /scratch
-
-# Also run a tmpfs pass to isolate compute from disk I/O
-xchplot2 bench -k 28 -o /scratch --compute-only
-```
+Read `steady-state` for seconds per plot after warmup. A lower time means
+more plots per hour. `end-to-end` reports throughput for the run in TiB/hour.
+On a busy machine, repeat with the same device load and destination before
+comparing settings.
 
 | Option | Meaning |
 |---|---|
 | `-k K`, `-s S` | Plot size and strength; defaults 28 and 2 |
-| `-n N`, `--num N` | Measured plot count used to size the queue; default 10 |
+| `-n N`, `--num N` | Measured plots per worker used to size the shared queue, default 10 |
 | `--warmup W` | Initial completions excluded per worker; default 1 |
 | `-o DIR`, `--out DIR` | Directory for real output writes; default current directory |
 | `--devices SPEC`, `--cpu`, `--cpu-workers N` | Select the [devices and CPU workers](hardware.md#identify-your-device) to measure |

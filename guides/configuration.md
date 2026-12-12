@@ -50,12 +50,13 @@ devices = "gpu"
 keep = false
 ```
 
-Save the example as `plotter.toml`. The plot command reads its destination from `[plot]`. Replace the public values with your own plotting keys.
+Save the example as `plotter.toml`. Each command reads its own section.
+Choose the task you want to run.
 
-```bash
-xchplot2 plot --config plotter.toml -f FARMER_KEY -c POOL_ADDRESS
-xchplot2 bench --config plotter.toml -o /scratch --num 3
-```
+| Goal | Command |
+|---|---|
+| Override the benchmark queue size to three plots per worker | `xchplot2 bench --config plotter.toml -o /scratch --num 3` |
+| Create ten files in `/mnt/plots` using [your plotting keys](../README.md#quick-start) | `xchplot2 plot --config plotter.toml -f FARMER_KEY -c POOL_ADDRESS` |
 
 ## Argument files
 

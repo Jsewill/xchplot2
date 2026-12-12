@@ -14,14 +14,24 @@ Protect the private manifest named at startup. It lets you resume the same plot 
 
 ## Create and resume a plot
 
-To plot a single k28 file at the default strength of 2, supply your farmer
-public key and one pool identity. Replace `FARMER_KEY` with the farmer public key from
-`chia keys show` and `POOL_ADDRESS` with the Plot NFT contract address from
-`chia plotnft show`. Omit `-o` to write in the current directory, or add `-n 10` to make ten files.
+To make one k28 file with one member at strength 2, replace
+[the public plotting values](../README.md#quick-start) and the output path.
+For a single member without shared compute, `plot` uses one GPU by default.
+Add `--devices cpu` to run on the CPU.
 
 ```bash
 xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots
 ```
+
+Keep the private job manifest printed at startup. On success,
+[verify the finished file](check-a-plot.md). After an interruption,
+[resume with the manifest](#resume-from-a-manifest).
+
+Use `-n` for the file count and `--group-members` for the number of plots
+inside each file. For example, `-n 2 --group-members 128` makes two files
+with 256 members in total. `--collection 7` would give **both** files
+collection 7. For a sequence of collection numbers on each drive,
+[use `fill`](farm-layout.md#start-a-collection-sequence-on-each-drive).
 
 | Option | Meaning |
 |---|---|

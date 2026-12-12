@@ -11,22 +11,61 @@ Use `fill` to put new plots on one directory, a tree of mounted drives, or a lis
 | The harvester’s configured plot directories | `--discover-farm` |
 | Eligible old plots on a full drive | [Replot a full PoS1 farm](replot.md) |
 
-For a new job, replace `FARMER_KEY` with the farmer public key from `chia keys show` and `POOL_ADDRESS` with the Plot NFT contract address from `chia plotnft show`. For an OG pool, use `-p POOL_KEY` instead. The plotting machine can do local work and share the job with a LAN worker. [Fill with one remote worker](../README.md#fill-drives-with-one-remote-worker)
+[Preview capacity](#preview-capacity-and-completion-time) · [Save a plan](#save-a-plan-and-run-it-later) · [Set limits](#keys-limits-and-resume) · [Add drives](#add-drives-to-an-existing-fill) · [Back up a job](#locate-and-back-up-job-records)
+
+## Start with one member
+
+To try a real farming job on one drive, choose an empty directory on a mounted
+drive with room for a k28 member and its working files. Replace the path and
+[the two public plotting values](../README.md#quick-start).
+
+```bash
+xchplot2 fill --directory-only /mnt/farm/disk1/plots --no-resume \
+  --max-total-members 1 --compute off -f FARMER_KEY -c POOL_ADDRESS
+```
+
+This uses local compute and stops after one member. `--no-resume` stops if
+the directory already belongs to a job. `--max-groups 1` would allow a whole
+file with many members.
+
+Check the saved job.
+
+```bash
+xchplot2 status /mnt/farm/disk1/plots --inspect
+```
+
+Look for `1 member present` and `1 published file`. The message
+`Member limit reached` means the job finished as requested. To check the
+proofs, [verify the finished file](check-a-plot.md).
+
+The limit stays with this job. To preview space for **one more** member,
+run `xchplot2 plan /mnt/farm/disk1/plots --max-total-members 2`. The new
+limit includes the member you already made. [Apply a revised limit](manage-a-fill.md#change-a-saved-plan)
 
 ## Select destinations
 
-For a fresh ordinary job, pass the parent of your mounted drives. If
-`/mnt/farm/rack/disk-a` is a mount directory, the following commands
-select it along with the other eligible child mounts below `/mnt/farm`.
-The preview names the selected directories. If the parent contains data
-mounts but none is eligible, the command reports the problem. Use
-`--directory-only` to choose the parent itself. A directory with no
-mounted drives below it is a single destination.
+On a new job, `/mnt/farm` selects eligible mounts anywhere beneath it, such
+as `/mnt/farm/rack/disk-a`. **With no child mounts, the parent itself
+becomes the destination.** If it contains data mounts but none is eligible,
+xchplot2 reports the problem. To require mounted volumes, use
+`--discover-drives /mnt/farm` in place of the path.
+
+Optionally check which paths xchplot2 selected before starting.
 
 ```bash
 xchplot2 plan /mnt/farm
+```
+
+To fill the selected drives, run the following on the machine with the
+drives. A fresh ordinary fill can advertise a pool that reachable workers
+can join. [Choose who can join](compute.md#set-enrollment-policy) first
+on a shared network, or add `--compute off` to keep the job local.
+
+```bash
 xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS
 ```
+
+[Add a remote worker](../README.md#fill-drives-with-one-remote-worker) · [Watch progress](dashboard.md)
 
 When several destinations are supplied for an ordinary new job, `plan` and
 `fill` can start on drives with room above `--leave-free`. They name each
@@ -150,18 +189,24 @@ changed target or an interruption can leave the comparison unavailable.
 
 ### Save a plan and run it later
 
-To execute a reviewed layout, save a plan without private plot keys:
+Save the layout without private plot keys. Choose a new filename.
 
 ```bash
 xchplot2 plan /disk-a/plots /disk-b/plots --save-plan farm.plan
+```
+
+Check the selected drives, limits and member counts. To inspect the saved
+plan later, use `xchplot2 plan farm.plan`. When you are ready to start,
+supply [your public plotting values](../README.md#quick-start).
+
+```bash
 xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS
 ```
 
 `--save-plan` also works with `fill --plan-only`. It creates only the requested
 plan and refuses to overwrite an existing file. The plan contains the
 resolved harvester inputs, initial assignments, destination identities, quotas
-and fill policy, with no plot keys. `plan farm.plan` inspects it without
-plotting; `-F FILE` or `--from-plan FILE` is an explicit alternative for either command.
+and fill policy. Both commands also accept `-F FILE` or `--from-plan FILE`.
 Execution preserves those assignments and checks the current storage,
 available space and joint farming workload before creating the private job.
 The reviewed capacity must still be available; additional free space does not
@@ -269,7 +314,12 @@ identities.
 
 ```bash
 xchplot2 fill -f FARMER_KEY -c POOL_ADDRESS -- /disk-{a,b}/plots
-# Continue the entire job through either member, without repeating keys or paths:
+```
+
+After an interruption, use either directory to continue the entire job
+without repeating keys or other paths.
+
+```bash
 xchplot2 fill /disk-b/plots
 ```
 
@@ -403,12 +453,11 @@ the stop; repeating `fill DIR` reassesses future capacity and metadata needs.
 
 ### Add drives to an existing fill
 
-To add another destination, preview it together with any existing member,
-then explicitly extend the job:
+Preview a new directory on drive C together with an existing directory
+on drive B. All original drives must be available for expansion.
 
 ```bash
 xchplot2 plan /disk-b/plots /disk-c/plots --save-plan expansion.plan
-xchplot2 fill expansion.plan
 ```
 
 The preview includes all saved destinations. Completed and started files keep
@@ -416,10 +465,12 @@ their plot identities and membership reservations; the new layout must fit the c
 memory, storage and response limits. An expansion can be infeasible even when
 the new disk has room. The assessment covers plots belonging to this job;
 unmanaged plots consume disk space but their farming workload is not modeled.
-`fill --extend /disk-b/plots /disk-c/plots` requests an expansion directly.
-All original destinations must be available for expansion. A new revision is
-saved across the members before new plotting starts; interrupted publication
-is completed with ordinary `fill -r`.
+
+After checking the preview, apply it with `xchplot2 fill expansion.plan`.
+To request an expansion directly, use
+`xchplot2 fill --extend /disk-b/plots /disk-c/plots`. The job saves the
+revision across its destinations before new plotting starts. If interrupted,
+run `xchplot2 fill -r` from an existing destination.
 
 Use `--discover-drives DIR` (also called `--mounts-under`) to require
 discovery at or below a directory. You can repeat it or combine it with
@@ -427,10 +478,10 @@ explicit destinations or `--extend`.
 Use `-v` to see why a mount was skipped. A selection with no eligible
 destinations is an error.
 
-```bash
-xchplot2 plan --discover-drives /mnt/farm --save-plan farm.plan
-xchplot2 fill /existing/plots --discover-drives /mnt/new-drives
-```
+| Goal | Command |
+|---|---|
+| Preview mounted drives for a new job | `xchplot2 plan --discover-drives /mnt/farm --save-plan farm.plan` |
+| Add mounted drives directly to an existing job | `xchplot2 fill /existing/plots --discover-drives /mnt/new-drives` |
 
 ## Group construction on your filesystem
 

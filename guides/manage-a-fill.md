@@ -1,13 +1,23 @@
 # Manage a saved fill
 
-Use any available member directory to check progress, revise future work, or recover an interrupted job. Keep its `.xchplot2` records and the private state of the account that started it.
+For a saved `fill`, use any available destination directory to inspect the
+**whole job**. Keep its `.xchplot2` records and the private state of the
+account that started it. Replace `/mnt/farm/disk1` with your directory.
 
 ```bash
 xchplot2 status /mnt/farm/disk1 --inspect
-xchplot2 fill /mnt/farm/disk1
 ```
 
-The first command shows what the saved job can use. The second continues it. Use a healthy member of the job if another drive is offline. [Recover a missing drive or file](troubleshooting.md#drives-files-and-space)
+Read the diagnosis and suggested next action. If a drive or file is
+missing, [check recovery options](troubleshooting.md#drives-files-and-space)
+before changing the job.
+
+| What happened | Next step |
+|---|---|
+| The terminal closed or the machine restarted | `xchplot2 fill /mnt/farm/disk1` continues the saved job with its keys. |
+| You paused or drained work | [Resume the same scope](#pause-drain-or-resume-work), either the job or a destination. |
+| The fill is still running | `xchplot2 status /mnt/farm/disk1 --tui` opens its dashboard. |
+| You used `plot` or `batch` | [Use the saved manifest](plot.md#resume-from-a-manifest). |
 
 [Change a limit](#change-a-saved-plan) · [Start a separate job](#start-a-separate-job-or-replace-an-unused-preview) · [Pause or drain](#pause-drain-or-resume-work) · [Missing drive](#recover-when-a-drive-is-missing) · [Relocation](#relocate-a-returning-drive)
 
@@ -25,13 +35,26 @@ Once plotting has started, plan against a **destination directory** to include
 completed and started work in the revision. Applying the new preview revises
 the job. Replacing an exported file on its own has no effect on a running fill.
 
+For example, to preview an 8 TiB capacity limit for a saved fill, use a new
+plan filename.
+
 ```bash
 xchplot2 plan /disk/plots --capacity-bytes 8T --save-plan resize.plan
-xchplot2 fill resize.plan
+```
+
+Review the selected drives, existing reservations and space for new work.
+To apply this change and continue plotting, run `xchplot2 fill resize.plan`.
+
+Alternatively, revise future work directly. For example, this command
+changes the group size, strength and eligible-group budget together.
+Use this budget only if the harvester can handle it.
+
+```bash
 xchplot2 fill /disk/plots --group-members 8 --strength 3 \
   --farming-max-eligible-groups 2
-xchplot2 status /disk/plots
 ```
+
+Check the resulting job with `xchplot2 status /disk/plots`.
 
 ### Keep completed work when revising limits
 
@@ -67,13 +90,15 @@ report required resources and, where the bounded search finds them, assessed
 alternative settings with any remaining constraint failures. Suggestions do
 not change the declared harvester automatically.
 
-Select those settings by name to produce a plan without private plot keys:
+Select settings by name to produce previews without private plot keys.
 
 ```bash
 xchplot2 plan /disk/plots --alternative memory,eligible-groups --save-plan resources.plan
 xchplot2 plan /disk/plots --alternative capacity --save-plan capacity.plan
-xchplot2 fill --from-plan resources.plan
 ```
+
+After reviewing your choice, use `xchplot2 fill --from-plan resources.plan`
+or substitute `capacity.plan` to apply the other preview.
 
 Resource names are `memory`, `eligible-groups`, `deadline`, `cpu-cores`, and
 `lookup-workers`. Selecting a resource alternative explicitly changes the
@@ -106,12 +131,13 @@ applied, superseded, cancelled or refused requests and their reasons. A queued
 request is not a promise of feasibility; refusal leaves the active fill on its
 saved policy. To review additional space for an older job's recovery records,
 press Ctrl-C in the running fill terminal and wait for the command to exit.
-Then use:
+Preview the upgrade and check the extra space required on each drive.
 
 ```bash
 xchplot2 plan /disk/plots --upgrade-job --save-plan upgrade.plan
-xchplot2 fill --from-plan upgrade.plan
 ```
+
+To apply the reviewed upgrade, run `xchplot2 fill --from-plan upgrade.plan`.
 
 The review takes nonblocking locks on every required destination, retains the saved
 harvester and outer limits, and audits completed plots and started reservations.
@@ -140,27 +166,28 @@ records contain the seed, assignments and recovery information. Keep them
 when retiring a job. For a separate job, use a new empty directory and your
 plotting keys. An active PoS1 migration also needs its retirement receipts,
 source claims and controller record. Use its
-[revalidation procedure](replot.md#start-a-replot) to change the reviewed
+[revalidation procedure](replot.md#revise-or-revalidate-a-stopped-migration) to change the reviewed
 resources or verification policy.
 
 ### Pause, drain or resume work
 
-Control either the whole job or a destination with these commands:
+Use a directory in the job to identify it. Without `--destination` the
+command affects the whole job. With `--destination` it affects only the
+selected drive. A job-wide resume leaves a drive-specific pause in place.
 
-```bash
-xchplot2 pause /disk-a/plots
-xchplot2 drain /disk-a/plots --destination /disk-b/plots
-xchplot2 retire /disk-a/plots --destination /disk-b/plots
-xchplot2 resume /disk-a/plots
-```
+| Goal | Command |
+|---|---|
+| Pause the job at its next safe checkpoint | `xchplot2 pause /disk-a/plots` |
+| Continue the paused job | `xchplot2 resume /disk-a/plots` |
+| Finish started files on drive B, then stop there | `xchplot2 drain /disk-a/plots --destination /disk-b/plots` |
+| Let drive B take new work again | `xchplot2 resume /disk-a/plots --destination /disk-b/plots` |
 
-`pause` stops at the next safe checkpoint. `drain` finishes started files without
-starting another. `resume` allows paused or drained work to continue and starts
-an idle job, or reports the running fill. It uses the normal execution defaults; use
-`fill --resume` to supply backend, workspace or temporary-directory options.
-Add `--policy-only` to record intent without starting an idle job, even if
-a saved scratch disk is offline. A destination pause or drain remains in
-force until that destination is resumed.
+`resume` reports an active job or starts an idle one with the normal
+execution defaults. To supply backend, workspace or temporary-directory
+options, use `resume --policy-only` to clear the pause without starting
+the job, then run `fill --resume` with those options. You can record policy
+even if a saved scratch disk is offline.
+
 Available drives honor controls at the next safe checkpoint even while other
 destinations are missing; unavailable destinations show pending intent. Controls use
 a compact causal snapshot, so repeated actions do not fill the policy request
@@ -169,10 +196,18 @@ reconnected and an explicit action resolves the affected scope.
 
 ### Retire a missing or worn drive
 
-`retire` removes a destination from required membership while preserving its
-plots and recovery records. Available started files finish before detachment.
-A missing destination can be detached, but its outstanding storage and farming
-grants remain reserved until it returns and acknowledges retirement under its
+**Retirement is permanent for this job.** To stop temporarily, use
+[drain or pause](#pause-drain-or-resume-work). To detach drive B while
+keeping its plots and recovery records, first check the job through a
+healthy drive A with `xchplot2 status /disk-a/plots --inspect`. Confirm
+the exact destination path for drive B before running this command.
+
+```bash
+xchplot2 retire /disk-a/plots --destination /disk-b/plots
+```
+
+Available started files finish before detachment. A missing destination can
+be detached, but its outstanding storage and farming grants remain reserved until it returns and acknowledges retirement under its
 native writer lock. Remaining members can spend their existing grants; they
 cannot enlarge or reshape shared allocations while that obligation is unfenced.
 Status distinguishes requested retirement, detachment, acknowledgement and

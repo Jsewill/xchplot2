@@ -88,17 +88,21 @@ collection for every file in the command. [Check a published file’s collection
 
 <a name="use-the-intended-harvesters-profile"></a>
 
-Use `--harvester local` when plotting on the intended harvester, or
-`--harvester FILE` to use a profile from another machine. To transfer a profile,
-export it on the intended harvester and copy it to the plotter:
+When plotting on the intended harvester, use `--harvester local`. If a
+different machine will farm the plots, export the profile on that harvester.
 
 ```bash
-# On the intended harvester; no destination or plotting keys are needed:
 xchplot2 plan --harvester local --save-profile harvester.json
-# Copy harvester.json to the plotter, then review its destinations:
-xchplot2 plan /disk-a/plots --harvester harvester.json --save-plan farm.plan
-xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS
 ```
+
+Copy `harvester.json` to the plotting machine. On that machine, preview
+the layout using the exported limits and your actual destination.
+
+```bash
+xchplot2 plan /disk-a/plots --harvester harvester.json --save-plan farm.plan
+```
+
+After checking the plan, [start the fill with your plotting keys](fill.md#save-a-plan-and-run-it-later).
 
 `--save-profile` refuses to overwrite an existing file and needs no destination.
 It also works alongside an ordinary destination preview, including explicit

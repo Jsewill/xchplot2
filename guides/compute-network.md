@@ -15,13 +15,12 @@ accept the selected networks plus loopback. Interface changes are refreshed
 automatically. IPv4 and IPv6 are supported; write IPv6 endpoints as
 `[address]:port`, with a scope on link-local addresses such as
 `[fe80::1234%enp3s0]:18444`. On Windows, select an adapter by its name or
-interface index; `lo` selects loopback on either platform. Choose interfaces
-explicitly when needed:
+interface index. `lo` selects loopback on either platform.
 
-```bash
-xchplot2 compute configure --interface enp3s0 --interface wg0
-xchplot2 compute configure --interface auto
-```
+| Goal | Command |
+|---|---|
+| Select two interfaces, using their names on this machine | `xchplot2 compute configure --interface enp3s0 --interface wg0` |
+| Restore automatic selection | `xchplot2 compute configure --interface auto` |
 
 Discovery stays on the local link. If a worker cannot see the pool, use
 `xchplot2 compute join --broker HOST:PORT`. For a pool started by `fill`,
@@ -32,17 +31,17 @@ plotting requests, for example `xchplot2 compute join --broker HOST:PORT --inter
 
 ### Run a dedicated broker
 
-To use a dedicated broker with a fixed address, run it on an enrolled
-machine and configure the participating machines.
+Run `xchplot2 compute broker` on the enrolled machine that will coordinate
+work. The default TCP port is 18444. Leave the broker running.
+
+On each participating machine, substitute the broker's address and port.
 
 ```bash
-# Dedicated machine; default TCP port 18444:
-xchplot2 compute broker
-# On participating machines:
 xchplot2 compute configure --broker 192.168.1.10:18444
-# Return a plotting host to an embedded broker per job:
-xchplot2 compute configure --broker auto
 ```
+
+To return a plotting host to automatic broker selection later, run
+`xchplot2 compute configure --broker auto` on that host.
 
 `compute join --broker HOST:PORT` can repeat direct addresses and also
 browse discovered brokers. When IPv4 and IPv6 both reach the same broker,
@@ -75,10 +74,15 @@ leases. The plotting host connects to the worker's advertised address for
 plot data. For example, with `10.10.10.2` on the plotting host and
 `10.10.10.1` on the GPU worker, these commands use the dedicated link.
 
+On the plotting host, start the broker.
+
 ```bash
-# Plotting host
 xchplot2 compute broker --listen 10.10.10.2:18444 --discovery off
-# GPU worker
+```
+
+On the GPU worker, connect to that broker and advertise the return address.
+
+```bash
 xchplot2 compute join --broker 10.10.10.2:18444 --listen 10.10.10.1:18445 \
   --advertise 10.10.10.1:18445 --discovery off --offer-backend gpu
 ```

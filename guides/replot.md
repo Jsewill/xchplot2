@@ -2,22 +2,50 @@
 
 Replace eligible PoS1 plots with k28 group files while the farm is running. Start on the harvester that sees the plot files and has access to its Chia services.
 
-[First replacement on a full drive](#free-space-for-the-first-replacement) · [Early-deletion limit](#set-a-limit-on-early-deletion) · [Restore a replacement](#restore-a-replacement-from-backup) · [Pause or resume](#monitor-or-pause-a-migration) · [Nonstandard readers](harvester-setup.md)
+[Resume](#resume-a-replot) · [Pause](#monitor-or-pause-a-migration) · [Check replacements](#validate-replacement-files) · [Restore a backup](#restore-a-replacement-from-backup) · [Update a review](#revise-or-revalidate-a-stopped-migration) · [Other readers](harvester-setup.md)
 
 ## Start a replot
 
-On the harvester, replace `FARMER_KEY` with the farmer public key from `chia keys show` and `POOL_ADDRESS` with the Plot NFT contract address from `chia plotnft show`. This command uses Chia’s configured plot directories. On a full drive, the default can delete eligible PoS1 files to make room for their replacements.
+Before starting, check that your full node is synced, PoS2 is active on your
+network, the farmer and compatible harvester are connected, and the solver
+is running. Use the account that can read the Chia configuration and access
+the drives.
+
+**The default can delete old plots before replacements are ready.** Decide
+which old files the job may replace and how much free space you have.
+
+| Goal | Option for a new job |
+|---|---|
+| Keep each old plot until its replacement is ready | `--replot-delete-ahead off`. You need room to start. Old plots can still be deleted later. |
+| [Replot a full drive](#free-space-for-the-first-replacement) | Leave `--replot-delete-ahead` at `auto`, or [cap early deletion](#set-a-limit-on-early-deletion). |
+| Replace plots from just one configured directory | `--replot-source-root /disk-a/plots`. A positional path adds to the inventory. |
+| Replace at most one old file | `--replot-max-source-files 1`. Use [output limits](#limit-a-replot-by-directory-or-file-count) separately. |
+
+If you want remote workers, [set up the pool](compute.md#start-the-pool-and-join-a-worker)
+**before** reviewing the migration. On a fresh installation, run
+`xchplot2 compute create` on the plotting machine and `xchplot2 compute join`
+on each worker. [Choose who can join](compute.md#set-enrollment-policy) before
+creating a pool on a shared network. A saved local review stays local.
+
+### Preview or start the job
+
+Optionally preview the whole configured farm without plotting keys. Check
+the selected drives, old files, replacement groups and early-deletion limit.
+
+```bash
+xchplot2 plan --replot
+```
+
+To start with the defaults, replace [the public plotting values](../README.md#quick-start)
+and run the command below. **If you restricted the preview, repeat those
+options here** or [run the saved review](#set-a-limit-on-early-deletion).
+`fill` makes a new assessment when you give it no saved review.
 
 ```bash
 xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 ```
 
-`fill` plans the replacement itself. For an optional preview, use `plan` or
-`fill --plan-only`. You can see the selected drives and files before starting.
-
-```bash
-xchplot2 plan --replot
-```
+### Chia settings and defaults
 
 | For a new local Chia replot | What happens if you leave it out |
 |---|---|
@@ -70,6 +98,8 @@ After migration completes, `fill DIR` uses ordinary farming recovery without
 requiring migration service checks again.
 Construction and compute overrides follow the same rules as saved reviews
 described below.
+
+### Resource and health checks
 
 New jobs without a declared `farm_resources` profile use automatic conservative
 limits. The plotter caps construction at half the local CPU/RAM ceiling, leaves
@@ -222,6 +252,12 @@ xchplot2 plan /disk-a/plots /disk-b/plots --replot-inventory inventory.plan \
   --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
   --replot-delete-ahead 200G --destination-temp on \
   --save-plan migration.plan --json
+```
+
+Check that the selected old files and the 200 GiB allowance match what
+you intend to replace. To start that reviewed migration, run this separately.
+
+```bash
 xchplot2 fill migration.plan --compute off --devices cpu \
   --harvester mixed-farm.json \
   --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
@@ -579,11 +615,17 @@ Use `--policy-only` to save intent for a stopped coordinator; this does not star
 
 To review changed installed readers or resource declarations, stop the
 coordinator, keep the original source and replacement objects, and save an
-updated local profile separately:
+updated local profile separately. Generate a new review with that profile.
 
 ```bash
 xchplot2 plan --revalidate --from-plan migration.plan \
   --harvester updated-farm.json --save-plan migration-successor.plan --json
+```
+
+Check the revised resource and verification settings. To continue the
+migration with this review, run the following.
+
+```bash
 xchplot2 fill --from-plan migration-successor.plan --harvester updated-farm.json
 ```
 

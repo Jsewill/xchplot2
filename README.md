@@ -1,63 +1,111 @@
 # xchplot2
 
-Fill drives with Chia v2 plots, replace an existing PoS1 farm, and share plotting work across machines. xchplot2 writes ordinary k28 `.gplot` files that can contain one or many plot group members.
+Create Chia v2 plots, fill free space across drives or replace a PoS1 farm.
+A `.gplot` file can hold many plots, called **members**. Only k28 is intended
+for farming.
 
-This build supports CPU plotting and native CUDA on NVIDIA GPUs. [SYCL build for NVIDIA, AMD and Intel](https://github.com/Jsewill/xchplot2)
+Use the `-cuda` download for CPU plotting or native CUDA on NVIDIA GPUs. [SYCL build for NVIDIA, AMD and Intel](https://github.com/Jsewill/xchplot2)
+
+[Install](INSTALL.md#binary-archives) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [Troubleshooting](guides/troubleshooting.md)
 
 ## Quick start
 
-[Install xchplot2](INSTALL.md#binary-archives) on the machine with the drives and on any worker. Replace `FARMER_KEY` with the farmer public key from `chia keys show` and `POOL_ADDRESS` with the Plot NFT contract address from `chia plotnft show`. For an OG pool, use `-p POOL_KEY` in place of `-c POOL_ADDRESS`. Only the plotting machine needs these public values. [Find your plotting keys](https://docs.chia.net/reference-client/plotting/plotting-how-to/)
+For a new farming job, [find your public plotting values](https://docs.chia.net/reference-client/plotting/plotting-how-to/).
+Replace the example paths and the two names below. Keep your private keys
+and recovery phrase out of these commands.
 
-### Replot a full PoS1 farm
+| Replace | With | Where to find it |
+|---|---|---|
+| `FARMER_KEY` | Farmer public key | `chia keys show` |
+| `POOL_ADDRESS` | Pool contract address for your Plot NFT | `chia plotnft show` |
 
-On the harvester, run the following to replace eligible old plots in Chia’s configured directories. **On a full drive, the default can delete old plots before their replacements are ready.** Add `--replot-delete-ahead off` to keep each old plot until its replacement is ready. That choice requires enough free space to start.
+For an original (OG) plot, replace `-c POOL_ADDRESS` with `-p POOL_KEY` using the pool
+public key from `chia keys show`.
 
-```bash
-xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
-```
-
-`fill` plans automatically. To preview the selected drives and early-deletion allowance first, run `xchplot2 plan --replot` without keys. To restrict which directories can supply old plots, add `--replot-source-root DIR` to the preview and the fill.
-
-xchplot2 finds `chia` on `PATH` or in the usual installation locations. It uses `CHIA_ROOT` or the default `.chia/mainnet` under your home directory. Supply `--chia-executable FILE` or `--chia-root DIR` only for a different installation or data directory. Execution requires a synced full node on a network with active PoS2, a connected farmer, a compatible harvester and a running solver. [Replot and recover a full farm](guides/replot.md)
+To start small, [make one file](guides/plot.md#create-and-resume-a-plot)
+or [limit a fill to one member](guides/fill.md#start-with-one-member).
 
 ### Fill drives with one remote worker
 
-**On the machine with the drives**, use the directory containing your mounted plot drives. An ordinary `fill` uses free space and keeps existing plots. It plots locally and, on a fresh setup with enough RAM, starts a broker and advertises the compute pool on the LAN. By default, reachable machines can join. If you want to approve workers, run `xchplot2 compute create --no-start --broker-policy approve` before starting the fill.
+**On the machine with the drives**, replace `/mnt/farm` with the parent of
+your mounted drives. A new `fill` selects eligible drives beneath it and
+keeps existing plots. **If there are no child mounts, it uses the parent
+itself.** Use `--discover-drives /mnt/farm` in place of the path to require
+mounted drives.
+
+On a fresh setup with enough RAM, `fill` plots locally and advertises a
+compute pool on the LAN. This shares work independently of your Chia pool.
+Reachable machines can join by default. On a shared network,
+[require approval](guides/compute.md#set-enrollment-policy) first.
+For local plotting only, add `--compute off`.
 
 ```bash
 xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
 ```
 
-**On the worker**, run the following while the fill is running. It joins the only eligible pool or offers a choice. Leave the command running while you want to lend compute. Ctrl-C stops the worker.
+**On the second machine**, run this while the fill is active. The worker
+needs only xchplot2 and network access to the plotting machine.
 
 ```bash
 xchplot2 compute join
 ```
 
-Press **3** in the plotting machine’s dashboard to see which workers have delivered members. `--tui` is optional. Press **Enter** on an empty line to open or reopen the dashboard during a foreground fill. If discovery misses the broker, use `compute join --broker HOST:PORT` with the address shown on the plotting machine. [Network and firewall checks](guides/compute-network.md)
+Choose the intended pool if prompted. Leave the worker running. Press **3**
+on the plotting machine to see deliveries in **Workers**. Press **Ctrl-C**
+on the worker to stop lending. [Select a pool or check connectivity](guides/compute.md#start-the-pool-and-join-a-worker)
 
-Add `--compute off` to a fill for local-only plotting. For a **replot** with a remote worker, run `compute create` on the plotting machine and `compute join` on the worker **before reviewing or starting** the migration. [Pool setup and limits](guides/compute.md)
+`--tui` is optional. Press **Enter** on an empty line during an interactive
+fill to open the dashboard and **q** to hide it. **Operations** counts
+members once their file reaches disk. [Read progress](guides/dashboard.md) · [Monitor farm lookups](guides/dashboard.md#monitor-the-farm-while-plotting)
 
-If this machine also farms the drives, open **Farm** to see recent lookup times. With a compatible local PoS2 harvester, `fill` can predict which drives have plots eligible for the next lookup. It briefly yields those drives to farming while other drives can keep plotting. [Monitor the farm while plotting](guides/dashboard.md#monitor-the-farm-while-plotting)
+### Replot a full PoS1 farm
+
+Run this on a compatible harvester. Your network must have active PoS2,
+with a synced full node, connected farmer and running solver. A new replot
+includes the harvester's configured plot directories. To use remote workers,
+[set up the pool first](guides/replot.md#start-a-replot).
+
+**Old plots can be deleted before replacements are ready.** To keep each
+old plot until its replacement is ready, add `--replot-delete-ahead off`.
+That still deletes old plots later and requires room to start. To restrict the job,
+[select source directories or set an old-file limit](guides/replot.md#limit-a-replot-by-directory-or-file-count).
+
+```bash
+xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
+```
+
+xchplot2 looks for `chia` on `PATH` and in common install locations. It uses
+`CHIA_ROOT` or `~/.chia/mainnet`. [Change Chia settings](guides/replot.md#chia-settings-and-defaults) · [Replot and recover a farm](guides/replot.md)
 
 ### Preview the drives or resume later
 
-`xchplot2 plan /mnt/farm` shows the selected drives. On a new fill a parent with eligible mounted drives selects them automatically. Use `--discover-drives /mnt/farm` to require mounted drives at any depth, or `--directory-only` to use the parent itself. [Destination selection](guides/fill.md#select-destinations)
+**`plan` is optional.** `fill` plans automatically. These previews need
+no keys. Check the selected drives, estimated member counts and, for a
+replot, the early-deletion allowance. Use the same limits in the preview
+and the fill.
 
-For a first try without keys or writes to your farm, [preview a layout in an empty directory](guides/first-plan.md).
+| Preview | Command |
+|---|---|
+| Free space under a parent | `xchplot2 plan /mnt/farm` |
+| Only the directory itself | `xchplot2 plan --directory-only /mnt/farm` |
+| Replacement of old plots | `xchplot2 plan --replot` |
 
-The planner sizes groups for the drive and harvester. On 0.15.1 a new `fill --collection 1 --max-groups 50` numbers up to 50 files `m001` through `m050` **on each drive** when you use one directory per drive. All members in a file share its collection. Saved 0.15.0 jobs keep their recorded numbering. [How members, files and collections fit together](guides/plot-groups.md) · [Choose a group size and starting collection](guides/farm-layout.md)
+[Practice reading a plan](guides/first-plan.md) · [Choose drives or pass a path list](guides/fill.md#select-destinations)
 
 ### Continue a stopped or interrupted fill
 
-Use a directory that belongs to the saved job. `status` shows missing or completed work. `fill` resumes using the saved keys.
+Keep the job's `.xchplot2` records and private account state. Inspect the
+job through any available destination.
 
 ```bash
 xchplot2 status /mnt/farm/disk1 --inspect
-xchplot2 fill /mnt/farm/disk1
 ```
 
-Keep the job’s `.xchplot2` records and its private account state. If a drive is offline or a completed plot has been moved, start with the [recovery guide](guides/troubleshooting.md#drives-files-and-space).
+| What you see | What to do |
+|---|---|
+| Job interrupted, drives and files present | `xchplot2 fill /mnt/farm/disk1` continues the whole job with its saved keys. |
+| Paused or drained | [Resume the job or destination you paused](guides/manage-a-fill.md#pause-drain-or-resume-work). |
+| Missing drive or file | [Check recovery options](guides/troubleshooting.md#drives-files-and-space) before changing the job. |
 
 ## Hardware compatibility
 
@@ -69,22 +117,26 @@ Keep the job’s `.xchplot2` records and its private account state. If a drive i
 | CPU plotting | `fill` can use CPU workers automatically. For ordinary `plot`, select `--devices cpu`, `--devices all` or `--cpu`. |
 | OS | Linux is tested. WSL2 uses the Linux build; native Windows remains experimental. macOS is unsupported. |
 
-Only k28 is intended for farming. This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job manifests from 1.0.0 remain compatible. Plots made with the earlier experimental cipher need replotting. Check that your farmer and network support the format. [Compatibility and reference tools](contrib/pos2-reference/README.md)
+This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job manifests from 1.0.0 remain compatible. Plots made with the earlier experimental cipher need replotting. Check that your farmer and network support the format. [Compatibility and reference tools](contrib/pos2-reference/README.md)
 
 ## Use
 
-| If you want to… | Start here |
+| Goal | Guide |
 |---|---|
-| <a name="plotting-jobs"></a>Plot a specific number of files, or resume a manifest | [Plot files and resume jobs](guides/plot.md) |
-| <a name="storage-planning-and-filling"></a>Check progress, deliveries or time per published member | [Monitor a live job](guides/dashboard.md) |
-| <a name="shared-compute"></a>Add a second pool or limit a worker to idle time | [Join and manage a compute pool](guides/compute.md) |
-| <a name="checks-and-performance"></a>Verify a finished file, including one you moved | [Check a finished plot](guides/check-a-plot.md) |
-| Choose a GPU, cap memory or offer temporary drives | [Select devices](guides/hardware.md) · [Choose RAM and scratch](guides/construction.md) |
-| Change the layout or recover a missing drive | [Manage a saved fill](guides/manage-a-fill.md) |
+| <a name="plotting-jobs"></a>Make one file or resume a batch | [Plot a fixed number of files](guides/plot.md) |
+| <a name="storage-planning-and-filling"></a>Fill one directory or several drives | [Choose destinations and limits](guides/fill.md) · [Size groups for your harvester](guides/farm-layout.md) |
+| Number files `m001` through `m050` on each drive | [Set a starting collection](guides/farm-layout.md#start-a-collection-sequence-on-each-drive) · [How members and collections work](guides/plot-groups.md) |
+| Add storage, pause work or recover a drive | [Manage a saved fill](guides/manage-a-fill.md) |
+| <a name="shared-compute"></a>Use multiple pools or lend only when idle | [Manage compute](guides/compute.md) · [Network and firewall checks](guides/compute-network.md) |
+| Fit plotting around other work | [GPU and CPU limits](guides/hardware.md) · [RAM and temporary drives](guides/construction.md) |
+| <a name="checks-and-performance"></a>Validate proofs in a finished file | [Check a plot](guides/check-a-plot.md) |
 
 ## Performance
 
-`xchplot2 bench --devices gpu0 -n 10 --warmup 1 -o /mnt/plots` measures ten synthetic plots on one GPU after one warmup. Choose the GPU shown by `xchplot2 devices -v` and a destination on the storage you want to measure. For a real grouped `fill`, **Operations** reports elapsed seconds per newly published member, including assembly and publication. [Measured performance and test conditions](BENCHMARKS.md)
+For a real `fill`, use **seconds per newly published member** in
+**Operations**. It includes assembly and writing. To compare devices on the
+same storage, [benchmark ten synthetic plots](guides/verify-and-bench.md#benchmark-a-device).
+[Measured performance and test conditions](BENCHMARKS.md)
 
 ## Build
 

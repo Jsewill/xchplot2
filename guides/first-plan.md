@@ -2,7 +2,7 @@
 
 Use an empty directory to preview how many Chia v2 plot members would fit in a
 small storage budget. You can do this offline, without plotting keys or a
-running Chia service.
+running Chia service. `plan` is optional. A real `fill` plans automatically.
 
 ## Create a practice destination
 
@@ -39,8 +39,11 @@ expects one `.gplot` file containing two k28 members. The budget limits the
 forecast, and actual plot sizes depend on compression.
 
 If your report shows a smaller budget, clean up the directory and repeat on
-a drive with more free space. A message about memory for CPU construction
-describes what a later fill would need.
+a drive with more free space.
+
+`Plan: feasible` describes the layout. You may also see a warning about
+available CPU memory. The forecast still works, but a real fill needs
+enough memory to build the plots. [Check the memory requirements](hardware.md#memory-requirements)
 
 ## Check that the destination is empty
 
@@ -52,5 +55,7 @@ rmdir -- "$preview_dir" && echo "Empty preview directory removed."
 ```
 
 When you see `Empty preview directory removed.`, you have confirmed the
-preview left the destination empty. To preview your own plot drives, follow
-[Select destinations](fill.md#select-destinations).
+preview left the destination empty.
+
+Next, [choose your plot drives](fill.md#select-destinations) or
+[start with one farmable member](fill.md#start-with-one-member).
