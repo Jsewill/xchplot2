@@ -5294,8 +5294,10 @@ void replot_execution_resource_bindings(fs::path const& root)
 
     // Historical native-device/storage fields are simulated; the opaque root
     // generations and every current storage observation come from real pins.
-    auto source = actual_source; source.device ^= UINT64_C(0x40000000); source.storage.filesystem = std::to_string(source.device); source.storage.drives = {"reviewed-source-drive"};
-    auto destination = actual_destination; destination.device ^= UINT64_C(0x80000000); destination.storage.filesystem = std::to_string(destination.device); destination.storage.drives = {"reviewed-destination-drive"};
+    auto source = actual_source; source.device ^= UINT64_C(0x40000000);
+    source.storage = StorageDevice{std::to_string(source.device), {"reviewed-source-drive"}};
+    auto destination = actual_destination; destination.device ^= UINT64_C(0x80000000);
+    destination.storage = StorageDevice{std::to_string(destination.device), {"reviewed-destination-drive"}};
     Profile reviewed; reviewed.source = reviewed.producer = "saved-native-storage-fixture"; reviewed.native.host = host;
     auto source_resource = resource(source.storage.filesystem, 3), destination_resource = resource(destination.storage.filesystem, 1);
     source_resource.aliases = {"drive:reviewed-source-drive"}; destination_resource.aliases = {"drive:reviewed-destination-drive"};

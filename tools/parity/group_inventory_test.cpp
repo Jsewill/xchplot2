@@ -230,8 +230,11 @@ void inventory(fs::path const& directory)
         "preparation lost established topology or invented a bounded output selection");
     {
         auto distinct = setup;
-        auto empty = setup.roots.front(); empty.storage.filesystem = "empty-destination";
-        empty.storage.drives = {"empty-drive"}; distinct.roots.push_back(empty);
+        // A second filesystem can be independent or another path to the same disk.
+        distinct.roots.front().storage.aliases = {"scsi:naa.test-source"};
+        InventoryRoot empty; empty.path = "empty-destination";
+        empty.storage = StorageDevice{"empty-destination", {"empty-drive"}};
+        distinct.roots.push_back(empty);
         auto metadata = InventoryPlot{}; metadata.root = distinct.roots.size() - 1;
         metadata.status = "non-plot"; metadata.reason = "reviewed inventory input"; distinct.plots.push_back(metadata);
         auto prepare = [&] {
@@ -245,9 +248,14 @@ void inventory(fs::path const& directory)
             { return need.path == "farm_resources.native.source_resources"; }), "an empty destination acquired source supervision");
         distinct.plots.back().status = "protected"; distinct.plots.back().workload_id = "protected-unknown";
         prepare();
-        auto const& sources = distinct.resource_template->native.source_resources;
-        require(std::find(sources.begin(), sources.end(), "storage:empty-destination") != sources.end(),
+        auto const sources = distinct.resource_template->native.source_resources;
+        require(sources.size() == scaffold.native.source_resources.size() + 1 &&
+            std::find(sources.begin(), sources.end(), "storage:empty-destination") != sources.end(),
             "source supervision lost a destination containing opaque user data");
+        distinct.roots.back().storage.aliases = distinct.roots.front().storage.aliases;
+        prepare();
+        require(distinct.resource_template->native.source_resources == scaffold.native.source_resources,
+            "two paths to the same disk acquired independent source supervision");
     }
     for (auto const& workload : scaffold.workloads)
     {
@@ -1662,8 +1670,7 @@ void many_inventory_roots(fs::path const& directory)
     catalog.plots.clear(); catalog.roots.resize(129);
     catalog.retirement_readers.clear();
     for (size_t i = 0; i < catalog.roots.size(); ++i) {
-        catalog.roots[i].storage.filesystem = "volume-" + std::to_string(i);
-        catalog.roots[i].storage.drives = {"drive-" + std::to_string(i)};
+        catalog.roots[i].storage = StorageDevice{"volume-" + std::to_string(i), {"drive-" + std::to_string(i)}};
         auto const id = stream_state::digest(std::to_string(i));
         catalog.retirement_readers.push_back({id, id, {{id, {catalog.roots[i].path}}}});
     }
