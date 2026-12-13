@@ -270,7 +270,8 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
         if case == "off" and any(event == "host-output-allocation" for event, _, _ in events):
             raise RuntimeError(f"{label}: overlap off attempted a host output slot")
         pin_failed = case == "auto" and ("host-output-allocation", "0", "failed") in events
-        expected = ("generation-tiled",) if case == "off" or pin_failed else ("generation-borrowed", "output-borrowed")
+        # Compact pool members use packed tiles when there is no borrowed host slot.
+        expected = ("generation-packed",) if case == "off" or pin_failed else ("generation-borrowed", "output-borrowed")
         routes = [(event, member, status) for event, member, status in events
                   if event.startswith("generation-") or event == "output-borrowed"]
         if sorted(routes) != sorted((event, member, "complete") for event in expected for member in ("1", "2")):

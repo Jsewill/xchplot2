@@ -430,7 +430,9 @@ if kind == "batch":
             if auto and failure == "group-pin-refused":
                 print("[grow-gpu-timing] event=host-output-allocation member=0 end_ns=1 status=failed")
             events = (("generation-borrowed", "output-borrowed") if auto and failure in ("group-compact-parity", "correctness", "shared-correctness", "group-strength11-parity")
-                      else ("generation-tiled",))
+                      else ("generation-packed",))
+            if failure == "group-unpacked":
+                events = ("generation-tiled",)
             for member in (1, 2):
                 for event in events:
                     print(f"[grow-gpu-timing] event={event} member={member} end_ns=1 status=complete")
@@ -527,7 +529,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("none", "complete", None, None),
              ("shared-quick", "complete", None, None),
              ("correctness", "complete", None, None),
-             ("group-always-tiled", "group-auto", "RuntimeError", None),
+             ("group-unpacked", "group-off", "RuntimeError", None),
+             ("group-always-packed", "group-auto", "RuntimeError", None),
              ("group-pin-refused", "complete", None, None),
              ("group-compact-parity", "group-compact", "RuntimeError", None),
              ("group-strength11-parity", "group-strength11-tiny", "RuntimeError", None),
