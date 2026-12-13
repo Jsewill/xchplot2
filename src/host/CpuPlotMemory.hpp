@@ -81,7 +81,7 @@ private:
     }
 };
 
-enum class TablePages { system, small, prefer_large };
+enum class TablePages { system, prefer_small, prefer_large };
 
 struct Layout {
     unsigned k, lanes, bucket_bits;

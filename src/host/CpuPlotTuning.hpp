@@ -39,7 +39,7 @@ public:
         if (advice == TablePages::prefer_large) best_.pages = advice;
         if (physical) trials_[count_++] = {true, best_.pages};
         if (advice != TablePages::system) {
-            const auto other = advice == TablePages::small ? advice : TablePages::system;
+            const auto other = advice == TablePages::prefer_small ? advice : TablePages::system;
             trials_[count_++] = {false, other};
             if (physical) trials_[count_++] = {true, other};
         }
@@ -127,7 +127,7 @@ inline TablePages table_page_advice(unsigned k)
     std::string modes;
     if (page > 0 && uint64_t(page) <= table_page_bound && ::prctl(PR_GET_THP_DISABLE, 0L, 0L, 0L, 0L) == 0 &&
         std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), modes)) {
-        if (modes.find("[always]") != modes.npos) return TablePages::small;
+        if (modes.find("[always]") != modes.npos) return TablePages::prefer_small;
 #ifdef MADV_HUGEPAGE
         if (k == 28 && modes.find("[madvise]") != modes.npos) {
             // One Xs table is the first large allocation. On a fragmented
@@ -256,7 +256,7 @@ public:
         if (plot_runtime_options().phase_timing)
             std::fprintf(stderr, "[cpu-tables] k=%u strength=%u lanes=%u affinity=%s table_pages=%s generation_ms=%.3f\n",
                 layout.k, strength_, layout.lanes, affinity_ ? "physical" : "inherited",
-                layout.pages == TablePages::small ? "small" : layout.pages == TablePages::prefer_large ? "prefer-large" : "system",
+                layout.pages == TablePages::prefer_small ? "small" : layout.pages == TablePages::prefer_large ? "prefer-large" : "system",
                 std::chrono::duration<double, std::milli>(elapsed).count());
     }
 };
@@ -277,7 +277,7 @@ template<class T> std::unique_ptr<T[], TableRowDelete<T>> table_rows(size_t coun
     static_assert(std::is_trivial_v<T>);
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE)
     int advice = 0;
-    if (pages == TablePages::small) advice = MADV_NOHUGEPAGE;
+    if (pages == TablePages::prefer_small) advice = MADV_NOHUGEPAGE;
 #ifdef MADV_HUGEPAGE
     if (pages == TablePages::prefer_large) advice = MADV_HUGEPAGE;
 #endif
