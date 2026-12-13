@@ -46,6 +46,10 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         ((spill.mmap_h_meta || spill.mmap_h_t2_xbits) && !inputs.tier_minimal))
         throw std::invalid_argument("Host storage plan does not match the native CUDA tier");
     if (tier == StreamingTier::Plain) return;
+    // Only a resident CPU-accessible metadata table can hold ordered
+    // fragment ranges without adding traffic to the spill file.
+    scratch_.reuse_fragment_storage = k == 28 && !spill.mmap_h_meta &&
+        (tier == StreamingTier::Minimal || tier == StreamingTier::Tiny);
     if (spill.mmap_h_meta) {
         mapped_meta_ = std::make_unique<TempFile>();
         scratch_.h_meta = static_cast<std::uint64_t*>(mapped_meta_->map(cap * sizeof(std::uint64_t)));
@@ -53,14 +57,33 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         meta_ = NativePinnedBuffer<std::uint64_t>(cap);
         scratch_.h_meta = meta_.get();
     }
-    keys_ = NativePinnedBuffer<std::uint32_t>(cap);
-    scratch_.h_keys_merged = keys_.get();
-    if (spill.mmap_h_t2_xbits) {
-        mapped_xbits_ = std::make_unique<TempFile>();
-        scratch_.h_t2_xbits = static_cast<std::uint32_t*>(mapped_xbits_->map(cap * sizeof(std::uint32_t)));
-    } else if (!spill.tables.h_t2_xbits) {
-        xbits_ = NativePinnedBuffer<std::uint32_t>(cap);
-        scratch_.h_t2_xbits = xbits_.get();
+    if (tier == StreamingTier::Minimal && !spill.mmap_h_t2_xbits) {
+        // T3 reads these two columns on the GPU. Once uploaded, their
+        // contiguous host storage holds the unsorted fragment stream.
+        stage_meta_ = NativePinnedBuffer<std::uint64_t>(cap);
+        scratch_.h_stage_meta = stage_meta_.get();
+        scratch_.h_keys_merged = reinterpret_cast<std::uint32_t*>(stage_meta_.get());
+        scratch_.h_t2_xbits = scratch_.h_keys_merged + cap;
+    } else {
+        keys_ = NativePinnedBuffer<std::uint32_t>(cap);
+        scratch_.h_keys_merged = keys_.get();
+        if (spill.mmap_h_t2_xbits) {
+            mapped_xbits_ = std::make_unique<TempFile>();
+            scratch_.h_t2_xbits = static_cast<std::uint32_t*>(mapped_xbits_->map(cap * sizeof(std::uint32_t)));
+        } else if (!spill.tables.h_t2_xbits) {
+            xbits_ = NativePinnedBuffer<std::uint32_t>(cap);
+            scratch_.h_t2_xbits = xbits_.get();
+        }
+    }
+    // Keep the same peak charge as per-call staging. No additional
+    // columns are required for pending output slots.
+    if (tier == StreamingTier::Tiny) {
+        stage_keys_ = NativePinnedBuffer<std::uint32_t>(cap);
+        scratch_.h_stage_keys = stage_keys_.get();
+        stage_meta_ = NativePinnedBuffer<std::uint64_t>(cap);
+        stage_xbits_ = NativePinnedBuffer<std::uint32_t>(cap);
+        scratch_.h_stage_meta = stage_meta_.get();
+        scratch_.h_stage_xbits = stage_xbits_.get();
     }
     // At k28 smaller output tiles leave room for the exact match
     // index within the same tier. A spilled T3 keeps two passes to

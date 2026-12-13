@@ -374,6 +374,9 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
     require(args.compute_mode != "off" || args.automatic_local_compute,
         "no member producer is enabled: use --compute auto for pool workers or --compute-local on for local generation");
     if (args.automatic_compute) return;
+    // An explicit storage owner scopes new keys even without a broker.
+    // Reconfiguring producers must leave a recovered job's scope intact.
+    if (args.pool_owner_explicit && !args.seed_owner) args.seed_owner = args.pool_owner;
     args.local_compute = !args.local_devices.empty();
     if (args.devices.empty()) args.local_device_backend.clear();
     bool const limited_backend = args.pool_offer_backend_set && args.pool_offer_backend != "auto";
@@ -502,6 +505,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
     };
     auto standalone = [&]
     {
+        if (args.pool_broker.empty()) args.pool_owner.clear();
         bool const automatic = !args.command.empty() && args.fixtures.empty() && args.devices.empty() && !args.device_set;
         if (!args.local_compute && (automatic || requested_limits) && !reviewed && args.pool_listen.empty() && args.pool_advertise.empty())
         {
@@ -580,11 +584,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
     if (no_sources || !use_saved_pool || (args.max_ram <= ComputeSession::memory_bytes + (32ULL << 20) && optional_fill_pool(args)))
     {
         // Keep the storage owner's key namespace through local execution.
-        require(!args.pool_owner_explicit || (!args.pool_owner.empty() && args.pool_owner.size() <= 128),
-            "invalid --compute-owner-id");
-        if (!args.seed_owner && (args.pool_owner_explicit || !fill_only))
-            args.seed_owner = args.pool_owner_explicit ? args.pool_owner : identity->node_id;
-        args.pool_owner.clear();
+        if (!args.seed_owner && !fill_only) args.seed_owner = identity->node_id;
         standalone();
         return;
     }

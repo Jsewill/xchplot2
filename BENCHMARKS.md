@@ -16,16 +16,23 @@ Record whether the farm was running, the output filesystem, available memory and
 
 ## Ten-plot CPU benchmark
 
-Four Linux systems ran one native C++ CPU worker at k28, strength 2. Each
-published one warmup and ten measured single-member files to RAM. The Ryzen
-7 5800X host ran a Chia node with farming stopped. [CPU measurements and run conditions](guides/measurements/processors.md#four-machine-cpu-comparison-with-ram-output)
+On December 13, 2026, the Core Ultra 7 270K Plus delivered one plot
+every **5.90–6.00 seconds** with one CPU worker. Automatic scheduling
+chose two workers on the Ryzen 9 5950X and Ryzen 7 5800X, averaging
+**9.685** and **10.970 s/plot** respectively. These k28 strength-2 runs
+wrote to RAM with GPU plotting off.
+[Before and after, worker counts and timing ranges](guides/measurements/processors.md#december-13-cpu-comparison)
 
-| CPU | Logical CPUs available | Seconds per plot | Fastest–slowest interval | Peak process RAM |
-|---|---:|---:|---:|---:|
-| Core Ultra 7 270K Plus | 24 | 7.372 | 7.21–7.81 s | 7.88 GiB |
-| Ryzen 7 5800X | 16 | 17.723 | 17.03–20.23 s | 7.87 GiB |
-| Ryzen 9 5950X | 32 | 14.016 | 13.72–15.73 s | 7.89 GiB |
-| Ryzen 5 7500X3D | 12 | 17.724 | 16.63–21.89 s | 7.86 GiB |
+On December 12, 2026, each Linux host ran one native C++ CPU worker in
+the SYCL build. It published ten k28 strength-2 plots to RAM after one
+warmup with GPU plotting off. [Interval ranges and earlier CPU measurements](guides/measurements/processors.md#four-machine-cpu-comparison-with-ram-output)
+
+| CPU | Logical CPUs available | Seconds per plot |
+|---|---:|---:|
+| Core Ultra 7 270K Plus | 24 | 7.148 |
+| Ryzen 7 5800X | 16 | 14.234 |
+| Ryzen 9 5950X | 32 | 12.332 |
+| Ryzen 5 7500X3D | 12 | 13.535 |
 
 On December 11 the Core Ultra averaged **7.631** and **6.931 s/plot** in two CPU-only ten-plot runs to RAM. [Workstation CPU repeats](guides/measurements/processors.md#december-11-workstation-rerun)
 
@@ -34,6 +41,15 @@ On six cores of a Ryzen 7 5800X, the CPU plotter averaged **22.429 s/plot** with
 In a separate build comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
 ## Single-GPU plotting
+
+The RTX 4090 averaged **0.956 s/plot** on Pool at k28 strength 2 in a
+ten-plot run to RAM. [Compare all five tiers on the RTX 4090](guides/measurements/gpus.md#december-13-rtx-4090-tier-comparison)
+
+On December 13, 2026, the 8 GiB RTX 3070 averaged **3.405 s/plot on
+Pool** and **7.117 s/plot on Tiny**. These native CUDA runs measured ten
+k28 strength-2 plots to RAM after one warmup.
+[Compare all five tiers and memory use](guides/measurements/gpus.md#december-13-rtx-3070-comparison)
+· [SYCL results on three GPUs](https://github.com/Jsewill/xchplot2/blob/main/guides/measurements/gpus.md#december-13-sycl-tier-comparison)
 
 On the RTX 4090, native CUDA Pool averaged **1.055–1.058 s/plot** at
 k28 strength 2 with the new matcher, down from **1.733 s/plot**. At

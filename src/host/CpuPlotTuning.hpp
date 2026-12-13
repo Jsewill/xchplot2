@@ -13,6 +13,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <sstream>
 #include <type_traits>
 #ifdef __linux__
 #include <sys/mman.h>
@@ -96,6 +97,27 @@ private:
     unsigned index_ = 0, count_ = 0, first_pass_ = 0, completed_ = 0, hold_ = 0;
 };
 
+// Free bytes alone do not tell us whether a large-page fault has to compact
+// memory. Count only already contiguous blocks big enough for a PMD mapping.
+inline bool large_pages_available(std::istream& buddy, uint64_t page, uint64_t pmd, uint64_t bytes)
+{
+    if (!bytes || !std::has_single_bit(page) || !std::has_single_bit(pmd) || pmd <= page) return false;
+    std::string line;
+    while (std::getline(buddy, line)) {
+        std::istringstream row(line);
+        std::string node, id, zone, name;
+        if (!(row >> node >> id >> zone >> name) || node != "Node" || zone != "zone" ||
+            (name != "Normal" && name != "Movable")) continue;
+        uint64_t count;
+        for (uint64_t block = page; block && row >> count; block *= 2) {
+            if (block < pmd) continue;
+            if (count > (bytes - 1) / block) return true;
+            bytes -= count * block;
+        }
+    }
+    return false;
+}
+
 inline TablePages table_page_advice(unsigned k)
 {
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE) && defined(PR_GET_THP_DISABLE)
@@ -107,11 +129,38 @@ inline TablePages table_page_advice(unsigned k)
         std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), modes)) {
         if (modes.find("[always]") != modes.npos) return TablePages::small;
 #ifdef MADV_HUGEPAGE
-        if (k == 28 && modes.find("[madvise]") != modes.npos) return TablePages::prefer_large;
+        if (k == 28 && modes.find("[madvise]") != modes.npos) {
+            // One Xs table is the first large allocation. On a fragmented
+            // host even a single trial can stall thousands of page faults.
+            std::ifstream buddy("/proc/buddyinfo");
+            std::ifstream size("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
+            uint64_t pmd;
+            if (size >> pmd && large_pages_available(buddy, page, pmd, uint64_t{sizeof(uint64_t)} << k))
+                return TablePages::prefer_large;
+        }
 #endif
     }
 #endif
     return TablePages::system;
+}
+
+// Fewer destination buckets improve locality while appending. The tradeoff
+// is a larger random-access right index for every active lane. Size for
+// the widest input row (T2) and keep the original admission envelope.
+inline Layout cache_layout(Layout layout, unsigned strength, uint64_t ram_bytes, uint64_t cache_bytes,
+    uint64_t l2_bytes = 0)
+{
+    if (layout.k != 28 || !cache_bytes) return layout;
+    Layout wider(layout.k, layout.lanes, true);
+    uint64_t const per_lane = uint64_t(wider.right_tile) * 16 + uint64_t(wider.heads) * sizeof(uint32_t);
+    // A large L2 can hold the typical right bucket and its head array even
+    // when the shared cache alone cannot hold every lane's maximum tile.
+    uint64_t const typical = uint64_t(std::min(wider.right_tile, wider.n / wider.buckets)) * 16
+        + uint64_t(wider.heads) * sizeof(uint32_t);
+    if ((per_lane * wider.lanes > cache_bytes && typical > l2_bytes) ||
+        wider.peak_bytes(strength) > ram_bytes) return layout;
+    wider.pages = layout.pages;
+    return wider;
 }
 
 class ScopedPlotPlacement {
@@ -184,6 +233,16 @@ public:
             }
             layout.pages = requested_.pages;
         }
+#if defined(__linux__) && defined(_SC_LEVEL3_CACHE_SIZE)
+        if (k == 28) {
+            auto const cache = ::sysconf(_SC_LEVEL3_CACHE_SIZE);
+            uint64_t l2 = 0;
+#ifdef _SC_LEVEL2_CACHE_SIZE
+            l2 = std::max(0L, ::sysconf(_SC_LEVEL2_CACHE_SIZE));
+#endif
+            if (cache > 0) layout = cache_layout(layout, strength, ram_bytes, uint64_t(cache), l2);
+        }
+#endif
         started_ = Clock::now();
     }
     void finish() const

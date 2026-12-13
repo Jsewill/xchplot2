@@ -170,6 +170,8 @@ def replot_rpc_fixture(args):
         assert service == "full_node"
         result = {"constants": {"GENESIS_CHALLENGE": "a1" * 32, "HARD_FORK2_HEIGHT": 100,
                                 "MIN_PLOT_STRENGTH": 2, "MAX_PLOT_STRENGTH": 17, "PLOT_SIZE_V2": 18,
+                                "PLOT_V1_PHASE_OUT_EPOCH_BITS": 8, "EPOCH_BLOCKS": 4608,
+                                "SUB_SLOT_TIME_TARGET": 600, "SLOT_BLOCKS_TARGET": 32,
                                 "NUMBER_ZERO_BITS_PLOT_FILTER_V2": 9,
                                 "PLOT_FILTER_V2_RELATIVE_HEIGHT": [90, 80, 70, 60, 50, 40, 30, 20, 10]}}
     elif endpoint == "get_blockchain_state":

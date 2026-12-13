@@ -266,6 +266,11 @@ budget and live headroom before allocating it. Tight memory, an unavailable
 pinned allocation or protected farming resources keep the tiled path when
 the device output buffer is unavailable.
 
+With tiled transfers, xchplot2 can hash a completed member for recovery
+while the GPU generates the next one. This uses a CPU worker from the
+existing budget and needs no extra plot buffer. Use
+`--generation-overlap off` to run these steps in sequence.
+
 ### Recover from a checkpoint
 
 `--checkpoint-bytes auto` is the default. Ordinary construction measures

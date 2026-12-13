@@ -826,6 +826,7 @@ struct PlotJobRecovery
     std::string const& devices;
     std::vector<std::string> const& group_options;
     std::string const& config;
+    std::map<std::string, std::string> const& runtime_options;
     std::filesystem::path manifest{};
     struct Counts { size_t requested = 0, confirmed = 0; };
     std::map<int, Counts> collections{};
@@ -872,11 +873,13 @@ struct PlotJobRecovery
         else if (!cpu && opts.cpu_opt_in) std::cerr << " --cpu";
         if (opts.has_max_host_ram) std::cerr << " --max-host-ram " << (opts.max_host_ram ? std::to_string(opts.max_host_ram) : "min");
         auto const& runtime = pos2gpu::plot_runtime_options();
+        if (!config.empty()) std::cerr << " --config " << pos2gpu::shell_argument(config);
+        // Preserve the effective values including explicit "off", "auto"
+        // and zero overrides. A CPU retry only needs the host protections.
+        for (auto const& [flag, value] : runtime_options)
+            if (!cpu || flag == "--reserve-ram" || flag == "--host-guard")
+                std::cerr << ' ' << flag << ' ' << pos2gpu::shell_argument(value);
         if (grouped) {
-            if (!config.empty()) std::cerr << " --config " << pos2gpu::shell_argument(config);
-            if (!opts.streaming_tier.empty()) std::cerr << " --tier " << opts.streaming_tier;
-            if (runtime.max_vram) std::cerr << " --max-vram " << runtime.max_vram;
-            if (runtime.vram_margin_specified) std::cerr << " --vram-margin " << runtime.vram_margin;
             for (size_t i = 0; i < group_options.size(); i += 2)
                 std::cerr << ' ' << group_options[i] << ' ' << pos2gpu::shell_argument(group_options[i + 1]);
         } else if (!cpu) {
@@ -1605,6 +1608,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     position += pos2gpu::group_option_values(key);
             }
         }
+        for (auto const& section : sections)
+            if (section != sections.back())
+                std::erase_if(configured[section], [&](auto const& argument) {
+                    return !pos2gpu::config_detail::accepts(sections.back(), argument);
+                });
         auto pool_selector = [&](pos2gpu::config_detail::Argument const& argument) {
             return (picker && argument.flag == "--tui") || selects_pool(std::string_view(argument.flag).substr(2));
         };
@@ -1636,8 +1644,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         for (auto const& section : sections) {
             for (auto const& argument : configured[section]) {
                 if (pool_command && section != selector_section && pool_selector(argument)) continue;
-                if ((argument.flag == "--tui" || argument.flag == "--no-tui" || group_grow::DashboardAppearanceOptions::accepts(argument.flag)) &&
-                    !pos2gpu::config_detail::has_word(pos2gpu::config_detail::dashboards, sections.back())) continue;
                 if (pos2gpu::replot_delete_ahead_option(argument.flag)) {
                     // A configured cap also protects existing jobs reached through a plan file or a destination.
                     if (farm_scope && (expanded[1] == "plan" || expanded[1] == "fill") &&
@@ -2225,9 +2231,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         if (argc < 3) { print_command_help(argv[0], mode, std::cerr); return 1; }
         std::string manifest;
         std::string recovery_devices;
+        std::map<std::string, std::string> recovery_runtime;
         pos2gpu::BatchOptions opts{};
         std::vector<std::string> group_options;
-        PlotJobRecovery recovery{argv[0], "batch", opts, recovery_devices, group_options, config_path};
+        PlotJobRecovery recovery{argv[0], "batch", opts, recovery_devices, group_options, config_path, recovery_runtime};
         opts.tui = DashboardStart::on_request;
         std::string single_member_tuning;
         std::string_view compute_mode = "auto";
@@ -2240,6 +2247,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (!literal && pos2gpu::plot_runtime_option(a)) {
                 if (!pos2gpu::group_runtime_option(a)) single_member_tuning = a;
                 if (!read_runtime_option(i, argc, argv)) return 1;
+                recovery_runtime[a] = argv[i];
                 continue;
             }
             if (literal || !a.starts_with('-')) {
@@ -2310,6 +2318,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                               << t << "'). Use pool for grouped plotting.\n";
                     return 1;
                 }
+                recovery_runtime[a] = t;
                 opts.streaming_tier = (t == "auto") ? "" : t;
             }
             else if ((a == "--max-host-ram" || a == "-M") && i + 1 < argc) {
@@ -2627,6 +2636,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         std::vector<int> plot_device_ids;
         std::map<std::string, std::string> plot_pci_device_tiers;
         std::string recovery_devices;
+        std::map<std::string, std::string> recovery_runtime;
         bool plot_use_all_devices = false;
         bool plot_devices_specified = false;
         int  plot_cpu_workers     = pos2gpu::kCpuWorkersAuto;  // count, once selected
@@ -2656,6 +2666,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (pos2gpu::plot_runtime_option(a)) {
                 if (!pos2gpu::group_runtime_option(a)) single_member_tuning = a;
                 if (!read_runtime_option(i, argc, argv)) return 1;
+                recovery_runtime[a] = argv[i];
                 continue;
             }
             auto need = [&](int more) -> bool {
@@ -2754,6 +2765,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                               << t << "'). Use pool for grouped plotting.\n";
                     return 1;
                 }
+                recovery_runtime[a] = t;
                 plot_streaming_tier = (t == "auto") ? "" : t;
             }
             else if ((a == "--max-host-ram" || a == "-M") && need(1)) {
@@ -2903,7 +2915,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
 
         pos2gpu::BatchOptions opts{};
-        PlotJobRecovery recovery{argv[0], "plot", opts, recovery_devices, group_options, config_path};
+        PlotJobRecovery recovery{argv[0], "plot", opts, recovery_devices, group_options, config_path, recovery_runtime};
         try {
             opts.verbose           = verbose;
             opts.skip_existing     = skip_existing;
@@ -3005,6 +3017,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         io::resolved_path(io::native_path(e.out_dir)) != destination || e.memo.size() != memo_prefix.size() + 32 ||
                         !std::equal(memo_prefix.begin(), memo_prefix.end(), e.memo.begin())) return false;
                 }
+                if (saved_owner && !saved_owner->empty() && !requested_owner.empty() && requested_owner != *saved_owner)
+                    return false;
                 if (!have_base_seed) return true;
                 auto matches_seed = [&](std::array<uint8_t, 32> const& seed) {
                     for (size_t i = 0; i < job.size(); ++i) {
@@ -3016,12 +3030,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     return true;
                 };
                 if (!saved_owner || saved_owner->empty()) {
-                    if ((!job.front().grouped || requested_owner.empty() || compute == "off") && matches_seed(base_seed)) return true;
+                    if ((!job.front().grouped || requested_owner.empty()) && matches_seed(base_seed)) return true;
                     if (saved_owner) return false;
                 }
 #ifdef XCHPLOT2_GROUP_COMMANDS
-                if (!job.front().grouped || (saved_owner && !requested_owner.empty() && requested_owner != *saved_owner))
-                    return false;
+                if (!job.front().grouped) return false;
                 auto owner = saved_owner.value_or(requested_owner);
                 if (owner.empty()) { enrolled(); owner = enrollment_owner; }
                 if (!owner.empty() && matches_seed(pos2gpu::compute_owner_seed(base_seed, owner))) return true;
@@ -3245,6 +3258,7 @@ _xchplot2() {
     case "${prev}" in
         --tier)            COMPREPLY=( $(compgen -W "${tiers}" -- "$cur") ); return 0 ;;
         -d|--devices)      COMPREPLY=( $(compgen -W "${devices_tokens}" -- "$cur") ); return 0 ;;
+        --pace) COMPREPLY=( $(compgen -W "unlimited transition" -- "$cur") ); return 0 ;;
         --compute|--replot-delete-ahead) COMPREPLY=( $(compgen -W "auto off" -- "$cur") ); return 0 ;;
         --tui-layout) COMPREPLY=( $(compgen -W "instrument explorer" -- "$cur") ); return 0 ;;
         --tui-theme) COMPREPLY=( $(compgen -W "auto mint amber light terminal mono" -- "$cur") ); return 0 ;;
@@ -3295,6 +3309,7 @@ _xchplot2() {
     if [[ "$cur" == -* ]]; then
         local directory_flags=""
         case "${COMP_WORDS[1]}" in plan|fill) directory_flags="--directory-only --no-directory-only" ;; esac
+        if [[ "${COMP_WORDS[1]}" == fill ]]; then directory_flags+=" --pace"; fi
         COMPREPLY=( $(compgen -W "${directory_flags} -v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --tui-layout --tui-theme --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
         return 0
     fi
@@ -3352,6 +3367,9 @@ _xchplot2() {
     if [[ "${words[2]}" == plan || "${words[2]}" == fill ]]; then
         directory_flags=('--directory-only[Use each positional directory itself]'
                          '--no-directory-only[Discover mounted drives beneath positional directories]')
+    fi
+    if [[ "${words[2]}" == fill ]]; then
+        directory_flags+=('--pace[Space out new groups]:rate, duration or UTC deadline:(unlimited transition)')
     fi
     _arguments "${directory_flags[@]}" \
         '--compute[Shared compute auto or off]:value:' \
@@ -3672,6 +3690,7 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-source
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-exclude-root -r -a '(__fish_complete_directories)' -d 'Exact inventory root to protect'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-max-source-files -r -d 'Maximum selected old files'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-max-source-bytes -r -d 'Maximum selected allocated old-file bytes'
+complete -c xchplot2 -n '__fish_seen_subcommand_from fill' -l pace -x -a 'unlimited transition' -d 'Space out new groups by rate, duration or UTC deadline'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-delete-ahead -x -a 'auto off' -d 'Delete old plots ahead of ready replacements (auto, off or size)'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l save-plan -r -F -d 'Save a plan without private plot keys'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -s F -l from-plan -r -F -d 'Use a saved plan'

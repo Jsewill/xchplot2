@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -20,6 +21,14 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#if HAVE_AES && defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+#include <cpuid.h>
+#include <immintrin.h>
+#ifdef bit_VAES
+#define XCHPLOT2_CPU_VAES 1
+#endif
+#endif
 
 namespace pos2gpu::cpu {
 namespace detail {
@@ -42,6 +51,7 @@ public:
         BlockRun::reset(runs_, capacity_, block_ * sizeof(T));
     }
 
+    template<bool Query = false>
     void append(unsigned lane, unsigned bin, T value)
     {
         auto& dest = directory_[size_t(lane) * bins_ + bin];
@@ -52,6 +62,14 @@ public:
             else dest.first = id;
             dest.tail_offset = id * block_;
         }
+#if defined(__GNUC__) || defined(__clang__)
+        // Query bins are revisited frequently enough to benefit from
+        // fetching the next cache line. Stay inside this lane's block.
+        if constexpr (Query) {
+            const auto next = (offset + 64 / sizeof(T)) & (block_ - 1);
+            __builtin_prefetch(data_.get() + dest.tail_offset + next, 1, 2);
+        }
+#endif
         data_[size_t(dest.tail_offset) + offset] = value;
         ++dest.count;
     }
@@ -104,6 +122,16 @@ class Work {
 public:
     Work(unsigned lanes, std::function<void()> const& check) : lanes_(lanes), check_(check) {}
 
+    ~Work()
+    {
+        {
+            std::lock_guard lock(mutex_);
+            closing_ = true;
+        }
+        ready_.notify_all();
+        // The joining threads are destroyed before the synchronization state.
+    }
+
     void poll()
     {
         if (!check_) return;
@@ -137,18 +165,52 @@ public:
                 stopped.store(true, std::memory_order_relaxed);
             }
         };
+        // Grow lazily on the calling thread, after the member's CPU placement
+        // is set. A narrow phase can leave surplus lanes asleep.
+        threads_.reserve(active - 1);
+        while (threads_.size() < active - 1)
+            threads_.emplace_back([this, lane = unsigned(threads_.size() + 1)] { worker(lane); });
         {
-            std::vector<std::jthread> threads;
-            threads.reserve(active - 1);
-            for (unsigned lane = 1; lane < active; ++lane) threads.emplace_back(run, lane);
-            run(0);
+            std::lock_guard lock(mutex_);
+            run_ = std::ref(run);
+            active_ = active;
+            remaining_ = active - 1;
+            ++phase_;
         }
+        ready_.notify_all();
+        run(0);
+        // Drain every helper before releasing the borrowed task, including
+        // when a check or a task failed in the middle of the phase.
+        std::unique_lock lock(mutex_);
+        done_.wait(lock, [&] { return !remaining_; });
+        run_ = {};
         if (failure) std::rethrow_exception(failure);
     }
 private:
+    void worker(unsigned lane)
+    {
+        uint64_t phase = 0;
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            ready_.wait(lock, [&] { return closing_ || (phase != phase_ && lane < active_); });
+            if (closing_) return;
+            phase = phase_;
+            lock.unlock();
+            run_(lane);
+            lock.lock();
+            if (!--remaining_) done_.notify_one();
+        }
+    }
+
     unsigned lanes_;
     std::function<void()> const& check_;
     std::mutex mutex_;
+    std::condition_variable ready_, done_;
+    std::function<void(unsigned)> run_;
+    uint64_t phase_ = 0;
+    unsigned active_ = 0, remaining_ = 0;
+    bool closing_ = false;
+    std::vector<std::jthread> threads_;
 };
 
 struct Xs { uint32_t info, x; };
@@ -160,11 +222,12 @@ inline uint64_t meta(Xs row) { return row.x; }
 inline uint64_t meta(First row) { return row.lo | (uint64_t(row.hi) << 32); }
 inline uint64_t meta(Second row) { return row.lo | (uint64_t(row.hi) << 32); }
 
-// Independent AES states can occupy the CPU's round pipelines together. Use
-// the proof implementation's round primitive on every supported architecture.
+// Keep eight independent instructions in flight. VAES applies the same
+// round to two or four 128-bit states. Dispatch once per member.
+template<unsigned Width>
 class HashBatch {
 public:
-    static constexpr unsigned width = 8;
+    static constexpr unsigned width = Width;
     static_assert(width <= 32);
     using States = rx_vec_i128[width];
 
@@ -172,6 +235,10 @@ public:
 
     void hash(States& states, unsigned rounds) const
     {
+#ifdef XCHPLOT2_CPU_VAES
+        if constexpr (width == 32) return hash_quads(states, rounds);
+        if constexpr (width == 16) return hash_pairs(states, rounds);
+#endif
         hash(states, rounds, std::make_index_sequence<width>{});
     }
 
@@ -215,6 +282,40 @@ public:
     }
 
 private:
+#ifdef XCHPLOT2_CPU_VAES
+    __attribute__((target("avx512f,vaes")))
+    void hash_quads(States& states, unsigned rounds) const
+    {
+        const auto first = _mm512_broadcast_i32x4(first_);
+        const auto second = _mm512_broadcast_i32x4(second_);
+        __m512i quads[width / 4];
+        for (unsigned i = 0; i < width / 4; ++i)
+            quads[i] = _mm512_loadu_si512(states + 4 * i);
+        for (unsigned round = 0; round < rounds; ++round) {
+            for (auto& quad : quads) quad = _mm512_aesenc_epi128(quad, first);
+            for (auto& quad : quads) quad = _mm512_aesenc_epi128(quad, second);
+        }
+        for (unsigned i = 0; i < width / 4; ++i)
+            _mm512_storeu_si512(states + 4 * i, quads[i]);
+    }
+
+    __attribute__((target("avx2,vaes")))
+    void hash_pairs(States& states, unsigned rounds) const
+    {
+        const auto first = _mm256_broadcastsi128_si256(first_);
+        const auto second = _mm256_broadcastsi128_si256(second_);
+        __m256i pairs[width / 2];
+        for (unsigned i = 0; i < width / 2; ++i)
+            pairs[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(states + 2 * i));
+        for (unsigned round = 0; round < rounds; ++round) {
+            for (auto& pair : pairs) pair = _mm256_aesenc_epi128(pair, first);
+            for (auto& pair : pairs) pair = _mm256_aesenc_epi128(pair, second);
+        }
+        for (unsigned i = 0; i < width / 2; ++i)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(states + 2 * i), pairs[i]);
+    }
+#endif
+
     // Expand the eight independent states at compile time. Release builds
     // using -O2 otherwise reload the states from memory between AES rounds.
     template<size_t... I>
@@ -237,10 +338,10 @@ private:
 
 // Each lane owns its pending pairs. Only a full batch or the final partial
 // batch performs the rounds, and only passing pairs create an output row.
-template<unsigned Stage, class Row>
+template<unsigned Stage, class Row, class Hash>
 struct alignas(64) PairBatch {
-    HashBatch::States states{};
-    uint64_t xbits[HashBatch::width];
+    typename Hash::States states{};
+    uint64_t xbits[Hash::width];
     unsigned count = 0;
 
     // Pack the hash input while both rows are hot. Only the x bits are
@@ -261,7 +362,7 @@ struct alignas(64) PairBatch {
     }
 
     template<class F>
-    void flush(HashBatch const& hashes, unsigned k, uint32_t filter,
+    void flush(Hash const& hashes, unsigned k, uint32_t filter,
                unsigned rounds, F&& emit)
     {
         hashes.hash(states, rounds);
@@ -435,8 +536,8 @@ private:
     std::vector<uint32_t> heads_;
 };
 
-template<unsigned Stage, class Row, class Output>
-void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashes,
+template<unsigned Stage, class Row, class Output, class Hash>
+void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
            ProofCore& proof, Work& work, Table<Row> const& input, Table<Output>& output)
 {
     const unsigned shift = layout.k - layout.bucket_bits;
@@ -451,7 +552,7 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
     const unsigned target_rounds = AES_MATCHING_TARGET_ROUNDS << extra;
     const unsigned pair_rounds = AES_PAIRING_ROUNDS << extra;
     std::vector<RightIndex<Row>> scratch(layout.lanes);
-    std::vector<PairBatch<Stage, Row>> pairs(layout.lanes);
+    std::vector<PairBatch<Stage, Row, Hash>> pairs(layout.lanes);
     std::vector<FragmentBatch> fragments;
     if constexpr (Stage == 3) fragments.resize(layout.lanes);
     auto flush = [&](unsigned lane) {
@@ -469,7 +570,7 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
     auto add_pair = [&](unsigned lane, Row left, Row right) {
         auto& batch = pairs[lane];
         batch.add(left, right, layout.k);
-        if (batch.count == HashBatch::width) flush(lane);
+        if (batch.count == Hash::width) flush(lane);
     };
 
     std::unique_ptr<Table<Row>> queries;
@@ -488,8 +589,8 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
                 const auto start = task * blocks_per_task;
                 for (size_t i = start; i < std::min(count, start + blocks_per_task); ++i) {
                     if (i == start || (Stage == 1 && params.get_strength() > 8)) work.poll();
-                    hashes.targets<Stage>(left[first + i], proof, key, target_rounds, mask, present,
-                                          [&](Row row, uint32_t target) { emit(lane, row, target); });
+                    hashes.template targets<Stage>(left[first + i], proof, key, target_rounds, mask, present,
+                                                   [&](Row row, uint32_t target) { emit(lane, row, target); });
                 }
             });
         };
@@ -528,7 +629,7 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
                 queries->reset();
                 targets(first, std::min(batch, left.size() - first), key, [&](unsigned lane, Row row, uint32_t target) {
                     row.info = target;
-                    queries->append(lane, target >> shift, row);
+                    queries->template append<true>(lane, target >> shift, row);
                 });
                 work.parallel(query_bins, [&](unsigned lane, size_t bin) {
                     auto& index = scratch[lane];
@@ -557,19 +658,65 @@ void match(Layout& layout, PlotProofParams const& params, HashBatch const& hashe
 inline void sort_fragments(std::span<uint64_t> values, uint64_t* temp, unsigned bits, Work& work)
 {
     if (values.size() < 2) return;
+    // Count several digits on one read. The preceding bucket selection
+    // leaves at most 45 varying bits at k28, so five digits suffice.
+    constexpr unsigned width = 9, radix = 1u << width, passes = 5;
     uint64_t* from = values.data();
     uint64_t* to = temp;
-    for (unsigned shift = 0; shift < bits; shift += 8) {
-        work.poll();
-        std::array<uint32_t, 256> offsets{};
-        for (size_t i = 0; i < values.size(); ++i) ++offsets[(from[i] >> shift) & 255];
-        uint32_t sum = 0;
-        for (auto& n : offsets) { const auto count = n; n = sum; sum += count; }
-        for (size_t i = 0; i < values.size(); ++i) to[offsets[(from[i] >> shift) & 255]++] = from[i];
-        std::swap(from, to);
+    for (unsigned shift = 0; shift < bits; ) {
+        std::array<std::array<uint32_t, radix>, passes> counts{};
+        for (size_t i = 0; i < values.size(); ++i) {
+            uint64_t word = from[i] >> shift;
+            for (auto& offsets : counts) {
+                ++offsets[word & (radix - 1)];
+                word >>= width;
+            }
+        }
+        for (auto& offsets : counts) {
+            if (shift >= bits) break;
+            work.poll();
+            uint32_t sum = 0;
+            for (auto& n : offsets) { const auto count = n; n = sum; sum += count; }
+            for (size_t i = 0; i < values.size(); ++i) to[offsets[(from[i] >> shift) & (radix - 1)]++] = from[i];
+            std::swap(from, to);
+            shift += width;
+        }
     }
     if (from != values.data()) std::copy_n(from, values.size(), values.data());
 }
+
+template<unsigned Width>
+std::unique_ptr<Table<uint64_t>> generate_tables(Layout& layout, PlotProofParams const& params, Work& work)
+{
+    ProofCore proof(params);
+    const HashBatch<Width> hashes(params.get_plot_id());
+    auto xs = std::make_unique<Table<Xs>>(layout, layout.n, layout.buckets);
+    constexpr unsigned tile = 8192;
+    static_assert(tile % Width == 0);
+    work.parallel(layout.n / tile, [&](unsigned lane, size_t part) {
+        work.poll();
+        for (uint32_t x = uint32_t(part) * tile; x < (part + 1) * tile; x += Width) {
+            typename HashBatch<Width>::States states;
+            for (unsigned i = 0; i < Width; ++i)
+                states[i] = rx_set_int_vec_i128(0, 0, 0, int32_t(x + i));
+            hashes.hash(states, AES_G_ROUNDS);
+            for (unsigned i = 0; i < Width; ++i) {
+                const uint32_t info = uint32_t(rx_vec_i128_x(states[i])) & (layout.n - 1);
+                xs->append(lane, info >> (layout.k - layout.bucket_bits), Xs{info, x + i});
+            }
+        }
+    });
+    auto t1 = std::make_unique<Table<First>>(layout, layout.bound, layout.buckets);
+    match<1>(layout, params, hashes, proof, work, *xs, *t1);
+    xs.reset();
+    auto t2 = std::make_unique<Table<Second>>(layout, layout.bound, layout.buckets);
+    match<2>(layout, params, hashes, proof, work, *t1, *t2);
+    t1.reset();
+    auto fragments = std::make_unique<Table<uint64_t>>(layout, layout.bound, layout.buckets);
+    match<3>(layout, params, hashes, proof, work, *t2, *fragments);
+    return fragments;
+}
+
 } // namespace detail
 
 // Owns the final table until collect or visit consumes it. A visited window
@@ -680,27 +827,16 @@ inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned 
     auto& layout = placement.layout;
     detail::Work work(layout.lanes, check);
     work.poll();
-    ProofCore proof(params);
-    using namespace detail;
-    const HashBatch hashes(params.get_plot_id());
-    auto xs = std::make_unique<Table<Xs>>(layout, layout.n, layout.buckets);
-    constexpr unsigned tile = 8192;
-    work.parallel(layout.n / tile, [&](unsigned lane, size_t part) {
-        work.poll();
-        for (uint32_t x = uint32_t(part) * tile; x < (part + 1) * tile; ++x) {
-            const uint32_t info = proof.hashing.g(x);
-            xs->append(lane, info >> (layout.k - layout.bucket_bits), Xs{info, x});
-        }
-    });
-    auto t1 = std::make_unique<Table<First>>(layout, layout.bound, layout.buckets);
-    match<1>(layout, params, hashes, proof, work, *xs, *t1);
-    xs.reset();
-    auto t2 = std::make_unique<Table<Second>>(layout, layout.bound, layout.buckets);
-    match<2>(layout, params, hashes, proof, work, *t1, *t2);
-    t1.reset();
-    auto fragments = std::make_unique<Table<uint64_t>>(layout, layout.bound, layout.buckets);
-    match<3>(layout, params, hashes, proof, work, *t2, *fragments);
-    t2.reset();
+    auto generate = detail::generate_tables<8>;
+#ifdef XCHPLOT2_CPU_VAES
+    // The compiler checks OS support for the corresponding register file.
+    unsigned eax, ebx, ecx, edx;
+    if (__builtin_cpu_supports("avx2") && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) &&
+        (ecx & bit_VAES))
+        generate = __builtin_cpu_supports("avx512f") ? detail::generate_tables<32> : detail::generate_tables<16>;
+#undef XCHPLOT2_CPU_VAES
+#endif
+    auto fragments = generate(layout, params, work);
     placement.finish();
     return FragmentBuckets(layout, std::move(fragments));
 }

@@ -439,6 +439,9 @@ struct GpuProducer::Impl
             if (buffers.h_meta) bytes += capacity * sizeof(uint64_t);
             if (buffers.h_keys_merged) bytes += capacity * sizeof(uint32_t);
             if (buffers.h_t2_xbits) bytes += capacity * sizeof(uint32_t);
+            if (buffers.tiny_mode && buffers.h_stage_meta) bytes += capacity * sizeof(uint64_t);
+            if (buffers.h_stage_keys) bytes += capacity * sizeof(uint32_t);
+            if (buffers.h_stage_xbits) bytes += capacity * sizeof(uint32_t);
         }
         if (transfer) bytes += transfer_capacity() * sizeof(uint64_t);
         return bytes;
@@ -789,30 +792,32 @@ bool GpuProducer::compact_transfer_available() const
 bool GpuProducer::packed_overlap_available() const { return impl_->device_packed != nullptr; }
 std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(
     std::array<uint8_t, 32> const& plot_id,
-    std::function<void(PackedFragmentTile const&, uint64_t)> consume)
+    std::function<void(PackedFragmentTile const&, uint64_t)> consume, std::function<void()> before_wait)
 {
     impl_->check_generation();
     if (!consume) throw std::invalid_argument("GPU producer requires a packed output consumer");
     if (!packed_overlap_available()) throw std::logic_error("GPU producer packed overlap is unavailable");
-    return generate_output_async(plot_id, {}, std::move(consume));
+    return generate_output_async(plot_id, {}, std::move(consume), std::move(before_wait));
 }
 std::shared_future<uint64_t> GpuProducer::generate_output_async(
     std::array<uint8_t, 32> const& plot_id,
     std::function<void(std::span<uint64_t const>, uint64_t)> consume,
-    std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed)
+    std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed, std::function<void()> before_wait)
 {
     impl_->check_generation();
     if (!member_overlap_available())
         throw std::logic_error("GPU producer member overlap is unavailable");
     OutputWallTimings wall(impl_->profile, "generation-device-output", impl_->next_profile_member());
     BorrowedFragments const lease({}, impl_->handoff.borrowed());
+    auto release = [&] { if (before_wait) std::exchange(before_wait, {})(); };
     if (!impl_->transfer)
     {
+        if (impl_->handoff.pending()) release();
         wall.slot_wait_ns += impl_->finish_output(wall.member);
         impl_->prepare_tiled_output();
     }
     pos2gpu::GpuDeviceFragmentOutput output;
-    struct Context { Impl& impl; OutputWallTimings& wall; } context{*impl_, wall};
+    struct Context { Impl& impl; OutputWallTimings& wall; decltype(release)& before_wait; } context{*impl_, wall, release};
     output.context = &context;
     output.acquire = [](void* opaque, uint64_t count)
     {
@@ -820,6 +825,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         auto& impl = context.impl;
         if (count > impl.capacity)
             throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
+        context.before_wait();
         context.wall.slot_wait_ns += impl.finish_output(context.wall.member);
         return std::span<uint64_t>{impl.device_output, impl.capacity};
     };
@@ -872,6 +878,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         // both streams and that consumer before exposing the failure or reuse.
         // Preserve the original generation/callback error if cleanup also fails.
         try { finish_stream(nullptr); } catch (...) {}
+        try { release(); } catch (...) {}
         try { impl_->handoff.finish(); } catch (...) {}
         try { finish_stream(static_cast<cudaStream_t>(impl_->pool->copy_stream)); } catch (...) {}
         throw;

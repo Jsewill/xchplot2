@@ -12,6 +12,7 @@ inline uint64_t extra_host_bytes(int strength) { return strength == 3 ? 8ull << 
 inline std::atomic<int> usable_mib{32}, resident_mib{0}, probes{0}, setups{0};
 inline std::string active_tier;
 inline std::atomic<bool> fast_buffers{false}, fail_trim{false}, test_packed{false};
+inline std::atomic<bool> overlap_packed{false}, first_handoff{false}, second_handoff{false};
 inline std::atomic<uint64_t> scratch_limit{0};
 inline std::atomic<int> tier_queries{0};
 inline std::atomic<bool> entered{false}, release{false};
@@ -69,6 +70,7 @@ struct GpuProducer::Impl
     std::atomic<bool> borrowed{false};
     std::vector<uint64_t> words;
     bool fail_cleanup = false, pending_queue_loss = false;
+    detail::OutputHandoff handoff;
 };
 GpuProducer::GpuProducer(int k,int strength,GpuProducerOptions options)
     : impl_(new Impl{k,strength,options.device_id}) {
@@ -162,8 +164,8 @@ uint64_t GpuProducer::locked_host_output_bytes() const { return 0; }
 void GpuProducer::release_host_output() {}
 std::string const& GpuProducer::tier() const { static std::string const value = "pool"; return worker_gpu_test::shared_load ? worker_gpu_test::active_tier : value; }
 bool GpuProducer::compact_transfer_available() const { return worker_gpu_test::test_packed; }
-bool GpuProducer::packed_overlap_available() const { return false; }
-void GpuProducer::wait_for_output() {}
+bool GpuProducer::packed_overlap_available() const { return worker_gpu_test::overlap_packed; }
+void GpuProducer::wait_for_output() { impl_->handoff.finish(); }
 std::string GpuProducer::device_loss(std::exception_ptr, std::string_view) { return {}; } // fixture injects real async records
 GpuProducer::BorrowedFragments::BorrowedFragments(std::span<uint64_t const> words,std::atomic<bool>& held)
     : fragments_(words), borrowed_(&held) { held.store(true); }
@@ -214,9 +216,16 @@ uint64_t GpuProducer::generate_packed_into(std::array<uint8_t,32> const& id,
     consume({{}, {&word, 1}, {}}, 1);
     return 1;
 }
-std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(std::array<uint8_t,32> const&,
-    std::function<void(PackedFragmentTile const&,uint64_t)>)
-{ throw std::logic_error("synthetic device has no packed output"); }
+std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(std::array<uint8_t,32> const& id,
+    std::function<void(PackedFragmentTile const&,uint64_t)> consume, std::function<void()> before_wait)
+{
+    group_tools::require(worker_gpu_test::overlap_packed && before_wait, "missing packed output permit handoff");
+    before_wait();
+    worker_gpu_test::first_handoff = true;
+    if (impl_->handoff.pending()) worker_gpu_test::second_handoff = true;
+    impl_->handoff.finish();
+    return impl_->handoff.launch([this, id, consume = std::move(consume)] { return generate_packed_into(id, consume); });
+}
 uint64_t GpuProducer::generate_into(std::array<uint8_t,32> const& id,
     std::function<void(std::span<uint64_t const>,uint64_t)> const& sink)
 {
@@ -460,6 +469,24 @@ inline void shared_capacity()
     replacement.device = 0;
     rejects([&] { validate_worker_config(replacement); }); // explicit VRAM cannot hold any tier
     replacement.capacity.gpu_bytes = 48ull << 20;
+    for (auto backend : {"auto", "gpu"})
+    {
+        auto discovered = replacement;
+        discovered.backend = backend;
+        discovered.discover_brokers = [] { return std::vector<pool::Endpoint>{}; };
+        // The selected pool profile includes the runtime. Exactly one
+        // registration and a singleton fit at this host partition.
+        discovered.capacity.host_bytes = service_overhead(discovered, 1) +
+            (12ull << 20) + boundary_bytes(18) + discovered.max_task_bytes;
+        auto explicit_limit = discovered;
+        fit_worker_broker_budget(discovered);
+        require(discovered.max_brokers == 1 && discovered.backend == backend && discovered.capacity.gpu_bytes,
+            "automatic discovery crowded out the GPU offer or charged its runtime twice");
+        validate_worker_config(discovered);
+        explicit_limit.backend = "gpu";
+        rejects([&] { validate_worker_config(explicit_limit); });
+        require(explicit_limit.max_brokers == replacement.max_brokers, "an explicit broker ceiling was resized");
+    }
     auto small_host = replacement;
     small_host.capacity.host_bytes = worker_service_baseline_bytes(replacement);
     rejects([&] { validate_worker_config(small_host); });
@@ -500,6 +527,34 @@ inline void shared_capacity()
         test_packed = false;
         require(receiver && unpack(receiver->finish()) == std::vector<uint64_t>{id.front()},
                 "one-permit worker failed to deliver synchronous packed tiles");
+    }
+    for (bool before_setup : {true, false})
+    {
+        auto packed = config();
+        packed.backend = "gpu"; packed.tier = "plain";
+        packed.capacity.cpu_threads = packed.generation_threads = 2;
+        default_worker_resources(packed);
+        first_handoff = second_handoff = false;
+        packed.available_resources = [&](unsigned) {
+            auto available = packed.capacity;
+            if (first_handoff) available.cpu_threads = 1;
+            return available;
+        };
+        WorkerService worker(packed);
+        std::array<std::array<uint8_t, 32>, 2> ids{};
+        ids[0].front() = 31; ids[1].front() = 42;
+        std::vector<uint64_t> delivered;
+        test_packed = overlap_packed = true;
+        worker.generate_packed_local(18, 2, ids, [&](PackedFragmentTile const& tile, uint64_t)
+        {
+            if (tile.words.empty()) return;
+            if (!before_setup) wait_until([] { return second_handoff.load(); }, "second generation never reached its output handoff");
+            require(!worker.status().active.cpu_threads, "packed handoff kept the previous consumer's only CPU permit");
+            delivered.push_back(tile.words.front());
+        }, {nullptr, Clock::now() + std::chrono::seconds(5)}, pool::Kind::GenerateGpu,
+            [&](auto const&) { first_handoff = before_setup; });
+        test_packed = overlap_packed = false;
+        require(delivered == std::vector<uint64_t>{31, 42}, "overlapped packed generation changed member order");
     }
     auto ca = pool_test::issue(directory.path, "shared-ca");
     auto node = pool_test::issue(directory.path, "shared-worker", &ca);

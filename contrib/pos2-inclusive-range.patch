@@ -1,0 +1,32 @@
+--- a/plot/PlotFile.hpp
++++ b/plot/PlotFile.hpp
+@@ -16,5 +16,5 @@
+
+-#include "ChunkCompression.hpp"
+-#include "PlotData.hpp"
+-#include "PlotIO.hpp"
++#include "plot/ChunkCompression.hpp"
++#include "plot/PlotData.hpp"
++#include "plot/PlotIO.hpp"
+ #include "pos/ProofParams.hpp"
+@@ -358,3 +358,3 @@
+         uint64_t const chunk_index = range.start / range_per_chunk;
+-        uint64_t const end_chunk = (range.end - 1) / range_per_chunk;
++        uint64_t const end_chunk = range.end / range_per_chunk;
+         if (chunk_index != end_chunk) {
+@@ -367,3 +367,3 @@
+         for (auto const& fragment: chunk_fragments) {
+-            if (fragment >= range.start && fragment < range.end) {
++            if (range.isInRange(fragment)) {
+                 result.push_back(fragment);
+@@ -757,3 +757,3 @@
+         uint64_t const chunk_start = range.start / range_per_chunk;
+-        uint64_t const chunk_end = (range.end - 1) / range_per_chunk;
++        uint64_t const chunk_end = range.end / range_per_chunk;
+
+@@ -982,3 +982,4 @@
+
+-                if (current_plot_fragments->size() < 1) {
++                // A filtered-out fragment still occupies its member's region.
++                if (i == 0 || value - region_end >= REGION_RANGE) {
+                     throw std::runtime_error("Plot at index " + std::to_string(plot_index) + " had no proof fragments");

@@ -4,6 +4,67 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 13 RTX 4090 tier comparison
+
+Automatic selection chose Pool. The table shows one native CUDA GPU worker
+on an RTX 4090 with 24 GiB of VRAM and a Core Ultra 7 270K Plus. Each
+Linux run wrote ten k28 strength-2 single-member plots to RAM after one
+excluded warmup. The host RAM limit was 14 GiB. CPU plotting and disk
+spill were off. The desktop shared the GPU during these runs.
+
+| Tier | Mean (s/plot) | Shortest–longest interval (s) |
+|---|---:|---:|
+| Pool (auto) | 0.956 | 0.936–0.979 |
+| Plain | 1.165 | 1.146–1.183 |
+| Compact | 1.414 | 1.403–1.430 |
+| Minimal | 2.994 | 2.907–3.486 |
+| Tiny | 3.600 | 3.501–3.663 |
+
+Tiny previously averaged **4.052 s/plot** in a ten-plot run on the
+same machine. The updated CUDA pipeline sorts larger partitions and
+overlaps transfers in opposite directions. These times measure steady output. A farm fill also
+has to assemble each group and publish it on the destination drive.
+
+## December 13 RTX 3070 comparison
+
+**Leave tier selection on auto for the fastest result.** If another
+application needs the GPU, set `--max-vram` to limit how much xchplot2
+can use. Tiny averaged 7.117 s/plot at just over 1 GiB of peak VRAM.
+
+| Tier | Earlier (s/plot) | Updated (s/plot) | Updated range (s) | Peak VRAM before → after (MiB) |
+|---|---:|---:|---:|---:|
+| Pool (auto) | 4.425 | 3.405 | 3.371–3.455 | 7,356 → 7,356 |
+| Plain | 4.994 | 3.870 | 3.813–3.916 | 7,436 → 7,360 |
+| Compact | 6.638 | 4.136 | 4.071–4.183 | 5,268 → 6,328 |
+| Minimal | 15.640 | 5.696 | 5.648–5.735 | 3,670 → 3,662 |
+| Tiny | 23.220 | 7.117 | 6.885–7.199 | 1,148 → 1,134 |
+
+Each run on December 13, 2026 used the native CUDA build on Linux with
+one 8 GiB RTX 3070. The table shows ten k28 strength-2 single-member
+plots published to RAM after one excluded warmup. CPU plotting was off
+and the worker had a 24 GiB host RAM limit. Peak VRAM is the largest
+observed drop in driver-reported free memory.
+
+Compact used spare VRAM to speed up matching. The extra memory is
+optional. With less headroom, the plotter can still run Compact without
+that extra workspace.
+
+### Publishing a group on the RTX 3070
+
+With [generation overlap](../construction.md), a CPU worker hashes a
+completed member for recovery while the GPU generates the next member.
+The table includes assembly and publication to RAM.
+
+| Tier | Members | Sequential (s/group) | Overlapped (s/group) | Overlapped (s/member) |
+|---|---:|---:|---:|---:|
+| Compact | 4 | 30.13 | 26.79 | 6.70 |
+| Compact | 6 | 43.83 | 38.48 | 6.41 |
+| Tiny | 4 | 44.17 | 41.79 | 10.45 |
+
+Each row compares a single pair of `batch` runs on the same k28
+strength-2 group with compact member storage and phase timing enabled.
+The output files matched in each pair.
+
 ## RTX 4090 matching at k28
 
 On December 11, 2026, an RTX 4090 on Linux (driver 620.85.02) wrote

@@ -1,5 +1,6 @@
 #pragma once
 #include "host/DashboardAppearance.hpp"
+#include "host/GroupFarmPace.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -88,9 +89,10 @@ struct GroupOptions : GroupComputeOptions
     std::function<void(std::filesystem::path const&, uint16_t, uint64_t, bool)> on_output;
     // Migration constructs at a private stage and publishes through its journal.
     bool migration_stage = false;
+    group_grow::FillPace pace;
     std::filesystem::path target, fixtures, manifest, save_plan, from_plan, save_profile;
     std::filesystem::path replot_inventory;
-    bool replot = false, discover_farm = false, discover_farm_set = false;
+    bool replot = false, replot_disabled = false, discover_farm = false, discover_farm_set = false;
     std::vector<std::filesystem::path> farm_configs, excluded_destinations, inventory_roots;
     std::string farm_adapter = "chia";
     uint64_t farm_adapter_timeout_ms = 180000;
@@ -119,6 +121,8 @@ struct GroupOptions : GroupComputeOptions
     std::vector<std::filesystem::path> positional_mount_roots;
     std::string parent_farming_job; // A management command stays with the job selected through its recorded parent.
     std::map<std::filesystem::path, std::string> implicit_mount_destinations;
+    // Includes explicit --discover-drives roots even when used for inventory only.
+    std::map<std::filesystem::path, std::pair<std::string, uint64_t>> discovered_mounts;
     bool directory_only = false;
     std::vector<std::pair<std::filesystem::path, uint64_t>> full_destinations;
     std::map<std::filesystem::path, std::string> skipped_destinations;

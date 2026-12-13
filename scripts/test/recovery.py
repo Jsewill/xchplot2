@@ -231,19 +231,98 @@ def publication_sync_environment(out):
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static _Thread_local int synced_for_close = -1;
 
+int fallocate(int fd, int mode, off_t offset, off_t bytes)
+{
+    const char *directory = getenv("GROUP_QUOTA");
+    if (directory && mode == FALLOC_FL_KEEP_SIZE) {
+        char link[64], path[4096];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        ssize_t length = readlink(link, path, sizeof(path) - 1);
+        if (length >= 0) {
+            path[length] = 0;
+            if (!strncmp(path, directory, strlen(directory)) && path[strlen(directory)] == '/') {
+                errno = EDQUOT;
+                return -1;
+            }
+        }
+    }
+    int (*original)(int, int, off_t, off_t) = dlsym(RTLD_NEXT, "fallocate");
+    return original(fd, mode, offset, bytes);
+}
+
+int renameat2(int from, const char *old, int to, const char *name, unsigned flags)
+{
+    const char *parent = getenv("NO_GROUP_RENAME");
+    if (parent && (flags & RENAME_NOREPLACE) && !strncmp(name, parent, strlen(parent)) &&
+        name[strlen(parent)] == '/') {
+        const char *leaf = strrchr(old, '/');
+        if (leaf && (!strncmp(leaf, "/.xchplot2-index-", 17) || !strncmp(leaf, "/.partial.", 10) ||
+                     !strncmp(leaf, "/plot.partial.", 14))) {
+            errno = EOPNOTSUPP;
+            return -1;
+        }
+    }
+    return syscall(SYS_renameat2, from, old, to, name, flags);
+}
+
+int fsetxattr(int fd, const char *name, const void *value, size_t size, int flags)
+{
+    if (getenv("NO_GROUP_RECEIPT") && !strcmp(name, "user.xchplot2.group-move")) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    return syscall(SYS_fsetxattr, fd, name, value, size, flags);
+}
+
+int unlinkat(int dir, const char *name, int flags)
+{
+    const char *boundary = getenv("STOP_MARKER_UNLINK");
+    struct stat held;
+    int marker = boundary && !flags && !strncmp(name, ".partial.", 9) &&
+        !fstatat(dir, name, &held, AT_SYMLINK_NOFOLLOW) && held.st_nlink == 2 && held.st_size > 0;
+    if (marker && !strcmp(boundary, "before")) _exit(86);
+    if (marker && !strcmp(boundary, "error")) { errno = EIO; return -1; }
+    int result = syscall(SYS_unlinkat, dir, name, flags);
+    if (marker && !result && !strcmp(boundary, "after")) _exit(86);
+    return result;
+}
+
+static int nfs_plot(int fd)
+{
+    const char *path = getenv("NFS_REPAIR_PLOT");
+    struct stat held, named;
+    return path && !fstat(fd, &held) && !stat(path, &named) &&
+        held.st_dev == named.st_dev && held.st_ino == named.st_ino;
+}
+
+int fstatfs(int fd, struct statfs *info)
+{
+    int result = syscall(SYS_fstatfs, fd, info);
+    if (!result && nfs_plot(fd)) info->f_type = NFS_SUPER_MAGIC;
+    return result;
+}
+
 int flock(int fd, int operation)
 {
+    if ((operation & LOCK_EX) && nfs_plot(fd)) {
+        if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR) { errno = EBADF; return -1; }
+        fprintf(stderr, "observed writable NFS plot lock\n");
+        if (getenv("NFS_LOCK_FAIL")) { errno = ENOLCK; return -1; }
+    }
     const char *parent = getenv("FARM_OUTPUT_RACE");
     struct stat held, directory;
     if (parent && (operation & LOCK_EX) && !fstat(fd, &held) && S_ISDIR(held.st_mode) &&
@@ -431,6 +510,18 @@ def check_publication_sync(binary, out, farmer, probe):
                 if not resume:
                     saved = stamp(target)
                 assert stamp(target) == saved
+            if target == plot and fmt != "gplot-v2-grouped":
+                # Preserve the format, identity and memo but damage the payload.
+                with plot.open("r+b") as stream:
+                    stream.truncate(plot.stat().st_size - 1)
+                damaged = stamp(plot)
+                nfs = dict(env, NFS_REPAIR_PLOT=str(plot))
+                failed = run(dict(nfs, NFS_LOCK_FAIL="1"))
+                assert failed.returncode == 3 and "lock plot destination for replacement" in failed.stderr, failed
+                assert "already in use" not in failed.stderr and stamp(plot) == damaged
+                repaired = run(nfs)
+                assert repaired.returncode == 0 and "observed writable NFS plot lock" in repaired.stderr, repaired
+                assert stamp(plot)[2] == saved[2]
         # All of these names preceded the same barrier. Preserve their files
         # and pay for only one directory sync on a fully completed resume.
         siblings = [directory / f"member-{i}" for i in range(4)]
@@ -818,10 +909,28 @@ def check_ordinary_gpu_recovery(binary, out, farmer):
         line, = (line for line in failure.stderr.splitlines() if "To resume this job on the CPU, run " in line)
         args = shlex.split(line.split(", run ", 1)[1])
         assert args == [str(binary), "batch", "--resume", "--devices", "cpu",
-                        "--max-host-ram", "536870912", "--", str(manifest)], args
+                        "--max-host-ram", "536870912", "--config", os.devnull, "--reserve-ram", "64M", "--", str(manifest)], args
         run(*args)
 
-    options = ["--config", os.devnull, "--compute", "off", "--quiet", "--max-host-ram", "512M"]
+    config = out / "plot limits.toml"
+    config.write_text('[defaults]\nk=18\ndevices="cpu"\n[compute]\nlend-when="idle"\n[plot]\nmax-vram="2G"\n', encoding="utf-8")
+    run(binary, "devices", "--config", config)
+    config.write_text("[defaults]\nk=invalid\n", encoding="utf-8")
+    assert "invalid value for --k" in run(binary, "devices", "--config", config, status=1).stderr
+    config.write_text('[plot]\nmax-vram="2G"\n[batch]\nvram-margin="128M"\n', encoding="utf-8")
+    capped = out / "capped"
+    capped.mkdir()
+    limits = ["--config", config, "--devices", "cpu", "--max-host-ram", "8M", "--tier", "compact",
+              "--reserve-ram", "256M", "--vram-margin", "64M", "--max-vram", "1G", "--host-guard", "off"]
+    failed = run(binary, "plot", *limits, "-k", "18", "-n", "1", "-f", farmer, "--pool-ph", "42" * 32, "-o", capped, status=2)
+    saved, = capped.glob("xchplot2-job-*.tsv")
+    for failure in (failed, run(binary, "batch", *limits, saved, status=2)):
+        line, = (line for line in failure.stderr.splitlines() if "To resume this job, run " in line)
+        args = shlex.split(line.split(", run ", 1)[1])
+        assert args[-2:] == ["--", str(saved)]
+        for key, value in zip(limits[::2], limits[1::2]):
+            assert args[args.index(key) + 1] == ("8388608" if key == "--max-host-ram" else str(value)), args
+    options = ["--config", os.devnull, "--compute", "off", "--quiet", "--max-host-ram", "512M", "--reserve-ram", "64M"]
     failure = run(binary, "plot", *options, "-k", "18", "-n", "2", "-f", farmer, "--pool-ph", "42" * 32,
                   "-o", directory, status=2)
     manifest, = directory.glob("xchplot2-job-*.tsv")

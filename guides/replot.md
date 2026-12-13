@@ -17,6 +17,7 @@ which old files the job may replace and how much free space you have.
 | Goal | Option for a new job |
 |---|---|
 | Keep each old plot until its replacement is ready | `--replot-delete-ahead off`. You need room to start. Old plots can still be deleted later. |
+| Spread the job over the PoS1 phase-out | [Use `--pace transition`](fill.md#pace-a-fill). The same deletion and confirmation rules apply. |
 | [Replot a full drive](#free-space-for-the-first-replacement) | Leave `--replot-delete-ahead` at `auto`, or [cap early deletion](#set-a-limit-on-early-deletion). |
 | Replace plots from just one configured directory | `--replot-source-root /disk-a/plots`. A positional path adds to the inventory. |
 | Replace at most one old file | `--replot-max-source-files 1`. Use [output limits](#limit-a-replot-by-directory-or-file-count) separately. |
@@ -94,6 +95,14 @@ Resume an interrupted job with `xchplot2 fill /disk-a/plots`. Its private
 reader and compute selections. All roots must be present when durable coordination is first
 established. Later, a missing drive waits while independent work can continue;
 resume through an available destination or the saved review.
+
+Use `xchplot2 status /disk-a/plots` to inspect the job before resuming.
+While migration is incomplete, `--no-resume` and `--no-replot` stop the
+command without starting another job on that drive. If a new source limit,
+exclusion, confirmation setting or proof policy conflicts with the review,
+the command stops and identifies the conflict. Check the saved settings or
+[revalidate the review](#revise-or-revalidate-a-stopped-migration) before continuing.
+
 After migration completes, `fill DIR` uses ordinary farming recovery without
 requiring migration service checks again.
 Construction and compute overrides follow the same rules as saved reviews
@@ -167,6 +176,9 @@ accepts several exclusions at once, including descendants and filesystem
 aliases. On Linux, this includes bind mounts of the excluded directory or a
 subdirectory and mounted filesystems below the exclusion. Excluded locations
 receive no output, scratch or source deletion.
+For pooled storage, xchplot2 checks the underlying branches too. If it
+cannot establish which branches a share uses, select the permitted drive
+directories directly when using exclusions.
 Their inventoried plots still count toward the active farm's resource demand.
 If automatic resume discovers an ordinary job with an excluded destination
 or a saved scratch grant on an excluded path, `plan` and `fill` stop before
@@ -582,8 +594,20 @@ begins. Ordinary supported public headers can identify unloaded files directly.
 
 ### Monitor or pause a migration
 
-Use `xchplot2 plan --status --from-plan migration.plan --json` for read-only
-progress. Status separates the durable phase, completed receipts, retirement
+Open `xchplot2 status --from-plan migration.plan --tui` to see how many
+replacement groups have finished across all drives. Open **Farm** to find a
+drive that needs attention. If the plotter is waiting for confirmation,
+check that the harvester has loaded the new file and synchronized with
+the farmer. Leave the files in place while the plotter retries.
+
+For scripts, use `xchplot2 status --from-plan migration.plan --json`.
+Compare `completed_farmable_replacements` with `replacement_groups`.
+A drive can finish ahead of another, so the sequential receipt count
+(`completed_replacements`) can be lower. `awaiting_farming_confirmation`
+counts published groups awaiting confirmation. `confirmed_pending_retirement`
+counts confirmed groups still finishing retirement or recording completion.
+
+Status separates the durable phase, completed receipts, retirement
 states and used early-deletion allowance from current filesystem observations.
 It shows exact active claim and replacement paths, pending replica publication
 and the next safe action. It reports the selected verification policy and each

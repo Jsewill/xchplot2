@@ -41,16 +41,10 @@ namespace pos2gpu {
 template<int BANK_SIZE>
 __device__ __forceinline__ void load_aes_t0_smem_rep(uint32_t* sT0)
 {
-    int tid = threadIdx.x;
-    int stride = blockDim.x;
-    #pragma unroll 1
-    for (int i = tid; i < 256; i += stride) {
-        uint32_t v = kAesT0[i];
-        #pragma unroll
-        for (int r = 0; r < BANK_SIZE; ++r) {
-            sT0[i * BANK_SIZE + r] = v;
-        }
-    }
+    // Adjacent lanes write adjacent replicas. Assigning every replica
+    // of a byte to one lane makes the stores collide in shared memory.
+    for (unsigned i = threadIdx.x; i < 256 * BANK_SIZE; i += blockDim.x)
+        sT0[i] = kAesT0[i / BANK_SIZE];
 }
 
 // One AES round: T0 lookup + __byte_perm for T1/T2/T3.

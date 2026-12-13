@@ -469,10 +469,13 @@ int fake_adapter(int argc, char** argv)
     {
         std::cout << "{\"success\":true,\"constants\":{\"GENESIS_CHALLENGE\":\"" << std::string(64, 'a')
             << "\",\"HARD_FORK2_HEIGHT\":100,\"MIN_PLOT_STRENGTH\":2,\"MAX_PLOT_STRENGTH\":17,\"PLOT_SIZE_V2\":28";
+        if (!flag("no-transition-constants"))
+            std::cout << ",\"PLOT_V1_PHASE_OUT_EPOCH_BITS\":2,\"EPOCH_BLOCKS\":10,\"SLOT_BLOCKS_TARGET\":32";
         if (!flag("missing-filter-schedule"))
             std::cout << ",\"NUMBER_ZERO_BITS_PLOT_FILTER_V2\":9,\"PLOT_FILTER_V2_RELATIVE_HEIGHT\":[90,80,70,60,50,40,30,20,"
                 << (flag("zero-offset") ? 0 : 10) << ']';
-        if (flag("forecast")) std::cout << ",\"NUM_SPS_SUB_SLOT\":64,\"FILTER_WINDOW_SIZE\":16,\"SUB_SLOT_TIME_TARGET\":600,"
+        std::cout << ",\"SUB_SLOT_TIME_TARGET\":600";
+        if (flag("forecast")) std::cout << ",\"NUM_SPS_SUB_SLOT\":64,\"FILTER_WINDOW_SIZE\":16,"
             "\"MAX_EFFECTIVE_PLOT_FILTER_BITS\":15,\"MAX_SUB_SLOT_BLOCKS\":128";
         std::cout << "}}";
     }
@@ -817,6 +820,17 @@ void adapters(fs::path const& directory)
     require(!initial.ready && initial.reason.find("active maximum 8 at last transaction height 101") != std::string::npos,
         "target-only retirement admitted a future k28 strength");
     auto const height_path = root / "last-transaction-height";
+    for (auto const [height, blocks] : {std::pair{99, 0}, {100, 40}, {139, 1}, {140, 0}, {141, 0}})
+    {
+        std::ofstream(height_path) << height;
+        require(adapter_detail::observe_transition(options) == blocks * 18.75L, "wrong network transition time");
+    }
+    for (auto const* unavailable : {"no-transition-constants", "unsynced"})
+    {
+        std::ofstream(root / unavailable) << '1';
+        rejects([&] { (void)adapter_detail::observe_transition(options); }, "unusable transition was accepted");
+        fs::remove(root / unavailable);
+    }
     { std::ofstream out(root / "zero-offset"); out << '1'; }
     { std::ofstream out(height_path); out << 100; }
     require(observe_target_network(options, projection, 28, 8).ready && !observe_target_network(options, projection, 28, 9).ready,
@@ -831,7 +845,9 @@ void adapters(fs::path const& directory)
     require(observe_target_network(options, projection, 28, 10).ready, "strength 10 was rejected on its first eligible height");
     { std::ofstream out(root / "nontransaction-peak"); out << '1'; }
     require(observe_target_network(options, projection, 28, 10).ready, "recent transaction at the threshold was lost behind a nontransaction peak");
+    require(adapter_detail::observe_transition(options) == 375.L, "pacing trusted a nontransaction peak");
     { std::ofstream out(root / "stale-transaction"); out << '1'; }
+    rejects([&] { (void)adapter_detail::observe_transition(options); }, "stale transaction set the pace");
     auto stale = observe_target_network(options, projection, 28, 10);
     require(!stale.ready && stale.reason.find("timestamp") != std::string::npos, "stale transaction behind a nontransaction peak authorized retirement");
     fs::remove(root / "stale-transaction");
@@ -2093,10 +2109,14 @@ void farming_filter_locality(fs::path const& root)
         "replacing a group with a different header but the same size and mtime retained its previous binding");
     std::vector<FarmingFilterPlot> many;
     for (unsigned i = 0; i < 110; ++i) many.push_back(make_plot(root / ("disk-" + std::to_string(i)) / "group.gplot"));
+    // Keep the header cache small, but leave room for one path even under a deep TMPDIR.
+    // Capture reserves half the remaining budget for temporary storage.
+    auto const path_space = 4 * filter_reader_detail::path_memory(many.back().path);
+    auto const binding_budget = std::max<uint64_t>(16384, many.size() * sizeof(uint64_t) + 2 * path_space);
     std::set<size_t> seen; std::shared_ptr<Volumes const> previous;
     for (size_t round = 0; round < 2 * many.size() && seen.size() < many.size(); ++round)
     {
-        previous = capture(many, Space::unknown, 16384, previous);
+        previous = capture(many, Space::unknown, binding_budget, previous);
         for (size_t i = 0; i < many.size(); ++i) if ((*previous)(i)) seen.insert(i);
     }
     require(seen.size() == many.size(), "a tight binding allowance repeated only the first farm directories");

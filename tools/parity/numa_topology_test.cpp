@@ -10,8 +10,10 @@
 #include "host/NumaTopology.hpp"
 #include "host/CpuPlotTuning.hpp"
 #include "host/CpuWorkerPlan.hpp"
+#include "host/BatchWorkerRates.hpp"
 
 #include <cstdio>
+#include <future>
 #include <vector>
 
 namespace {
@@ -33,6 +35,33 @@ int main()
 {
     using pos2gpu::parse_cpu_list;
     bool all_ok = true;
+
+    {
+        std::vector<pos2gpu::LiveWorker> workers(4);
+        pos2gpu::CpuRateGovernor governor(workers, {0, 1}, {-1, -1, 0, 1});
+        governor.retire(0);
+        all_ok = check(governor.wait_active(2, {}) && workers[2].available, "first CPU may claim work") && all_ok;
+        workers[2].written = 2;
+        workers[2].first_done = 60;
+        workers[2].last_done = 120;
+        workers[3].work_start = 1;
+        std::promise<void> waiting;
+        std::atomic<bool> cancelled{false};
+        auto parked = std::async(std::launch::async, [&] {
+            bool first = true;
+            return governor.wait_active(3, [&] {
+                if (first) { first = false; waiting.set_value(); }
+                return !cancelled.load();
+            });
+        });
+        waiting.get_future().wait();
+        all_ok = check(pos2gpu::worker_measured_s_per_plot(workers[2]) == 60 && !workers[3].available,
+                       "a parked CPU with a start time cannot take the last row from a slower worker") && all_ok;
+        governor.retire(1);
+        if (parked.wait_for(std::chrono::seconds(3)) != std::future_status::ready) cancelled = true;
+        all_ok = check(parked.get() && workers[3].available && !workers[1].available,
+                       "the last GPU setup failure releases the adaptive CPU workers") && all_ok;
+    }
 
     {
         using namespace pos2gpu::cpu;
@@ -127,6 +156,33 @@ int main()
     {
         using namespace pos2gpu::cpu;
         using Ms = std::chrono::milliseconds;
+        std::istringstream fragmented("Node 0, zone DMA32 0 0 5000\nNode 0, zone Normal 7000 5000 1\n");
+        std::istringstream ready("Node 0, zone Normal 0 0 1\nNode 1, zone Movable 0 0 0 1\n");
+        std::istringstream unavailable;
+        all_ok = check(!large_pages_available(fragmented, 4096, 16384, 32768) &&
+            large_pages_available(ready, 4096, 16384, 49152) &&
+            !large_pages_available(unavailable, 4096, 16384, 32768),
+            "tables: request large pages only when sufficient contiguous blocks are free") && all_ok;
+        all_ok = check(automatic_workers(28, 1, false, false) == 1 &&
+            automatic_workers(28, 16, false, false) == 2 && automatic_workers(28, 24, false, false) == 3 &&
+            automatic_workers(28, 32, false, false) == 4 && automatic_workers(22, 16, false, false) == 4 &&
+            automatic_workers(28, 16, true, false) == 1 && automatic_workers(28, 16, true, true) == 4,
+            "workers: reserve lanes for k28 tables without changing mixed CPU/GPU policy") && all_ok;
+        Layout normal(28, 12);
+        normal.pages = TablePages::prefer_large;
+        auto const grant = normal.peak_bytes();
+        auto const wide = cache_layout(normal, 2, grant, 96u << 20);
+        all_ok = check(cache_layout(normal, 2, grant, 32u << 20, 3u << 20).buckets == wide.buckets &&
+            cache_layout(normal, 2, grant, 32u << 20, 2u << 20).buckets == normal.buckets &&
+            cache_layout(normal, 2, wide.peak_bytes() - 1, 32u << 20, 4u << 20).buckets == normal.buckets,
+            "tables: use spare L2 capacity within the original grant") && all_ok;
+        all_ok = check(wide.buckets * 2 == normal.buckets && wide.lanes == normal.lanes &&
+            wide.pages == normal.pages && wide.peak_bytes() <= grant,
+            "tables: larger buckets fit both the shared cache and the worker grant") && all_ok;
+        all_ok = check(cache_layout(normal, 2, grant, 0).buckets == normal.buckets &&
+            cache_layout(normal, 2, grant, 32u << 20).buckets == normal.buckets &&
+            cache_layout(normal, 2, wide.peak_bytes() - 1, 96u << 20).buckets == normal.buckets,
+            "tables: keep the default layout when cache or RAM is insufficient") && all_ok;
         PlacementTrials trials(true, TablePages::small);
         auto sample = [&](PlacementTrials& trials, Placement expected, int ms) {
             all_ok = check(trials.next() == expected, "placement: expected trial order") && all_ok;

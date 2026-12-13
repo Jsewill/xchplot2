@@ -65,8 +65,8 @@ public:
     StreamingPinnedScratch& scratch() noexcept { return scratch_; }
 
 private:
-    NativePinnedBuffer<std::uint64_t> meta_;
-    NativePinnedBuffer<std::uint32_t> keys_, xbits_;
+    NativePinnedBuffer<std::uint64_t> meta_, stage_meta_;
+    NativePinnedBuffer<std::uint32_t> keys_, xbits_, stage_keys_, stage_xbits_;
     std::unique_ptr<TempFile> mapped_meta_, mapped_xbits_;
     StreamingPinnedScratch scratch_;
 };

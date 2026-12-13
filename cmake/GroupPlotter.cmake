@@ -32,16 +32,24 @@ function(pos2_grow_identity target upstream_dir)
                  GroupStaging.hpp GroupStorage.hpp GroupStorageTopology.hpp GroupVolumeCapacity.hpp GroupFilePlacement.hpp
                  GroupMergerfsFile.hpp GroupMounts.hpp GroupMergeState.hpp GroupMerge.hpp GroupExternal.hpp
                  GroupScratch.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
-                 GroupFarmPreview.hpp GroupFarmUpdate.hpp GroupFarmProgress.hpp GroupFarmControlState.hpp GroupFarmControl.hpp GroupFarmOwner.hpp GroupFarmMembership.hpp GroupFarmMetadata.hpp GroupFarmMigration.hpp GroupFarmRetirement.hpp GroupFarmFile.hpp GroupFarmInventory.hpp GroupFarmResources.hpp GroupFarmReplotResources.hpp GroupFarmAdapters.hpp GroupFarmAdapterProcess.hpp GroupHarvesterProfile.hpp GroupCalibrationProcess.hpp
+                 GroupFarmPreview.hpp GroupFarmUpdate.hpp GroupFarmProgress.hpp GroupFarmControlState.hpp GroupFarmControl.hpp
+                 GroupFarmOwner.hpp GroupFarmMembership.hpp GroupFarmMetadata.hpp GroupFarmMigration.hpp GroupFarmRetirement.hpp
+                 GroupFarmFile.hpp GroupFarmInventory.hpp GroupFarmCoverage.hpp GroupFarmResources.hpp GroupFarmReplotResources.hpp
+                 GroupFarmAdapters.hpp GroupFarmAdapterProcess.hpp GroupHarvesterProfile.hpp GroupCalibrationProcess.hpp
+                 GroupPlotterLimits.hpp GroupFarmOptions.hpp GroupFarmDestinations.hpp GroupFarmSelection.hpp
+                 GroupFarmPace.hpp GroupFarmAdmission.hpp GroupFarmReplotReview.hpp GroupFarmReplotCopies.hpp GroupFarmReplotWorkloads.hpp
+                 GroupFarmReplotCapacity.hpp GroupFarmReplotSources.hpp
                  GroupFarmComputeResources.hpp GroupCheckpoint.hpp GroupConstructionIdentity.hpp GroupFormat.hpp GroupFile.hpp GroupPublication.hpp GroupNativeIdentity.hpp WindowsFile.hpp Random.hpp Json.hpp Utf8.hpp ComputeThreads.hpp ComputeGenerationWindow.hpp)
         list(APPEND local_sources "${host_dir}/${name}")
     endforeach()
     list(APPEND local_sources "${repo_dir}/tools/xchplot2/group_options.cpp"
         "${repo_dir}/tools/xchplot2/group_commands.cpp" "${repo_dir}/tools/xchplot2/group_commands.hpp"
+        "${repo_dir}/tools/xchplot2/pace_options.hpp"
         "${repo_dir}/tools/xchplot2/device_options.hpp" "${repo_dir}/tools/xchplot2/runtime_options.hpp"
         "${host_dir}/PlotRuntimeOptions.hpp"
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
+        "${repo_dir}/contrib/pos2-inclusive-range.patch"
         "${repo_dir}/cmake/ComputeWorker.cmake"
         "${repo_dir}/cmake/Pos2CpuInstructions.cmake"
         "${repo_dir}/cmake/GroupPlotter.cmake")

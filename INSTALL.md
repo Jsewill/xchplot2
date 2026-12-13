@@ -191,11 +191,12 @@ cmake --build build --parallel
 `pos2-chip` is auto-fetched via `FetchContent`; override with
 `-DPOS2_CHIP_DIR=/abs/path/to/pos2-chip` to point at a local checkout.
 
-Shared-memory AES round (hot kernels): `-DXCHPLOT2_AES_ROUND=auto`
-(default) selects Tezcan 16x-replica on sm_89 when a kernel family has
-opted in, and the 4-table path elsewhere. Force either path with
-`ttable4` or `tezcan16` (the latter is measured on Ada; results for
-sm_75/86/90/120 are welcome).
+Leave `-DXCHPLOT2_AES_ROUND=auto` at its default for normal builds.
+On sm_86 the initial table and matching kernels use 16 replicas of the
+AES table. On sm_89 the initial table and exact matches use that layout.
+Prefix searches on sm_89 and other architectures use four tables.
+To compare layouts on your GPU, build once with `ttable4` and once with
+`tezcan16`.
 
 Outputs:
 

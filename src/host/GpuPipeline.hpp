@@ -169,11 +169,151 @@ inline void merge_pair_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t>
     });
 }
 
+inline unsigned host_sort_lanes(GpuPipelineConfig const& cfg, uint64_t work)
+{
+    unsigned const limit = cfg.host_threads ? std::min(cfg.host_threads, cfg.k == 28 ? 16u : 8u) : 4u;
+    return unsigned(std::min<uint64_t>(work, limit));
+}
+
+// The host columns have already been produced in match order. Each
+// lane owns a consecutive range, so concatenating the per-bucket ranges
+// preserves that order, including when keys repeat across lane boundaries.
+inline void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_t const> keys,
+    uint64_t const* meta, uint32_t const* xbits, uint32_t* part_keys, uint64_t* part_meta,
+    uint32_t* part_xbits, std::span<uint32_t> starts, unsigned shift)
+{
+    auto const buckets = unsigned(starts.size() - 1);
+    unsigned const lanes = host_sort_lanes(cfg, std::max<size_t>(1, keys.size()));
+    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
+    std::vector<uint32_t> offsets(lanes * buckets);
+    auto range = [&](unsigned lane, auto visit) {
+        auto* cursor = offsets.data() + lane * buckets;
+        auto const end = keys.size() * (lane + 1) / lanes;
+        for (size_t i = keys.size() * lane / lanes; i < end; ++i)
+            visit(i, cursor[(keys[i] >> shift) & (buckets - 1)]++);
+    };
+    run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+        range(lane, [](size_t, uint32_t) {});
+    });
+    uint32_t total = 0;
+    for (unsigned b = 0; b < buckets; ++b) {
+        starts[b] = total;
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+            auto& cursor = offsets[lane * buckets + b];
+            auto const count = cursor;
+            cursor = total;
+            total += count;
+        }
+    }
+    starts.back() = total;
+    run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+        range(lane, [&](size_t i, uint32_t dest) {
+            part_keys[dest] = keys[i];
+            part_meta[dest] = meta[i];
+            if (part_xbits) part_xbits[dest] = xbits[i];
+        });
+    });
+}
+
+// Give each GPU run a disjoint range of fragment keys. Count first:
+// if a range exceeds its tile, the unmodified input can still use the
+// fixed-size runs and the general merge. Only retired host tables are used.
+inline bool partition_fragments(GpuPipelineConfig const& cfg, uint64_t const* input, uint64_t count,
+                                uint64_t* output, std::span<uint64_t> ends, uint64_t limit)
+{
+    if (!count || !input || !output || input == output || (ends.size() != 3 && ends.size() != 5))
+        return false;
+    auto const lanes = host_sort_lanes(cfg, count);
+    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
+    auto const ranges = unsigned(ends.size() - 1);
+    unsigned const shift = 2 * cfg.k - (ranges == 4 ? 2 : 1);
+    struct alignas(64) Offsets { uint64_t next[4]; };
+    std::vector<Offsets> offsets(lanes);
+    auto visit = [&](unsigned lane, auto emit) {
+        auto* cursor = offsets[lane].next;
+        auto const end = count * (lane + 1) / lanes;
+        for (auto i = count * lane / lanes; i < end; ++i) {
+            auto const key = input[i];
+            emit(key, cursor[(key >> shift) & (ranges - 1)]++);
+        }
+    };
+    run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+        visit(lane, [](uint64_t, uint64_t) {});
+    });
+    uint64_t total = 0;
+    ends[0] = 0;
+    for (unsigned r = 0; r < ranges; ++r) {
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+            auto& next = offsets[lane].next[r];
+            auto const size = next;
+            next = total;
+            total += size;
+        }
+        if (total - ends[r] > limit) return false;
+        ends[r + 1] = total;
+    }
+    run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+        visit(lane, [&](uint64_t key, uint64_t index) { output[index] = key; });
+    });
+    return true;
+}
+
+// Each T1 section has a disjoint interval in every sorted Xs tile. Their
+// lower bounds give its exact packed offset, including for empty sections.
+template<class Row>
+void pack_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& ends,
+                    uint32_t const* keys, uint32_t const* values, Row* packed,
+                    std::span<uint64_t> section_starts)
+{
+    auto const sections = unsigned(section_starts.size() - 1);
+    // k28 has four sections. Subdivide each by key so a larger CPU grant
+    // can help without splitting equal-key runs or changing section offsets.
+    unsigned const lanes = host_sort_lanes(cfg, 4 * sections);
+    unsigned const parts = lanes > 2 * sections ? 4 : lanes > sections ? 2 : 1;
+    unsigned const slices = parts * sections;
+    uint32_t const slice_size = (uint32_t{1} << cfg.k) / slices;
+    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
+    run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+        for (unsigned slice = lane; slice < slices; slice += lanes) {
+            std::array<uint64_t, 4> next, stop;
+            std::array<uint32_t, 4> head;
+            uint64_t out = 0, last_out = 0;
+            for (size_t tile = 0; tile + 1 < ends.size(); ++tile) {
+                auto const* begin = keys + ends[tile];
+                auto const* end = keys + ends[tile + 1];
+                auto const* first = std::lower_bound(begin, end, slice * slice_size);
+                auto const* last = std::lower_bound(first, end, (slice + 1) * slice_size);
+                out += first - begin;
+                last_out += last - begin;
+                next[tile] = first - keys;
+                stop[tile] = last - keys;
+                head[tile] = first != last ? *first : UINT32_MAX;  // outside the k-bit key space
+            }
+            if (slice % parts == 0) section_starts[slice / parts] = out;
+            while (out < last_out) {
+                // min_element chooses the earlier tile for equal keys.
+                auto const tile = std::min_element(head.begin(), head.end()) - head.begin();
+                packed[out++] = {head[tile], values[next[tile]]};
+                ++next[tile];
+                head[tile] = next[tile] == stop[tile] ? UINT32_MAX : keys[next[tile]];
+            }
+        }
+    });
+    section_starts.back() = ends.back();
+}
+
 template<class Row>
 void merge_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& ends,
                     uint32_t* keys, uint32_t* values, Row* packed,
                     std::span<uint64_t> section_starts)
 {
+    // Tiny and Pinned have a separate packed destination. Read the
+    // four sorted inputs once, without allocating two extra columns.
+    // Minimal packs over its input and needs the stable merge tree.
+    if (!section_starts.empty() && ends.size() == 5) {
+        pack_xs_tiles(cfg, ends, keys, values, packed, section_starts);
+        return;
+    }
     merge_pair_tiles(cfg, ends, keys, values, [&](uint64_t pos, uint32_t key, uint32_t x) {
         packed[pos] = {key, x};
     });
@@ -193,9 +333,37 @@ void merge_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& e
 }
 
 inline void merge_fragment_runs(GpuPipelineConfig const& cfg, uint64_t* host_fragments,
-                                std::vector<uint64_t> const& ends)
+                                std::vector<uint64_t> const& ends, uint64_t* workspace = nullptr)
 {
     auto const tiles = int(ends.size() - 1);
+    if (tiles == 4 && workspace && ends.back()) {
+        auto const count = ends.back();
+        auto const middle = ends[2];
+        auto const lanes = host_sort_lanes(cfg, count);
+        auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
+        // Split each pair at the same key boundaries. All granted lanes can
+        // work on both passes, and equal fragments stay in the same lane.
+        auto merge_pair = [&](uint64_t const* src, uint64_t* dst, uint64_t first, uint64_t mid,
+                              uint64_t last, unsigned lane) {
+            auto cut = [&](uint64_t begin, uint64_t end, unsigned boundary) {
+                if (!boundary) return begin;
+                if (boundary == lanes) return end;
+                auto const key = (uint64_t{1} << (2 * cfg.k)) * boundary / lanes;
+                return uint64_t(std::lower_bound(src + begin, src + end, key) - src);
+            };
+            auto const a = cut(first, mid, lane), b = cut(mid, last, lane);
+            std::merge(src + a, src + cut(first, mid, lane + 1), src + b, src + cut(mid, last, lane + 1),
+                       dst + a + (b - mid));
+        };
+        run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+            merge_pair(host_fragments, workspace, 0, ends[1], middle, lane);
+            merge_pair(host_fragments, workspace, middle, ends[3], count, lane);
+        });
+        run_merge_jobs(lanes, lanes, [&](unsigned lane) {
+            merge_pair(workspace, host_fragments, 0, middle, count, lane);
+        });
+        return;
+    }
     auto merge = [&](uint64_t left, uint64_t mid, uint64_t right) {
         std::inplace_merge(host_fragments + left, host_fragments + mid, host_fragments + right);
     };
@@ -505,6 +673,13 @@ struct StreamingPinnedScratch {
     uint64_t* h_meta         = nullptr;  // parks t1_meta, then t2_meta, then t3 accumulator
     uint32_t* h_keys_merged  = nullptr;  // parks t1_keys_merged, then t2_keys_merged
     uint32_t* h_t2_xbits     = nullptr;  // parks t2_xbits
+    // Tiny needs separate output while matching reads the previous table.
+    // Minimal can alias h_stage_meta to the retired key and x-bit columns
+    // for T3. Staged callers may leave these null for per-call storage.
+    uint64_t* h_stage_meta   = nullptr;
+    bool reuse_fragment_storage = false;
+    uint32_t* h_stage_keys   = nullptr;
+    uint32_t* h_stage_xbits  = nullptr;
     // Staging counts must be powers of two up to the bucket count.
     // NativeStreamingWorkspace selects the counts for each tier.
     int t2_tile_count = 2;
@@ -609,6 +784,12 @@ struct StreamingPinnedScratch {
     bool quiet = false;
     bool check_vram = false;
 };
+
+// Batch generation needs its output slot only after T3 matching.
+// The previous writer owns the slot until acquire_output returns.
+GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
+                                             StreamingPinnedScratch const& scratch,
+                                             std::function<std::span<uint64_t>()> const& acquire_output);
 
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
                                              uint64_t* pinned_dst,

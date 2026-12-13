@@ -137,6 +137,12 @@ struct DashboardFrame
         std::string path, state;
         bool inspected = false;
         std::optional<uint64_t> files, members, missing_files, missing_members, planned_files, planned_members;
+        // Only the owner routes publications. An attached view has no lane bindings.
+        std::optional<size_t> lane;
+        bool needs_attention() const
+        {
+            return state == "unavailable" || state == "offline" || state == "missing-outputs" || missing_files.value_or(0);
+        }
     };
     Sharing sharing = Sharing::unknown;
     Role role = Role::general;
@@ -150,17 +156,40 @@ struct DashboardFrame
     std::optional<uint64_t> activity_start;
     std::vector<Ledger> ledger;
     size_t omitted_destinations = 0;
+    static constexpr size_t row_limit = 256;
     void add_destination(Ledger destination)
     {
-        if (ledger.size() < 256) ledger.push_back(std::move(destination));
-        else ++omitted_destinations;
+        if (ledger.size() < row_limit) ledger.push_back(std::move(destination));
+        else
+        {
+            ++omitted_destinations;
+            if (!destination.needs_attention()) return;
+            auto const healthy = std::find_if(ledger.rbegin(), ledger.rend(),
+                [](auto const& drive) { return !drive.needs_attention(); });
+            if (healthy != ledger.rend()) *healthy = std::move(destination);
+        }
+    }
+    void prioritize_destinations()
+    {
+        std::stable_partition(ledger.begin(), ledger.end(), [](auto const& d) { return d.needs_attention(); });
     }
     std::array<std::vector<Row>, count> rows;
     std::array<size_t, count> omitted{};
     void add(View tab, std::string value, std::string detail = {}, Section section = Section::general)
     {
-        if (rows[tab].size() < 256) rows[tab].push_back({std::move(value), std::move(detail), section});
+        if (rows[tab].size() < row_limit) rows[tab].push_back({std::move(value), std::move(detail), section});
         else ++omitted[tab];
+    }
+    // Both lists take scheduling history from the same newest-first queue.
+    // An attached page may carry just a prefix of the timed activity.
+    bool timed_decision(Row const& decision, size_t& next) const
+    {
+        if (!activity_start || (decision.section != Section::choices && decision.section != Section::published)) return false;
+        auto const& events = rows[stages];
+        while (next < events.size() && events[next].section == Section::general) ++next;
+        if (next >= events.size() || events[next].section != decision.section) return false;
+        ++next;
+        return true;
     }
 };
 
@@ -178,6 +207,12 @@ inline std::string dashboard_farm_time(uint64_t ns)
     if (ns < 1'000'000) return "<1 ms";
     if (ns < 1'000'000'000) return dashboard_number(double(ns) / 1e6, ns < 10'000'000 && ns % 1'000'000 ? 1 : 0) + " ms";
     return dashboard_number(double(ns) / 1e9, ns % 1'000'000'000 ? 2 : 0) + " s";
+}
+
+inline std::string dashboard_farm_estimate(long double seconds)
+{
+    if (!(seconds >= 0 && seconds < UINT64_MAX / 1e9L)) return "Unknown";
+    return dashboard_farm_time(uint64_t(seconds * 1e9L));
 }
 
 inline std::string_view dashboard_farm_status(FarmingServiceWindow const& w)
@@ -456,6 +491,46 @@ class DashboardJob
         // An unfinished group can already have a verified, publicly readable prefix.
         std::map<size_t, std::pair<uint64_t, uint64_t>> visible_prefixes;
     };
+    // Publication is a throughput metric. Replot completion additionally
+    // requires farming confirmation and retirement of the assigned sources.
+    struct Replot
+    {
+        uint64_t completed = 0, planned = 0, awaiting = 0, retiring = 0;
+        uint64_t early_bytes = 0, early_limit = 0;
+        std::vector<DashboardFrame::Ledger> destinations;
+        size_t omitted = 0;
+        void describe(DashboardFrame& frame) const
+        {
+            auto const files = std::to_string(completed) + " / " + std::to_string(planned);
+            auto const pending = std::to_string(awaiting);
+            auto const cleanup = std::to_string(retiring);
+            auto const allowance = early_limit ? dashboard_bytes(early_bytes) + " / " + dashboard_bytes(early_limit) : "Off";
+            frame.ledger = destinations;
+            frame.omitted_destinations = omitted;
+            frame.summary = files + " replacements completed";
+            if (frame.role == DashboardFrame::Role::fill)
+            {
+                auto& panel = frame.panels[1];
+                panel.heading = "Replot";
+                panel.rows[0] = {"Completed", files};
+                panel.rows[1] = {"Awaiting farm", pending};
+                panel.rows[2] = {"Retiring sources", cleanup};
+                panel.rows[3] = {"Delete ahead", allowance};
+            }
+            else
+            {
+                frame.metrics[0] = {"Groups completed", files};
+                frame.metrics[1] = {"Awaiting farm", pending};
+                frame.metrics[2] = {"Delete ahead", allowance};
+            }
+            frame.add(DashboardFrame::farm, "Replacement groups", files + " complete. " + pending +
+                " published and waiting for farming confirmation. " + cleanup +
+                " confirmed with source retirement or final recording still pending.", DashboardFrame::Section::farm_status);
+            frame.add(DashboardFrame::farm, "Delete ahead   " + allowance, early_limit ?
+                "Space charged for old plots before their replacements are confirmed, across all drives. Confirmation releases the charge." :
+                "Each old plot stays until its replacement is ready.", DashboardFrame::Section::farm_status);
+        }
+    };
   private:
     using Clock = std::chrono::steady_clock;
     struct Delivery
@@ -491,6 +566,7 @@ class DashboardJob
     std::deque<Decision> decisions_;
     std::vector<DashboardFrame::Row> admission_rows_;
     DashboardFrame::Row pool_wait_;
+    std::string pacing_;
     std::map<std::string, DashboardFrame::Row> local_gpu_status_;
     std::optional<unsigned> registered_;
     std::string roster_state_;
@@ -516,6 +592,8 @@ class DashboardJob
     struct PublishedRange { uint64_t last, members_in_last; };
     std::map<size_t, std::map<uint64_t, PublishedRange>> lane_publications_;
     Farm farm_;
+    std::optional<Replot> replot_;
+    DashboardFrame::Row replot_activity_;
     bool fill_exact_ = false;
     std::optional<CompletionComparison> plan_comparison_, schedule_comparison_;
     uint64_t named_target_ = 0;
@@ -647,6 +725,8 @@ class DashboardJob
     void plan_fill(FillCompletionForecast forecast) { plan_fill(std::move(forecast), {}); }
     void plan_fill(FillCompletionForecast forecast, Farm farm)
     {
+        for (size_t i = 0; i < farm.destinations.size(); ++i)
+            if (!farm.destinations[i].lane) farm.destinations[i].lane = i;
         std::lock_guard lock(mutex_);
         farm_ = std::move(farm);
         schedule_comparison_.reset();
@@ -664,6 +744,16 @@ class DashboardJob
     {
         std::lock_guard lock(mutex_);
         named_target_ = members;
+    }
+    void replot_progress(Replot snapshot)
+    {
+        std::lock_guard lock(mutex_);
+        replot_ = std::move(snapshot);
+    }
+    void replot_activity(DashboardFrame::Row activity)
+    {
+        std::lock_guard lock(mutex_);
+        replot_activity_ = std::move(activity);
     }
     void schedule_fill(uint64_t remaining, double seconds, double lower_bound, char const* resource,
                        size_t unmeasured, bool storage_unmeasured, std::string missing, bool open_extent)
@@ -780,9 +870,14 @@ class DashboardJob
                 }
                 farm_.observed_files += new_visible_file;
                 farm_.observed_members += new_visible_members;
-                if (file->first < farm_.destinations.size())
+                // Display order can put an offline or rebuilding drive ahead of
+                // an earlier lane. Never credit an omitted drive to its stand-in.
+                auto& drives = farm_.destinations;
+                auto const matched = std::find_if(drives.begin(), drives.end(),
+                    [&](auto const& drive) { return drive.lane == file->first; });
+                if (matched != drives.end())
                 {
-                    auto& d = farm_.destinations[file->first];
+                    auto& d = *matched;
                     if (d.files && new_visible_file) ++*d.files;
                     if (d.members) *d.members += new_visible_members;
                     if (restored_state)
@@ -872,11 +967,17 @@ class DashboardJob
         }
         grants_.erase(it);
     }
+    void pacing(std::string status)
+    {
+        std::lock_guard lock(mutex_);
+        pacing_ = std::move(status);
+    }
     void finish_admissions()
     {
         std::lock_guard lock(mutex_);
         grants_.clear();
         waiting_.clear();
+        pacing_.clear();
     }
     std::optional<std::string> delivery(std::string const& id, std::string const& instance, uint64_t members,
                                         uint64_t bytes, uint64_t ns, uint64_t worker_ns, uint64_t send_ns,
@@ -1081,6 +1182,13 @@ class DashboardJob
         destination.rows[2] = {"Members", std::to_string(fresh_) + " new   " + std::to_string(durable - fresh_) + " inherited"};
         destination.rows[3] = {"Last new publication", fresh_ ?
             dashboard_number(std::chrono::duration<double>(now - last_publication_).count(), 1) + " s ago" : "None this run"};
+        if (!replot_activity_.value.empty())
+        {
+            auto const& step = replot_activity_;
+            if (frame.state.empty() || step.section == DashboardFrame::Section::waiting) frame.state = step.value;
+            frame.add(DashboardFrame::overview, step.value, step.detail);
+            frame.add(DashboardFrame::decisions, step.value, step.detail, step.section);
+        }
         frame.add(DashboardFrame::stages, "Publish", std::to_string(files) + (files == 1 ? " durable group   " : " durable groups   ") +
             std::to_string(fresh_) + " new members   " + std::to_string(durable - fresh_) + " inherited");
         for (auto const& row : phase_readings) frame.add(DashboardFrame::stages, row.value, row.detail);
@@ -1142,12 +1250,11 @@ class DashboardJob
             for (auto const& [other, entry] : waiting_)
                 if (other != target) frame.add(DashboardFrame::decisions, other, describe_wait(entry), DashboardFrame::Section::waiting);
         }
+        // Comparisons are job notes, independent of the timed scheduling history.
         if (plan_comparison_)
-            frame.add(DashboardFrame::decisions, "Initial fill estimate", plan_comparison_->description("Previous fills predicted"),
-                plan_comparison_->actual_seconds ? DashboardFrame::Section::published : DashboardFrame::Section::choices);
+            frame.add(DashboardFrame::decisions, "Initial fill estimate", plan_comparison_->description("Previous fills predicted"));
         if (schedule_comparison_)
-            frame.add(DashboardFrame::decisions, "Final publication forecast", schedule_comparison_->description("Scheduler predicted"),
-                schedule_comparison_->actual_seconds ? DashboardFrame::Section::published : DashboardFrame::Section::choices);
+            frame.add(DashboardFrame::decisions, "Final publication forecast", schedule_comparison_->description("Scheduler predicted"));
         size_t shown_grants = 0;
         for (auto const& [target, grant] : grants_)
         {
@@ -1180,7 +1287,15 @@ class DashboardJob
             if (forecast.unmeasured_lanes) detail += " Destinations with unmeasured costs: " + std::to_string(forecast.unmeasured_lanes) + ".";
             if (forecast.shared_storage_unmeasured) detail += " Shared storage bandwidth is unmeasured.";
             if (!forecast.unmeasured_costs.empty()) detail += " Still unmeasured: " + forecast.unmeasured_costs + ".";
-            frame.add(DashboardFrame::overview, forecast.description(), std::move(detail));
+            if (pacing_.empty()) frame.add(DashboardFrame::overview, forecast.description(), std::move(detail));
+        }
+        if (replot_) replot_->describe(frame);
+        if (!pacing_.empty())
+        {
+            frame.state = "Pacing";
+            frame.summary = pacing_;
+            frame.add(DashboardFrame::overview, pacing_,
+                "The next group starts automatically. To remove the limit, stop safely and resume with --pace unlimited.");
         }
         if (publications_.size() > 1)
         {
@@ -2642,9 +2757,14 @@ class DashboardTerminal
             overlay_tones.resize(overlay.size(), tone);
         };
         auto title = "xchplot2  " + frame.title;
-        auto state = printable(frame.state, width / 2);
+        auto state = excerpt(frame.state, width / 2);
         if (state.empty() || width < 30) cells({{pad, title, banner}}, banner);
-        else cells({{pad, title, banner}, {right(state, pad + 12), state, banner}}, banner);
+        else
+        {
+            auto const edge = right(state, pad + 12);
+            auto const name = excerpt(title, edge - pad - 2);
+            cells({{pad, name, banner}, {edge, state, banner}}, banner);
+        }
         std::array<std::string, DashboardFrame::count> labels;
         std::vector<Cell> tabs;
         unsigned column = pad;
@@ -2684,7 +2804,7 @@ class DashboardTerminal
             else compact_navigation();
         }
         bool const pool_performance = view == DashboardFrame::workers && fill_controls() && frame.pool_generation.has_value();
-        if (!details_ && !pool_performance && (view != DashboardFrame::overview || (explorer && fill_controls())) &&
+        if (!details_ && !pool_performance && (view != DashboardFrame::overview || (explorer && frame.role == DashboardFrame::Role::fill)) &&
             !frame.metrics[0].detail.empty() && width >= 24 && height >= 18)
         {
             std::array<std::string, 3> readings;
@@ -2743,6 +2863,16 @@ class DashboardTerminal
         bool const operations = view == DashboardFrame::overview && !filtering_ && filters_[tab_].empty() &&
             !frame.metrics.front().value.empty() && height >= 8;
         bool const fill_home = operations && frame.role == DashboardFrame::Role::fill;
+        auto stacked_panel = [&](DashboardFrame::Panel const& panel)
+        {
+            if (panel.heading.empty() || used + 3 >= height) return;
+            section(panel.heading);
+            for (auto const& r : panel.rows) if (!r.value.empty() && used + 3 < height)
+            {
+                auto val = compact(r.detail, inside - std::min<unsigned>(inside / 2, unsigned(r.value.size())) - 1);
+                cells({{pad, r.value, muted}, {right(val, pad + 1), val, emphasis}});
+            }
+        };
         if (!help_ && !details_)
         {
             if (fill_home && side_navigation && height >= 18)
@@ -2775,9 +2905,8 @@ class DashboardTerminal
                 }
                 if (used + 5 < height)
                 {
-                    auto attention_drive = std::find_if(frame.ledger.begin(), frame.ledger.end(), [](auto const& d) {
-                        return d.state == "offline" || d.state == "unavailable" || d.missing_files.value_or(0) > 0;
-                    });
+                    auto attention_drive = std::find_if(frame.ledger.begin(), frame.ledger.end(),
+                        [](auto const& d) { return d.needs_attention(); });
                     if (attention_drive != frame.ledger.end())
                     {
                         line(""); section("Needs attention", "5  Farm");
@@ -2785,13 +2914,17 @@ class DashboardTerminal
                             {pad + inside / 2, attention_drive->state, attention}});
                     }
                 }
+                if (used + 8 < height) stacked_panel(frame.panels[1]);
             }
             else if (operations)
             {
                 bool const spacious = height >= 26;
                 if (height >= 18) line("");
-                if (height >= 14) section(broker_view ? "POOL PERFORMANCE" : worker_view ? "WORKER ACTIVITY" : "FILL PROGRESS",
+                if (height >= 14) section(broker_view ? "POOL PERFORMANCE" : worker_view ? "WORKER ACTIVITY" :
+                    fill_home ? "FILL PROGRESS" : "AT A GLANCE",
                     width >= 56 ? compact(frame.summary, inside - 19) : "");
+                if ((width < 56 || height < 14) && !frame.summary.empty() && used + 5 < height)
+                    line(frame.summary, emphasis);
                 if (spacious) line("");
                 auto const& m = frame.metrics;
                 if (width >= 64)
@@ -2841,15 +2974,7 @@ class DashboardTerminal
                                 {split, right_row.value, muted}, {width - pad - unsigned(rv.size()), rv, emphasis}});
                         }
                     }
-                    else for (auto const& panel : frame.panels) if (!panel.heading.empty() && used + 3 < height)
-                    {
-                        section(panel.heading);
-                        for (auto const& r : panel.rows) if (!r.value.empty() && used + 3 < height)
-                        {
-                            auto val = compact(r.detail, inside - std::min<unsigned>(inside / 2, unsigned(r.value.size())) - 1);
-                            cells({{pad, r.value, muted}, {right(val, pad + 1), val, emphasis}});
-                        }
-                    }
+                    else for (auto const& panel : frame.panels) stacked_panel(panel);
                 }
             }
             else if (view == DashboardFrame::overview && !frame.summary.empty()) line(frame.summary, emphasis);
@@ -3178,9 +3303,7 @@ class DashboardTerminal
                     auto const action = destination_action(d);
                     if (!action.empty()) { counts += ' '; counts += action; }
                     destinations.push_back({d.path + "   " + d.state, std::move(counts)});
-                    bool const attention_needed = d.state == "unavailable" || d.state == "offline" ||
-                        d.state == "missing-outputs" || d.missing_files.value_or(0) > 0;
-                    add(destinations.back(), explorer && attention_needed ? Band::attention_drives : Band::drives, &d);
+                    add(destinations.back(), explorer && d.needs_attention() ? Band::attention_drives : Band::drives, &d);
                 }
                 if (frame.omitted_destinations && !details_)
                     line(std::to_string(frame.omitted_destinations) + " further destinations", muted);
@@ -3239,10 +3362,7 @@ class DashboardTerminal
                         [&](auto const& pool) { return pool.id == id; }))
                         pool_row(id.substr(0, 12), id, "Delivered earlier in this run. Absent from the current pool list.");
             }
-            auto const& stage_rows = frame.rows[DashboardFrame::stages];
-            bool const has_timed_choices = plot_activity && std::any_of(stage_rows.begin(), stage_rows.end(), [](auto const& item) {
-                return item.section == DashboardFrame::Section::choices || item.section == DashboardFrame::Section::published;
-            });
+            size_t next_decision = frame.activity_start.value_or(0);
             for (size_t index = 0; index < frame.rows[view].size(); ++index)
             {
                 auto const& item = frame.rows[view][index];
@@ -3270,7 +3390,7 @@ class DashboardTerminal
                 }
                 if (view == DashboardFrame::stages && frame.activity_start)
                     band = index < *frame.activity_start ? Band::live : Band::activity;
-                if (!(has_timed_choices && band == Band::choices)) add(item, band);
+                if (!plot_activity || !frame.timed_decision(item, next_decision)) add(item, band);
             }
             if (plot_activity || view == DashboardFrame::workers || view == DashboardFrame::farm)
                 std::stable_sort(items.begin(), items.end(), [](auto const& a, auto const& b) { return a.band < b.band; });

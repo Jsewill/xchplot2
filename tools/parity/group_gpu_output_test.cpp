@@ -539,6 +539,48 @@ void output_destruction()
         else require(pending.get() == 0, "output owner changed the completed result");
     }
 }
+void fragment_partitions()
+{
+    pos2gpu::GpuPipelineConfig cfg{};
+    cfg.k = 28;
+    uint64_t const step = uint64_t{1} << 54;
+    std::vector<uint64_t> const keys{3 * step, step, 1, step + 5, 0, 4 * step - 1, 1};
+    std::vector<uint64_t> sorted(keys);
+    std::sort(sorted.begin(), sorted.end());
+    for (auto lanes : {1u, 3u, 8u, 11u, 16u, 24u}) {
+        unsigned active = 0;
+        cfg.host_threads = lanes;
+        cfg.reserve_host_threads = [&](unsigned n) {
+            require(!active && n && n <= lanes, "fragment partition exceeded the host grant");
+            active = n;
+            return std::shared_ptr<void>(nullptr, [&](void*) { active = 0; });
+        };
+        for (auto ranges : {2u, 4u}) {
+            std::vector<uint64_t> ends(ranges + 1);
+            std::vector<uint64_t> out(keys.size());
+            auto const limit = ranges == 2 ? 5u : 3u;
+            auto partition = [&](uint64_t rows) {
+                return pos2gpu::detail::partition_fragments(cfg, keys.data(), keys.size(), out.data(), ends, rows);
+            };
+            require(!partition(limit - 1) && !active && out == std::vector<uint64_t>(keys.size()),
+                    "an oversized range overwrote the fallback workspace");
+            require(partition(limit) && !active && ends[0] == 0 && ends.back() == keys.size(),
+                    "fragment partition lost a row or a host grant");
+            for (unsigned i = 0; i < ranges; ++i) {
+                require(ends[i] <= ends[i + 1] && ends[i + 1] - ends[i] <= limit,
+                        "invalid fragment range");
+                auto first = out.begin() + ends[i], last = out.begin() + ends[i + 1];
+                require(std::all_of(first, last, [&](auto key) { return key / (4 * step / ranges) == i; }),
+                        "fragment assigned to the wrong range");
+                std::sort(first, last);
+            }
+            require(out == sorted, "partitioned sort lost repeated or boundary fragments");
+            require(!pos2gpu::detail::partition_fragments(cfg, out.data(), out.size(), out.data(), ends, limit),
+                    "overlapping partition buffers were accepted");
+        }
+    }
+}
+
 void host_merge_grants()
 {
     pos2gpu::GpuPipelineConfig cfg{};
@@ -549,7 +591,7 @@ void host_merge_grants()
         std::atomic<unsigned> live{0};
         cfg.host_threads = limit;
         cfg.reserve_host_threads = [&](unsigned lanes) {
-            require(lanes && lanes <= limit && live.load() == 0, "merge exceeded the host grant");
+            require(lanes && lanes <= cfg.host_threads && live.load() == 0, "merge exceeded the host grant");
             grants.push_back(lanes);
             live = lanes;
             return std::shared_ptr<void>(nullptr, [&](void*) { live = 0; });
@@ -576,21 +618,32 @@ void host_merge_grants()
                 boundaries.push_back(end);
             }
             auto expected = input;
+            auto staged = input;
             std::sort(expected.begin(), expected.end());
             grants.clear();
             pos2gpu::detail::merge_fragment_runs(cfg, input.data(), boundaries);
             require(input == expected, "final fragment merge changed or misplaced a row");
             auto const wanted = limit == 1 ? std::vector<unsigned>{1, 1} : std::vector<unsigned>{2};
             require(grants == wanted && !live, "final fragment merge did not share its bounded CPU grant");
+            std::vector<uint64_t> workspace(staged.size());
+            for (auto lanes : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 16u, 24u}) {
+                auto copy = staged;
+                cfg.host_threads = lanes;
+                grants.clear();
+                pos2gpu::detail::merge_fragment_runs(cfg, copy.data(), boundaries, workspace.data());
+                require(copy == expected && !live && grants == std::vector<unsigned>{std::min<unsigned>(lanes, copy.size())},
+                        "staged fragment merge changed data or exceeded its CPU grant");
+            }
+            cfg.host_threads = limit;
         }
     }
 }
 
-void xs_tile_merge()
+void xs_tile_merge(unsigned k)
 {
     struct Row { uint32_t match_info, x; };
     pos2gpu::GpuPipelineConfig cfg{};
-    cfg.k = 18;
+    cfg.k = k;
     uint32_t const boundary = 1u << (cfg.k - 2);
     unsigned grant = 0;
     cfg.reserve_host_threads = [&](unsigned lanes) {
@@ -598,7 +651,7 @@ void xs_tile_merge()
         grant = lanes;
         return std::shared_ptr<void>(nullptr, [&](void*) { grant = 0; });
     };
-    for (unsigned lanes : {1u, 2u, 3u, 4u}) {
+    for (unsigned lanes : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 16u, 24u}) {
         cfg.host_threads = lanes;
         for (auto const& ends : std::vector<std::vector<uint64_t>>{
                  {0, 4, 8}, {0, 2, 4, 6, 8}, {0, 0, 0, 3, 8}, {0, 2, 4, 6, 8, 8},
@@ -753,8 +806,10 @@ int main()
         rejects([&] { no_window.drain(source.size(), transfer); });
         pos2gpu::GpuFragmentSink no_consumer{window, &consumer, nullptr};
         rejects([&] { no_consumer.drain(source.size(), transfer); });
+        fragment_partitions();
         host_merge_grants();
-        xs_tile_merge();
+        xs_tile_merge(18);
+        xs_tile_merge(28);
         compact_transfer_layout();
         overlapped_output(source);
         sorted_device_output();

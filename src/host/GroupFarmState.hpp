@@ -188,6 +188,16 @@ inline FarmingCohort farming_cohort(FarmingState const& state, FarmingDirectory 
 }
 inline uint64_t farming_layout_files(FarmingDirectory const& d)
 { return grow_add(d.layout_first, d.layout.files); }
+inline uint64_t farming_layout_families(FarmingDirectory const& d)
+{
+    uint64_t result = d.layout.occupied_families(d.layout.files), end = d.layout_first;
+    for (auto it = d.cohorts.rbegin(); it != d.cohorts.rend(); ++it)
+    {
+        result = grow_add(result, it->layout.occupied_families(end - it->first_file));
+        end = it->first_file;
+    }
+    return result;
+}
 inline uint64_t farming_layout_members(FarmingDirectory const& d)
 {
     uint64_t result = d.layout.total_members;

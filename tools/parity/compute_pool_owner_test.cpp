@@ -2216,6 +2216,10 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     slow.recent[0] = {shape, {1}, 9, now};
     auto choice = model.choose(shape, now, 100);
     require(choice.device == 0 && !choice.wait_ns && choice.grant.cpu_threads == 2, "fast local GPU did not leave CPU room for its peer");
+    require(model.choose(shape, now, 100, true).grant.cpu_threads == 3, "a CPU peer reduced a GPU-only grant");
+    model.slots = 1;
+    require(model.choose(shape, now, 100).grant.cpu_threads == 3, "a single-slot offer reserved CPUs for an excluded peer");
+    model.slots = 2;
     fast.started = now - std::chrono::nanoseconds(2); fast.expected_ns = 4;
     fast.held = choice.grant; fast.standing_at_start = 10;
     choice = model.choose(shape, now, 100);
@@ -2245,6 +2249,9 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     fast.offer.demand = {3, 1, 55, 0};
     choice = model.choose(shape, now, 100);
     require(choice.device == 0 && choice.grant.cpu_threads == 2, "one CPU service occupied every permit despite a fitting peer");
+    model.slots = 1;
+    require(model.choose(shape, now, 100).grant.cpu_threads == 3, "two CPU services shared permits despite only one available slot");
+    model.slots = 2;
     choice = model.choose(shape, now, 85);
     require(choice.device == 0 && choice.grant.cpu_threads == 3, "a peer blocked by RAM reduced the only useful CPU grant");
 
@@ -3079,11 +3086,43 @@ void dashboard_pool_generation()
         "a full attach page lost the aggregate or reported complete attribution for omitted pools");
 }
 
+void dashboard_large_farm()
+{
+    DashboardFrame frame;
+    for (size_t lane = 0; lane < 270; ++lane)
+    {
+        DashboardFrame::Ledger drive{"disk " + std::to_string(lane), "active", true, 0, 0, 0, 0, 1, 2, lane};
+        if (lane == 268) drive.state = "offline";
+        if (lane == 269) { drive.missing_files = 1; drive.missing_members = 2; }
+        frame.add_destination(std::move(drive));
+    }
+    frame.prioritize_destinations();
+    require(frame.omitted_destinations == 270 - DashboardFrame::row_limit && frame.ledger[0].needs_attention() &&
+        frame.ledger[1].needs_attention() && frame.ledger[2].lane == 0, "large farm hid a late offline or missing drive");
+    DashboardJob fill;
+    FillCompletionForecast forecast;
+    fill.plan_fill(forecast, {frame.ledger, frame.omitted_destinations});
+    fill.published(2, 0, DashboardJob::LaneFile{0,0}, "first");
+    fill.published(2, 0, DashboardJob::LaneFile{255,0}, "omitted");
+    fill.published(2, 0, DashboardJob::LaneFile{269,0}, "repaired", "active");
+    DashboardFrame updated;
+    fill.fill(updated, false);
+    uint64_t shown = 0;
+    for (auto const& drive : updated.ledger)
+    {
+        require(drive.members == (drive.lane == 0 || drive.lane == 269 ? 2 : 0) && drive.missing_files == 0,
+            "display order changed which drive received a publication");
+        shown += *drive.members;
+    }
+    require(shown == 4 && fill.progress().fresh == 6, "omitted drive lost global progress or changed visible counts");
+}
+
 void owner_dashboard_feed()
 {
     dashboard_resource_history();
     dashboard_activity_headline();
     dashboard_pool_generation();
+    dashboard_large_farm();
     DashboardJob healed;
     DashboardFrame::Ledger present{"/farm/a", "missing-outputs", true, 2, 5, 1, 3, 3, 9};
     DashboardFrame::Ledger absent{"/farm/b", "unavailable", false, {}, {}, {}, {}, 1, 3};
@@ -3249,6 +3288,27 @@ void owner_dashboard_feed()
     require(comparison && comparison->published == 0 && comparison->remaining == 4 && comparison->predicted_seconds == 10 &&
         comparison->actual_seconds && *comparison->actual_seconds == times.last_seconds - comparison->issued_seconds,
         "a partial schedule, inherited output or later grant changed the comparable final publication measurement");
+    matched.decision("Earlier", "Selected a destination");
+    matched.decision("Storage", "Selected a scratch root");
+    DashboardFrame comparisons; matched.fill(comparisons, false);
+    auto visible = [&]
+    {
+        std::set<std::string> names;
+        size_t next = comparisons.activity_start.value();
+        for (auto const& row : comparisons.rows[DashboardFrame::decisions])
+            if (!comparisons.timed_decision(row, next)) names.insert(row.value);
+        return names;
+    };
+    auto const full_activity = visible();
+    require(full_activity.contains("Initial fill estimate") && full_activity.contains("Final publication forecast") &&
+        !full_activity.contains("Storage") && !full_activity.contains("Earlier"),
+        "the activity view dropped an unmatched forecast or repeated a timed decision");
+    auto& activity_rows = comparisons.rows[DashboardFrame::stages];
+    require(activity_rows.at(*comparisons.activity_start).value == "Storage", "newest scheduling decision missing from timed activity");
+    activity_rows.resize(*comparisons.activity_start + 1);
+    auto const partial_activity = visible();
+    require(partial_activity.contains("Earlier") && !partial_activity.contains("Storage"),
+        "an attached activity prefix hid a scheduling decision outside its history window");
     matched.plan_fill(exact);
     matched.schedule_fill(4, 5, 0, "storage", 0, false, {}, false);
     matched.published(1, 0);
@@ -3306,6 +3366,35 @@ void owner_dashboard_feed()
     require(readings.activity_start == 5 && stages[0].value == "Generate" && stages[1].value == "Transfer" &&
         stages[2].value == "Assembly" && stages[3].value == "Publish" && stages[4].detail == "128 KiB written" &&
         stages.at(5).value == "Accepted delivery", "summary stages, measured phases and newest worker activity lost their order");
+    {
+        using namespace grow_controller_test;
+        StatusComputeObservation probe; probe.scope = "status-override";
+        probe.diagnosis.status = "compatible-workers-observed"; probe.diagnosis.condition = "Pool B";
+        auto frame = status_dashboard(probe.diagnosis, probe);
+        frame.add(DashboardFrame::workers, "other-worker", "Observed directly");
+        auto owner = readings;
+        attach_status_owner(frame, std::move(owner), probe);
+        auto const& rows = frame.rows[DashboardFrame::workers];
+        require(rows.size() == delivered.size() + 2 && rows[delivered.size()].value.find("status-override") != std::string::npos &&
+            rows[delivered.size()].detail.starts_with("Pool B") && rows.back().value == "other-worker" &&
+            frame.pool_generation == readings.pool_generation && frame.rows[DashboardFrame::stages].size() == stages.size() &&
+            std::any_of(rows.begin(), rows.end(), [](auto const& row) { return row.value == "worker" && row.detail.starts_with("1 delivered"); }),
+            "another pool's status probe replaced owner deliveries or disappeared on attachment");
+        auto busy = readings;
+        for (size_t i = 0; i < DashboardFrame::row_limit; ++i) busy.add(DashboardFrame::workers, "owner worker");
+        auto live = status_dashboard(probe.diagnosis, probe);
+        live.add(DashboardFrame::workers, "other-worker", "GPU recovering");
+        attach_status_owner(live, std::move(busy), probe);
+        auto const& combined = live.rows[DashboardFrame::workers];
+        require(combined.size() == DashboardFrame::row_limit && live.omitted[DashboardFrame::workers] == delivered.size() + 2 &&
+            combined.back().detail == "GPU recovering" && combined.front().value == delivered.front().value,
+            "a full owner roster crowded out the requested worker probe or lost its omission count");
+        probe.diagnosis.status = "not-queried";
+        auto saved = status_dashboard(probe.diagnosis, probe);
+        attach_status_owner(saved, std::move(frame), probe);
+        require(saved.rows[DashboardFrame::workers].size() == delivered.size() + 2,
+            "a saved observation fabricated a second live compute probe");
+    }
 #if defined(__linux__) || defined(_WIN32)
     std::string const job(64, 'f');
     DashboardFeed feed(job);
@@ -3331,6 +3420,21 @@ void owner_dashboard_feed()
         got->rows[DashboardFrame::resources].size() == 96 && got->rows[DashboardFrame::resources].back().value == "HDD 95" &&
         got->rows[DashboardFrame::resources].back().detail == sent.rows[DashboardFrame::resources].back().detail,
         "attached local snapshot lost its job, age, data or full 96-volume resource inventory");
+    DashboardJob migration;
+    migration.replot_progress({2, 8, 3, 1, 1024, 4096, {present, absent}});
+    migration.replot_activity({"Waiting for confirmation", "Check the target harvester.", DashboardFrame::Section::waiting});
+    DashboardFrame waiting_frame; waiting_frame.title = "fill   replot";
+    migration.fill(waiting_frame, false);
+    feed.publish(waiting_frame); got = DashboardFeed::read(job, owner);
+    require(got && got->summary == "2 / 8 replacements completed" && got->state == "Waiting for confirmation" &&
+        got->panels[1].rows[1].detail == "3" && got->panels[1].rows[2].detail == "1" &&
+        got->panels[1].rows[3].detail == dashboard_bytes(1024) + " / " + dashboard_bytes(4096) &&
+        got->ledger.size() == 2 && got->ledger[1].state == "unavailable" &&
+        got->rows[DashboardFrame::overview].front().detail == "Check the target harvester.",
+        "attached replot lost progress, its wait reason or the early-deletion allowance");
+    migration.replot_activity({"Building replacement", "Checking the next group.", DashboardFrame::Section::active});
+    DashboardFrame resumed; migration.fill(resumed, false);
+    require(resumed.state == "Building replacement", "resumed replot retained a wait from another group");
     for (size_t row = 96; row < 310; ++row) sent.add(DashboardFrame::resources, "HDD " + std::to_string(row), std::string(900, 'x'));
     sent.add(DashboardFrame::farm, "one late lookup");
     feed.publish(sent); got = DashboardFeed::read(job, owner);

@@ -134,11 +134,19 @@ resource details; `--json` emits the machine-readable report. An infeasible
 layout reports its reason and exits unsuccessfully. `--help` shows the common workflow;
 `--help-all` includes recovery, tuning and shared-compute options.
 
+For a visual preview, run `xchplot2 plan /mnt/farm --tui`. **Operations**
+summarizes the space budget, group count and expected members. Check the
+destinations in **Farm** and any skipped paths in **Resources**.
+`--max-total-members` applies to each destination. A limit of 3 across
+two destinations permits up to 6 members.
+
 When local selection finds only CPUs, a preview checks whether available
 host memory can hold one producer and one destination workspace. This
 also applies to automatic device selection. When a compute pool can
 supply workers, `local-insufficient` keeps that option open.
-An explicit `--max-host-ram` can lower the local budget.
+If you set `--max-host-ram` too low, the suggested limit accounts for the
+extra compression memory that a larger budget allows. Check that the
+machine has that much free RAM before raising the limit.
 For local-only work, an insufficient budget returns an unsuccessful status
 even when the farming layout fits. A fresh `fill` checks that budget before
 saving its job plan. JSON reports the layout in
@@ -195,8 +203,10 @@ Save the layout without private plot keys. Choose a new filename.
 xchplot2 plan /disk-a/plots /disk-b/plots --save-plan farm.plan
 ```
 
-Check the selected drives, limits and member counts. To inspect the saved
-plan later, use `xchplot2 plan farm.plan`. When you are ready to start,
+Check the selected drives, limits and member counts. The **Next** command
+keeps your plotting options, such as `--compute off` and `--max-host-ram`.
+Use that command to keep those limits when you start the job. To inspect
+the saved plan later, use `xchplot2 plan farm.plan`. When you are ready to start,
 supply [your public plotting values](../README.md#quick-start).
 
 ```bash
@@ -338,6 +348,39 @@ You can resume the job with that group in place.
 `--headroom-bytes` remains an alias.
 Sizes accept bytes or suffixes such as `512M` and `14G`.
 
+### Pace a fill
+
+By default, `fill` runs as fast as available resources allow. Add `--pace`
+to spread the work across all drives and workers in one job.
+
+For example, to start a new fill at about 2 TiB per day, run
+
+```bash
+xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --pace 2T/day
+```
+
+For a [replot](replot.md#start-a-replot), add `--pace transition` to follow
+the remaining PoS1 phase-out on the connected Chia network. If the full
+node cannot provide a current target, the rate limit lifts. All replot
+safety checks still apply.
+
+**Expect bursts of work.** The first group starts right away. With
+72 members per group and `--pace 144/day`, the next group can start
+12 hours after the first started. Time spent plotting counts. During a
+wait, the dashboard shows **Pacing** and an estimated time to the next group.
+
+To change the pace, stop with Ctrl-C and wait for a clean exit. Resume
+from any destination. For example, to spread the remaining work over
+the next two weeks, run
+
+```bash
+xchplot2 fill /mnt/farm/disk1/plots --pace 2w
+```
+
+Use [a UTC deadline](../REFERENCE.md#fill-pace) to keep the same finish
+date across restarts. Supply it each time or set `pace` in the `[fill]`
+configuration section. Use `--pace unlimited` to override a configured limit.
+
 ### Locate and back up job records
 
 New jobs keep a private, checksummed `grow-farm.plan` for every member
@@ -350,7 +393,13 @@ plots. Its matching protected records live under the current account’s
 account records when backing up a farm. On Linux, the account state directory
 can be selected with `XDG_STATE_HOME` and must support private files and
 atomic rename without replacement. A destination without exclusive rename
-uses a regular-file hard link to publish its locator. Resume with the member directory or
+uses a regular-file hard link to publish its locator. External construction
+also needs to move a checkpoint directory without overwriting an existing
+one. Automatic mode checks for that support before choosing external
+construction. If support disappears mid-job, keep the checkpoint and
+restore the original mount with that capability before resuming.
+
+Resume with the member directory or
 the saved plan path printed by `fill` using the account that owns it. New jobs store shared
 storage settings and the resolved farming configuration once within each copy; the
 capacity allowance includes recovery files and space for their replacements.
@@ -409,6 +458,11 @@ budgets, keeps independent jobs' identity families independent, and combines
 known storage sharing conservatively. Duplicate jobs and destination aliases
 are rejected. Harvester service inputs, plot parameters and collection constraints
 must match; saved group-size choices and layout objectives may differ.
+
+The estimate counts load. It cannot verify that every plot ID is unique.
+Reusing a seed with the same owner, keys and layout can produce identical
+plots even in separate directories. Omit `--seed` for independent jobs so
+each gets fresh randomness. Keep the original seed for recovery.
 
 This mode reads the supplied summaries and checks their explicit destination
 paths for topology. It does not open private source manifests, plots or

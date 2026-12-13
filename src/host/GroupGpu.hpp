@@ -209,8 +209,11 @@ public:
     // Same output ownership and ordering as generate_into_async. The prelude
     // follows completed device validation; payload tiles borrow packed words.
     // A compact receiver may hash the reconstructed fields as tiles arrive.
+    // Release worker CPU leases before waiting on the previous consumer,
+    // including when a failed generation drains outstanding output.
     std::shared_future<uint64_t> generate_packed_into_async(std::array<uint8_t, 32> const& plot_id,
-        std::function<void(PackedFragmentTile const&, uint64_t total_count)> consume);
+        std::function<void(PackedFragmentTile const&, uint64_t total_count)> consume,
+        std::function<void()> before_wait = {});
     // Waits for the active output consumer and propagates its exception. Serial
     // generation calls also wait. Destruction waits without throwing.
     void wait_for_output();
@@ -223,7 +226,7 @@ private:
         std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed);
     std::shared_future<uint64_t> generate_output_async(std::array<uint8_t, 32> const& plot_id,
         std::function<void(std::span<uint64_t const>, uint64_t)> consume,
-        std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed);
+        std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed, std::function<void()> before_wait = {});
     static std::vector<GpuProducerPreflight> preflight_profiles(int k, int strength,
         GpuProducerOptions const& options, bool current);
     struct Impl;

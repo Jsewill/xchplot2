@@ -185,21 +185,16 @@ inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint
         a.at = std::min(point.at, now - duration_cast<Clock::duration>(duration<long double>(age)));
     }
     {
-        auto response = session.rpc(AdapterOperation::full_node_state); auto const& state = required_field(response, "blockchain_state");
-        auto const& sync = required_field(state, "sync"), &peak = required_field(state, "peak");
-        require(inventory_detail::boolean(sync, "synced") && !inventory_detail::boolean(sync, "sync_mode"), "full node is not synced");
+        auto const response = session.rpc(AdapterOperation::full_node_state);
+        auto const& peak = synced_peak(response, "full node is not synced");
         auto const height = inventory_detail::integer(peak, "height");
-        auto transaction = [&](Json const& block, uint64_t at) {
-            auto const tx = required_field(block, "timestamp").kind == Json::null ? inventory_detail::integer(block, "prev_transaction_block_height") : at;
-            require(tx <= at && at <= UINT32_MAX, "invalid transaction height in signage window"); return tx;
-        };
         auto contains_point = [&](Json const& block) {
             if (hex_string(required_field(block, "reward_infusion_new_challenge"), 32) == infusion) return true;
             auto const& slots = required_field(block, "finished_challenge_slot_hashes");
             require(slots.kind == Json::array || slots.kind == Json::null, "invalid finished sub-slots in block record");
             return std::any_of(slots.items.begin(), slots.items.end(), [&](auto const& hash) { return hex_string(hash, 32) == slot; });
         };
-        auto const last_tx = transaction(peak, height); auto lower_tx = last_tx;
+        auto const last_tx = transaction_height(peak, height); auto lower_tx = last_tx;
         if (!contains_point(peak))
         {
             // The node's recent-point cache can include older sub-slots.
@@ -211,7 +206,7 @@ inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint
             require(inventory_detail::integer(block, "height") == height - 1 &&
                 hex_string(required_field(block, "header_hash"), 32) == hex_string(required_field(peak, "prev_hash"), 32) &&
                 contains_point(block), "signage point does not identify the current sub-slot or a recent reward infusion");
-            lower_tx = transaction(block, height - 1);
+            lower_tx = transaction_height(block, height - 1);
         }
         // The farmer's public signage point omits pre-SP transaction height.
         // Omit estimates near activation and filter reductions, including room

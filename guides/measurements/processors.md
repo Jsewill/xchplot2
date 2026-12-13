@@ -1,10 +1,52 @@
 # CPU plotting measurements
 
-Compare CPU-only generation on the same k, strength, output device and worker count. The ten-plot comparison includes the plotting mode, warmup, measured intervals and peak process RAM.
+Compare CPU-only runs at the same k, strength, output device and worker count. The logical CPU count is the starting allowance. Automatic tuning can use fewer lanes during a run.
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
 ## Native CPU plotting
+
+### December 13 CPU comparison
+
+Use `--cpu-workers 1` to measure one worker. To see how much a machine
+can produce with spare RAM, repeat with `--cpu-workers auto`. Multiple
+workers can finish more plots per hour even if each plot takes longer.
+
+```bash
+xchplot2 bench --devices cpu --cpu-workers 1 -k 28 -s 2 -n 10 --warmup 1 -o /mnt/plots
+```
+
+The December 13, 2026 comparison used the SYCL build's native C++ CPU
+generator on Linux. Each run below used one worker, ten measured plots
+after one warmup, RAM output and no GPU plotting. The updated generator
+batches more hashes on CPUs with VAES and counts several sorting digits
+in one pass.
+
+| CPU | Logical CPUs available | Earlier (s/plot) | Updated (s/plot) | Updated range (s) |
+|---|---:|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | 6.758 | 6.000 and 5.904 | 5.883–6.090 |
+| Ryzen 5 7500X3D | 12 | 13.178 | 10.481 | 9.744–13.478 |
+| Ryzen 9 5950X | 32 | 12.216 | 12.040 | 11.306–14.593 |
+| Ryzen 7 5800X | 16 | 15.045 | 12.979 | 12.518–14.289 |
+
+On the Core Ultra, the earlier build ran between two runs of the
+updated build under the same 14 GiB RAM limit. Its slowest plot took
+10.872 s. The updated build used larger working sets for the CPU cache
+and avoided requesting large memory pages when too few were free.
+
+**Automatic worker selection** helped most on the Ryzen systems with
+room for two workers. Both started 22 plots, including one warmup per
+worker. The timing window with both workers active covered 19 completions.
+The rates below measure combined output.
+
+| CPU | Host RAM limit | Workers | Seconds per plot |
+|---|---:|---:|---:|
+| Ryzen 9 5950X | 24 GiB | 2 | 9.685 |
+| Ryzen 7 5800X | 42 GiB | 2 | 10.970 |
+
+On the 5800X, running four workers took **11.727 s/plot**. Even when RAM
+allows more workers, they can compete for the same CPU cache and memory
+bandwidth.
 
 ### k28 matching and automatic CPU placement
 
@@ -32,7 +74,24 @@ to check which settings your machine uses.
 
 ### Four-machine CPU comparison with RAM output
 
-On December 11, 2026, the SYCL distribution’s native C++ CPU plotter ran
+#### December 12, 2026
+
+Each Linux host ran the same xchplot2 0.15.1 development build for SYCL.
+The native C++ plotter used one CPU worker with automatic tuning. Each
+average covers ten k28 strength-2 publication intervals after one excluded
+warmup, including compression and writing single-member files to tmpfs.
+CPU and GPU tests ran separately on each host.
+
+| CPU | Logical CPUs available | Mean (s/plot) | Fastest interval (s) | Slowest interval (s) |
+|---|---:|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | 7.148 | 6.703 | 10.407 |
+| Ryzen 7 5800X | 16 | 14.234 | 13.515 | 16.068 |
+| Ryzen 9 5950X | 32 | 12.332 | 11.613 | 15.147 |
+| Ryzen 5 7500X3D | 12 | 13.535 | 12.852 | 16.227 |
+
+#### December 11, 2026
+
+The SYCL distribution’s native C++ CPU plotter ran
 one worker on each Linux host with automatic CPU tuning. Each result averages
 ten publication intervals after one excluded warmup. The time includes
 compression and publication of k28, strength-2 single-member files to tmpfs.
@@ -46,9 +105,8 @@ with farming stopped.
 | Ryzen 9 5950X | 32 | 14.016 | 13.72–15.73 s | 7.89 GiB |
 | Ryzen 5 7500X3D | 12 | 17.724 | 16.63–21.89 s | 7.86 GiB |
 
-Peak RAM is the plotting process’s maximum resident set size. The logical
-CPU count is the starting allowance. Automatic tuning can use fewer lanes
-during a run. [CPU placement and memory use](#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
+Peak RAM is the plotting process’s maximum resident set size.
+[CPU placement and memory use](#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
 ### December 11 workstation rerun
 

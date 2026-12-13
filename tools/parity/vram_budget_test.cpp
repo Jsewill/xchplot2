@@ -35,6 +35,20 @@ int main()
             auto const buckets = 1u << (2 + strength);
             auto const targets = (buckets / 16u) << p.num_match_target_bits;
             auto const exact = exact_match_index_bytes(k, buckets);
+            auto const index = match_index_bytes(buckets, streaming_match_index_bits(2 + strength, k - 2 - strength));
+            auto const capacity = match_phase_capacity(k, 2);
+            assert(streaming_base_peak_bytes(k, StreamingTier::Compact, strength) ==
+                   20 * capacity + sizeof(std::uint64_t) + index);
+            assert(streaming_base_peak_bytes(k, StreamingTier::Minimal, strength) ==
+                   14 * capacity + sizeof(std::uint64_t) + index);
+            auto const extra = compact_resident_bytes(k, strength, 2 * GiB);
+            if (k == 28) {
+                assert(extra == 1040 * MiB + exact - index);
+                assert(!compact_resident_bytes(k, strength, extra - 1));
+                assert(compact_resident_bytes(k, strength, extra) == extra);
+            } else {
+                assert(!extra);
+            }
             assert(exact == (buckets + 1) * 8ULL + (targets + 1) * 4ULL);
             assert(select_match_index(p, exact) == exact && p.exact_index);
             assert(streaming_match_extra_bytes(k, buckets, exact, 1) == 0);

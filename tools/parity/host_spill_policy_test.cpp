@@ -16,6 +16,7 @@
 
 #include "host/HostRamPolicy.hpp"
 #include "host/GpuDrainTrial.hpp"
+#include "host/PoolSizing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -48,9 +49,6 @@ constexpr std::uint64_t kCap    = ((1ull << 26) + (1ull << 20)) * 4ull;
 constexpr std::uint64_t kTable8 = 8ull * kCap;   // h_meta        ~2.031 GiB
 constexpr std::uint64_t kTable4 = 4ull * kCap;   // h_t2_xbits    ~1.016 GiB
 
-// Measured on THIS branch, not copied from the SYCL one — its constants are
-// 24/44/48/52 against SYCL's 24/52/68/80, and taking the SYCL numbers would
-// refuse hosts that plot here perfectly well.
 constexpr std::uint64_t kCompactNeed = 12ull * 1024 * 1024 * 1024;
 
 // Baseline drain slots (GpuBufferPool::kNumPinnedBuffers). Hard-coded rather
@@ -76,6 +74,13 @@ int main()
     {
         auto input = base(kCompactNeed - 1);
         auto const p = pos2gpu::plan_host_ram_spill(input, false);
+        pos2gpu::GpuDrainTiming delayed;
+        delayed.add(4, 2, 3);
+        delayed.add(4, 2, 3);
+        check(delayed.seconds_per_member(1, 0, 2) == 5, "one output slot overlaps generation before the handoff");
+        delayed.add(4, 2, 1);
+        check(delayed.seconds_per_member(1, 0, 2) == 5.5, "only the unhidden publication tail blocks generation");
+        check(delayed.seconds_per_member(2, 0, 2) == 5, "a second output slot can hide the remaining wait");
         pos2gpu::GpuDrainTiming tail;
         for (size_t i = 1; i <= tail.capacity + 2; ++i) tail.add(1, double(i));
         check(tail.seconds_per_member(1, 0, 2) == 10.5, "a short tail uses the most recent publications after wraparound");
@@ -130,17 +135,24 @@ int main()
     // its working tables and the complete fixed/runtime and writer allowances.
     {
         uint64_t const writer = (uint64_t(1) << (28 - 6)) * 32;
-        for (unsigned bytes_per_entry : {24u, 44u, 48u, 52u}) {
+        constexpr unsigned tiny = pos2gpu::tiny_host_bytes_per_entry(kBaselineSlots);
+        for (unsigned bytes_per_entry : {24u, 40u, 48u, tiny}) {
             pos2gpu::HostRamSpillInputs in{};
             in.cap_entries = kCap;
             in.host_required = kCap * bytes_per_entry + (uint64_t(1300) << 20) + writer;
             in.baseline_slots = 3;
             in.forced_slots = true;
             auto const retained_tables = kCap * (bytes_per_entry - 3 * sizeof(uint64_t));
-            for (int outputs : {1, 3}) {
+            for (int outputs : {1, 2, 3}) {
                 in.pinned_slots = outputs;
                 in.budget = retained_tables + outputs * kTable8 + (uint64_t(1300) << 20) + writer;
                 auto const plan = pos2gpu::plan_host_ram_spill(in, false);
+                if (bytes_per_entry == tiny) {
+                    auto const workspace = kTable8 + 2 * kTable4;
+                    auto const match_output = kTable8 + kTable4 + kTable4;
+                    check_eq(plan.resident, workspace + match_output + outputs * kTable8 + (uint64_t(1300) << 20) + writer,
+                             "Tiny T2 covers every output slot while the writer is blocked");
+                }
                 check_eq(plan.resident, in.budget, "fixed output count preserves tier working tables and writer");
                 check(plan.meets_budget && !plan.disk_extent, "group output budget never needs a disk route");
                 --in.budget;
@@ -235,8 +247,8 @@ int main()
         check(!p.tables.any() && p.pinned_slots == 2, "two RAM slots keep overlap without scratch");
         check_eq(p.resident, kCompactNeed - kTable8, "one slot of resident memory released");
         auto const second = plan_host_ram_spill(base(kCompactNeed - kTable8 - kTable4 - 1));
-        check(second.tables.h_meta && !second.tables.h_t2_xbits && second.pinned_slots == 2 && second.meets_budget,
-              "preserve overlap with the single sufficient metadata route");
+        check(!second.tables.any() && second.pinned_slots == 1 && second.meets_budget,
+              "keep all tables resident when one output slot can overlap publication");
     }
 
     {

@@ -96,11 +96,11 @@ try one thread per physical core. This can speed up plotting even when CPU
 usage falls. An explicit `compute join --generation-threads` setting
 preserves the granted thread count.
 
-The plotter also checks the Linux transparent huge page policy. With
-`madvise`, it first requests large pages for private k28 tables and compares
-them with the system default. With `always`, it starts with the default
-and can try small pages. If page advice is unavailable, it uses the system
-default. These requests leave system settings unchanged.
+On Linux, xchplot2 checks the transparent huge page policy. With
+`madvise`, it tries large pages for k28 only when it finds enough
+contiguous memory for the first table. Otherwise it uses the system
+default. With `always`, it starts with the default and can try small
+pages. These trials leave system settings unchanged.
 
 The CPU plotter keeps a new setting after two faster samples. It returns
 to the best confirmed setting after a slower trial and can retry that
@@ -193,10 +193,12 @@ The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
 Plain and Compact sort a whole table on the GPU when their memory allowance
-permits. Minimal and Tiny normally sort the final table in pieces and merge the
-pieces on the host. All tiers produce the same plot for the same inputs. To
-compare tiers on your machine, use the same strength, group size and destination
-and compare seconds per published member. [Benchmark a device](verify-and-bench.md#benchmark-a-device)
+permits. At k28, Minimal and Tiny reuse resident metadata space to split
+the final table into nonoverlapping ranges. The GPU sorts each range
+separately. If the ranges would overflow or the workspace is unavailable,
+the host merges the sorted pieces. All tiers produce the same plot for
+the same inputs. To compare tiers, keep the strength, group size and
+destination fixed and compare seconds per published member. [Benchmark a device](verify-and-bench.md#benchmark-a-device)
 
 During grouped plotting, if free VRAM drops before a member starts, automatic
 tier selection can retry that member at a smaller tier. Its working data must
@@ -217,9 +219,15 @@ They are allocation models, not the desktop driver deltas or host RSS in
 | Tier | Base peak, MiB | Base + default 256 MiB buffer |
 |---|---:|---:|
 | Plain | 7,290 | 7,546 |
-| Compact | 5,200 | 5,456 |
-| Minimal | 3,640 | 3,896 |
+| Compact | 5,201 | 5,457 |
+| Minimal | 3,641 | 3,897 |
 | Tiny | 1,064 | 1,320 |
+
+These k28 strength-2 values round up to whole MiB. Compact and Minimal
+include the match index and counter as well as the table storage. When
+about 1,104 MiB more is available, Compact can keep another column and a
+full index on the GPU and finish the last table in one pass. Leave
+`--tier auto` in place to let xchplot2 use the available space.
 
 The native allocator bounds live bytes and physical CUDA pool reservations.
 Its internal 128 MiB reserve is part of the configured 256 MiB buffer,

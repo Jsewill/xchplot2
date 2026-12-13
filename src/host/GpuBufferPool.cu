@@ -43,9 +43,12 @@ size_t streaming_host_bytes(int k, unsigned bytes_per_entry)
 }  // namespace
 
 size_t streaming_plain_host_bytes(int k)   { return streaming_host_bytes(k, 24); }
-size_t streaming_compact_host_bytes(int k) { return streaming_host_bytes(k, 44); }
+size_t streaming_compact_host_bytes(int k) { return streaming_host_bytes(k, 40); }
 size_t streaming_minimal_host_bytes(int k) { return streaming_host_bytes(k, 48); }
-size_t streaming_tiny_host_bytes(int k)    { return streaming_host_bytes(k, 52); }
+size_t streaming_tiny_host_bytes(int k)
+{
+    return streaming_host_bytes(k, tiny_host_bytes_per_entry(GpuBufferPool::kNumPinnedBuffers));
+}
 
 size_t streaming_host_reserve()
 {

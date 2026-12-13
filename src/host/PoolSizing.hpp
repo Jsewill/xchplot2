@@ -24,6 +24,16 @@ inline constexpr int minimal_t2_tile_count(int k)
     return k == 28 ? 16 : 8;
 }
 
+// Tiny keeps the workspace (metadata, keys, xbits) while T2 writes
+// separate metadata, match info and xbits. All admitted output slots can
+// still be pinned when the previous writer stalls.
+inline constexpr unsigned tiny_host_bytes_per_entry(unsigned slots)
+{
+    constexpr unsigned workspace = sizeof(uint64_t) + 2 * sizeof(uint32_t);
+    constexpr unsigned t2_output = sizeof(uint64_t) + 2 * sizeof(uint32_t);
+    return workspace + t2_output + slots * sizeof(uint64_t);
+}
+
 // Maximum L-side rows that can fall into any single (section, match_key)
 // bucket at the given (k, section_bits). Used to size the persistent
 // pool AND as the safe over-launch upper bound for the match kernels'

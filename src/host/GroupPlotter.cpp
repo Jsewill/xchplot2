@@ -25,10 +25,18 @@
 #include "host/GroupDashboardFeed.hpp"
 #include "host/GroupFarmProgress.hpp"
 #include "host/GroupFarmMigration.hpp"
+#include "host/GroupFarmReplotWorkloads.hpp"
+#include "host/GroupFarmReplotReview.hpp"
+#include "host/GroupFarmReplotCapacity.hpp"
+#include "host/GroupFarmReplotSources.hpp"
+#include "host/GroupFarmSelection.hpp"
+#include "host/GroupFarmReplotCopies.hpp"
 #include "host/GroupFarmInventory.hpp"
+#include "host/GroupFarmCoverage.hpp"
 #include "host/GroupOutputIndex.hpp"
 #include "host/GroupFarmResources.hpp"
 #include "host/GroupFarmAdapters.hpp"
+#include "host/GroupFarmAdmission.hpp"
 #include "host/GroupLocalFarmingService.hpp"
 #include "host/GroupFarmRetirement.hpp"
 #include "host/GroupFarmReplotResources.hpp"
@@ -111,18 +119,7 @@ using namespace group_tools;
 namespace file_io = group_grow::file_io;
 namespace publication = group_grow::publication;
 namespace fs = std::filesystem;
-constexpr uint64_t mib = 1024 * 1024;
-
-uint64_t sum(uint64_t left, uint64_t right)
-{
-    require(right <= UINT64_MAX - left, "byte count overflow");
-    return left + right;
-}
-uint64_t product(uint64_t left, uint64_t right)
-{
-    require(!right || left <= UINT64_MAX / right, "byte count overflow");
-    return left * right;
-}
+using namespace group_grow::controller;
 
 struct Identity
 {
@@ -145,14 +142,9 @@ void validate(Identity const& identity)
     require(identity.memo.size() <= 255, "memo exceeds upstream byte limit");
 }
 
-using Arguments = pos2gpu::GroupOptions;
-using Interrupted = group_grow::ConstructionInterrupted;
-void check_cancel(Arguments const& args)
-{
-    if (args.cancelled && args.cancelled()) throw Interrupted{};
-}
 void show_plan_dashboard(Arguments const& args, group_grow::DashboardFrame frame)
 {
+    frame.prioritize_destinations();
     args.dashboard->observe(std::move(frame));
     while (args.dashboard->active())
     {
@@ -177,9 +169,9 @@ void clear_progress(Arguments const& args)
     if (args.dashboard && args.dashboard->active()) args.dashboard->suspend();
     else if (progress_in_place(args)) std::cerr << "\r\033[K" << std::flush;
 }
-void construction_notice(Arguments const& args, std::string const& message)
+void progress_notice(Arguments const& args, std::string const& message)
 {
-    if (args.command.empty() || args.quiet || args.json) return;
+    if (args.command.empty() || args.quiet) return;
     auto print = [&]
     {
         std::osyncstream out(std::cerr);
@@ -188,6 +180,10 @@ void construction_notice(Arguments const& args, std::string const& message)
     };
     if (args.dashboard) args.dashboard->while_hidden(print);
     else print();
+}
+void construction_notice(Arguments const& args, std::string const& message)
+{
+    if (!args.json) progress_notice(args, message);
 }
 void print_progress(Arguments const& args, uint64_t members, uint64_t published = 0)
 {
@@ -792,6 +788,14 @@ void requested_identity(Arguments const& args, Identity const& identity)
         require(*args.collection == identity.params.get_meta_group(), "--collection differs from saved identity");
 }
 
+void restore_seed_owner(Arguments& args, std::string const& saved)
+{
+    auto const requested = args.compute_settings.find("--compute-owner-id");
+    require(requested == args.compute_settings.end() || requested->second == saved,
+        "--compute-owner-id differs from the saved job. Omit it to keep the saved seed scope");
+    args.seed_owner = saved;
+}
+
 // Use exactly the production CLI's base-seed/subseed and BLS group derivation.
 // Named files retain their identity in the output. Directory jobs also save
 // their base seed and original owner namespace before creating any output.
@@ -1013,14 +1017,6 @@ std::string farming_count(uint64_t count, char const* singular, char const* plur
 {
     return std::to_string(count) + ' ' + (count == 1 ? singular : plural);
 }
-std::string farming_size(uint64_t bytes)
-{
-    constexpr char const* units[]{"B", "KiB", "MiB", "GiB", "TiB", "PiB"};
-    long double value = bytes; unsigned unit = 0;
-    while (value >= 1024 && unit + 1 < std::size(units)) { value /= 1024; ++unit; }
-    std::ostringstream out; out << std::fixed << std::setprecision(unit ? 2 : 0) << value << ' ' << units[unit];
-    return out.str();
-}
 uint64_t space_above_reserve(fs::path const& directory, uint64_t available, uint64_t headroom,
     uint64_t preview = 0, bool new_farm = false)
 {
@@ -1214,7 +1210,7 @@ public:
     {
         // Each private device has one generation slot. Model releases of the
         // exact CPU and RAM already committed, including retained GPU output.
-        struct Release { long double ns; unsigned cpus; uint64_t bytes; };
+        struct Release { long double ns; unsigned cpus; uint64_t bytes; unsigned slots; };
         std::vector<Release> releases;
         unsigned used_cpus = probe_cpus_;
         uint64_t standing = probe_host_, occupied = probe_host_;
@@ -1235,18 +1231,19 @@ public:
             occupied = sum(occupied, reserved);
             used_cpus += lane.held.cpu_threads;
             if (lane.held.slots && std::isfinite(ready(lane)))
-                releases.push_back({ready(lane), lane.held.cpu_threads, reserved - retained});
+                releases.push_back({ready(lane), lane.held.cpu_threads, reserved - retained, lane.held.slots});
         }
         if (active_slots >= slots) return {SIZE_MAX, {}, 0, 0, true};
         auto const limit = std::min(host_bytes, headroom);
         std::sort(releases.begin(), releases.end(), [](auto const& a, auto const& b) { return a.ns < b.ns; });
         // Prefixes retain total occupancy so a fall in current host headroom
         // is accounted for before a projected release can fund another task.
-        releases.insert(releases.begin(), {0, used_cpus, occupied});
+        releases.insert(releases.begin(), {0, used_cpus, occupied, active_slots});
         for (size_t i = 1; i < releases.size(); ++i)
         {
             releases[i].cpus = releases[i - 1].cpus - releases[i].cpus;
             releases[i].bytes = releases[i - 1].bytes - releases[i].bytes;
+            releases[i].slots = releases[i - 1].slots - releases[i].slots;
         }
         Choice best;
         std::tuple<bool, bool, long double, long double, bool, uint64_t> best_score;
@@ -1270,13 +1267,14 @@ public:
             // Only divide CPUs with peers able to run alongside this grant.
             // One large device can use the whole host when RAM excludes its
             // peers. A GPU needs fewer framing threads than CPU generation.
-            if (available > 1 && demand.cpu_threads > 1)
+            if (available > 1 && demand.cpu_threads > 1 && slots - at->slots > demand.slots)
             {
                 auto const room = limit - at->bytes - minimum.host_bytes;
                 auto const peer = std::find_if(devices.begin(), devices.end(), [&](auto const& candidate)
                 {
                     auto const other = candidate.offer.grant(shape.k, shape.strength, 1, 0);
-                    return &candidate != &lane && other.slots && other.cpu_threads && ready(candidate) <= at->ns &&
+                    return &candidate != &lane && (!gpu_only || other.gpu_bytes) && now >= candidate.failed_until &&
+                        other.slots && other.slots <= slots - at->slots - demand.slots && other.cpu_threads && ready(candidate) <= at->ns &&
                         other.host_bytes <= std::min(room, candidate.offer.capacity.host_bytes);
                 });
                 if (peer != devices.end())
@@ -2375,22 +2373,17 @@ struct Backend
 #endif
     }
 
-    void release_gpu_shape(Identity const& identity)
+    void release_gpu()
     {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-        if (different_gpu_shape(identity))
+        if (gpu)
         {
-            if (gpu)
-            {
-                gpu->release_host_output();
-                gpu.reset();
-                fallback_retained = group_grow::GpuProducer::runtime_host_allowance_bytes();
-            }
-            gpu_shape.reset();
-            mode = "idle"; tier.clear(); fallback.clear();
+            gpu->release_host_output();
+            gpu.reset();
+            fallback_retained = group_grow::GpuProducer::runtime_host_allowance_bytes();
         }
-#else
-        (void)identity;
+        gpu_shape.reset();
+        mode = "idle"; tier.clear(); fallback.clear();
 #endif
     }
 
@@ -2445,7 +2438,7 @@ struct Backend
         if (args.compute_worker_reservation && !has_compute(args) && args.plotting_worker_identity &&
             args.plotting_worker_identity->handoff_requested()) throw group_grow::WorkerAlreadyRunning();
 #endif
-        release_gpu_shape(identity);
+        if (different_gpu_shape(identity)) release_gpu();
         if (mode != "idle")
         {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -3485,6 +3478,16 @@ struct Producer
             }
         } borrowed;
         std::unique_ptr<GpuCompactOutput> pending;
+        // A tiled producer must finish its transfer before the next
+        // generation, but the recovery hash only needs the sealed member.
+        // Keep its view valid until the codec task joins, including on
+        // cancellation or a failed attempt at a higher GPU tier.
+        struct PendingHash
+        {
+            std::future<void> ready;
+            void finish() { if (ready.valid()) ready.get(); }
+            ~PendingHash() { if (ready.valid()) ready.wait(); }
+        } digest;
         bool considered_borrowed = false;
         auto admit_borrowed = [&](size_t remaining, uint64_t retained, uint64_t pending_allocation)
         {
@@ -3574,13 +3577,35 @@ struct Producer
                 borrowed.release();
                 continue;
             }
-            if (backend.gpu && (backend.gpu->member_overlap_available() || borrowed.gpu))
+            bool const overlap_output = backend.gpu && (backend.gpu->member_overlap_available() || borrowed.gpu);
+            bool const overlap_hash = !overlap_output && backend.gpu && hash && args.member_storage == "compact" &&
+                backend.generation_overlap && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap() &&
+                wanted - before > 1;
+            if (!overlap_hash) digest.finish();
+            if (overlap_output)
             {
                 bool const overlaps = pending &&
                     pending->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
                 auto next = generate_pending(index, retained, hash, borrowed.gpu != nullptr);
                 finish_pending();
                 pending = std::move(next);
+                if (overlaps) ++overlap_members;
+            }
+            else if (overlap_hash)
+            {
+                bool const overlaps = digest.ready.valid() &&
+                    digest.ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+                group_grow::Member next;
+                if (!generate_at_current_tier(index, [&] { next = generate(index, retained); })) continue;
+                digest.finish();
+                values.push_back(std::move(next));
+                digest.ready = backend.cpu_scheduler->submit([this, hash, index, member = values.back().view()]
+                {
+                    group_grow::ConstructionTiming timing;
+                    hash->append(member, [this] { check_cancel(args); });
+                    timing.finish("member_hash", identity.params.get_plot_group_id(), identity.params.get_meta_group(),
+                                  target, index, 1);
+                });
                 if (overlaps) ++overlap_members;
             }
             else
@@ -3591,6 +3616,7 @@ struct Producer
             if (borrow) break;
         }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        digest.finish();
         finish_pending();
         borrowed.release();
 #endif
@@ -4225,7 +4251,7 @@ std::optional<group_grow::ExternalEngine::Inspection> output_auxiliary(
             memory_limit - held, path_bindings, ordinary_owner);
         if (!saved) return;
         if (!exclusions.empty()) for (auto const& grant : saved->scratch)
-            require(!exclusions.contains(file_io::native_path(grant.directory)),
+            require(!exclusions.excludes_directory(file_io::native_path(grant.directory)),
                 "excluded destination owns scratch for a saved farming output: " + grant.directory);
         uint64_t const charge = std::max(saved->metadata_reserved_bytes, saved->metadata_occupied_bytes);
         output.auxiliary = sum(output.auxiliary, charge);
@@ -4316,6 +4342,11 @@ void preserve_retired(group_grow::ScratchPool& pool, fs::path const& target, uin
     }, target, rollover);
 }
 
+uint64_t construction_codec_budget(uint64_t host_bytes)
+{
+    return std::min(host_bytes / 16, 256 * mib);
+}
+
 group_grow::Config configuration(Arguments const& args, uint64_t capacity, uint64_t caller_fixed,
     std::shared_ptr<group_grow::CodecScheduler> const& scheduler = {},
     std::shared_ptr<group_grow::RemoteEncoder> const& remote = {}, unsigned granted_workers = 0)
@@ -4323,7 +4354,7 @@ group_grow::Config configuration(Arguments const& args, uint64_t capacity, uint6
     group_grow::Config config;
     config.capacity_bytes = capacity;
     config.window_bytes = args.window;
-    config.codec_bytes = std::min(args.max_ram / 16, 256 * mib);
+    config.codec_bytes = construction_codec_budget(args.max_ram);
     unsigned const workers = granted_workers ? granted_workers : unsigned(args.workers);
     config.workers = workers ? workers : std::max(1u, group_grow::profile_detail::logical_cpus());
     config.cpu_scheduler = scheduler;
@@ -4351,7 +4382,7 @@ std::shared_ptr<group_grow::SharedConstructionHistory> construction_history(
         group_grow::construction_storage_scope(group_grow::storage_device(path.parent_path()));
     group_grow::ConstructionContext context{std::move(drives), identity.header.k, identity.header.strength, identity.header.meta_group,
         identity.memo.size(), args.max_ram, args.window, args.checkpoint_bytes,
-        std::min(args.max_ram / 16, 256 * mib), workers, args.member_storage == "compact",
+        construction_codec_budget(args.max_ram), workers, args.member_storage == "compact",
         args.io_overlap, args.cache_release};
     if (scratch) for (size_t i = 0; i < scratch->scratch.size(); ++i)
     {
@@ -6365,6 +6396,7 @@ bool prepare_successor(GroupSuccessor& next, Arguments const& args, Backend& bac
     if (!workers || !next.maximum || !next.capacity || backend.different_gpu_shape(next.requested) ||
         (args.construction != "auto" && args.construction != "external") ||
         !group_prefetch_enabled(args, backend)) return false;
+    if (args.construction == "auto" && !publication::external_retirement_supported(next.path, true)) return false;
     file_io::Stat target{};
     require(publication::inspect(next.path, &target) && errno == ENOENT, "successor destination appeared during the run");
     auto const pool_before = pool.memory_bytes();
@@ -6858,7 +6890,8 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
     PublicationShape publication_shape;
     CachedPublication cache;
     auto const mode_started = std::chrono::steady_clock::now();
-    if (fresh_roots && scratch_pool && !args.resume && initial && (args.construction == "auto" || args.construction == "external"))
+    if (fresh_roots && scratch_pool && !args.resume && initial && (args.construction == "external" ||
+        (args.construction == "auto" && publication::external_retirement_supported(target, true))))
     {
         if (!backend) backend = std::make_unique<Backend>();
         auto const identity = identity_from(*initial);
@@ -8171,6 +8204,14 @@ bool recover_owned_group_move(group_grow::GroupOutputIndex const& index, group_g
     }
     if (work)
     {
+#ifdef __linux__
+        if (!work->members && work->move_pending)
+        {
+            require(!visible, "both a public group and fresh farm marker claim the same assignment; preserve both");
+            publication::linked_move::recover(work->path, {}, {}, [&](int fd) { group_grow::verify_group_bootstrap(fd, expected); });
+            return true;
+        }
+#endif
         auto header = expected.header; header.group_size = work->members;
         auto const final = visible ? visible->path : automatic_group_publication(work->path, header, work->stamp.mtime, ordinal);
         publication::recover(work->path, final);
@@ -8872,10 +8913,23 @@ struct FarmingPublicOutputs
         uint64_t const extent = state.capacity_fill ? d.extents.size() : state.fixed_extent ? d.layout.files :
             std::min<uint64_t>(d.layout.files, sum(files, private_files));
         if (!files) return;
+        // This visit scans one lane in order with fixed keys. Only the
+        // collection changes within a family. Every cohort starts at offset
+        // zero and can change the epoch, interleave or plot parameters.
+        uint64_t previous_family = 0;
+        group_grow::Identity expected;
         for (uint64_t ordinal = 0; ordinal < extent; ++ordinal)
         {
             check_cancel(args);
-            auto const expected = initial_identity(farming_identity(keys, state, d, ordinal));
+            auto const cohort = group_grow::farming_cohort(state, d, ordinal);
+            auto const offset = ordinal - cohort.first_file;
+            auto const family = cohort.layout.family(offset);
+            if (!offset || family != previous_family)
+            {
+                expected = initial_identity(farming_identity(keys, cohort, ordinal));
+                previous_family = family;
+            }
+            else expected.header.meta_group = cohort.layout.collection(offset);
             std::optional<fs::path> found;
             for (size_t i = 0; i < indices.size(); ++i) if (indices[i])
             {
@@ -9227,13 +9281,14 @@ struct FarmingRun
         std::string reason() const
         {
             return "CPU construction requires at least " + farming_size(minimum) + " (" + std::to_string(minimum) +
-                " bytes). " + std::string(option) + " allows " + farming_size(budget) + " (" + std::to_string(budget) + " bytes)";
+                " bytes). " + (option == "available host memory" ? "The available host memory is " : std::string(option) + " allows ") +
+                farming_size(budget) + " (" + std::to_string(budget) + " bytes)";
         }
         std::string next() const
         {
             std::string action = option == "available host memory" ? "Free host RAM on this machine and run the preview again." :
-                "If the machine has enough available RAM, raise " + std::string(option) + " to at least " +
-                std::to_string(minimum) + "B and run the preview again.";
+                "If the machine has enough available RAM, raise " + std::string(option) + " to " +
+                std::to_string(minimum / mib + (minimum % mib != 0)) + "M or more and run the preview again.";
             if (pool_possible) action += " An eligible pool worker can supply generation. Run xchplot2 compute join on a lending machine.";
             return action;
         }
@@ -9306,6 +9361,7 @@ struct FarmingRun
         {
             auto const& d = state.directories[i];
             auto destination = dashboard_destination(i, true);
+            destination.lane = lanes[i].dashboard_lane;
             if (!destination.inspected || !group_grow::farming_member(d)) fully_observed = false;
             if (destination.inspected && lanes[i].visible_prefix)
             {
@@ -9329,6 +9385,7 @@ struct FarmingRun
         auto const remaining = performance.forecast.members.maximum;
         if (!limit && fully_observed && remaining && *remaining <= UINT64_MAX - farm.observed_members)
             limit = farm.observed_members + *remaining;
+        frame.prioritize_destinations();
         farm.destinations = std::move(frame.ledger); farm.omitted = frame.omitted_destinations; farm.member_limit = limit;
         job.plan_fill(performance.forecast, std::move(farm));
     }
@@ -9928,6 +9985,16 @@ struct FarmingRun
     bool accepts_future(size_t lane) const
     { return lanes[lane].misplaced_group.empty() && !recovery_only() &&
         group_grow::farming_member(state.directories[lane]) && effective_control(lane) == "active"; }
+    // The forecast and admission must agree when a drive has a capacity
+    // stop, a partial publication or outstanding sealed reservations.
+    uint64_t remaining_members(size_t lane, uint64_t committed) const
+    {
+        auto const& directory = state.directories.at(lane);
+        uint64_t total = 0;
+        for (auto count : directory.extents) total = sum(total, count);
+        if (directory.fill_stop.empty()) total = std::max(total, group_grow::farming_layout_members(directory));
+        return total - std::min(total, sum(lanes.at(lane).completed_members, committed));
+    }
     long double published_member_bytes(size_t lane, Identity const& identity) const
     {
         auto const& current = lanes[lane];
@@ -10541,106 +10608,6 @@ uint64_t farming_new_file_bound(fs::path const& path, group_grow::FarmingConfig 
         ". Free space on an eligible drive or choose a different destination");
     return bound;
 }
-void restore_farming_collection(Arguments& args, group_grow::FarmingConfig const& config)
-{
-    args.fixed_collection = config.collection_order == group_grow::FarmingCollectionOrder::fixed;
-    if (config.collection_order == group_grow::FarmingCollectionOrder::automatic) args.collection.reset();
-    else args.collection = config.collection_override;
-}
-group_grow::FarmingConfig farming_configuration(Arguments const& args)
-{
-    group_grow::FarmingConfig config = args.farming_profile ? args.farming_profile->config : group_grow::FarmingConfig{};
-    config.k = uint8_t(args.k.value_or(28)); config.strength = uint8_t(args.strength.value_or(2));
-    config.group_members_override = uint16_t(args.group_members);
-    using Order = group_grow::FarmingCollectionOrder;
-    config.collection_order = !args.collection ? Order::automatic : args.fixed_collection ? Order::fixed : Order::consecutive;
-    config.collection_override = uint8_t(args.collection.value_or(0));
-    if (args.farming_reader) config.reader = *args.farming_reader == "cached" ?
-        group_grow::FarmingReader::cached : group_grow::FarmingReader::stateless;
-    if (args.farming_objective) config.objective = *args.farming_objective == "latency" ?
-        group_grow::FarmingObjective::latency : group_grow::FarmingObjective::energy;
-    if (args.farming_cpu_work_weight) config.cpu_work_weight = static_cast<long double>(*args.farming_cpu_work_weight);
-    if (args.farming_io_work_weight) config.io_work_weight = static_cast<long double>(*args.farming_io_work_weight);
-    if (args.farming_max_eligible_groups) config.max_eligible_families_per_resource = *args.farming_max_eligible_groups;
-    if (args.farming_lookup_workers) config.lookup_workers = unsigned(*args.farming_lookup_workers);
-    if (args.farming_memory) config.memory_bytes = *args.farming_memory;
-    if (args.farming_cores) config.harvester_cores = unsigned(*args.farming_cores);
-    if (args.farming_index_cache) config.index_cache_bytes = *args.farming_index_cache;
-    if (args.farming_filter_bits) config.filter_bits = uint8_t(*args.farming_filter_bits);
-    if (args.farming_future_filter_bits) config.future_filter_bits = uint8_t(*args.farming_future_filter_bits);
-    if (args.farming_chain_us) config.chain_seconds_per_member = static_cast<long double>(*args.farming_chain_us) / 1000000;
-    if (args.farming_index_ns) config.index_seconds_per_entry = static_cast<long double>(*args.farming_index_ns) / 1000000000;
-    if (args.farming_deadline_ms) config.deadline_seconds = static_cast<long double>(*args.farming_deadline_ms) / 1000;
-    if (args.farming_profile) group_grow::validate_reader_calibration_scope(*args.farming_profile, config);
-    return config;
-}
-void farming_requested(Arguments const& args, group_grow::FarmingConfig const& saved)
-{
-    require(!args.k || *args.k == saved.k, "--k differs from the saved farming plan");
-    require(!args.strength || *args.strength == saved.strength, "--strength differs from the saved farming plan");
-    require(!args.farming_reader || (*args.farming_reader == "cached") == (saved.reader == group_grow::FarmingReader::cached),
-        "--farming-reader differs from the saved farming plan");
-    require(!args.farming_objective || (*args.farming_objective == "latency") == (saved.objective == group_grow::FarmingObjective::latency),
-        "--farming-objective differs from the saved farming plan");
-    require(!args.farming_cpu_work_weight || static_cast<long double>(*args.farming_cpu_work_weight) == saved.cpu_work_weight,
-        "--farming-cpu-work-weight differs from the saved farming plan");
-    require(!args.farming_io_work_weight || static_cast<long double>(*args.farming_io_work_weight) == saved.io_work_weight,
-        "--farming-io-work-weight differs from the saved farming plan");
-    require(!args.farming_max_eligible_groups || *args.farming_max_eligible_groups == saved.max_eligible_families_per_resource,
-        "--farming-max-eligible-groups differs from the saved farming plan");
-    require(!args.farming_cores || *args.farming_cores == saved.harvester_cores, "--farming-cores differs from the saved farming plan");
-    require(!args.farming_lookup_workers || *args.farming_lookup_workers == saved.lookup_workers,
-        "--farming-lookup-workers differs from the saved farming plan");
-    require(!args.farming_memory || *args.farming_memory == saved.memory_bytes, "--farming-memory-bytes differs from the saved farming plan");
-    require(!args.farming_index_cache || *args.farming_index_cache == saved.index_cache_bytes,
-        "--farming-index-cache-bytes differs from the saved farming plan");
-    require(!args.farming_filter_bits || *args.farming_filter_bits == group_grow::farming_filter_bits(saved),
-        "--farming-filter-bits differs from the saved farming plan");
-    require(!args.farming_future_filter_bits || *args.farming_future_filter_bits == group_grow::farming_filter_bits(saved, true),
-        "--farming-future-filter-bits differs from the saved farming plan");
-    require(!args.farming_chain_us || static_cast<long double>(*args.farming_chain_us) / 1000000 == saved.chain_seconds_per_member,
-        "--farming-chain-us-per-member differs from the saved farming plan");
-    require(!args.farming_index_ns || static_cast<long double>(*args.farming_index_ns) / 1000000000 == saved.index_seconds_per_entry,
-        "--farming-index-ns-per-entry differs from the saved farming plan");
-    require(!args.farming_deadline_ms || static_cast<long double>(*args.farming_deadline_ms) / 1000 == saved.deadline_seconds,
-        "--farming-deadline-ms differs from the saved farming plan");
-    require(!args.group_auto || !saved.group_members_override, "--group-members auto differs from the saved farming plan");
-    require(!args.group_members || args.group_members == saved.group_members_override,
-        "--group-members differs from the saved farming plan");
-    require(!args.collection || (saved.collection_order != group_grow::FarmingCollectionOrder::automatic && *args.collection == saved.collection_override),
-        "--collection differs from the saved farming plan");
-    if (args.farming_profile)
-    {
-        auto contextual = args;
-        if (!contextual.k) contextual.k = saved.k;
-        if (!contextual.strength) contextual.strength = saved.strength;
-        auto requested = farming_configuration(contextual);
-        auto expected = saved;
-        requested.k = expected.k;
-        requested.strength = expected.strength;
-        requested.group_members_override = expected.group_members_override;
-        requested.collection_slots_override = expected.collection_slots_override;
-        requested.collection_order = expected.collection_order;
-        requested.collection_override = expected.collection_override;
-        requested.filter_bits = uint8_t(group_grow::farming_filter_bits(requested));
-        requested.future_filter_bits = uint8_t(group_grow::farming_filter_bits(requested, true));
-        expected.filter_bits = uint8_t(group_grow::farming_filter_bits(expected));
-        expected.future_filter_bits = uint8_t(group_grow::farming_filter_bits(expected, true));
-        require(requested == expected,
-            "harvester profile differs from the saved farming plan; resume preserves the reviewed profile");
-    }
-}
-group_grow::FarmingProfile farming_profile(Arguments const& args, group_grow::FarmingConfig const& config)
-{
-    auto profile = args.farming_profile ? *args.farming_profile : group_grow::FarmingProfile{};
-    profile.config = config;
-    if (profile.source == "assumed" && (args.farming_reader || args.farming_objective || args.farming_cores ||
-        args.farming_lookup_workers || args.farming_memory || args.farming_index_cache || args.farming_filter_bits ||
-        args.farming_future_filter_bits || args.farming_deadline_ms || args.farming_chain_us || args.farming_index_ns ||
-        args.farming_cpu_work_weight || args.farming_io_work_weight || args.farming_max_eligible_groups))
-        profile.source = "explicit inputs with model assumptions";
-    return profile;
-}
 std::optional<group_grow::FarmingMemberRange> sampled_farming_member_range(group_grow::FarmingState const& state)
 {
     auto const& config = state.config;
@@ -10737,36 +10704,6 @@ struct FarmingJob
     }
 };
 
-class ReplotContentCache
-{
-    struct Entry
-    {
-        stream_state::Stamp stamp;
-        file_io::DurableIdentity owner;
-        std::string digest;
-    };
-    std::map<uint64_t, Entry> files_;
-    size_t limit_ = 0;
-public:
-    uint64_t allowance(uint64_t groups, uint64_t available)
-    {
-        // One map node, two bounded native ID strings and a SHA-256 string.
-        constexpr uint64_t entry_bytes = 1024;
-        limit_ = size_t(std::min({groups, available / entry_bytes, uint64_t(256)}));
-        if (files_.size() > limit_) files_.clear();
-        return limit_ * entry_bytes;
-    }
-    bool contains(uint64_t batch, stream_state::Stamp const& stamp, file_io::DurableIdentity const& owner, std::string_view digest) const
-    {
-        auto const it = files_.find(batch);
-        return it != files_.end() && it->second.stamp == stamp && it->second.owner == owner && it->second.digest == digest;
-    }
-    void remember(uint64_t batch, stream_state::Stamp const& stamp, file_io::DurableIdentity const& owner, std::string_view digest)
-    {
-        if (files_.size() < limit_ || files_.contains(batch))
-            files_.insert_or_assign(batch, Entry{stamp, owner, std::string(digest)});
-    }
-};
 struct ReplotRestoreSite
 {
     fs::path const& destination;
@@ -10786,35 +10723,6 @@ struct CheckedReplotFile
 CheckedReplotFile check_replot_output_stamp(fs::path const&, stream_state::Stamp const&,
     file_io::DurableIdentity const&, bool = false, std::string_view = {}, std::function<bool()> const& = {},
     ReplotRestoreSite const* = nullptr, bool status_only = false);
-// A private job envelope and its embedded public review have separate checksums.
-// The journal always refers to the original review and its assignment, even
-// when a controller or a destination supplies its protected local envelope.
-group_grow::FarmingStateFile read_replot_review_record(fs::path const& path, uint64_t memory_limit,
-    std::optional<group_grow::ReplotJob>& job, fs::path& private_review)
-{
-    auto file = group_grow::read_farming_state(path, memory_limit);
-    if (file.body.starts_with("ordinary-group-replot-job-v1\n"))
-    {
-        group_grow::farm::inventory_detail::RootHandle parent(path.parent_path());
-        private_review = parent.path / path.filename();
-        group_grow::FarmingMetadataDirectory metadata(parent.path.parent_path(), false);
-        require(metadata.path / "grow-replot.review" == private_review && metadata.private_pin,
-            "private migration jobs must be opened through their destination's .xchplot2/grow-replot.review");
-        group_grow::farm::inventory_detail::SourceHandle source(*metadata.private_pin, "grow-replot.review");
-        auto const info = group_grow::farm::inventory_detail::stat(source.handle);
-#ifdef _WIN32
-        pos2gpu::validate_private_file_handle(file_io::handle(source.handle.fd), false);
-#else
-        require(info.st_uid == ::geteuid() && !(info.st_mode & 0077), "private migration job must have owner-only permissions");
-#endif
-        require(info.st_nlink == 1 && group_grow::farm::inventory_detail::stamp(info) == file.stamp,
-            "private migration job changed while loading");
-        job = group_grow::parse_replot_job(file.body, memory_limit);
-        file.body = job->review; file.digest = job->bindings.review_digest;
-        metadata.check();
-    }
-    return file;
-}
 struct FarmingMigrationOutputs
 {
     struct Completed { group_grow::ReplotReceipt receipt; uint16_t members = 0; };
@@ -11081,7 +10989,7 @@ group_grow::FarmingScratchPolicy farming_scratch_arguments(Arguments& args, grou
     for (size_t i = 0; i < directories.size(); ++i)
     {
         auto& path = directories[i];
-        require(!exclusions.contains(path), "excluded destination owns scratch for the saved farming job: " + file_io::path_text(path));
+        require(!exclusions.excludes_directory(path), "excluded destination owns scratch for the saved farming job: " + file_io::path_text(path));
         if (!selected && (args.replot_status || args.policy_only)) continue;
         if (!fs::is_directory(path))
         {
@@ -11127,14 +11035,11 @@ void select_writable_farming_destinations(Arguments& args, std::vector<fs::path>
     group_grow::FarmingPathExclusions const excluded(args.excluded_destinations);
     std::erase_if(paths, [&](auto const& path) {
         if (skip_unwritable_farming_directory(args, path)) return true;
-        if (!excluded.empty())
-            for (auto const& backing : group_grow::file_placement(path).backing_directories)
-                if (excluded.contains(backing))
-                {
-                    args.skipped_destinations[path] = "the share can place a new file on excluded storage at " + file_io::path_text(backing) +
-                        ". Select the permitted drive directories to use them";
-                    return true;
-                }
+        if (excluded.excludes_directory(path))
+        {
+            args.skipped_destinations[path] = "the share may place a new file on excluded storage. Select the permitted drive directories to use them";
+            return true;
+        }
         return false;
     });
     if (paths.empty())
@@ -11465,7 +11370,7 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
             if (saved.pool_public_key) args.pool_pk = saved.pool;
             else args.pool_ph = saved.pool;
         }
-        args.seed_owner = saved.seed_owner;
+        restore_seed_owner(args, saved.seed_owner);
         if (!args.k) args.k = saved.config.k;
         if (!args.strength) args.strength = saved.config.strength;
         if (!args.collection || (saved.config.collection_order == group_grow::FarmingCollectionOrder::fixed &&
@@ -11534,7 +11439,7 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         {
             auto const& directory = job.directories[i];
             auto const original = file_io::native_path(saved.directories[i].directory);
-            require(!exclusions.contains(directory) && (directory == original || !exclusions.contains(original)),
+            require(!exclusions.excludes_directory(directory) && (directory == original || !exclusions.excludes_directory(original)),
                 "excluded destination belongs to the saved farming job: " + file_io::path_text(directory));
         }
         if (!metadata_layout)
@@ -11732,6 +11637,27 @@ uint64_t farming_manifest_reservation(group_grow::FarmingState& state, uint64_t 
         group_grow::farming_owner_reservation(alignment));
     return sum(copies, sum(sum(state.update_reserved_bytes, state.progress_reserved_bytes), state.owner_reserved_bytes));
 }
+// Planning and replay both start each new interleave at the latest committed
+// position on that physical drive. A changed collection base starts over.
+auto farming_collection_cursors(FarmingJob const& job, FarmingRun const& run, std::span<size_t const> resources)
+{
+    std::map<size_t, std::tuple<uint64_t, uint64_t, uint8_t>> cursors;
+    auto const& config = run.state.config;
+    if (!job.saved || !job.policy_changed || config.collection_order != group_grow::FarmingCollectionOrder::consecutive)
+        return cursors;
+    for (size_t i = 0; i < job.saved->directories.size(); ++i)
+    {
+        auto const files = run.lanes[i].group_count();
+        if (!files || !group_grow::farming_member(run.state.directories[i])) continue;
+        auto const last = group_grow::farming_cohort(*job.saved, job.saved->directories[i], files - 1);
+        if (!last.layout.consecutive_collections || last.layout.collection_base != config.collection_override) continue;
+        auto const ordinal = files - 1 - last.first_file;
+        auto const offset = uint8_t(last.layout.collection(ordinal) + 1 - last.layout.collection_base);
+        auto& latest = cursors[resources[i]];
+        latest = std::max(latest, std::tuple{last.layout.schedule, last.layout.resource_file(ordinal), offset});
+    }
+    return cursors;
+}
 void revise_farming_policy(Arguments const& args, FarmingJob const& job, FarmingRun& run,
     std::span<group_grow::StorageDevice const> devices, std::span<std::string const> identities,
     std::map<std::string, uint64_t> const& space_available, std::map<std::string, uint64_t> const& allocated,
@@ -11818,9 +11744,7 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
     std::set<uint64_t> added_collection_lanes;
     if (state.config.collection_order == FarmingCollectionOrder::consecutive)
         added_collection_lanes.insert(resources.begin() + previous, resources.end());
-    // A successor keeps numbering from the latest committed position on its
-    // physical drive. Directories on that drive must share the same offset.
-    std::map<uint64_t, std::tuple<uint64_t, uint64_t, uint8_t>> collection_cursors;
+    auto const collection_cursors = farming_collection_cursors(job, run, resources);
     auto const sampled = farming_member_range(state);
     bool const larger_quota = (args.extend && !job.preview) || (before.capacity && (!state.capacity || state.capacity > before.capacity)) ||
         state.headroom < before.headroom || state.max_groups > before.max_groups || state.max_total_members > before.max_total_members;
@@ -11837,16 +11761,6 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         fresh[i] = parameters || i >= previous || added_collection_lanes.contains(resources[i]);
         if (fresh[i] && i < previous)
         {
-            if (first[i] && state.config.collection_order == FarmingCollectionOrder::consecutive) {
-                auto const last = farming_cohort(before, before.directories[i], first[i] - 1);
-                if (last.layout.consecutive_collections && last.layout.collection_base == state.config.collection_override) {
-                    auto const ordinal = first[i] - 1 - last.first_file;
-                    auto const offset = uint8_t(last.layout.collection(ordinal) + 1 - last.layout.collection_base);
-                    auto const cursor = std::tuple{last.layout.schedule, last.layout.resource_file(ordinal), offset};
-                    auto& latest = collection_cursors[resources[i]];
-                    latest = std::max(latest, cursor);
-                }
-            }
             if (d.cohorts.size() == d.cohorts.capacity())
                 cohort_growth = sum(cohort_growth, product(sum(d.cohorts.size(), 1), 2 * sizeof(FarmingCohort)));
             require(sum(run.metadata, cohort_growth) < args.max_ram, "farming cohort history exceeds --max-host-ram");
@@ -11987,16 +11901,8 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
                         auto selected = farming_plan(config, {future[i]}, args.max_ram - run.metadata);
                         config.group_members_override = selected.destinations.front().group_members;
                     }
-                    auto const group = config.group_members_override;
-                    uint64_t files = 0;
-                    if (group)
-                    {
-                        auto const member_bytes = farming_detail::member_bytes(config);
-                        auto const overhead = std::ldexp(2.0L, config.k - 6) + 256;
-                        auto const members = std::min(future[i].max_total_members,
-                            uint64_t(std::floor(future[i].capacity_bytes / (member_bytes + overhead / group))));
-                        files = std::min(future[i].max_groups, farming_detail::ceiling(members, group));
-                    }
+                    auto const width = config.group_members_override ? uint16_t(farming_detail::file_member_limit(config, future[i])) : 0;
+                    auto const files = farming_detail::fixed_count(config, future[i], width);
                     addition = farming_detail::candidate(config, future[i], files, d.layout.collection_slots,
                         d.layout.resource_rank, d.layout.resource_lanes);
                 }
@@ -12251,7 +12157,12 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
     if (job.preview) run->metadata = sum(run->metadata, product(job.preview->stamp.bytes, 4));
     run->memory_limit = args.max_ram;
     run->metadata_workers = args.workers ? unsigned(args.workers) : std::max(1u, group_grow::profile_detail::logical_cpus());
-    require(run->metadata < args.max_ram, "farming destination metadata exceeds --max-host-ram");
+    if (run->metadata >= args.max_ram)
+        throw std::runtime_error("farming destination metadata exceeds --max-host-ram. Records for " +
+            farming_count(directories.size(), "destination", "destinations") + " need " + farming_size(run->metadata) +
+            " before plotting. The current budget is " + farming_size(args.max_ram) +
+            ". Free host RAM or raise --max-host-ram if memory is available." +
+            (!job.saved && !job.preview ? " For a smaller job, select fewer destinations." : ""));
     group_grow::StorageProbeCache probes;
     std::vector<group_grow::StorageDevice> devices(directories.size());
     std::vector<std::string> identities(directories.size());
@@ -12266,11 +12177,12 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         if (present)
         {
             identities[i] = job.native_identity(directories[i]);
+            // A running job can see the original drive return on a new
+            // mount. Its saved identity stays authoritative on recovery.
             if (i < previous && !job.relocated.contains(i))
                 present = identities[i] == job.saved->directories[i].directory_identity;
-            else if (auto mount = args.implicit_mount_destinations.find(directories[i]); mount != args.implicit_mount_destinations.end())
-                require(mount->second == identities[i], "mounted destination changed after discovery: " + file_io::path_text(directories[i]) +
-                    ". Reconnect the selected drive and retry, or preview the current drives with plan");
+            else if (auto mount = args.discovered_mounts.find(directories[i]); mount != args.discovered_mounts.end())
+                group_grow::require_discovered_mount(directories[i], mount->second);
         }
         if (!present)
         {
@@ -12723,6 +12635,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         uint64_t schedule = 0;
         for (size_t i = 0; i < previous; ++i)
             schedule = std::max(schedule, sum(run->state.directories[i].layout.schedule, 1));
+        auto const collection_cursors = farming_collection_cursors(job, *run, resources);
         std::map<std::string, uint64_t> quotas;
         for (size_t i = 0; i < directories.size(); ++i)
         {
@@ -12759,6 +12672,8 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
                 auto candidate = group_grow::farming_detail::candidate(recorded, directory.storage,
                     directory.layout.files, directory.layout.collection_slots, directory.layout.resource_rank, directory.layout.resource_lanes);
                 candidate.schedule = job.policy_changed ? directory.layout.schedule : sum(schedule, resources[i]);
+                if (auto cursor = collection_cursors.find(resources[i]); cursor != collection_cursors.end())
+                    candidate.collection_offset = std::get<2>(cursor->second);
                 require(candidate == directory.layout && directory.identity_resources == resource_count &&
                     directory.identity_resource == resources[i] && directory.identity_epoch == run->state.revision - 1,
                     "saved farming preview initial assignment differs from its recorded inputs");
@@ -13550,16 +13465,6 @@ std::string replot_unload_reason(std::string_view reason)
     if (reason.find("memory") != reason.npos || reason.find("bound") != reason.npos) return "reader registry observation exceeded its bounded grant; retain old reservations";
     return "native reader registry observation is unavailable; retain old reservations";
 }
-group_grow::farm::InventoryLimits replot_inventory_limits(Arguments const& args)
-{
-    group_grow::farm::InventoryLimits limits;
-    limits.timeout_ms = args.farm_adapter_timeout_ms;
-    if (!args.farm_adapter_timeout_set) limits.rpc_timeout_ms = 30000;
-    limits.memory_bytes = args.max_ram / 8;
-    limits.max_output_bytes = limits.memory_bytes / 4;
-    limits.max_files = limits.memory_bytes / 1024;
-    limits.cancelled = args.cancelled; return limits;
-}
 std::string replot_storage_resource(group_grow::StorageDevice const& device)
 { return "storage:" + device.filesystem; }
 group_grow::farm::HarvesterAdapterOptions replot_adapter(Arguments const& args)
@@ -13571,23 +13476,6 @@ group_grow::farm::HarvesterAdapterOptions replot_adapter(Arguments const& args)
     options.host = group_grow::profile_detail::host_name(); options.harvester = options.host;
     options.limits = replot_inventory_limits(args);
     return options;
-}
-std::ifstream replot_text_file(fs::path const& path)
-{
-    std::ifstream file(path, std::ios::binary);
-    require(file.is_open(), "cannot open migration text input: " + file_io::path_text(path));
-    file.exceptions(std::ios::badbit); return file;
-}
-group_grow::farm::FarmAdapterTable replot_adapter_table(Arguments const& args)
-{
-    if (args.replot_local_profile)
-    {
-        std::istringstream file(*args.replot_local_profile);
-        return group_grow::farm::read_farm_adapters(file, replot_inventory_limits(args));
-    }
-    if (args.farming_profile_path.empty()) return {};
-    auto file = replot_text_file(args.farming_profile_path);
-    return group_grow::farm::read_farm_adapters(file, replot_inventory_limits(args));
 }
 std::string missing_replot_reader(Arguments const& args)
 {
@@ -13621,117 +13509,7 @@ group_grow::farm::HarvesterAdapterOptions replot_source_adapter(Arguments const&
     auto const table = replot_adapter_table(args);
     return table.routes.empty() ? replot_adapter(args) : group_grow::farm::resolve_source(table, root, plot);
 }
-using ReplotMetadataFile = std::pair<fs::path, stream_state::Stamp>;
-void replot_destination_coverage(Arguments const& args, group_grow::farm::FarmInventory const& inventory,
-    fs::path const& destination, std::span<ReplotMetadataFile const> metadata,
-    group_grow::farm::FarmInventory* record_metadata = nullptr)
-{
-    using namespace group_grow::farm;
-    auto const limits = replot_inventory_limits(args); auto const root_path = file_io::normalized_absolute(destination);
-    std::map<fs::path, size_t> catalog; uint64_t retained = 0;
-    for (size_t index = 0; index < inventory.plots.size(); ++index)
-    {
-        auto const& plot = inventory.plots[index]; auto const path = (file_io::native_path(inventory.roots.at(plot.root).path) /
-            file_io::native_path(plot.relative_path)).lexically_normal();
-        auto const relative = path.lexically_relative(root_path);
-        if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") continue;
-        retained = sum(retained, sum(product(path.native().size() + 1, 2), 256));
-        require(retained < limits.memory_bytes / 2, "destination coverage index exceeds its bounded memory grant");
-        require(catalog.emplace(path, index).second, "destination inventory repeats a path; capture a fresh inventory of the selected roots");
-    }
-    std::set<size_t> checked_roots;
-    for (size_t index = 0; index < inventory.roots.size(); ++index)
-    {
-        auto const& root = inventory.roots[index]; auto const path = file_io::native_path(root.path);
-        if (!group_grow::farming_mount_within(path, root_path)) continue;
-        inventory_detail::RootHandle pin(path); pin.matches(root); checked_roots.insert(index);
-    }
-    // Cover the entire destination filesystem, including its reviewed subdirectories.
-    // The scan delegates mounted child filesystems to their own reviewed roots.
-    std::array<fs::path, 1> const roots{root_path}; auto observed = scan_farm_inventory(roots, limits, inventory.roots);
-    require(sum(retained, farm_inventory_memory(observed)) < limits.memory_bytes,
-        "destination coverage scan exceeds its bounded memory grant");
-    for (auto plot : observed.plots)
-    {
-        auto const path = root_path / file_io::native_path(plot.relative_path);
-        auto const supplied = std::find_if(metadata.begin(), metadata.end(), [&](auto const& file)
-        { return file_io::normalized_absolute(file.first) == path; });
-        auto const at = catalog.find(path);
-        if (supplied == metadata.end() && at != catalog.end())
-        {
-            auto const& saved = inventory.plots.at(at->second);
-            if (checked_roots.insert(saved.root).second)
-            { auto const& original = inventory.roots.at(saved.root); inventory_detail::RootHandle pin(file_io::native_path(original.path)); pin.matches(original); }
-            require(plot.identity.stamp.inode && matches_inventory_identity(saved.identity, plot.identity),
-                "destination entry changed since inventory; inventory this destination first");
-            continue;
-        }
-        require(supplied != metadata.end() && plot.identity.stamp == supplied->second,
-            "destination contains unreviewed data at " + file_io::path_text(path) + ". Inventory this destination first");
-        if (record_metadata)
-        {
-            plot.status = "non-plot";
-            plot.reason = "explicit typed inventory/profile input retained by the reviewed migration";
-            require(!plot.header_validated, "typed migration metadata unexpectedly contains a plot header");
-            if (at != catalog.end())
-            {
-                auto const& saved = record_metadata->plots.at(at->second); plot.root = saved.root; plot.relative_path = saved.relative_path;
-            }
-            else
-            {
-                auto root_at = record_metadata->roots.end();
-                for (auto at = record_metadata->roots.begin(); at != record_metadata->roots.end(); ++at)
-                {
-                    auto const candidate = file_io::native_path(at->path);
-                    if (group_grow::farming_mount_within(path, candidate) &&
-                        (root_at == record_metadata->roots.end() || group_grow::farming_mount_within(candidate, file_io::native_path(root_at->path))))
-                        root_at = at;
-                }
-                if (root_at == record_metadata->roots.end())
-                { require(record_metadata->roots.size() < limits.max_roots, "too many destination metadata roots");
-                  record_metadata->roots.push_back(observed.roots.front()); root_at = std::prev(record_metadata->roots.end()); }
-                plot.root = size_t(root_at - record_metadata->roots.begin());
-                auto const owner = file_io::native_path(root_at->path);
-                plot.relative_path.clear();
-                for (auto part = std::next(path.begin(), std::distance(owner.begin(), owner.end())); part != path.end(); ++part)
-                {
-                    if (!plot.relative_path.empty()) plot.relative_path.push_back('/');
-                    plot.relative_path += file_io::path_text(*part);
-                }
-            }
-            auto const& root = record_metadata->roots.at(plot.root);
-            inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root);
-            require(root.device == plot.identity.stamp.device,
-                "destination metadata native device changed; refresh this destination inventory before reviewing new metadata");
-            // Fresh observations cannot retrospectively give a legacy root
-            // generation authority over either its old files or new metadata.
-            if (!file_io::has_durable_identity(root.durable)) plot.identity.durable = {};
-            auto const replaced_memory = at == catalog.end() ? 0 : inventory_detail::plot_memory(record_metadata->plots.at(at->second));
-            require((at != catalog.end() || record_metadata->plots.size() < limits.max_files) &&
-                sum(farm_inventory_memory(*record_metadata) - replaced_memory, inventory_detail::plot_memory(plot)) < limits.memory_bytes,
-                "typed metadata observations exceed the inventory memory grant");
-            if (at != catalog.end()) record_metadata->plots.at(at->second) = std::move(plot);
-            else record_metadata->plots.push_back(std::move(plot));
-            if (record_metadata->version < 3)
-                record_metadata->version = std::any_of(record_metadata->roots.begin(), record_metadata->roots.end(), [](auto const& value)
-                    { return file_io::has_durable_identity(value.durable); }) ? 2 : 1;
-        }
-    }
-    for (auto const& file : metadata)
-        require(stream_state::stamp(file.first) == file.second, "supplied migration metadata changed during destination coverage");
-}
-std::vector<group_grow::farm::Remaining> replot_inventory_counts(group_grow::farm::FarmInventory const& inventory)
-{
-    std::map<std::string, uint64_t> counts;
-    for (auto const& plot : inventory.plots) if (!plot.alias_of && !replot_nonplot(plot))
-    {
-        require(!plot.workload_id.empty(), "every plot or opaque data entry requires a reviewed farm_resources workload assignment");
-        counts[plot.workload_id] = sum(counts[plot.workload_id], 1);
-    }
-    std::vector<group_grow::farm::Remaining> result;
-    for (auto const& [workload, count] : counts) result.push_back({workload, count});
-    return result;
-}
+using group_grow::farm::ReplotDestinationCoverage;
 std::optional<group_grow::farm::Profile> replot_setup_resources(Arguments const& args)
 {
     using namespace group_grow; using namespace group_grow::farm; using namespace group_grow::profile_detail;
@@ -13839,6 +13617,7 @@ group_grow::farm::FarmInventory inspect_farm_inventory(Arguments const& args)
     if (roots.empty())
     { roots.push_back(args.target); roots.insert(roots.end(), args.destinations.begin(), args.destinations.end()); }
     auto inventory = scan_farm_inventory(roots, replot_inventory_limits(args));
+    check_discovered_mounts(args);
     auto const adapters = replot_adapter_table(args);
     std::vector<ResourcePreparationFact> reader_facts;
     if (!adapters.routes.empty()) observe_harvester_inventory(inventory, adapters, &reader_facts);
@@ -13917,6 +13696,23 @@ int print_farm_inventory(Arguments const& args)
     }
     return 0;
 }
+// Portable reviews bind the layout. The command that starts the fill
+// must carry local execution limits separately, without copying plot keys.
+void append_farming_compute(std::vector<std::string>& command, Arguments const& args)
+{
+    if (args.max_ram_set)
+        command.insert(command.end(), {"--max-host-ram", std::to_string(args.max_ram_limit ? args.max_ram_limit : args.max_ram)});
+    if (!args.devices.empty()) command.insert(command.end(), {"--devices", args.devices});
+    else
+    {
+        if (args.backend != "auto") command.insert(command.end(), {"--backend", args.backend});
+        if (args.backend != "cpu" && args.device_set)
+            command.insert(command.end(), {"--device", args.device_pci.empty() ? std::to_string(args.device) : args.device_pci});
+    }
+    if (args.tier != "auto") command.insert(command.end(), {"--tier", args.tier});
+    if (args.construction != "auto") command.insert(command.end(), {"--construction", args.construction});
+    for (auto const& [key, value] : args.compute_settings) command.insert(command.end(), {key, value});
+}
 void append_replot_arguments(std::vector<std::string>& command, Arguments const& args,
     group_grow::FarmingConfig const& config, fs::path const& profile, bool fresh)
 {
@@ -13929,18 +13725,12 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
         "--cache-release", args.cache_release ? "on" : "off"});
     auto limit = [&](char const* option, uint64_t value, uint64_t omitted)
     { if (value != omitted) command.insert(command.end(), {option, std::to_string(value)}); };
-    if (args.max_ram_set) command.insert(command.end(), {"--max-host-ram", std::to_string(args.max_ram_limit ? args.max_ram_limit : args.max_ram)});
     limit("--workers", args.workers, 0); limit("--capacity-bytes", args.capacity, 0);
     limit("--temp-capacity-bytes", args.temporary_capacity, 0);
     limit("--max-groups", args.max_groups, UINT64_MAX); limit("--max-total-members", args.max_total_members, UINT64_MAX);
     limit("--group-members", args.group_members, 0);
-    if (args.backend != "auto") command.insert(command.end(), {"--backend", args.backend});
-    if (!args.devices.empty()) command.insert(command.end(), {"--devices", args.devices});
-    else if (args.backend != "cpu" && args.device_set) command.insert(command.end(), {"--device", args.device_pci.empty() ? std::to_string(args.device) : args.device_pci});
-    if (args.tier != "auto") command.insert(command.end(), {"--tier", args.tier});
     if (args.collection) command.insert(command.end(), {"-g", std::to_string(*args.collection)});
-    if (args.construction != "auto") command.insert(command.end(), {"--construction", args.construction});
-    for (auto const& [key, value] : args.compute_settings) command.insert(command.end(), {key, value});
+    append_farming_compute(command, args);
     for (auto const& path : args.temporary) command.insert(command.end(), {"--temp-dir", file_io::path_text(path)});
     if (fresh)
     {
@@ -14246,38 +14036,6 @@ int print_replot_setup(Arguments const& args)
     }
     return 0;
 }
-struct ReplotInputs
-{
-    group_grow::ReplotReview review;
-    group_grow::farm::FarmInventory inventory;
-    group_grow::farm::Profile resources;
-    std::optional<group_grow::farm::Profile> execution_resources;
-    struct StorageBinding
-    {
-        std::string path, reviewed_filesystem;
-        group_grow::StorageDevice current;
-        uint64_t reviewed_device = 0, current_device = 0, inode = 0;
-        size_t owner = 0;
-        bool owned = false;
-    };
-    std::vector<StorageBinding> storage_bindings;
-    std::map<std::string, std::string> current_filesystems;
-    std::map<std::string, std::string> saved_subvolumes;
-    std::string digest;
-    std::string policy_digest;
-    std::string origin_review_body;
-    std::string native_scope_error;
-    bool allow_missing_roots = false;
-    std::optional<group_grow::ReplotRevalidation> revalidation;
-    std::optional<stream_state::Stamp> stamp;
-    std::optional<group_grow::ReplotJob> job;
-    std::vector<uint64_t> private_job_allocations;
-    std::optional<ReplotMetadataFile> preparation_binding;
-    uint64_t memory_bytes = 0;
-    bool mapping_search_exhausted = false;
-    mutable ReplotContentCache verified_content;
-};
-using ReplotStorageCapacity = std::function<bool(size_t, std::map<std::string, uint64_t> const&, std::span<uint64_t const>)>;
 ReplotStorageCapacity replot_storage_capacity(Arguments const&, ReplotInputs const&, group_grow::farm::NativeRequest const&);
 std::vector<fs::path> replot_temporary(Arguments const& args, group_grow::ReplotReview const& review,
     fs::path const& output = {}, bool allow_missing_roots = false)
@@ -14325,24 +14083,6 @@ std::vector<fs::path> replot_temporary(Arguments const& args, group_grow::Replot
     }
     return paths;
 }
-group_grow::farm::Profile const& replot_resources(ReplotInputs const& inputs)
-{ return inputs.execution_resources ? *inputs.execution_resources : inputs.resources; }
-std::optional<group_grow::ReplotVerification> const& replot_verification_override(ReplotInputs const& inputs)
-{ return inputs.revalidation && inputs.revalidation->verification ? inputs.revalidation->verification : inputs.review.verification; }
-group_grow::ReplotVerification replot_verification(ReplotInputs const& inputs)
-{ return group_grow::replot_verification_policy(replot_verification_override(inputs)); }
-group_grow::ReplotVerification requested_replot_verification(Arguments const& args)
-{
-    group_grow::ReplotVerification result;
-    if (args.replot_verification == "strict") result.mode = group_grow::ReplotVerificationMode::strict;
-    else if (args.replot_verification == "sampled")
-    {
-        result.mode = group_grow::ReplotVerificationMode::sampled;
-        result.first_groups = args.replot_proof_first_groups.value_or(1);
-        result.every_groups = args.replot_proof_every_groups.value_or(0);
-    }
-    group_grow::validate_replot_verification(result); return result;
-}
 void write_replot_verification_json(std::ostream& out, ReplotInputs const& inputs)
 {
     auto const policy = replot_verification(inputs);
@@ -14350,318 +14090,8 @@ void write_replot_verification_json(std::ostream& out, ReplotInputs const& input
         << ",\"first_groups\":" << policy.first_groups << ",\"every_groups\":" << policy.every_groups
         << ",\"legacy_required_proofs\":" << (replot_verification_override(inputs) ? "false" : "true") << '}';
 }
-std::string const& replot_filesystem(ReplotInputs const& inputs, std::string const& reviewed)
-{
-    auto const at = inputs.current_filesystems.find(reviewed);
-    return at == inputs.current_filesystems.end() ? reviewed : at->second;
-}
-std::string const& replot_filesystem(ReplotInputs const& inputs, std::string const& path, std::string const& filesystem)
-{
-    auto const at = inputs.saved_subvolumes.find(path);
-    return replot_filesystem(inputs, at == inputs.saved_subvolumes.end() ? filesystem : at->second);
-}
-std::string const& replot_filesystem(ReplotInputs const& inputs, group_grow::FarmingDirectory const& directory)
-{ return replot_filesystem(inputs, directory.directory, directory.filesystem); }
-std::string const& replot_filesystem(ReplotInputs const& inputs, group_grow::farm::InventoryRoot const& root)
-{ return replot_filesystem(inputs, root.path, root.storage.filesystem); }
-uint64_t replot_receipt_native_memory(group_grow::ReplotReview const& review)
-{ return review.owned_roots.empty() ? 0 : product(review.batches.size(), 2048); }
 using group_grow::replot_root_available;
 using group_grow::replot_destination_available;
-void bind_replot_execution_resources(Arguments const& args, ReplotInputs& inputs)
-{
-    using namespace group_grow; using namespace group_grow::farm;
-    inputs.execution_resources.reset(); inputs.storage_bindings.clear(); inputs.current_filesystems.clear(); inputs.saved_subvolumes.clear();
-    resource_detail::Graph original(inputs.resources);
-    uint64_t alias_bytes = 0;
-    auto saved_volume = [&](std::string const& path, std::string const& filesystem, std::string const& identity) -> std::string const&
-    {
-        auto volume = capacity_detail::saved_btrfs_subvolume(filesystem, identity);
-        if (!volume) return filesystem;
-        auto [at, fresh] = inputs.saved_subvolumes.try_emplace(path, std::move(*volume));
-        if (fresh)
-        {
-            alias_bytes = sum(alias_bytes, sum(256, product(at->first.capacity() + at->second.capacity(), 4)));
-            require(alias_bytes < args.max_ram, "saved Btrfs subvolume bindings exceed --max-host-ram");
-        }
-        return at->second;
-    };
-    auto bind = [&](InventoryRoot const& saved, size_t owner, bool owned)
-    {
-        check_cancel(args);
-        if (inputs.allow_missing_roots && !replot_root_available(saved))
-        { saved_volume(saved.path, saved.storage.filesystem, saved.directory_identity); return; }
-        inventory_detail::RootHandle pin(file_io::native_path(saved.path)); pin.matches(saved);
-        auto const current = inventory_detail::stat(pin.handle); auto storage = storage_device(pin.path); pin.matches(saved);
-        auto const& scope = saved.storage.filesystem == storage.filesystem ? saved.storage.filesystem :
-            saved_volume(saved.path, saved.storage.filesystem, saved.directory_identity);
-        auto [pool, fresh] = inputs.current_filesystems.emplace(scope, storage.filesystem);
-        require(fresh || pool->second == storage.filesystem, "one reviewed filesystem resolved to different current physical pools");
-        auto const found = std::find_if(inputs.storage_bindings.begin(), inputs.storage_bindings.end(), [&](auto const& item) { return item.path == saved.path; });
-        if (found != inputs.storage_bindings.end())
-        {
-            require(found->current_device == uint64_t(current.st_dev) && found->inode == uint64_t(current.st_ino) &&
-                found->current.filesystem == storage.filesystem && found->current.drives == storage.drives,
-                "reviewed root roles resolved to different native objects or storage");
-        }
-        auto const resource = original.find("storage:" + saved.storage.filesystem);
-        auto const& physical = original.resources.at(resource);
-        require(physical.kind == ResourceKind::storage && physical.host == inputs.resources.native.host,
-            "reviewed root storage belongs to another physical host or resource kind");
-        auto alias = [&](std::string name)
-        {
-            auto const at = original.names.find(name);
-            if (at != original.names.end() && at->second == resource) return;
-            if (!inputs.execution_resources) inputs.execution_resources = inputs.resources;
-            auto& values = inputs.execution_resources->resources;
-            auto target = std::find_if(values.begin(), values.end(), [&](auto const& item) { return item.id == physical.id; });
-            require(target != values.end(), "reviewed storage resource disappeared while binding current native roots");
-            if (std::find(target->aliases.begin(), target->aliases.end(), name) == target->aliases.end())
-            {
-                alias_bytes = sum(alias_bytes, sum(2 * sizeof(std::string) + 64, name.capacity()));
-                require(alias_bytes < args.max_ram, "current native storage aliases exceed --max-host-ram");
-                target->aliases.push_back(std::move(name));
-            }
-        };
-        alias("storage:" + storage.filesystem);
-        if (storage.drives.empty()) alias("storage:unknown:" + inputs.resources.native.host);
-        else for (auto const& drive : storage.drives) alias("drive:" + drive);
-        for (auto const& drive : storage.aliases) alias("drive:" + drive);
-        if (found == inputs.storage_bindings.end()) inputs.storage_bindings.push_back({saved.path, saved.storage.filesystem, std::move(storage), saved.device,
-            uint64_t(current.st_dev), uint64_t(current.st_ino), owner, owned});
-    };
-    for (size_t index = 0; index < inputs.inventory.roots.size(); ++index) bind(inputs.inventory.roots[index], index, false);
-    for (size_t index = 0; index < inputs.review.owned_roots.size(); ++index) bind(inputs.review.owned_roots[index], index, true);
-    for (size_t lane = 0; lane < inputs.review.farm.directories.size(); ++lane)
-    {
-        auto const& directory = inputs.review.farm.directories[lane];
-        if (inputs.allow_missing_roots && (!fs::is_directory(file_io::native_path(directory.directory)) ||
-            farming_directory_identity(file_io::native_path(directory.directory)) != directory.directory_identity))
-        { saved_volume(directory.directory, directory.filesystem, directory.directory_identity); continue; }
-        require(farming_directory_identity(file_io::native_path(directory.directory)) == directory.directory_identity,
-            "reviewed destination directory changed");
-        if (inputs.review.owned_roots.empty())
-        {
-            auto const current = storage_device(file_io::native_path(directory.directory)).filesystem;
-            if (current != directory.filesystem) saved_volume(directory.directory, directory.filesystem, directory.directory_identity);
-            require(capacity_detail::same_saved_volume(directory.filesystem, directory.directory_identity, current),
-                "legacy destination has no prospective native owner for changed storage; restore its original mount before recovery");
-        }
-    }
-    if (inputs.execution_resources) resource_detail::validate(*inputs.execution_resources);
-}
-void check_replot_execution_resources(Arguments const& args, ReplotInputs const& inputs,
-    std::set<std::string_view>* deferred_roots = nullptr)
-{
-    using namespace group_grow; using namespace group_grow::farm;
-    auto unavailable = [&](InventoryRoot const& root)
-    {
-        if (!inputs.allow_missing_roots || replot_root_available(root)) return false;
-        if (deferred_roots) deferred_roots->insert(root.directory_identity);
-        return true;
-    };
-    for (auto const& root : inputs.inventory.roots)
-    { check_cancel(args); if (unavailable(root)) continue;
-      inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root); }
-    for (auto const& root : inputs.review.owned_roots)
-    { check_cancel(args); if (unavailable(root)) continue;
-      inventory_detail::RootHandle pin(file_io::native_path(root.path)); pin.matches(root); }
-    for (auto const& binding : inputs.storage_bindings)
-    {
-        check_cancel(args); auto const& owner = binding.owned ? inputs.review.owned_roots.at(binding.owner) : inputs.inventory.roots.at(binding.owner);
-        if (inputs.allow_missing_roots && !replot_root_available(owner)) continue;
-        inventory_detail::RootHandle pin(file_io::native_path(binding.path)); pin.matches(owner); auto const current = inventory_detail::stat(pin.handle);
-        auto const storage = storage_device(pin.path); pin.matches(owner);
-        require(uint64_t(current.st_dev) == binding.current_device && uint64_t(current.st_ino) == binding.inode &&
-            storage.filesystem == binding.current.filesystem && storage.drives == binding.current.drives &&
-            storage.nonrotating == binding.current.nonrotating && storage.rotating == binding.current.rotating,
-            "migration native root or physical storage changed during execution; stop and resume from its reviewed plan");
-    }
-}
-std::vector<uint64_t> rank_replot_sources(group_grow::farm::Profile const& profile,
-    group_grow::farm::FarmInventory const& inventory, std::vector<uint64_t> const& candidates, uint64_t memory_limit,
-    uint64_t maximum_batch_files = UINT64_MAX, uint64_t maximum_bytes = 0)
-{
-    using namespace group_grow::farm;
-    // Exact index reservations cover the input, partitions, result and the
-    // largest stable-sort scratch. Profile-sized assessment data and workload
-    // maps/victim copies have separate conservative allowances.
-    uint64_t memory = sum(sum(product(candidates.capacity(), sizeof(uint64_t)), product(candidates.size(), 3 * sizeof(uint64_t))),
-        product(profile_memory(profile), 4));
-    require(memory < memory_limit, "migration ranking exceeds its bounded memory grant");
-    struct Partition { size_t count = 0; bool ranked = false; std::vector<uint64_t> indices; };
-    std::map<std::string, Partition> partitions;
-    for (auto index : candidates) ++partitions[inventory.plots.at(size_t(index)).workload_id].count;
-    for (auto& [workload, partition] : partitions)
-    {
-        memory = sum(memory, sum(sizeof(decltype(partitions)::value_type) + 64 + 4 * sizeof(Victim) + 4 * sizeof(RankedVictim) + 256,
-            product(workload.capacity() + 1, 16)));
-        require(memory < memory_limit, "migration workload ranking exceeds its bounded memory grant");
-        partition.indices.reserve(partition.count);
-    }
-    for (auto index : candidates) partitions.at(inventory.plots.at(size_t(index)).workload_id).indices.push_back(index);
-    Stage stage; stage.name = "existing-farm-ranking"; stage.scope_complete = true; stage.remaining = replot_inventory_counts(inventory);
-    auto const assessed = assess_stage(profile, stage); std::string bottleneck; long double worst = -1;
-    for (auto const& margin : assessed.margins)
-    {
-        long double const occupancy = margin.capacity ? static_cast<long double>(margin.occupied_units) / margin.capacity : 2;
-        uint64_t const deadline = margin.deadline_us ? margin.deadline_us : margin.period_us;
-        long double const service = deadline ? static_cast<long double>(margin.drain_us) / deadline : 0;
-        long double const pressure = std::max(occupancy, service);
-        if (pressure > worst) { worst = pressure; bottleneck = margin.resource; }
-    }
-    // Score the relief available in one replacement batch. All candidates
-    // remain in the ranked result for the subsequent batch assignments.
-    require(maximum_batch_files, "migration ranking requires a positive actionable source count");
-    std::vector<Victim> victims; victims.reserve(partitions.size());
-    for (auto& [workload, partition] : partitions)
-    {
-        auto& indices = partition.indices;
-        std::stable_sort(indices.begin(), indices.end(), [&](uint64_t a, uint64_t b)
-        { return inventory.plots[size_t(a)].identity.allocated_bytes > inventory.plots[size_t(b)].identity.allocated_bytes; });
-        Victim victim; victim.id = victim.workload = workload; victim.count = 0; bool allocated = false;
-        for (auto index : indices)
-        {
-            auto const bytes = inventory.plots[size_t(index)].identity.allocated_bytes; allocated = allocated || bytes;
-            if (victim.count == maximum_batch_files || (maximum_bytes && bytes > maximum_bytes - victim.physical_bytes)) continue;
-            victim.physical_bytes = sum(victim.physical_bytes, bytes); ++victim.count;
-        }
-        require(allocated, "retirement candidates include files without independently allocated bytes");
-        if (victim.physical_bytes) victims.push_back(std::move(victim));
-    }
-    auto const ranked = rank_victims(profile, stage, victims, bottleneck); std::vector<uint64_t> result; result.reserve(candidates.size());
-    for (auto const& group : ranked)
-    {
-        auto& indices = partitions.at(group.victim.workload).indices;
-        partitions.at(group.victim.workload).ranked = true;
-        result.insert(result.end(), indices.begin(), indices.end());
-    }
-    for (auto const& [workload, partition] : partitions) if (!partition.ranked)
-        result.insert(result.end(), partition.indices.begin(), partition.indices.end());
-    require(result.size() == candidates.size(), "retirement candidates include files without independently allocated bytes"); return result;
-}
-void replot_input_memory(ReplotInputs& inputs, Arguments const& args)
-{
-    inputs.memory_bytes = sum(group_grow::farm::farm_inventory_memory(inputs.inventory),
-        group_grow::farm::profile_memory(inputs.resources));
-    if (inputs.execution_resources) inputs.memory_bytes = sum(inputs.memory_bytes, group_grow::farm::profile_memory(*inputs.execution_resources));
-    inputs.memory_bytes = sum(inputs.memory_bytes, product(inputs.storage_bindings.capacity(), sizeof(ReplotInputs::StorageBinding)));
-    inputs.memory_bytes = sum(inputs.memory_bytes, product(inputs.private_job_allocations.capacity(), sizeof(uint64_t)));
-    for (auto const& binding : inputs.storage_bindings)
-    {
-        inputs.memory_bytes = sum(inputs.memory_bytes, product(binding.path.capacity() + binding.reviewed_filesystem.capacity() +
-            storage_snapshot_bytes(binding.current) - sizeof(group_grow::StorageDevice), 4));
-    }
-    for (auto const& [reviewed, current] : inputs.current_filesystems)
-        inputs.memory_bytes = sum(inputs.memory_bytes, sum(256, product(reviewed.capacity() + current.capacity(), 4)));
-    for (auto const& [path, volume] : inputs.saved_subvolumes)
-        inputs.memory_bytes = sum(inputs.memory_bytes, sum(256, product(path.capacity() + volume.capacity(), 4)));
-    inputs.memory_bytes = sum(inputs.memory_bytes, product(inputs.review.inventory_json.capacity() + inputs.review.resources_json.capacity(), 4));
-    inputs.memory_bytes = sum(inputs.memory_bytes, sum(product(inputs.review.sources.capacity(), 16), product(inputs.review.batches.capacity(), sizeof(group_grow::ReplotBatch) * 4)));
-    inputs.memory_bytes = sum(inputs.memory_bytes, product(inputs.review.farm.directories.size(), mib));
-    for (auto const& directory : inputs.review.farm.directories)
-        inputs.memory_bytes = sum(inputs.memory_bytes, group_grow::farming_metadata_memory_bound(
-            file_io::native_path(directory.directory), inputs.review.farm.job_id));
-    inputs.memory_bytes = sum(inputs.memory_bytes, product(group_grow::replot_native_root_memory(inputs.review), 4));
-    inputs.memory_bytes = sum(inputs.memory_bytes, product(sum(inputs.origin_review_body.capacity(), inputs.native_scope_error.capacity()), 4));
-    if (inputs.revalidation)
-    {
-        auto const& value = *inputs.revalidation;
-        uint64_t retained = sum(value.origin_review.capacity(), sum(value.inventory_json.capacity(), value.resources_json.capacity()));
-        retained = sum(retained, product(value.readers.capacity(), sizeof(group_grow::farm::ReplotReaderObservation)));
-        for (auto const& reader : value.readers)
-            for (auto const* text : {&reader.reader, &reader.version, &reader.identity, &reader.source, &reader.captured_at}) retained = sum(retained, text->capacity());
-        if (value.construction) require(sum(value.construction->engine.capacity(),
-            sum(value.construction->source_build.capacity(), value.construction->inspection_digest.capacity())) <= 1024,
-            "construction checkpoint binding exceeds its retained string allowance");
-        retained = sum(retained, sizeof(group_grow::ReplotConstructionEvidence) + 1024);
-        inputs.memory_bytes = sum(inputs.memory_bytes, product(retained, 4));
-        inputs.memory_bytes = sum(inputs.memory_bytes, group_grow::farm::RevalidationReaderAllowance::memory_bound(
-            inputs.inventory, value.readers, inputs.review.sources));
-    }
-    if (inputs.job) inputs.memory_bytes = sum(inputs.memory_bytes,
-        product(sum(sum(inputs.job->review.capacity(), inputs.job->profile.capacity()), sum(8192, inputs.job->bindings.compute_settings.capacity())), 4));
-    require(inputs.memory_bytes < args.max_ram / 2, "retained migration review and planner inputs exceed --max-host-ram");
-    if (inputs.review.canonical_publications)
-        inputs.memory_bytes = sum(inputs.memory_bytes, inputs.verified_content.allowance(inputs.review.batches.size(),
-            (args.max_ram / 2 - inputs.memory_bytes) / 8));
-}
-ReplotInputs load_replot_review(Arguments const& args)
-{
-    ReplotInputs result; fs::path private_review;
-    auto file = read_replot_review_record(args.from_plan, args.max_ram, result.job, private_review);
-    if (file.body.starts_with("ordinary-group-replot-revalidation-v1\n") || file.body.starts_with("ordinary-group-replot-revalidation-v2\n") ||
-        file.body.starts_with("ordinary-group-replot-revalidation-v3\n"))
-    {
-        result.revalidation = group_grow::parse_replot_revalidation(file.body, args.max_ram);
-        result.policy_digest = file.digest; result.digest = stream_state::digest(result.revalidation->origin_review);
-        result.review = group_grow::parse_replot_review(result.revalidation->origin_review, args.max_ram);
-        auto const original = group_grow::farm::parse_farm_inventory(result.review.inventory_json, replot_inventory_limits(args));
-        result.inventory = group_grow::farm::parse_farm_inventory(result.revalidation->inventory_json, replot_inventory_limits(args));
-        group_grow::validate_replot_reader_changes(original, result.inventory, replot_inventory_limits(args));
-        for (auto const& reader : result.revalidation->readers) require(reader.root < result.inventory.roots.size(), "revalidation reader selects an absent original root");
-    }
-    else
-    {
-        result.review = group_grow::parse_replot_review(file.body, args.max_ram);
-        result.inventory = group_grow::farm::parse_farm_inventory(result.review.inventory_json, replot_inventory_limits(args));
-        result.digest = file.digest;
-        result.origin_review_body = std::move(file.body);
-    }
-    std::istringstream resources(result.revalidation ? result.revalidation->resources_json : result.review.resources_json);
-    result.resources = group_grow::farm::read_profile(resources, args.max_ram / 8);
-    result.stamp = file.stamp; replot_input_memory(result, args);
-    if (result.job)
-    {
-        auto const owns_review = [&](fs::path const& root)
-        {
-            auto const marker = root / ".xchplot2";
-            if (marker / "grow-replot.review" == private_review) return true;
-            file_io::Stat info{};
-            if (file_io::inspect_link(marker, &info, file_io::FileUse::ordinary) || !file_io::is_regular(info.st_mode)) return false;
-            // A destination may keep its protected review behind its bound account locator.
-            return group_grow::farming_metadata_path(root, "grow-replot.review", false) == private_review;
-        };
-        require(result.job->bindings.job_id == result.review.farm.job_id &&
-            (owns_review(file_io::normalized_absolute(group_grow::replot_authority_directory(result.digest))) ||
-                std::any_of(result.review.farm.directories.begin(), result.review.farm.directories.end(), [&](auto const& directory)
-                { return owns_review(file_io::native_path(directory.directory)); })),
-            "private migration job is outside its saved destinations");
-    }
-    auto const limits = replot_inventory_limits(args);
-    group_grow::farm::require_public_inventory(result.inventory, limits, args.max_ram / 2 - result.memory_bytes);
-    for (auto index : result.review.sources)
-        require(index < result.inventory.plots.size(), "replot review selects an absent inventory entry");
-    group_grow::farm::validate_inventory_coverage(result.resources, replot_inventory_counts(result.inventory));
-    return result;
-}
-uint64_t replot_metadata_allowance(group_grow::FarmingState const& state, uint64_t alignment)
-{
-    auto const farm_bytes = group_grow::farming_state_text(state).size();
-    auto const auxiliary = sum(group_grow::farming_control_reservation(state, alignment), group_grow::farming_owner_reservation(alignment));
-    return sum(sum(product(sum(product(sum(farm_bytes, 512), 2), 16384), 4), product(alignment, 8)), auxiliary);
-}
-uint64_t replot_large_retirement_allowance(group_grow::ReplotReview const& review)
-{
-    auto const largest = group_grow::replot_largest_source_batch(review);
-    // Older reviews included the fixed active retirement journal in their
-    // allowance. Keep their exact reservation when checking saved plans.
-    if (largest <= 1024) return 0;
-    auto const slots = std::min<uint64_t>(review.sources.size(), product(largest, group_grow::replot_pending_output_limit));
-    // Staged revisions, including per-source native directory evidence.
-    return product(slots, 4 * 80);
-}
-std::pair<uint64_t, uint64_t> replot_receipt_allowances(uint64_t unit, bool canonical)
-{
-    auto const restored = canonical ? group_grow::farming_update_aligned(group_grow::replot_restored_binding_bytes, unit) : 0;
-    return {sum(product(unit, 5), restored), sum(unit, restored)};
-}
-uint64_t replot_workspace_bound(std::string_view engine, uint16_t members, uint64_t final_bytes, uint64_t alignment, uint64_t memory_limit)
-{
-    if (engine == "staged" || engine == "merged") return sum(memory_limit, final_bytes);
-    if (engine != "incremental" || members != 1 || final_bytes >= memory_limit) return memory_limit;
-    return std::min(memory_limit, std::max(16 * mib, group_grow::Engine::single_member_workspace_bytes(final_bytes, alignment)));
-}
 struct ReplotOpeningCredit
 {
     uint64_t first_source = 0, ranked = 0, ranked_debt = 0, largest = 0, after_ready = 0, smallest_source = UINT64_MAX;
@@ -14764,339 +14194,8 @@ void validate_replot_physical_policy(Arguments const& args, ReplotInputs const& 
     }
     if (legacy) require(group_grow::replot_journals_unchanged(*legacy), "legacy migration namespace changed during admission");
 }
-bool replot_source_candidate(group_grow::farm::InventoryPlot const& plot)
-{
-    return plot.algorithm == group_grow::farm::PlotAlgorithm::pos1 &&
-        ((plot.header_validated && plot.status == "observed") || (plot.native_identified && plot.status == "native-observed")) &&
-        !plot.alias_of && plot.identity.links == 1;
-}
-std::vector<bool> replot_source_roots(Arguments const& args, group_grow::farm::FarmInventory const& inventory)
-{
-    auto normalize = [](fs::path const& input)
-    {
-        auto path = file_io::normalized_absolute(input);
-        if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
-        return path;
-    };
-    auto selected = std::vector<bool>(inventory.roots.size(), args.replot_source_roots.empty());
-    if (args.replot_source_roots.empty() && args.replot_exclude_roots.empty()) return selected;
-    std::map<fs::path, size_t> roots;
-    for (size_t i = 0; i < inventory.roots.size(); ++i)
-        roots.try_emplace(file_io::native_path(inventory.roots[i].path), i);
-    std::vector<bool> included(inventory.roots.size(), false);
-    auto resolve = [&](std::vector<fs::path> const& paths, bool value)
-    {
-        for (auto const& path : paths)
-        {
-            auto const normalized = normalize(path);
-            auto const at = roots.find(normalized);
-            require(at != roots.end(), "replot source selector is not an exact inventory root: " + file_io::path_text(normalized));
-            auto const index = at->second;
-            require(value || !included[index], "an inventory root cannot be both selected and excluded");
-            if (value) included[index] = true;
-            selected[index] = value;
-        }
-    };
-    resolve(args.replot_source_roots, true); resolve(args.replot_exclude_roots, false);
-    return selected;
-}
-std::vector<uint64_t> limit_replot_sources(Arguments const& args, group_grow::farm::FarmInventory const& inventory,
-    std::vector<uint64_t> const& ranked)
-{
-    std::vector<uint64_t> result; result.reserve(ranked.size()); uint64_t bytes = 0;
-    for (auto index : ranked)
-    {
-        if (args.replot_max_source_files && result.size() >= args.replot_max_source_files) break;
-        auto const allocated = inventory.plots.at(size_t(index)).identity.allocated_bytes;
-        if (args.replot_max_source_bytes && allocated > args.replot_max_source_bytes - bytes) continue;
-        bytes = sum(bytes, allocated); result.push_back(index);
-    }
-    return result;
-}
-void recheck_replot_source(Arguments const& args, group_grow::farm::InventoryRoot const& root,
-    group_grow::farm::InventoryPlot const& plot, std::string const& claim = {})
-{
-    using namespace group_grow::farm;
-    auto const limits = replot_inventory_limits(args);
-    auto current = observe_inventory_file(root, claim.empty() ? plot.relative_path : claim, limits);
-    if (!matches_inventory_identity(plot.identity, current.identity, !claim.empty()))
-        replot_source_identity_changed(root, current.relative_path, "reviewed retirement source changed");
-    if (plot.header_validated)
-        require(current.header_validated && current.algorithm == PlotAlgorithm::pos1 && current.container == plot.container &&
-            current.k == plot.k && current.plot_id == plot.plot_id && current.farmer_public_key == plot.farmer_public_key &&
-            current.pool_public_key == plot.pool_public_key && current.pool_contract_puzzle_hash == plot.pool_contract_puzzle_hash &&
-            current.compression_level == plot.compression_level, "reviewed source public metadata differs from its actual header");
-}
-using ReplotMappingCapacity = std::function<bool(size_t, std::span<uint64_t const>, std::span<uint64_t const>)>;
 group_grow::farm::NativeRequest replot_request(Arguments const&, ReplotInputs const&, bool observe_resources = true,
     std::vector<group_grow::farm::Remaining> const* remaining = nullptr, uint64_t ready_members = 0);
-ReplotMappingCapacity replot_mapping_capacity(group_grow::farm::Profile const& profile,
-    group_grow::farm::FarmInventory const& inventory, group_grow::ReplotReview const& review,
-    group_grow::farm::NativeRequest request, std::function<void()> check = {})
-{
-    using namespace group_grow::farm;
-    auto cache = std::make_shared<AssessmentCache>(profile);
-    // Validate optional proof bindings while the caller can still fall back to
-    // ordinary mapping and report the final assessment's structured refusal.
-    auto const verification = group_grow::replot_verification_policy(review.verification);
-    for (size_t batch = 0; batch < review.batches.size(); ++batch)
-        if (group_grow::replot_requires_proof(verification, batch))
-        {
-            Stage proof_binding;
-            bind_native_stage(cache->preparation(), request, 0, proof_binding, false, true);
-            break;
-        }
-    auto remaining = replot_inventory_counts(inventory); std::map<std::string, bool> can_confirm_unload;
-    for (auto const& plot : inventory.plots) if (!plot.alias_of && !replot_nonplot(plot))
-    {
-        bool const known = plot.header_validated || (!plot.reader_identity.empty() && !plot.reader_version.empty());
-        auto [at, fresh] = can_confirm_unload.emplace(plot.workload_id, known); if (!fresh) at->second = at->second && known;
-    }
-    return [&, cache = std::move(cache), request = std::move(request), check = std::move(check), remaining = std::move(remaining),
-        can_confirm_unload = std::move(can_confirm_unload), consumed = size_t(0)]
-        (size_t batch, std::span<uint64_t const> completed, std::span<uint64_t const> early) mutable
-    {
-        if (check) check();
-        require(batch < review.batches.size() && completed.size() >= consumed,
-            "resource-aware mapping lost its committed source prefix");
-        auto reduce = [&](std::vector<Remaining>& counts, uint64_t source)
-        {
-            auto const& workload = inventory.plots.at(size_t(source)).workload_id;
-            auto at = std::find_if(counts.begin(), counts.end(), [&](auto const& item) { return item.workload == workload; });
-            require(at != counts.end() && at->count, "resource-aware mapping lost an active source workload");
-            if (at->count > 1 || can_confirm_unload.at(workload)) --at->count;
-        };
-        while (consumed < completed.size()) reduce(remaining, completed[consumed++]);
-        auto counts = remaining; for (auto source : early) reduce(counts, source);
-        auto const ready = replot_ready_members(review.farm, batch);
-        for (bool future : {false, true})
-        {
-            if (check) check();
-            if (!cache->assess(replot_stage(cache->preparation(), request, counts, ready, true, false, future)).feasible ||
-                !cache->assess(replot_stage(cache->preparation(), request, counts, ready, false,
-                    group_grow::replot_requires_proof(group_grow::replot_verification_policy(review.verification), batch), future)).feasible) return false;
-        }
-        return true;
-    };
-}
-// Source allocation determines deletion debt. A fresh native extent check
-// can establish a smaller amount that would actually become available.
-struct ReplotReclaim
-{
-    std::map<uint64_t, uint64_t> reductions;
-    void observe(uint64_t source, uint64_t allocation, uint64_t released)
-    { if (released < allocation) reductions.emplace(source, released); }
-    uint64_t bytes(uint64_t source, uint64_t allocation) const
-    {
-        auto const at = reductions.find(source);
-        return at == reductions.end() ? allocation : at->second;
-    }
-};
-void map_replot_sources(group_grow::ReplotReview& review, group_grow::farm::FarmInventory const& inventory,
-    std::vector<uint64_t> const& ranked, uint64_t memory_limit, ReplotMappingCapacity const& resource_capacity = {},
-    bool* search_exhausted = nullptr, bool finish_ranked_workloads = true, std::span<uint64_t const> private_jobs = {},
-    std::span<uint16_t const> suffix_extent = {}, ReplotReclaim const& reclaim = {})
-{
-    using namespace group_grow;
-    require(private_jobs.empty() || private_jobs.size() == review.space.size(), "private job allocation count differs from destination count");
-    if (search_exhausted) *search_exhausted = false;
-    struct Sources
-    {
-        std::vector<size_t> ranks;
-        size_t next = 0, count = 0;
-        uint64_t weight = 0, output_files = 0, output_bytes = 0;
-    };
-    std::map<std::string, Sources> pools;
-    // Pace replacement by the old plots' allocation. A sparse or shared
-    // plot still needs a replacement even when retiring it frees no space.
-    auto source_weight = [](auto const& plot) { return std::max<uint64_t>(1, plot.identity.allocated_bytes); };
-    for (auto index : ranked)
-    {
-        auto const& plot = inventory.plots.at(size_t(index)); auto& pool = pools[inventory.roots.at(plot.root).storage.filesystem];
-        ++pool.count; pool.weight = sum(pool.weight, source_weight(plot));
-    }
-    for (auto const& batch : review.batches)
-    {
-        auto& pool = pools[review.farm.directories.at(size_t(batch.lane)).filesystem];
-        ++pool.output_files; pool.output_bytes = sum(pool.output_bytes, batch.final_bound_bytes);
-    }
-    uint64_t memory = sum(sum(product(ranked.capacity(), sizeof(uint64_t)), product(ranked.size(), 2 * sizeof(uint64_t))),
-        replot_predelete_memory_bound(0));
-    require(memory < memory_limit, "migration source mapping exceeds its bounded memory grant");
-    for (auto& [filesystem, pool] : pools)
-    {
-        memory = sum(memory, sum(sizeof(decltype(pools)::value_type) + 256, product(filesystem.capacity() + 1, 4)));
-        if (resource_capacity) memory = sum(memory, sizeof(std::pair<Sources*, size_t>));
-        require(memory < memory_limit, "migration source mapping exceeds its bounded memory grant");
-        pool.ranks.reserve(pool.count);
-    }
-    for (size_t rank = 0; rank < ranked.size(); ++rank)
-    {
-        auto const& plot = inventory.plots.at(size_t(ranked[rank]));
-        pools.at(inventory.roots.at(plot.root).storage.filesystem).ranks.push_back(rank);
-    }
-    std::map<std::string, uint64_t> available;
-    for (size_t lane = 0; lane < review.farm.directories.size(); ++lane)
-    {
-        auto const& filesystem = review.farm.directories[lane].filesystem;
-        auto [at, fresh] = available.emplace(filesystem, review.space[lane].free_bytes);
-        if (!fresh) at->second = std::min(at->second, review.space[lane].free_bytes);
-    }
-    for (size_t lane = 0; lane < review.farm.directories.size(); ++lane)
-    {
-        auto& bytes = available[review.farm.directories[lane].filesystem];
-        bytes -= std::min(bytes, sum(review.space[lane].metadata_allowance_bytes, private_jobs.empty() ? 0 : private_jobs[lane]));
-    }
-    size_t remaining = ranked.size(); uint64_t remaining_output = 0;
-    for (auto const& batch : review.batches) remaining_output = sum(remaining_output, batch.final_bound_bytes);
-    auto const per_source = sum((resource_capacity ? 3 : 2) * sizeof(uint64_t),
-        replot_predelete_memory_bound(1) - replot_predelete_memory_bound(0));
-    auto const batch_limit = size_t(std::min<uint64_t>(remaining, (memory_limit - memory) / per_source));
-    require(!remaining || (batch_limit && farming_detail::ceiling(remaining, batch_limit) <= review.batches.size()),
-        "migration source assignments exceed the mapping memory grant. Increase --max-host-ram or select more replacement outputs");
-    review.sources.clear(); review.sources.reserve(ranked.size());
-    for (size_t index = 0; index < review.batches.size(); ++index)
-    {
-        auto& batch = review.batches[index]; auto const& filesystem = review.farm.directories.at(size_t(batch.lane)).filesystem;
-        auto& local = pools.at(filesystem); std::vector<uint64_t> selected; selected.reserve(std::min(remaining, batch_limit));
-        uint64_t local_weight = 0, remote_weight = 0, local_released = 0;
-        auto take = [&](Sources& pool)
-        {
-            auto const source = ranked.at(pool.ranks.at(pool.next++)); auto const& plot = inventory.plots.at(size_t(source));
-            auto const weight = source_weight(plot);
-            pool.weight -= weight; --pool.count; --remaining; selected.push_back(source);
-            if (&pool == &local)
-            {
-                local_weight = sum(local_weight, weight);
-                local_released = sum(local_released, reclaim.bytes(source, plot.identity.allocated_bytes));
-            }
-            else remote_weight = sum(remote_weight, weight);
-        };
-        auto first_pool = [&](bool remote_only) -> Sources*
-        {
-            Sources* best = nullptr;
-            for (auto& [source_fs, pool] : pools)
-                if (pool.count && (!remote_only || !pool.output_files) &&
-                    (!best || pool.ranks[pool.next] < best->ranks[best->next])) best = &pool;
-            return best;
-        };
-        long double const local_goal = local.output_bytes ? static_cast<long double>(local.weight) * batch.final_bound_bytes / local.output_bytes : 0;
-        uint64_t remote_remaining = 0;
-        for (auto const& [source_fs, pool] : pools) if (!pool.output_files) remote_remaining = sum(remote_remaining, pool.weight);
-        long double const remote_goal = remaining_output ? static_cast<long double>(remote_remaining) * batch.final_bound_bytes / remaining_output : 0;
-        if (resource_capacity && review.reclaim_before_bytes && !resource_capacity(index, review.sources, {}))
-        {
-            // Resource release can be needed on a different filesystem from
-            // this output, even when its own destination is scheduled later.
-            // Merge the bounded global ranked frontier before locality fill.
-            std::vector<std::pair<Sources*, size_t>> cursor; cursor.reserve(pools.size());
-            for (auto& [source_fs, pool] : pools) if (pool.count) cursor.emplace_back(&pool, pool.next);
-            std::vector<size_t> frontier; frontier.reserve(std::min(remaining, batch_limit));
-            while (frontier.size() < batch_limit)
-            {
-                auto best = cursor.end();
-                for (auto at = cursor.begin(); at != cursor.end(); ++at) if (at->second < at->first->ranks.size() &&
-                    (best == cursor.end() || at->first->ranks[at->second] < best->first->ranks[best->second])) best = at;
-                if (best == cursor.end()) break;
-                frontier.push_back(best->first->ranks[best->second++]);
-            }
-            std::vector<uint64_t> early; early.reserve(frontier.size());
-            auto picked = select_replot_predeletions(frontier.size(), review.reclaim_before_bytes, 0, {},
-                [&](size_t source)
-                { return ReplotPredeleteCandidate{inventory.plots.at(size_t(ranked[frontier[source]])).identity.allocated_bytes, true}; },
-                [&](std::span<size_t const> prospective)
-                {
-                    if (prospective.empty()) return false; // The empty phase was assessed above.
-                    early.clear(); for (auto source : prospective) early.push_back(ranked[frontier[source]]);
-                    return resource_capacity(index, review.sources, early);
-                });
-            if (picked.feasible) for (auto source : picked.sources)
-            {
-                auto const rank = frontier[source]; auto const& plot = inventory.plots.at(size_t(ranked[rank]));
-                auto& pool = pools.at(inventory.roots.at(plot.root).storage.filesystem);
-                while (pool.count && pool.ranks[pool.next] <= rank) take(pool);
-            }
-            else if (search_exhausted && (picked.search_exhausted || frontier.size() < remaining)) *search_exhausted = true;
-        }
-        auto finish_cohort = [&](Sources& pool)
-        {
-            // A declared workload can release a fixed service demand when its last
-            // plot retires. An adaptive farm keeps farming the remaining plots and
-            // takes additional sources only for a measured resource or space need.
-            if (!finish_ranked_workloads || selected.empty() || !pool.count) return;
-            auto const& workload = inventory.plots.at(size_t(selected.back())).workload_id; size_t end = pool.next;
-            auto const room = batch_limit - selected.size();
-            while (end < pool.ranks.size() && end - pool.next <= room &&
-                inventory.plots.at(size_t(ranked[pool.ranks[end]])).workload_id == workload) ++end;
-            if (end - pool.next <= room) while (pool.next < end) take(pool);
-        };
-        while (local.count && selected.size() < batch_limit && local_weight < local_goal) take(local);
-        finish_cohort(local);
-        while (selected.size() < batch_limit && remote_weight < remote_goal)
-        { auto* pool = first_pool(true); if (!pool) break; take(*pool); finish_cohort(*pool); }
-        uint64_t const needed = sum(review.farm.headroom, sum(sum(batch.final_bound_bytes, batch.workspace_bound_bytes),
-            sum(batch.receipt_allowance_bytes, batch.receipt_staging_bytes)));
-        if (available[filesystem] < needed && review.reclaim_before_bytes)
-        {
-            // Project the bounded local pool once. A later output cannot lend
-            // credit to this prefix, and impossible debt must not cause repeated
-            // scans of successively larger candidate lists.
-            auto prospective = selected; prospective.reserve(std::min(batch_limit, remaining + selected.size()));
-            for (size_t next = local.next; next < local.ranks.size() && prospective.size() < batch_limit; ++next)
-                prospective.push_back(ranked[local.ranks[next]]);
-            auto const picked = select_replot_predeletions(prospective.size(), review.reclaim_before_bytes, 0, {},
-                [&](size_t source)
-                {
-                    auto const& plot = inventory.plots.at(size_t(prospective[source]));
-                    return ReplotPredeleteCandidate{plot.identity.allocated_bytes, inventory.roots.at(plot.root).storage.filesystem == filesystem};
-                }, [&](std::span<size_t const> early)
-                {
-                    uint64_t projected = available[filesystem];
-                    for (auto source : early) projected = sum(projected, reclaim.bytes(prospective[source],
-                        inventory.plots.at(size_t(prospective[source])).identity.allocated_bytes));
-                    return projected >= needed;
-                });
-            size_t required = selected.size();
-            if (picked.feasible) for (auto source : picked.sources) required = std::max(required, source + 1);
-            else if (search_exhausted && (picked.search_exhausted || prospective.size() < selected.size() + local.count)) *search_exhausted = true;
-            while (selected.size() < required) take(local);
-        }
-        finish_cohort(local);
-        if (!suffix_extent.empty() && suffix_extent[batch.lane] && index + 1 < review.batches.size() &&
-            review.batches[index + 1].lane == batch.lane)
-        {
-            // Release additional local files after this replacement is ready
-            // only when they fund the reviewed next group. Early debt still
-            // comes solely from select_replot_predeletions at each prefix.
-            auto const& next = review.batches[index + 1];
-            auto const next_bytes = sum(sum(next.final_bound_bytes, next.workspace_bound_bytes),
-                sum(next.receipt_allowance_bytes, next.receipt_staging_bytes));
-            auto const needed_after_ready = sum(sum(review.farm.headroom, next_bytes), sum(batch.final_bound_bytes, batch.receipt_allowance_bytes));
-            while (local.count && selected.size() < batch_limit)
-            {
-                auto const& next_source = inventory.plots.at(size_t(ranked[local.ranks[local.next]]));
-                auto const bytes = next_source.identity.allocated_bytes;
-                auto const credit = bytes <= review.reclaim_before_bytes ? reclaim.bytes(ranked[local.ranks[local.next]], bytes) : 0;
-                if (sum(sum(available[filesystem], local_released), credit) >= needed_after_ready) break;
-                take(local);
-            }
-        }
-        auto const future = review.batches.size() - index - 1;
-        auto const future_slots = future > ranked.size() / std::max<size_t>(1, batch_limit) ? ranked.size() : future * batch_limit;
-        while (remaining > future_slots && selected.size() < batch_limit)
-        { auto* pool = local.count ? &local : first_pool(false); require(pool, "migration source pool lost a reviewed candidate"); take(*pool); }
-        require(remaining <= future_slots, "migration source mapping stranded candidates beyond its remaining batch slots");
-        batch.first_source = review.sources.size(); batch.sources = selected.size();
-        for (auto source : selected)
-        {
-            auto const& plot = inventory.plots.at(size_t(source)); auto const& source_fs = inventory.roots.at(plot.root).storage.filesystem;
-            available[source_fs] = sum(available[source_fs], reclaim.bytes(source, plot.identity.allocated_bytes)); review.sources.push_back(source);
-        }
-        auto& bytes = available[filesystem]; auto const retained = sum(batch.final_bound_bytes, batch.receipt_allowance_bytes);
-        bytes -= std::min(bytes, retained); --local.output_files; local.output_bytes -= batch.final_bound_bytes; remaining_output -= batch.final_bound_bytes;
-    }
-    require(!remaining && review.sources.size() == ranked.size(), "migration source mapping did not retain every selected candidate");
-}
 void capture_replot_owned_roots(Arguments const& args, ReplotInputs& inputs)
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -15125,67 +14224,6 @@ void capture_replot_owned_roots(Arguments const& args, ReplotInputs& inputs)
     // native recovery. Evidence is never synthesized after a mount changed.
     if (durable) { review.owned_roots = std::move(owned_roots); review.scratch_directories = std::move(scratch_directories); }
 }
-struct ReplotFileCapacity
-{
-    std::vector<group_grow::FilePlacement> destinations;
-    std::vector<uint64_t> thin_room;
-    std::map<uint64_t, uint64_t> source_disks;
-    ReplotReclaim reclaim;
-};
-ReplotFileCapacity inspect_replot_file_capacity(ReplotInputs const& inputs, bool recovering)
-{
-    using namespace group_grow;
-    ReplotFileCapacity result;
-    std::set<std::string> pooled;
-    std::map<std::string, uint64_t> thin;
-    StorageProbeCache probes;
-    for (auto const& lane : inputs.review.farm.directories)
-    {
-        auto const path = file_io::native_path(lane.directory);
-        auto const& fs = replot_filesystem(inputs, lane);
-        auto [at, first] = thin.try_emplace(fs);
-        if (first)
-        {
-            file_io::Space space{};
-            require(!file_io::space_path(path, &space), "Cannot read free space for the replacement on " + lane.directory +
-                ". Check that the drive is mounted and accessible");
-            at->second = thin_allocation_room(storage_backing(path, storage_device(path, nullptr, &probes), space, &probes));
-        }
-        result.thin_room.push_back(at->second);
-        result.destinations.push_back(file_placement(path));
-        if (result.destinations.back().pool != FilePlacement::Pool::ordinary) pooled.insert(fs);
-    }
-    std::map<size_t, FilePlacement> roots;
-    for (auto index : inputs.review.sources)
-    {
-        auto const& plot = inputs.inventory.plots.at(size_t(index));
-        auto const& root = inputs.inventory.roots.at(plot.root);
-        auto const path = file_io::native_path(root.path);
-        // A previously claimed or retired file earns no prospective space.
-        // The execution journal separately checks the exact claim it holds.
-        if (recovering)
-        {
-            file_io::Stat info{};
-            if (file_io::inspect_link(path / file_io::native_path(plot.relative_path), &info) && errno == ENOENT)
-            { result.reclaim.observe(index, plot.identity.allocated_bytes, 0); continue; }
-        }
-        farm::inventory_detail::RootHandle directory(path);
-        directory.matches(root);
-        farm::inventory_detail::SourceHandle source(directory, plot.relative_path);
-        if (!stream_state::same_output(farm::inventory_detail::stamp(farm::inventory_detail::stat(source.handle)), plot.identity.stamp))
-        { result.reclaim.observe(index, plot.identity.allocated_bytes, 0); continue; }
-        result.reclaim.observe(index, plot.identity.allocated_bytes, farm::replot_reclaimable_bytes(source.handle.fd, plot.identity.allocated_bytes));
-        if (pooled.contains(replot_filesystem(inputs, root)))
-        {
-            auto [at, first] = roots.try_emplace(plot.root);
-            if (first) at->second = file_placement(path);
-            if (auto disk = at->second.backing_device(source.handle.fd)) result.source_disks.emplace(index, *disk);
-        }
-    }
-    return result;
-}
-bool replot_private_layout_shortfall(ReplotInputs const& inputs, std::map<std::string, uint64_t>& reserved,
-    ReplotFileCapacity const& storage);
 ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs&)> const& prepare_private = {})
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -15262,28 +14300,32 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
     std::map<std::string, FilePlacement::Credit> backing_credit;
     std::map<size_t, FilePlacement> source_placements;
     auto& source_disks = file_capacity.source_disks;
-    std::set<std::string> identities;
-    for (auto& path : directories)
     {
-        require(!farming_metadata_namespace(path), "migration destination cannot use the reserved .xchplot2 metadata or group workspace directories");
-        inventory_detail::RootHandle root(path); path = root.path; auto const identity = farming_directory_identity(path);
-        require(identities.insert(identity).second, "migration destinations contain an alias");
-        replot_destination_coverage(args, result.inventory, path, metadata, &result.inventory);
-        FarmingMetadataDirectory(path).require_fresh();
-        for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next", "grow-replot.plan", "grow-replot.plan.next"})
-            require(!fs::exists(farming_metadata_path(path, name)), "migration review requires destinations without an existing managed job");
-        devices.push_back(storage_device(path, nullptr, &probes)); file_io::Space space{};
-        require(!file_io::space_fd(root.handle.fd, &space), "cannot inspect actual migration destination space");
-        auto const unit = std::max({uint64_t(space.f_bsize), uint64_t(space.f_frsize), uint64_t(file_io::page_size())});
-        require(unit, "cannot establish migration allocation alignment"); alignment.push_back(unit);
-        auto const bytes = product(space.f_bavail, space.f_frsize); auto const& filesystem = devices.back().filesystem;
-        if (!free.contains(filesystem)) free[filesystem] = bytes; else free[filesystem] = std::min(free.at(filesystem), bytes);
-        if (!backings.contains(filesystem)) backings.emplace(filesystem, storage_backing(path, devices.back(), space, &probes));
-        file_capacity.thin_room.push_back(thin_allocation_room(backings.at(filesystem)));
-        placements.push_back(file_placement(path));
-        if (placements.back().pool != FilePlacement::Pool::ordinary) pooled_lane.emplace(filesystem, placements.size() - 1);
-        ++shares[filesystem]; FarmingDirectory directory; directory.directory = file_io::path_text(path); directory.directory_identity = identity;
-        directory.filesystem = filesystem; state.directories.push_back(std::move(directory));
+        ReplotDestinationCoverage coverage(replot_inventory_limits(args), result.inventory, metadata);
+        std::set<std::string> identities;
+        for (auto& path : directories)
+        {
+            require(!farming_metadata_namespace(path), "migration destination cannot use the reserved .xchplot2 metadata or group workspace directories");
+            inventory_detail::RootHandle root(path); path = root.path; auto const identity = farming_directory_identity(path);
+            require(identities.insert(identity).second, "migration destinations contain an alias");
+            coverage.check(path, &result.inventory);
+            FarmingMetadataDirectory(path).require_fresh();
+            for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next", "grow-replot.plan", "grow-replot.plan.next"})
+                require(!fs::exists(farming_metadata_path(path, name)), "migration review requires destinations without an existing managed job");
+            devices.push_back(storage_device(path, nullptr, &probes)); file_io::Space space{};
+            require(!file_io::space_fd(root.handle.fd, &space), "cannot inspect actual migration destination space");
+            auto const unit = std::max({uint64_t(space.f_bsize), uint64_t(space.f_frsize), uint64_t(file_io::page_size())});
+            require(unit, "cannot establish migration allocation alignment"); alignment.push_back(unit);
+            auto const bytes = product(space.f_bavail, space.f_frsize); auto const& filesystem = devices.back().filesystem;
+            if (!free.contains(filesystem)) free[filesystem] = bytes; else free[filesystem] = std::min(free.at(filesystem), bytes);
+            if (!backings.contains(filesystem)) backings.emplace(filesystem, storage_backing(path, devices.back(), space, &probes));
+            file_capacity.thin_room.push_back(thin_allocation_room(backings.at(filesystem)));
+            placements.push_back(file_placement(path));
+            if (placements.back().pool != FilePlacement::Pool::ordinary) pooled_lane.emplace(filesystem, placements.size() - 1);
+            ++shares[filesystem]; FarmingDirectory directory; directory.directory = file_io::path_text(path); directory.directory_identity = identity;
+            directory.filesystem = filesystem; state.directories.push_back(std::move(directory));
+        }
+        coverage.check_metadata();
     }
     share_backing_capacity(free, backings);
     probes = {};
@@ -15303,11 +14345,18 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
     {
         auto source_roots = replot_source_roots(args, result.inventory);
         FarmingPathExclusions const exclusions(args.excluded_destinations);
+        std::map<size_t, FilePlacement> pooled_sources;
         for (size_t i = 0; i < source_roots.size(); ++i)
         {
+            if (!source_roots[i]) continue;
             auto const path = file_io::native_path(result.inventory.roots[i].path);
-            if (source_roots[i] && !exclusions.contains(path) && skip_unwritable_farming_directory(args, path))
-                source_roots[i] = false;
+            if (exclusions.contains(path) || skip_unwritable_farming_directory(args, path)) source_roots[i] = false;
+            else if (!exclusions.empty())
+            {
+                auto placement = file_placement(path);
+                if (exclusions.excludes_backing(placement)) source_roots[i] = false;
+                else if (placement.pool != FilePlacement::Pool::ordinary) pooled_sources.emplace(i, std::move(placement));
+            }
         }
         inventory_detail::PrivateWorkPaths private_work(limits, ranking_grant - index_bytes);
         for (size_t index = 0; index < result.inventory.plots.size(); ++index)
@@ -15315,7 +14364,9 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
             inventory_detail::check(limits, until);
             auto const& plot = result.inventory.plots[index];
             auto const path = file_io::native_path(result.inventory.roots.at(plot.root).path) / file_io::native_path(plot.relative_path);
-            if (source_roots.at(plot.root) && replot_source_candidate(plot) && !private_work.source(path) && !exclusions.contains(path))
+            if (!source_roots.at(plot.root) || !replot_source_candidate(plot) || private_work.source(path) || exclusions.contains(path)) continue;
+            auto const pool = pooled_sources.find(plot.root);
+            if (pool == pooled_sources.end() || !exclusions.excludes_backing(pool->second, file_io::native_path(plot.relative_path)))
                 candidates.push_back(index);
         }
     }
@@ -15675,220 +14726,6 @@ struct ReplotAssessment
     group_grow::farm::NativeRequest request;
     group_grow::farm::Assessment resources;
 };
-std::string replot_record_space_shortfall(std::string const& directory, uint64_t available, uint64_t needed)
-{
-    auto const missing = needed - available;
-    return "Replot recovery records need " + farming_size(needed) + " free on the filesystem containing " +
-        directory + ". It has " + farming_size(available) + " available. Free at least " +
-        std::to_string(missing) + (missing == 1 ? " more byte" : " more bytes") + " on this filesystem and retry. "
-        "The recovery records must be saved before an old plot can be deleted";
-}
-struct ReplotRecordReservation
-{
-    size_t lane;
-    uint64_t journals = 0, private_jobs = 0;
-};
-std::map<std::string, ReplotRecordReservation> replot_record_reservations(ReplotInputs const& inputs)
-{
-    auto const& review = inputs.review;
-    std::map<std::string, ReplotRecordReservation> reservations;
-    for (size_t lane = 0; lane < review.farm.directories.size(); ++lane)
-    {
-        auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane]);
-        auto& record = reservations.try_emplace(filesystem, ReplotRecordReservation{lane}).first->second;
-        record.journals = sum(record.journals, review.space[lane].metadata_allowance_bytes);
-        if (!inputs.private_job_allocations.empty()) record.private_jobs = sum(record.private_jobs, inputs.private_job_allocations.at(lane));
-    }
-    return reservations;
-}
-std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
-    std::function<bool(size_t, std::map<std::string, uint64_t> const&, std::span<uint64_t const>)> const& extra_capacity = {},
-    std::set<std::string> const& construction_filesystems = {}, std::vector<std::vector<uint64_t>>* early_retirements = nullptr,
-    ReplotFileCapacity const& storage = {})
-{
-    auto const& review = inputs.review; auto const& state = review.farm;
-    std::map<std::string, uint64_t> available; std::vector<std::string> reasons;
-    group_grow::FilePlacement const ordinary;
-    group_grow::FilePlacement::Credit reclaimed, published;
-    if (early_retirements) early_retirements->assign(review.batches.size(), {});
-    for (size_t lane = 0; lane < state.directories.size(); ++lane)
-    {
-        auto const& filesystem = replot_filesystem(inputs, state.directories[lane]);
-        auto [at, fresh] = available.emplace(filesystem, review.space[lane].free_bytes);
-        if (!fresh) at->second = std::min(at->second, review.space[lane].free_bytes);
-    }
-    if (extra_capacity) for (auto const& root : inputs.inventory.roots)
-    {
-        if (!construction_filesystems.contains(replot_filesystem(inputs, root)) || std::any_of(state.directories.begin(), state.directories.end(),
-            [&](auto const& directory) { return replot_filesystem(inputs, directory) == replot_filesystem(inputs, root); })) continue;
-        file_io::Space space{}; require(!file_io::space_path(file_io::native_path(root.path), &space), "cannot inspect projected source filesystem space");
-        auto const bytes = product(space.f_bavail, space.f_frsize);
-        auto [at, fresh] = available.emplace(replot_filesystem(inputs, root), bytes);
-        if (!fresh) at->second = std::min(at->second, bytes);
-    }
-    for (auto const& [filesystem, reservation] : replot_record_reservations(inputs))
-    {
-        auto const needed = sum(reservation.journals, reservation.private_jobs);
-        auto& bytes = available.at(filesystem);
-        if (bytes < needed)
-            reasons.push_back(replot_record_space_shortfall(state.directories[reservation.lane].directory, bytes, needed));
-        else bytes -= needed;
-    }
-    if (!reasons.empty()) return reasons;
-    for (size_t index = 0; index < review.batches.size(); ++index)
-    {
-        auto const& batch = review.batches[index]; auto const& filesystem = replot_filesystem(inputs, state.directories[size_t(batch.lane)]);
-        uint64_t const needed = sum(state.headroom, sum(sum(batch.final_bound_bytes, batch.workspace_bound_bytes), sum(batch.receipt_allowance_bytes, batch.receipt_staging_bytes)));
-        std::vector<bool> predeleted(size_t(batch.sources), false); std::vector<uint64_t> early; early.reserve(size_t(batch.sources));
-        auto const& destination = storage.destinations.empty() ? ordinary : storage.destinations.at(size_t(batch.lane));
-        auto const thin_room = storage.thin_room.empty() ? UINT64_MAX : storage.thin_room.at(size_t(batch.lane));
-        auto add_branch_credit = [&](auto& credit, size_t source, uint64_t bytes) {
-            auto const disk = storage.source_disks.find(review.sources.at(size_t(batch.first_source) + source));
-            if (disk != storage.source_disks.end()) credit[disk->second] = sum(credit[disk->second], bytes);
-        };
-        std::optional<uint64_t> selected_disk;
-        bool branch_shortfall = false;
-        auto candidate = [&](size_t source)
-        {
-            auto const& plot = inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source) + source)));
-            auto const& root = inputs.inventory.roots.at(plot.root);
-            return group_grow::ReplotPredeleteCandidate{plot.identity.allocated_bytes,
-                replot_filesystem(inputs, root) == filesystem || (extra_capacity && construction_filesystems.contains(replot_filesystem(inputs, root)))};
-        };
-        auto fits = [&](std::span<size_t const> selected)
-        {
-            auto projected = available;
-            auto branch_credit = reclaimed;
-            early.clear();
-            for (auto source : selected)
-            {
-                auto const source_index = review.sources.at(size_t(batch.first_source) + source);
-                auto const& plot = inputs.inventory.plots.at(size_t(source_index));
-                auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root));
-                auto const released = storage.reclaim.bytes(source_index, plot.identity.allocated_bytes);
-                projected[source_fs] = sum(projected[source_fs], released);
-                add_branch_credit(branch_credit, source, released);
-                early.push_back(source_index);
-            }
-            auto const room = destination.file_room(branch_credit, {}, published, &selected_disk, needed - batch.final_bound_bytes);
-            branch_shortfall = room ? *room < batch.final_bound_bytes && (!selected.empty() ||
-                !destination.could_place(batch.final_bound_bytes, needed - batch.final_bound_bytes, published)) :
-                destination.pool != group_grow::FilePlacement::Pool::ordinary && !selected.empty();
-            return !branch_shortfall && (selected.empty() || needed <= thin_room) &&
-                projected[filesystem] >= needed && (!extra_capacity || extra_capacity(index, projected, early));
-        };
-        auto const selection = group_grow::select_replot_predeletions(size_t(batch.sources), review.reclaim_before_bytes, 0, {}, candidate, fits);
-        if (!selection.feasible)
-        {
-            auto const group = "Replacement group " + std::to_string(batch.ordinal + 1) + " on " +
-                state.directories[size_t(batch.lane)].directory;
-            auto const free = available.at(filesystem);
-            auto const space = group + " needs " + farming_size(needed) + " including workspace and headroom. It has " +
-                farming_size(free) + " available after reservations. ";
-            if (needed > thin_room)
-            {
-                reasons.push_back(group + " needs " + farming_size(needed) +
-                    " in the thin-provisioned storage pool before early deletion. Check the pool's physical free space and snapshots, "
-                    "free or add backing space, or use a different destination");
-                return reasons;
-            }
-            if (branch_shortfall)
-            {
-                reasons.push_back(group + " needs " + farming_size(batch.final_bound_bytes) +
-                    " on one eligible backing drive. The share cannot confirm that space after the selected retirements. "
-                    "Free space on one eligible drive, select a directory on an individual drive, or preview a smaller group");
-                return reasons;
-            }
-            if (!review.reclaim_before_bytes && free < needed)
-            {
-                reasons.push_back(space + "Early deletion is off. Free space to keep the old plots until their "
-                    "replacement is ready, or preview a new plan with --replot-delete-ahead auto to allow early deletion");
-                return reasons;
-            }
-            uint64_t local_credit = 0;
-            for (uint64_t n = 0; n < batch.sources; ++n)
-            {
-                auto const& plot = inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source + n))));
-                auto const& source = inputs.inventory.roots.at(plot.root);
-                if (replot_filesystem(inputs, source) == filesystem && plot.identity.allocated_bytes <= review.reclaim_before_bytes)
-                    local_credit += std::min(storage.reclaim.bytes(review.sources.at(size_t(batch.first_source + n)), plot.identity.allocated_bytes),
-                        review.reclaim_before_bytes - local_credit);
-            }
-            if (free < needed && needed - free > local_credit)
-            {
-                auto const missing = needed - free - local_credit;
-                reasons.push_back(space + "The --replot-delete-ahead allowance is " + farming_size(review.reclaim_before_bytes) +
-                    ". The assigned whole old plots can free at most " + farming_size(local_credit) + " on this filesystem. Free at least " +
-                    std::to_string(missing) + (missing == 1 ? " more byte" : " more bytes") +
-                    " here, or preview a new plan with a different group size or deletion allowance");
-            }
-            else if (selection.search_exhausted)
-                reasons.push_back(group + " reached the search limit while choosing whole old plots to retire. Free more space on the destination or preview a smaller group");
-            else reasons.push_back(group + " cannot start within the reviewed storage, farming and early-deletion limits. Check the farming resource assessment and available space, or preview a different group size or --replot-delete-ahead allowance");
-            return reasons;
-        }
-        early.clear();
-        for (auto source : selection.sources)
-        {
-            auto const source_index = review.sources.at(size_t(batch.first_source) + source);
-            auto const& plot = inputs.inventory.plots.at(size_t(source_index));
-            auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root));
-            auto const released = storage.reclaim.bytes(source_index, plot.identity.allocated_bytes);
-            available[source_fs] = sum(available[source_fs], released); predeleted[source] = true;
-            add_branch_credit(reclaimed, source, released);
-            early.push_back(source_index);
-        }
-        if (early_retirements) (*early_retirements)[index] = std::move(early);
-        if (selected_disk) published[*selected_disk] = sum(published[*selected_disk], batch.final_bound_bytes);
-        available[filesystem] -= sum(batch.final_bound_bytes, batch.receipt_allowance_bytes);
-        // This credit becomes available only after this mapped replacement is
-        // genuinely ready. Physical release remains conditional on live probes.
-        for (size_t source = 0; source < batch.sources; ++source) if (!predeleted[source])
-        {
-            auto const& plot = inputs.inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source) + source)));
-            auto const& source_fs = replot_filesystem(inputs, inputs.inventory.roots.at(plot.root));
-            auto const released = storage.reclaim.bytes(review.sources.at(size_t(batch.first_source) + source), plot.identity.allocated_bytes);
-            available[source_fs] = sum(available[source_fs], released);
-            add_branch_credit(reclaimed, source, released);
-        }
-    }
-    return reasons;
-}
-bool replot_private_layout_shortfall(ReplotInputs const& inputs, std::map<std::string, uint64_t>& reserved,
-    ReplotFileCapacity const& storage)
-{
-    auto const& review = inputs.review;
-    struct Publication { uint64_t quota = 0, journals = 0, durable = 0, staging = 0; };
-    std::map<std::string, Publication> volumes;
-    for (auto const& directory : review.farm.directories)
-    {
-        auto& volume = volumes[replot_filesystem(inputs, directory)];
-        volume.quota = sum(volume.quota, directory.storage.capacity_bytes);
-        volume.journals = sum(volume.journals, review.farm.manifest_reserved_bytes);
-    }
-    for (auto const& batch : review.batches)
-    {
-        auto& volume = volumes.at(replot_filesystem(inputs, review.farm.directories.at(size_t(batch.lane))));
-        volume.durable = sum(volume.durable, sum(batch.final_bound_bytes, batch.receipt_allowance_bytes));
-        auto const extra = batch.workspace_bound_bytes - std::min(batch.workspace_bound_bytes, review.memory_limit_bytes);
-        volume.staging = std::max(volume.staging, sum(batch.receipt_staging_bytes, extra));
-    }
-    auto proposed = reserved; bool shortfall = false;
-    for (auto const& [filesystem, record] : replot_record_reservations(inputs))
-    {
-        // Record creation precedes reclaim. Preserve the exact shortfall when
-        // the operator needs to free space before any replacement can start.
-        if (review.space[record.lane].free_bytes < sum(record.journals, record.private_jobs)) return false;
-        auto const& volume = volumes.at(filesystem);
-        auto const needed = sum(record.private_jobs, record.journals - std::min(record.journals, volume.journals));
-        auto const increase = needed - std::min(needed, reserved.at(filesystem));
-        proposed.at(filesystem) = std::max(needed, reserved.at(filesystem));
-        if (sum(volume.durable, volume.staging) > volume.quota - std::min(volume.quota, increase)) shortfall = true;
-    }
-    if (proposed == reserved || (!shortfall && replot_prefix_capacity(inputs, {}, {}, nullptr, storage).empty())) return false;
-    reserved = std::move(proposed);
-    return true;
-}
 std::shared_ptr<group_grow::RemoteEncoder> replot_preview_encoder(Arguments const& args,
     std::shared_ptr<group_grow::CodecScheduler> const& scheduler)
 {
@@ -16451,36 +15288,8 @@ ReplotAssessment assess_replot_review(Arguments const& args, ReplotInputs& input
     }
     return result;
 }
-Arguments replot_review_options(Arguments const& supplied, group_grow::ReplotReview const& review)
-{
-    auto args = supplied; farming_requested(args, review.farm.config);
-    args.max_ram = std::min(args.max_ram, review.memory_limit_bytes);
-    if (!args.max_ram_set)
-    {
-        auto const available = group_grow::profile_detail::available_memory();
-        if (available < 16 * mib) throw group_grow::farm::ReplotResourcesUnavailable("migration is waiting for RAM to inspect its saved state");
-        args.max_ram = std::min(args.max_ram, available);
-    }
-    require(args.max_ram >= 16 * mib, "saved migration workspace or requested --max-host-ram is too small");
-    auto same_limit = [](bool specified, uint64_t requested, uint64_t saved, char const* name)
-    { require(!specified || requested == saved, std::string(name) + " differs from the reviewed migration"); };
-    same_limit(args.capacity_set, args.capacity, review.farm.capacity, "--capacity-bytes");
-    same_limit(args.headroom_set, args.headroom, review.farm.headroom, "--headroom-bytes");
-    same_limit(args.max_groups_set, args.max_groups, review.farm.max_groups, "--max-groups");
-    same_limit(args.max_total_members_set, args.max_total_members, review.farm.max_total_members, "--max-total-members");
-    args.k = review.farm.config.k; args.strength = review.farm.config.strength; args.headroom = review.farm.headroom;
-    restore_farming_collection(args, review.farm.config);
-    if (!args.from_plan.empty() && args.temporary.empty() && !args.destination_temp_set)
-    {
-        if (!review.owned_roots.empty())
-        {
-            for (auto const& path : review.scratch_directories) args.temporary.push_back(file_io::native_path(path));
-            args.destination_temp = "off";
-        }
-        else args.destination_temp = args.replot_local_destination_temp.empty() ? "off" : args.replot_local_destination_temp;
-    }
-    return args;
-}
+// A directory can resolve to a saved review even when the caller asked for
+// a fresh selection. Never silently replace explicit protections with its policy.
 void print_replot_delete_ahead(uint64_t limit, std::optional<uint64_t> outstanding = {})
 {
     if (!limit && !outstanding.value_or(0))
@@ -16653,6 +15462,7 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
     {
         std::vector<std::string> command{"xchplot2", "fill", "--from-plan", file_io::path_text(plan)};
         append_replot_arguments(command, args, inputs.review.farm.config, args.farming_profile_path, false);
+        if (args.pace.kind != FillPace::Kind::unlimited) command.insert(command.end(), {"--pace", args.pace.label});
         if (args.farm_adapter_set) command.insert(command.end(), {"--farm-adapter", args.farm_adapter});
         if (!args.chia_root.empty()) command.insert(command.end(), {"--chia-root", file_io::path_text(args.chia_root)});
         if (!args.chia_executable.empty()) command.insert(command.end(), {"--chia-executable", file_io::path_text(args.chia_executable)});
@@ -16674,11 +15484,31 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
         using Frame = group_grow::DashboardFrame;
         Frame frame;
         frame.title = "migration plan   read-only preview";
-        frame.summary = std::to_string(review.sources.size())+" selected source files   "+
-            std::to_string(review.batches.size())+" replacement groups";
+        frame.state = metadata ? "Metadata only" : assessment.feasible ? "Conditional" : "Blocked";
+        frame.summary = farming_count(state.directories.size(), "destination", "destinations") + "   k" +
+            std::to_string(state.config.k) + " strength " + std::to_string(state.config.strength);
+        frame.metrics[0] = {"Old files selected", std::to_string(review.sources.size())};
+        frame.metrics[1] = {"New groups", std::to_string(review.batches.size())};
+        frame.metrics[2] = {"Delete ahead", review.reclaim_before_bytes ? dashboard_bytes(review.reclaim_before_bytes) : "Off"};
+        auto& inventory = frame.panels[0]; inventory.heading = "Old plots";
+        inventory.rows[0] = {"Selected space", dashboard_bytes(selected_bytes)};
+        inventory.rows[1] = {"Kept entries", std::to_string(protected_entries)};
+        inventory.rows[2] = {"Kept space", dashboard_bytes(protected_bytes)};
+        auto& safety = frame.panels[1]; safety.heading = "Replacement checks";
+        safety.rows[0] = {"Verify", replot_verification_name(replot_verification(inputs).mode)};
+        safety.rows[1] = {"Farm confirms", review.directory_confirmation ? "First per folder" : "Every file"};
+        safety.rows[2] = {"Live readiness", "Checked at fill"};
+        frame.add(Frame::overview, review.reclaim_before_bytes ? "Old plots may be deleted first" : "Replacement first",
+            review.reclaim_before_bytes ? "Up to " + std::to_string(review.reclaim_before_bytes) +
+                " allocated bytes across all drives may be deleted before replacement. Use --replot-delete-ahead off to keep each old plot until its replacement is ready." :
+                "Old plots stay until their replacements are ready. Make sure the first group has room to fit.");
+        if (!assessment.reasons.empty()) frame.add(Frame::overview, "Review the farming limits", assessment.reasons.front());
         frame.add(Frame::overview, metadata ? "Saved metadata" :
             assessment.feasible ? "Feasible under the reviewed farming limits" : "Blocked under the reviewed farming limits");
-        if (!next.empty()) frame.add(Frame::overview, "Next command", next);
+        if (!next.empty()) frame.add(Frame::overview, "Next command", next +
+            (successor ? "" : "   Add your farmer and pool keys for a new job."));
+        else if (!metadata && assessment.feasible) frame.add(Frame::overview, "Start a replot",
+            "Use xchplot2 fill --replot with the same selection and limits. Supply your farmer and pool keys. Saving a plan is optional.");
         sizing.add_to(frame);
         for (auto const& dir : state.directories)
         {
@@ -16695,7 +15525,8 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
             group_grow::dashboard_bytes(protected_bytes) + " outside the selected migration sources.", Frame::Section::farm_plan);
         frame.add(Frame::farm, "Early deletion limit", group_grow::dashboard_bytes(review.reclaim_before_bytes) +
             " of source allocation may be retired before replacements are ready.", Frame::Section::farm_plan);
-        frame.add(Frame::workers, "Worker limits", "Set by the reviewed resource policy");
+        frame.add(Frame::workers, "Worker limits", replot_resources(inputs).adaptive ?
+            "The plotter reserves farming headroom and backs off when lookups slow down." : "Set by the reviewed resource policy");
         show_plan_dashboard(args,std::move(frame));
     }
     if (args.json)
@@ -16830,21 +15661,26 @@ int print_replot_review(Arguments const& args, ReplotInputs inputs, bool saved)
             std::cout << '\n';
         }
         if (!next.empty()) std::cout << "Continue with:\n  " << next << "\nAdd your farmer/pool keys when starting a new job.\n";
+        else if (!metadata && assessment.feasible)
+            std::cout << "To start, use xchplot2 fill --replot with the same selection and limits. Supply your farmer and pool keys. Saving a plan is optional.\n";
         if (args.verbose) for (auto index : review.sources)
         { auto const& plot = inputs.inventory.plots.at(size_t(index)); std::cout << "  retire " << inputs.inventory.roots.at(plot.root).path << '/' << plot.relative_path
             << " (k" << unsigned(plot.k) << ", " << plot.compression_family << ", " << plot.identity.allocated_bytes << " allocated bytes)\n"; }
     }
     return metadata || assessment.feasible ? 0 : 2;
 }
+std::string_view farming_profile_label(group_grow::FarmingProfile const& profile, std::string_view input)
+{
+    return input == "declared inputs" ?
+        (profile.source == "assumed" ? "assumed profile" : "manual settings") :
+        input == "local observation" ? "local snapshot" : input == "imported" ? "imported profile" :
+        input == "saved preview" ? "saved plan" : input;
+}
 void print_farming_profile(std::ostream& out, group_grow::FarmingProfile const& profile, bool verbose,
     std::string_view input)
 {
     auto const& c = profile.config;
-    auto const selection = input == "declared inputs" ?
-        (profile.source == "assumed" ? "assumed profile" : "manual settings") :
-        input == "local observation" ? "local snapshot" : input == "imported" ? "imported profile" :
-        input == "saved preview" ? "saved plan" : input;
-    out << "Harvester: " << selection;
+    out << "Harvester: " << farming_profile_label(profile, input);
     if (!profile.host_name.empty()) out << " on " << profile.host_name;
     if (profile.source == "assumed" && input != "declared inputs") out << " (assumed)";
     else if (profile.source == "local-detection" && input != "local observation") out << " (local snapshot)";
@@ -17125,6 +15961,8 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
 int print_farming_joint_assessment(Arguments const& args)
 {
     auto const result = farming_joint_assessment(args); auto const& assessment = result.assessment;
+    constexpr char identity_warning[] = "This load estimate cannot verify unique plot IDs. "
+        "Reusing a seed can duplicate plots. Omit --seed for independent jobs.";
     if (!args.json)
     {
         std::cout << "Joint saved-forecast assessment: " << (assessment.feasible ? "feasible" : "infeasible")
@@ -17132,7 +15970,8 @@ int print_farming_joint_assessment(Arguments const& args)
             << "Shared harvester budget: " << result.config.harvester_cores << " CPU cores, "
             << result.config.lookup_workers << " lookup workers, " << farming_size(result.config.memory_bytes) << " reader memory\n"
             << "Response bound: " << json_estimate(assessment.response_bound_seconds) << " s\n"
-            << "Saved forecasts only; current output/checkpoint load was not checked. Refresh summaries after fill or expansion.\n";
+            << "Saved forecasts only; current output/checkpoint load was not checked. Refresh summaries after fill or expansion.\n"
+            << identity_warning << '\n';
         if (result.offline_destinations) std::cout << result.offline_destinations
             << " destinations are unavailable or replaced; their full forecasts remain included with conservative sharing.\n";
         if (!assessment.feasible) std::cout << "Reason: " << assessment.reason << '\n';
@@ -17145,6 +15984,7 @@ int print_farming_joint_assessment(Arguments const& args)
         return assessment.feasible ? 0 : 2;
     }
     std::cout << "{\"joint_assessment\":true,\"assessment_scope\":\"saved-job-forecasts\",\"current_load_checked\":false"
+        << ",\"plot_uniqueness_checked\":false,\"plot_identity_warning\":" << json_string(identity_warning)
         << ",\"execution_plan\":false,\"outside_job_workload\":\"unmodeled\",\"refresh_after_fill_or_expansion\":true"
         << ",\"feasible\":" << (assessment.feasible ? "true" : "false") << ",\"infeasibility_reason\":" << json_string(assessment.reason)
         << ",\"harvester_cores\":" << result.config.harvester_cores << ",\"lookup_workers\":" << result.config.lookup_workers
@@ -17458,6 +16298,12 @@ StatusDiagnosis farming_status_diagnosis(std::string const& state, std::string c
     }
     if (!observed && !owner.lock_held)
     { result.status = "observations-unavailable"; result.blocking = true; return result; }
+    if (owner.status == "live" && owner.last_state == "pacing")
+    {
+        result.status = "pacing"; result.condition = "The requested pace is delaying new groups.";
+        result.next = "The job resumes automatically. To remove the limit, stop safely and resume with --pace unlimited.";
+        return result;
+    }
     if (last_writer_state == "waiting-for-drives" && (owner.status == "stopped" || owner.status == "not-recorded"))
     {
         result.status = "waiting-for-drives"; result.blocking = true;
@@ -17621,7 +16467,7 @@ group_grow::DashboardFrame status_dashboard(StatusDiagnosis const& diagnosis, St
     if (!diagnosis.evidence.empty()) frame.add(Frame::decisions,"Evidence",diagnosis.evidence);
     if (!diagnosis.unknowns.empty()) frame.add(Frame::decisions,"Unknowns",diagnosis.unknowns);
     if (!diagnosis.next.empty()) frame.add(Frame::decisions,"Next action",diagnosis.next);
-    frame.add(Frame::workers,"Shared compute",
+    frame.add(Frame::workers,compute.diagnosis.status == "not-queried" ? "Shared compute" : "Shared compute   " + compute.scope,
         (compute.diagnosis.condition.empty() ? compute.diagnosis.status : compute.diagnosis.condition)+"   "+compute.diagnosis.next);
 #if defined(XCHPLOT2_GROUP_COMMANDS) && defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     if (compute.live)
@@ -17647,6 +16493,28 @@ group_grow::DashboardFrame status_dashboard(StatusDiagnosis const& diagnosis, St
     }
 #endif
     return frame;
+}
+void attach_status_owner(group_grow::DashboardFrame& frame, group_grow::DashboardFrame&& owner, StatusComputeObservation const& compute)
+{
+    // The observer may have queried a different pool. Keep those readings
+    // separate from the owner's worker roster and delivery counters.
+    if (compute.diagnosis.status != "not-queried")
+    {
+        constexpr auto workers = group_grow::DashboardFrame::workers;
+        // Share a full page between both sources. A smaller probe leaves
+        // the rest of the page to the owner's roster, and vice versa.
+        constexpr auto limit = group_grow::DashboardFrame::row_limit;
+        auto& roster = owner.rows[workers];
+        auto const available = limit - std::min(limit / 2, frame.rows[workers].size());
+        if (roster.size() > available)
+        {
+            owner.omitted[workers] += roster.size() - available;
+            roster.resize(available);
+        }
+        for (auto& row : frame.rows[workers]) owner.add(workers, std::move(row.value), std::move(row.detail), row.section);
+        owner.omitted[workers] += frame.omitted[workers];
+    }
+    frame = std::move(owner);
 }
 void print_status_compute(std::ostream& out, StatusComputeObservation const& value, bool json)
 {
@@ -17779,12 +16647,20 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             if (args.dashboard)
             {
                 auto frame = status_dashboard(diagnosis,compute);
+                frame.state = unstarted ? "Not started" : "Needs attention";
+                uint64_t groups = 0, planned = 0;
                 for (size_t i = 0; i < members.size(); ++i)
                 {
                     auto const& member = members[i];
-                    frame.add_destination(planned_dashboard_destination(preview.preview.state.directories[i], member.directory, member.status));
+                    auto row = planned_dashboard_destination(preview.preview.state.directories[i], member.directory, member.status);
+                    groups = sum(groups, *row.planned_files); planned = sum(planned, *row.planned_members);
+                    frame.add_destination(std::move(row));
                     frame.add(group_grow::DashboardFrame::overview, member.directory, member.reason);
                 }
+                frame.prioritize_destinations();
+                frame.metrics[0] = {"Planned members", std::to_string(planned)};
+                frame.metrics[1] = {"Plot groups", std::to_string(groups)};
+                frame.metrics[2] = {"Destinations", std::to_string(members.size())};
                 args.dashboard->observe(frame);
                 if (!args.json) return unstarted && compute.complete ? 0 : 2;
             }
@@ -18330,6 +17206,15 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
     {
         using Frame=group_grow::DashboardFrame;
         auto frame=status_dashboard(diagnosis,compute,outputs);
+        frame.state = diagnosis.blocking || missing_files ? "Needs attention" : unknown ? "Partial" :
+            inspect ? "Inspected" : "Saved progress";
+        auto count = [&](uint64_t n) -> std::string {
+            if (unknown == destinations.size()) return "Unknown";
+            return (unknown ? "At least " : "") + std::to_string(n);
+        };
+        frame.metrics[0] = {inspect ? "Members found" : "Saved members", count(members)};
+        frame.metrics[1] = {inspect ? "Groups found" : "Saved groups", count(files)};
+        frame.metrics[2] = {"Drives counted", std::to_string(destinations.size() - unknown) + " / " + std::to_string(destinations.size())};
         for (auto const& d : destinations)
         {
             auto const& directory = state.directories[size_t(&d - destinations.data())];
@@ -18352,6 +17237,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             if (d.diagnosis.blocking)
                 frame.add(Frame::decisions,dashboard_directory_name(d.directory),d.diagnosis.condition+"   "+d.diagnosis.next+"   "+d.directory);
         }
+        frame.prioritize_destinations();
         if (inspect) frame.add(Frame::overview, "Files checked on disk", "Construction inspection for saved revision " + std::to_string(state.revision));
         else frame.add(Frame::overview, "Check files on disk with --inspect",
             "Counts come from saved progress. Run xchplot2 status DIR --inspect to locate the files present now. Saved revision " + std::to_string(state.revision));
@@ -18379,7 +17265,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
                         owner_frame->ledger = std::move(frame.ledger);
                         owner_frame->omitted_destinations = frame.omitted_destinations;
                     }
-                    frame=std::move(*owner_frame);
+                    attach_status_owner(frame, std::move(*owner_frame), compute);
                     attached = true;
                 }
                 else frame.add(Frame::overview, "Owner "+std::to_string(d.owner.local_pid)+"   "+owner_frame->summary,
@@ -18635,14 +17521,27 @@ std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(
             if (minimum > args.pool_offer_ram) return FarmingRun::ConstructionRam{minimum, args.pool_offer_ram, "--offer-ram"};
         }
 #endif
-        auto const config = configuration(args, d.capacity_bytes, 0, producer.cpu_scheduler, {}, 1);
-        auto const workspace = prefetch_memory(args, identity, config, 1, d.storage.nonrotating);
+        auto config = configuration(args, d.capacity_bytes, 0, producer.cpu_scheduler, {}, 1);
         // The scheduler keeps its full allowance. Only one generation
         // lane has to fit for the local producer to make progress.
         auto generation = producer.generation_peak(identity, args, false, 1);
         if (producer.mode == "cpu" && args.member_storage == "compact" && (args.construction == "auto" || args.construction == "external"))
             generation = std::min(generation, cpu_peak(identity.params, 1));
-        ram.minimum = std::max(ram.minimum, sum(fixed, sum(workspace, generation)));
+        // Raising the host limit also grows the codec grant. Reprice a
+        // blocked lane at its suggested limit until that limit fits. The
+        // grant grows by at most 1/16 of each increase and is capped.
+        for (;;)
+        {
+            auto const workspace = prefetch_memory(args, identity, config, 1, d.storage.nonrotating);
+            auto const required = sum(fixed, sum(workspace, generation));
+            auto const codec = construction_codec_budget(required);
+            if (codec <= config.codec_bytes)
+            {
+                ram.minimum = std::max(ram.minimum, required);
+                break;
+            }
+            config.codec_bytes = codec;
+        }
     }
     return ram.minimum ? std::optional{ram} : std::nullopt;
 }
@@ -18672,11 +17571,7 @@ void forecast_farming_fill(FarmingRun& run, Arguments const& args)
         if (!farming_member(d)) continue;
         auto const& current = run.lanes[i];
         recovery_work |= current.ordinal < current.group_count() || current.ordinal < d.layout_first;
-        auto const completed = sum(current.completed_members, current.visible_prefix);
-        uint64_t admitted = 0;
-        for (auto count : d.extents) admitted = sum(admitted, count);
-        auto const total = std::max(farming_layout_members(d), admitted);
-        auto const remaining = d.fill_stop.empty() ? total - std::min(total, completed) : admitted - std::min(admitted, completed);
+        auto const remaining = run.remaining_members(i, current.visible_prefix);
         target.expected = sum(target.expected, remaining);
         if (remaining && (!run.available[i] || run.effective_control(i) != "active")) target.waiting = true;
         uint64_t minimum = remaining, maximum = remaining;
@@ -18850,6 +17745,37 @@ std::string farming_scratch_notice(Arguments const& args)
         return message + ". Reconnect the original drive, or use --construction auto for new groups.";
     return message + ". New groups can use in-file construction. If a checkpoint uses this drive, reconnect the original to finish it.";
 }
+std::string farming_start_command(Arguments const& args, fs::path const& saved)
+{
+    std::vector<std::string> command{"xchplot2", "fill", "--from-plan", file_io::path_text(saved)};
+    append_farming_compute(command, args);
+    Arguments const defaults;
+    if (args.workers_set) command.insert(command.end(), {"--workers", std::to_string(args.workers)});
+    if (args.window_set) command.insert(command.end(), {"--window-bytes", std::to_string(args.window)});
+    if (args.checkpoint_set) command.insert(command.end(), {"--checkpoint-bytes", std::to_string(args.checkpoint_bytes)});
+    if (args.batch != defaults.batch) command.insert(command.end(), {"--batch-members", std::to_string(args.batch)});
+    if (args.member_storage != defaults.member_storage) command.insert(command.end(), {"--member-storage", args.member_storage});
+    if (!args.generation_overlap_auto) command.insert(command.end(), {"--generation-overlap", args.generation_overlap ? "on" : "off"});
+    if (!args.io_overlap) command.insert(command.end(), {"--io-overlap", "off"});
+    if (!args.cache_release) command.insert(command.end(), {"--cache-release", "off"});
+    if (!args.temporary_from_policy && !args.from_plan.empty())
+    {
+        for (auto const& path : args.temporary) command.insert(command.end(), {"--temp-dir", file_io::path_text(path)});
+        if (args.destination_temp_set) command.insert(command.end(), {"--destination-temp", args.destination_temp});
+    }
+    if (!args.from_plan.empty() && args.temporary_capacity)
+        command.insert(command.end(), {"--temp-capacity-bytes", std::to_string(args.temporary_capacity)});
+    if (args.pace.kind != group_grow::FillPace::Kind::unlimited)
+        command.insert(command.end(), {"--pace", args.pace.label});
+    if (args.pace.kind == group_grow::FillPace::Kind::transition)
+    {
+        if (args.chia_root_set) command.insert(command.end(), {"--chia-root", file_io::path_text(args.chia_root)});
+        if (args.chia_executable_set) command.insert(command.end(), {"--chia-executable", file_io::path_text(args.chia_executable)});
+    }
+    for (auto const& [destination, log] : args.harvester_logs)
+        command.insert(command.end(), {"--harvester-log", file_io::path_text(destination), file_io::path_text(log)});
+    return farming_next_command(command);
+}
 void print_farming_plan(FarmingRun const& run, Arguments const& args)
 {
     auto const& c = run.state.config; auto const& e = run.state.estimate;
@@ -18857,10 +17783,24 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     auto const collection_order = c.collection_order == Order::consecutive ? "consecutive" :
         c.collection_order == Order::fixed ? "fixed" : "automatic";
     std::string collection_summary;
+    bool const shared_sequence = c.collection_order == Order::consecutive &&
+        std::any_of(run.state.directories.begin(), run.state.directories.end(), [](auto const& d) { return d.layout.resource_lanes > 1; });
     if (c.collection_order == Order::consecutive)
-        collection_summary = "Collection numbers start at " + std::to_string(c.collection_override) + " on each drive and increase once per plot file.";
+    {
+        collection_summary = "Collection numbers start at " + std::to_string(c.collection_override) + " on each independent drive.";
+        if (shared_sequence) collection_summary += " Folders sharing a storage resource take turns in one sequence.";
+        if (run.previous_destinations) collection_summary += " Existing files keep their assigned numbers.";
+    }
     else if (c.collection_order == Order::fixed)
         collection_summary = "Every file uses saved collection " + std::to_string(c.collection_override) + ".";
+    auto collection_preview = [](group_grow::FarmingDirectory const& d) -> std::string
+    {
+        auto const& layout = d.layout;
+        if (!layout.consecutive_collections || !layout.files || d.layout_first) return {};
+        if (layout.files == 1) return "   Collection " + std::to_string(layout.collection(0));
+        return "   Collections " + std::to_string(layout.collection(0)) + ", " + std::to_string(layout.collection(1)) +
+            (layout.files > 2 ? ", ..." : "");
+    };
     auto const sizing = farming_group_sizing(run.state, run.planned_group_sizes);
     auto const& assessment = run.admission ? *run.admission : static_cast<group_grow::FarmingAssessment const&>(e);
     auto const requirements = group_grow::farming_requirements(c, assessment);
@@ -18894,25 +17834,71 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     auto const profile = farming_profile(args, c);
     auto const profile_input = !args.from_plan.empty() ? "saved preview" : run.previous_destinations ? "saved job" :
         !args.farming_profile_path.empty() ? "imported" : args.farming_detect_local ? "local observation" : "declared inputs";
+    bool const display_plan = !args.command.empty() && !args.json;
+    if (display_plan && args.quiet && !args.plan_only) return;
+    uint64_t files = 0, members = 0, capacity = 0;
+    if (display_plan) for (auto const& d : run.state.directories)
+    {
+        files = sum(files, group_grow::farming_layout_files(d)); members = sum(members, group_grow::farming_layout_members(d));
+        capacity = sum(capacity, d.capacity_bytes);
+    }
+    bool const available = farming_members_available(run.state, run.available);
+    bool const missing = std::any_of(run.lanes.begin(), run.lanes.end(), [](auto const& lane) { return lane.missing_files != 0; });
+    auto const& saved = args.save_plan.empty() ? args.from_plan : args.save_plan;
+    bool const direct = !run.previous_destinations && args.from_plan.empty() && args.positional_destination_indices.size() == 1 &&
+        !args.directory_only && args.positional_mount_roots.empty() && args.mounts_under.empty() &&
+        args.full_destinations.empty() && args.skipped_destinations.empty() &&
+        !args.discover_farm && args.farm_configs.empty() && run.state.directories.size() == 1;
+    std::string next;
+    if (display_plan && args.plan_only && feasible && available && !missing && !empty_forecast && !run.migration_managed)
+    {
+        if (!saved.empty())
+        {
+            next = farming_start_command(args, saved);
+            if (!run.previous_destinations) next += " -f FARMER_KEY -c POOL_ADDRESS";
+        }
+        else if (!run.previous_destinations)
+            next = "Use xchplot2 fill with the same destinations and limits. Supply your farmer and pool keys. Saving a plan is optional.";
+        else if (!run.review)
+            next = "Use xchplot2 fill with the same destinations to resume the saved job.";
+    }
+    auto const member_limit = run.state.max_total_members == UINT64_MAX ? "No limit" : std::to_string(run.state.max_total_members);
     if (args.dashboard && args.plan_only && args.dashboard->interactive() && !args.json)
     {
         using Frame = group_grow::DashboardFrame;
         Frame frame; frame.title="plan   read-only preview";
-        uint64_t total_members=0, files=0;
+        frame.state = !feasible ? "Blocked" : missing || !available ? "Needs attention" :
+            empty_forecast ? "No space forecast" : run.migration_managed ? "Saved forecast" :
+            !construction_error.empty() ? "Needs worker or RAM" : "Feasible";
+        frame.summary = farming_count(run.state.directories.size(), "destination", "destinations") + "   " +
+            std::string(farming_profile_label(profile, profile_input));
+        frame.metrics[0] = {run.state.capacity_fill ? "Forecast members" : "Planned members", std::to_string(members)};
+        frame.metrics[1] = {"Plot groups", std::to_string(files)};
+        frame.metrics[2] = {"Space budget", group_grow::dashboard_bytes(capacity)};
+        auto& layout = frame.panels[0]; layout.heading = "Plot layout";
+        layout.rows[0] = {"Format", "k" + std::to_string(c.k) + " strength " + std::to_string(c.strength)};
+        layout.rows[1] = {"Max members/path", member_limit};
+        layout.rows[2] = {"Collections", c.collection_order == Order::consecutive ?
+            "From " + std::to_string(c.collection_override) : collection_order};
+        auto& checks = frame.panels[1]; checks.heading = "Farming model";
+        auto const bound = group_grow::dashboard_farm_estimate(assessment.response_bound_seconds);
+        auto const deadline = group_grow::dashboard_farm_estimate(c.deadline_seconds);
+        checks.rows[0] = {"Lookup bound", bound};
+        checks.rows[1] = {"Deadline", deadline};
+        checks.rows[2] = {"Reader RAM", group_grow::dashboard_bytes(assessment.reader_memory_bytes)};
         for (size_t i = 0; i < run.state.directories.size(); ++i)
         {
             auto const& d = run.state.directories[i];
             auto destination = run.dashboard_destination(i, i < run.previous_destinations);
             auto const members = *destination.planned_members, groups = *destination.planned_files;
-            if (destination.state == "missing-outputs")
+            if (destination.missing_files.value_or(0))
             {
                 frame.add(Frame::overview, "Missing plot groups on " + destination.path, missing_farming_output_action(destination.path));
                 frame.add(Frame::decisions, "Rebuild or restore missing plot groups", missing_farming_output_action(destination.path));
             }
-            total_members=sum(total_members,members); files=sum(files,groups);
             frame.add(Frame::resources,dashboard_directory_name(destination.path),
                 farming_count(members, "planned member", "planned members") + "   " + farming_count(groups, "file", "files") + "   " +
-                farming_size(d.capacity_bytes)+" capacity budget   "+destination.path);
+                farming_size(d.capacity_bytes) + " capacity budget" + collection_preview(d) + "   " + destination.path);
             frame.add_destination(std::move(destination));
         }
         auto offline = run.unavailable_action();
@@ -18921,57 +17907,78 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             frame.add(Frame::overview, "A required drive is unavailable", offline);
             frame.add(Frame::decisions, "Continue on healthy drives or restore the original", std::move(offline));
         }
-        frame.summary = farming_count(total_members, "planned member", "planned members") + "   " + farming_count(files, "file", "files");
+
         for (auto const& [path, available] : args.full_destinations)
             frame.add(Frame::resources,"Skipped destination", farming_size(available) +
                 " available. Free space above --leave-free to use this drive.   " + file_io::path_text(path));
         show_skipped_farming_directories(args, true, [&](auto label, auto reason) { frame.add(Frame::resources, std::move(label), std::move(reason)); });
         if (!construction_error.empty())
         {
-            frame.add(Frame::overview,run.construction_blocked() ? "Construction is blocked" : "Local CPU construction exceeds the available RAM",construction_error);
+            auto const& ram = *run.construction_ram;
+            auto const required = ram.option == "--offer-ram" ? "Worker needs " : "Local CPU needs ";
+            frame.add(Frame::overview, required + farming_size(ram.minimum) + " of RAM", construction_error + ". " + ram.next());
             frame.add(Frame::decisions,"Construction RAM",run.construction_ram->next());
         }
         else if (empty_forecast)
         {
-            frame.add(Frame::overview,"No members forecast to fit");
+            frame.add(Frame::overview,"No members forecast to fit",capacity_next);
             frame.add(Frame::decisions,"Destination capacity",capacity_next);
         }
-        else frame.add(Frame::overview,run.feasible() ? "Feasible under the selected farming profile" : run.infeasibility_reason());
-        frame.add(Frame::overview,"Plot layout   k"+std::to_string(c.k)+" strength "+std::to_string(c.strength));
+        if (!run.feasible())
+            frame.add(Frame::overview, run.infeasibility_reason(), "Review a smaller layout with plan --alternative capacity DIR under the same farming limits.");
+        if (direct) frame.add(Frame::overview, "Destination   The supplied directory itself",
+            "The supplied directory is the destination. To require mounted drives beneath it, use --discover-drives DIR.");
+        if (!args.full_destinations.empty() || !args.skipped_destinations.empty())
+            frame.add(Frame::overview, "Some destinations were skipped", "Open Resources for the paths and reasons.");
+        if (!next.empty()) frame.add(Frame::overview, saved.empty() ? "How to start" : "Next command", next);
+        if (run.feasible() && !missing && available && !empty_forecast && construction_error.empty() && !run.migration_managed)
+            frame.add(Frame::overview, "Feasible under the selected farming profile", run.state.capacity_fill ?
+                "The forecast can change as groups are written. Actual sizes determine how many members fit." : "Fixed layout under the selected limits.");
+        if (shared_sequence)
+            frame.add(Frame::overview, "Folders share a collection sequence", collection_summary +
+                (run.previous_destinations ? "" : " Check Resources for the first numbers in each folder."));
         if (!collection_summary.empty()) frame.add(Frame::farm, "Collection numbering", collection_summary, Frame::Section::farm_plan);
         sizing.add_to(frame);
-        frame.add(Frame::workers,"Worker availability","Assessed during plotting");
+        frame.add(Frame::workers, "Compute during fill", args.compute_mode == "off" ?
+            "Local only. This fill will not start a compute pool." : !args.automatic_local_compute ?
+            "Pool workers only. Check worker availability before starting." :
+            "Fill checks eligible workers at startup and as they join. This preview starts no services.");
+        if (!construction_error.empty()) frame.add(Frame::workers, "Local CPU memory", run.construction_ram->next());
         auto const& forecast = run.performance.forecast;
-        frame.add(Frame::overview,forecast.description(),forecast.evidence_description());
+        if (feasible && !empty_forecast && !run.migration_managed)
+        {
+            std::string timing = forecast.members.waiting ? "Waiting for a destination or policy change" : "No comparable fills yet";
+            if (!forecast.members.waiting && forecast.seconds && *forecast.seconds >= 0 && *forecast.seconds < double(UINT64_MAX))
+                timing = group_grow::dashboard_clock(uint64_t(std::ceil(*forecast.seconds)));
+            frame.add(Frame::overview, "Estimated time left   " + timing, forecast.description() + "   " + forecast.evidence_description());
+        }
         frame.add(Frame::decisions,"Requested construction",args.construction);
         if (!scratch_notice.empty()) frame.add(Frame::decisions,"Saved scratch unavailable",scratch_notice);
         for (size_t i = 0; i < forecast.history.size(); ++i)
             if (forecast.history[i].samples) frame.add(Frame::decisions,"Construction history",forecast.policy_observation(i));
         for (size_t i = 0; i < forecast.worker_outputs.size(); ++i)
             if (forecast.worker_outputs[i].samples) frame.add(Frame::workers,"Worker output history",forecast.output_observation(i));
-        frame.add(Frame::farm, "Modeled lookup response", json_estimate(assessment.response_bound_seconds) +
-            " s under the selected farming assumptions. Configured deadline " +
-            group_grow::dashboard_number(double(c.deadline_seconds)) + " s.", Frame::Section::farm_plan);
+        if (run.admission) frame.add(Frame::farm, "Forecast lookup bound", group_grow::dashboard_farm_estimate(e.response_bound_seconds) +
+            " for the recorded layout.", Frame::Section::farm_plan);
+        frame.add(Frame::farm, run.admission ? "Current lookup bound" : "Modeled lookup response", bound +
+            " under the selected farming assumptions. Configured deadline " + deadline + ".", Frame::Section::farm_plan);
         show_plan_dashboard(args,std::move(frame));
     }
-    if (!args.command.empty() && !args.json)
+    if (display_plan)
     {
-        if (args.quiet && !args.plan_only) return;
         auto& out = args.plan_only ? std::cout : std::cerr;
-        uint64_t files = 0, members = 0, capacity = 0;
-        for (auto const& d : run.state.directories)
-        {
-            files = sum(files, group_grow::farming_layout_files(d)); members = sum(members, group_grow::farming_layout_members(d));
-            capacity = sum(capacity, d.capacity_bytes);
-        }
-        bool const available = farming_members_available(run.state, run.available);
         out << "Plan: " << (!run.feasible() ? "infeasible" : run.construction_blocked() ? "farming layout fits; construction is blocked" :
-            !available ? "destinations unavailable" : empty_forecast ? "no members forecast to fit" : "feasible")
+            !available ? "destinations unavailable" : missing ? "missing groups need attention" : empty_forecast ? "no members forecast to fit" :
+            !construction_error.empty() ? "farming layout fits, needs a pool worker or more local RAM" : "feasible")
             << "; k" << unsigned(c.k) << (c.k == 28 ? "" : " (test only)")
             << "; " << farming_count(run.state.directories.size(), "destination", "destinations")
             << ", " << farming_count(files, "file", "files") << ", " << farming_count(members, "member", "members")
             << (run.state.capacity_fill ? " initially" : "") << "; " << farming_size(capacity) << " budget\n";
-        out << farming_count(group_grow::farming_member_count(run.state), "required destination", "required destinations") << ".\n";
+        if (direct)
+            out << "The supplied directory is the destination. To require mounted drives beneath it, use --discover-drives DIR.\n";
+        else out << farming_count(group_grow::farming_member_count(run.state), "required destination", "required destinations") << ".\n";
+        if (run.state.max_total_members != UINT64_MAX && run.state.directories.size() > 1)
+            out << "Member limit per destination: " << member_limit << " (--max-total-members).\n";
         if (!collection_summary.empty()) out << collection_summary << '\n';
         for (auto const& [path, bytes] : args.full_destinations)
             out << "Skipped " << file_io::path_text(path) << " (" << farming_size(bytes) << " available, "
@@ -19034,13 +18041,15 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         for (auto const& d : run.state.directories)
         {
             size_t const index = size_t(&d - run.state.directories.data());
+            auto const storage = run.observed_storage(index);
             out << "  " << d.directory << ": planned " << farming_count(group_grow::farming_layout_files(d), "file", "files")
-                << ", " << farming_count(group_grow::farming_layout_members(d), "member", "members") << "; " << farming_size(d.capacity_bytes) << " budget";
+                << ", " << farming_count(group_grow::farming_layout_members(d), "member", "members") << "; " << farming_size(d.capacity_bytes)
+                << " budget" << collection_preview(d);
             if (!run.available[index]) out << " [unavailable]";
             else if (run.previous_destinations && index >= run.previous_destinations) out << " [new]";
             out << '\n';
-            if (args.verbose && d.storage.max_file_bytes < d.capacity_bytes)
-                out << "    One file can use up to " << farming_size(d.storage.max_file_bytes) << " in this plan.\n";
+            if (args.verbose && storage.max_file_bytes < d.capacity_bytes)
+                out << "    One file can use up to " << farming_size(storage.max_file_bytes) << " in this plan.\n";
             if (args.verbose || !args.plan_only || run.previous_destinations || !args.from_plan.empty())
                 print_farming_membership(out, run.state, d, false);
             if (run.available[index] && index < run.previous_destinations)
@@ -19067,19 +18076,21 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             }
             if (args.verbose)
                 out << "    Forecast file shape: " << farming_count(d.layout.group_members, "member", "members") << "/file; "
-                    << farming_count(d.layout.families, "identity family", "identity families") << ", "
+                    << farming_count(group_grow::farming_layout_families(d), "identity family", "identity families") << ", "
                     << farming_count(d.layout.collection_slots, "collection slot", "collection slots") << "; storage resource " << d.resource
-                    << "\n    Storage model: " << json_estimate(d.storage.read_bytes_per_second) << " B/s, "
-                    << json_estimate(d.storage.read_latency_seconds) << " s latency, "
-                    << farming_count(d.storage.read_concurrency, "concurrent read", "concurrent reads") << "; "
+                    << "\n    Storage model: " << json_estimate(storage.read_bytes_per_second) << " B/s, "
+                    << json_estimate(storage.read_latency_seconds) << " s latency, "
+                    << farming_count(storage.read_concurrency, "concurrent read", "concurrent reads") << "; "
                     << farming_count(d.sealed_files, "sealed file", "sealed files") << ", "
                     << farming_count(d.extents.size(), "admitted file", "admitted files") << '\n';
         }
         print_farming_group_sizing(out, sizing);
         print_farming_profile(out, profile, args.verbose, profile_input);
+        if (args.verbose && run.admission)
+            out << "Recorded layout response bound: " << json_estimate(e.response_bound_seconds) << " s\n";
         if (args.verbose)
             out << "Objective: " << (c.objective == group_grow::FarmingObjective::latency ? "latency" : "energy")
-                << "; response bound: " << json_estimate(assessment.response_bound_seconds)
+                << (run.admission ? "; current admission response bound: " : "; response bound: ") << json_estimate(assessment.response_bound_seconds)
                 << " s; deadline: " << json_estimate(c.deadline_seconds)
                 << " s\nModeled active work: " << json_estimate(assessment.dynamic_work_seconds_per_sp)
                 << " s per signage point; filter bits: " << group_grow::farming_filter_bits(c)
@@ -19118,18 +18129,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         if (args.plan_only && feasible && available)
         {
             if (!args.save_profile.empty()) out << "Saved reusable harvester profile: " << file_io::path_text(args.save_profile) << '\n';
-            auto const& saved = args.save_plan.empty() ? args.from_plan : args.save_plan;
-            if (!saved.empty())
-            {
-                std::vector<std::string> next{"xchplot2", "fill", "--from-plan", file_io::path_text(saved)};
-                if (!args.devices.empty()) next.insert(next.end(), {"--devices", args.devices});
-                for (auto const& [destination, log] : args.harvester_logs)
-                    next.insert(next.end(), {"--harvester-log", file_io::path_text(destination), file_io::path_text(log)});
-                out << "Saved plan: " << file_io::path_text(saved) << "\nNext: " << farming_next_command(next);
-                if (!run.previous_destinations) out << " -f FARMER_KEY -c POOL_ADDRESS";
-                out << '\n';
-            }
-            else out << "Save with --save-plan PLAN, then run xchplot2 fill PLAN.\n";
+            if (!saved.empty()) out << "Saved plan: " << file_io::path_text(saved) << '\n';
+            if (!next.empty()) out << "Next: " << next << '\n';
         }
         return;
     }
@@ -19173,7 +18174,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         << ",\"unavailable_scratch\":" << json_string(file_io::path_text(args.unavailable_scratch))
         << ",\"construction_next\":" << json_string(construction_error.empty() ? capacity_next :
             run.construction_blocked() ? run.construction_ram->next() : construction_error + ". " + run.construction_ram->next())
-        << ",\"response_bound_seconds\":" << json_estimate(e.response_bound_seconds)
+        << ",\"response_bound_scope\":\"layout-forecast\",\"response_bound_seconds\":" << json_estimate(e.response_bound_seconds)
         << ",\"dynamic_work_seconds_per_sp\":" << json_estimate(e.dynamic_work_seconds_per_sp)
         << ",\"cpu_work_seconds_per_sp\":" << json_estimate(e.cpu_work_seconds_per_sp)
         << ",\"io_work_seconds_per_sp\":" << json_estimate(e.io_work_seconds_per_sp)
@@ -19241,9 +18242,10 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     if (run.admission)
     {
         auto const& a = *run.admission;
-        std::cout << ",\"extent_assessment\":{\"feasible\":" << (a.feasible ? "true" : "false")
+        std::cout << ",\"extent_assessment\":{\"response_bound_scope\":\"current-admission\",\"feasible\":" << (a.feasible ? "true" : "false")
             << ",\"infeasibility_reason\":" << json_string(a.reason)
             << ",\"response_bound_seconds\":" << json_estimate(a.response_bound_seconds)
+            << ",\"reader_memory_bytes\":" << a.reader_memory_bytes
             << ",\"dynamic_work_seconds_per_sp\":" << json_estimate(a.dynamic_work_seconds_per_sp)
             << ",\"cpu_work_seconds_per_sp\":" << json_estimate(a.cpu_work_seconds_per_sp)
             << ",\"io_work_seconds_per_sp\":" << json_estimate(a.io_work_seconds_per_sp)
@@ -19271,7 +18273,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             << ",\"members\":" << group_grow::farming_layout_members(d) << ",\"files\":" << group_grow::farming_layout_files(d) << ",\"group_bytes\":" << p.group_bytes
             << ",\"count_scope\":" << json_string(run.state.capacity_fill || !run.state.fixed_extent ? "layout-forecast" : "fixed-assignment")
             << ",\"forecast_files\":" << group_grow::farming_layout_files(d) << ",\"forecast_members\":" << group_grow::farming_layout_members(d)
-            << ",\"group_members\":" << p.group_members << ",\"collection_slots\":" << p.collection_slots << ",\"families\":" << p.families
+            << ",\"group_members\":" << p.group_members << ",\"collection_slots\":" << p.collection_slots
+            << ",\"families\":" << group_grow::farming_layout_families(d)
             << ",\"allocation_group_member_limit\":" << (d.grant_config ? d.grant_config->group_members_override : 0)
             << ",\"known_device\":" << (storage.known_device ? "true" : "false")
             << ",\"unresolved_backing\":" << (storage.opaque_backing ? "true" : "false")
@@ -19779,7 +18782,7 @@ struct FixtureDrive { std::string id; bool nonrotating = false; };
 thread_local std::span<FixtureDrive const> fixture_drives;
 #endif
 int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* farm = nullptr,
-                          std::span<NamedGroup const> named = {}, std::string unscoped_log = {})
+                          std::span<NamedGroup const> named = {}, std::string unscoped_log = {}, FarmAdmission* pace = nullptr)
 {
     auto require_host_ram = [](bool fits, auto const& message) {
         if (!fits) throw group_grow::FarmingResourceError(message, true);
@@ -20145,6 +19148,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         std::unique_ptr<Construction> engine;
         std::vector<group_grow::ConstructionRun> execution_runs;
         std::optional<group_grow::ExternalConfig> scratch;
+        std::optional<bool> external_supported;
         Metrics metrics;
         std::unique_ptr<Task> pending;
         std::future<void> ready;
@@ -20978,7 +19982,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (backend->different_gpu_shape(d.requested))
         {
             if (active) return admission_blocked(ControllerWait::generation_order);
-            backend->release_gpu_shape(d.requested);
+            backend->release_gpu();
         }
         require(!farm || !farm->scratch_grants_frozen || args.construction != "external" || d.scratch || d.guard,
             "fresh temporary scratch requires every outstanding farming writer grant to be accounted for; "
@@ -21100,9 +20104,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool const needs_generation = d.recover_count || (!d.needs_finish && after_recovery < d.maximum);
         uint64_t const recovery_prefix = product(minimum - 1, member_storage_bound(args, d.requested));
         uint64_t generation = backend->retained();
+        if (!d.guard && fresh_roots && args.construction == "auto" && !d.external_supported)
+            d.external_supported = publication::external_retirement_supported(d.path, true);
+        bool const fresh_external = !d.guard && fresh_roots && (args.construction == "external" ||
+            (args.construction == "auto" && d.external_supported.value_or(false)));
         bool const input_allowed = !pooled_generation && args.member_storage == "compact" &&
-            !d.needs_resume && !d.needs_finish && (d.scratch || (!d.guard && fresh_roots &&
-                (args.construction == "auto" || args.construction == "external")));
+            !d.needs_resume && !d.needs_finish && (d.scratch || fresh_external);
         if (input_allowed && needs_generation) (void)probe.fits_input(uint16_t(after_recovery), other_held);
         auto admit_producer = [&](uint64_t workspace, bool encoded = false)
         {
@@ -21127,8 +20134,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             generation = std::max(probe.next_peak(d.saved.old_members, borrowed), backend->retained());
             return true;
         };
-        if (!admit_producer(floor, d.scratch || (fresh_roots && !d.guard &&
-                (args.construction == "auto" || args.construction == "external"))))
+        if (!admit_producer(floor, d.scratch || fresh_external))
         {
             if (!input_allowed) return admission_blocked(ControllerWait::producer_memory);
             use_stream_input = input_required = true;
@@ -21688,8 +20694,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 }
             }
 #endif
-            bool const external = d.scratch || (!d.guard && fresh_roots && (args.construction == "external" ||
-                (args.construction == "auto" && (input_required || plan.batch < d.maximum))));
+            bool const external = d.scratch || (fresh_external && (args.construction == "external" ||
+                input_required || plan.batch < d.maximum));
             bool const parallel_hdd = !pooled_generation && external && args.io_overlap && devices[d.owner].rotating;
             size_t const limit = parallel_hdd ? groups :
                 std::max(plan.active, (receiving_lanes ? receiving_lanes : workers) + packing_writers);
@@ -21719,7 +20725,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto const ram_receivers = startup_receivers, ram_writers = startup_writers;
         bool const partial = input_required || plan.batch < d.maximum;
         bool compare_modes = args.construction == "auto" && !args.protected_resources && !input_required &&
-            fresh_roots && scratch_pool && (!farm || !farm->scratch_grants_frozen) && !d.guard && !d.scratch;
+            fresh_external && scratch_pool && (!farm || !farm->scratch_grants_frozen) && !d.scratch;
         group_grow::ConstructionModeChoice mode_choice{partial, partial ? group_grow::ConstructionModeReason::partial_batch :
             group_grow::ConstructionModeReason::ordinary};
         long double ram_finish = 0, scratch_finish = 0;
@@ -21727,8 +20733,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         CachedPublication cache;
         // A partial in-memory plan can switch to scratch. Price its bounded
         // receivers before comparing the active writers with that plan.
-        bool request_scratch = fresh_roots && scratch_pool && (!farm || !farm->scratch_grants_frozen) &&
-            !d.guard && !d.scratch && (args.construction == "external" ||
+        bool request_scratch = fresh_external && scratch_pool && (!farm || !farm->scratch_grants_frozen) &&
+            !d.scratch && (args.construction == "external" ||
                 (args.construction == "auto" && (partial || compare_modes)));
         size_t scratch_lanes = plan.active, stripe_lanes = SIZE_MAX;
         size_t probe_slots = 0;
@@ -22276,6 +21282,21 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (farm) { auto const before = farm->metadata; farm->observe_progress(d.owner, "running", true); sync_farm(before); }
         return true;
     };
+    auto fresh_group = [](Destination const& d) {
+        return !d.engine && !d.guard && !d.needs_resume && !d.needs_finish && !d.metrics.members && !d.pending;
+    };
+    auto remaining_work = [&] {
+        uint64_t remaining = 0;
+        for (auto const& item : destinations)
+        {
+            auto const& d = *item;
+            if (d.complete || !farm->accepts_future(d.owner)) continue;
+            bool const fresh = fresh_group(d);
+            auto const count = farm->remaining_members(d.owner, fresh ? 0 : d.maximum);
+            remaining = sum(remaining, fresh ? std::max<uint64_t>(count, d.maximum) : count);
+        }
+        return remaining;
+    };
     auto activate = [&](Destination& d)
     {
         bool const deferred = d.deferred_output;
@@ -22307,6 +21328,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         d.path = file_io::native_path(engine.path);
         auto const durable_at = execution_now();
         if (farm && newly_published) farm->performance.published(engine.mode());
+        if (pace) pace->published(d.owner, d.metrics.members, d.metrics.final_bytes);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         if (d.full_packed_write_started && newly_published && d.metrics.members == d.maximum &&
             !d.metrics.recovered && !d.metrics.automatic_fallbacks && (!args.disk_io || !args.disk_io->pressured(&devices[d.owner])))
@@ -22742,6 +21764,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     };
     auto prepare_next = [&](Destination& d, unsigned available)
     {
+        if (pace && pace->active(args)) return false;
         if (farm && farm->lanes[d.owner].repairing()) return false;
         long double receive_rate = 0;
         uint64_t receive_task_bytes = 0;
@@ -23151,6 +22174,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     };
     auto prefetch = [&](Destination& d)
     {
+        if (pace && pace->active(args)) return false;
         if (farm && farm->lanes[d.owner].repairing()) return false;
         bool const ram_rollover = farm && farm->state.capacity_fill && d.engine;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -23457,6 +22481,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     auto prefetch_future_input = [&](Destination& d)
     {
+        if (pace && pace->active(args)) return false;
         if (future_prefetch || pool_prefetch.ready.valid() || destinations.size() != 1 || writer_count != 1 || !farm || !keys ||
             !farm->state.capacity_fill || !farm->all_replicas || farm->scratch_grants_frozen ||
             !farm->accepts_future(d.owner) || backend->mode != "pool" || backend->private_schedule ||
@@ -24607,12 +23632,24 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             destinations[index]->generation_deferrals = 0;
             next = (index + 1) % destinations.size(); progress = true;
         };
+        std::optional<long double> pace_delay;
         for (size_t step = 0; step < destinations.size(); ++step)
         {
             size_t const index = (generation_first + step) % destinations.size(); auto& d = *destinations[index];
             if (metadata_waiting) { blocked(ControllerWait::storage_lease); break; }
             if (d.complete || d.ready.valid()) continue;
             if (d.awaiting_extent) { blocked(ControllerWait::engine_memory); continue; }
+            bool const charge = pace && fresh_group(d);
+            if (charge)
+            {
+                if (!pace_delay) pace_delay = pace->delay(args, [&] { return replot_adapter(args); }, remaining_work);
+                if (*pace_delay > 0) continue;
+                if (pace->waiting())
+                {
+                    pace->report(args, 0);
+                    for (auto const& owner : farm->owners) if (owner) owner->activity("running", farm->controls.digest);
+                }
+            }
             bool const capacity_rejected = d.output_capacity_rejected;
             bool const had_engine = bool(d.engine);
             if (!activate(d))
@@ -24626,6 +23663,15 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     progress = !capacity_rejected || progress; continue;
                 }
                 progress = prefetch(d) || progress; continue;
+            }
+            if (charge)
+            {
+                auto const measured = farm->published_member_bytes(d.owner, d.requested);
+                auto const& directory = farm->state.directories[d.owner];
+                auto const bytes = measured ? measured : group_grow::farming_detail::member_bytes(
+                    group_grow::farming_cohort(farm->state, directory, farm->lanes[d.owner].ordinal).config);
+                pace->admitted(args, d.owner, d.maximum, bytes * d.maximum);
+                pace_delay.reset();
             }
             if (writers[d.writer] && !writers[d.writer]->has_room())
             { blocked(ControllerWait::writer_queue); continue; }
@@ -25346,6 +24392,17 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 // prefetch. Drop speculative work and retry ordinary admission.
                 fixed -= prefetched.metadata_bytes; prefetched.clear(); continue;
             }
+            if (!pending && !active && pace_delay && *pace_delay > 0 && !metadata_waiting)
+            {
+                // No consumers still hold borrowed GPU output. Leave the GPU
+                // available during long idle intervals between groups.
+                if (*pace_delay >= 60 && backend->mode == "gpu") backend->release_gpu();
+                if (!pace->waiting())
+                    for (auto const& owner : farm->owners) if (owner) owner->activity("pacing", farm->controls.digest);
+                pace->report(args, *pace_delay);
+                wake.wait_for(wake_generation, FarmAdmission::poll_interval(*pace_delay));
+                continue;
+            }
             if (!pending)
             {
                 auto const memory = wait_bit(ControllerWait::engine_memory) | wait_bit(ControllerWait::producer_memory);
@@ -25575,11 +24632,6 @@ public:
     }
 };
 
-bool replot_cursor_queued(group_grow::ReplotJournal const& journal)
-{
-    return !journal.queued.empty() && journal.queued.front().batch == journal.batch;
-}
-
 std::optional<stream_state::Stamp> replot_pending_seal(group_grow::ReplotJournal const& journal, uint64_t batch)
 {
     if (journal.batch == batch && journal.verified_stage) return journal.verified_stage;
@@ -25783,6 +24835,8 @@ group_grow::FarmingState replot_authority_owner_policy(group_grow::FarmingState 
 }
 std::pair<std::string_view, std::string_view> replot_wait_guidance(std::string_view activity)
 {
+    if (activity == "waiting-pace")
+        return {"The requested pace is delaying new groups.", "Wait for automatic start or stop safely and resume with --pace unlimited."};
     if (activity == "waiting-restored-publication")
         return {"The restored replacement matches its saved SHA-256. Its farming confirmation is pending.",
             "Check that the harvester includes the restored file at its current path and let the connected farmer finish plot synchronization. Fill retries automatically."};
@@ -25807,6 +24861,75 @@ std::pair<std::string_view, std::string_view> replot_wait_guidance(std::string_v
             "Let competing work release the constrained resource. If the farming resource declarations changed, stop the coordinator and use plan --revalidate with the active review to inspect a successor."};
     return {};
 }
+// Only use the durable journal for this view. Reading the dashboard must
+// neither open a plot nor promote a published file to a confirmed one.
+group_grow::DashboardJob::Replot replot_dashboard(group_grow::ReplotReview const& review,
+    group_grow::ReplotJournalSet const& saved, group_grow::ReplotPending const& pending)
+{
+    using namespace group_grow;
+    DashboardJob::Replot snapshot;
+    snapshot.planned = review.batches.size();
+    snapshot.early_limit = review.reclaim_before_bytes;
+    snapshot.early_bytes = pending.early_bytes;
+    snapshot.awaiting = pending.awaiting_confirmation;
+    snapshot.retiring = pending.ready_for_retirement;
+    DashboardFrame frame;
+    uint64_t remaining = saved.state.batch;
+    for (size_t i = 0; i < review.farm.directories.size(); ++i)
+    {
+        auto const& d = review.farm.directories[i];
+        uint64_t const files = saved.state.completed_lanes.empty() ? std::min(remaining, d.layout.files) :
+            saved.state.completed_lanes.at(i).files;
+        remaining -= std::min(remaining, files);
+        snapshot.completed = sum(snapshot.completed, files);
+        bool const available = saved.replicas.at(i).available;
+        auto drive = planned_dashboard_destination(d, d.directory, !available ? "offline" :
+            files == d.layout.files ? "complete" : files ? "replotting" : "planned");
+        drive.files = files;
+        drive.members = d.layout.prefix_members(files);
+        frame.add_destination(std::move(drive));
+    }
+    frame.prioritize_destinations();
+    snapshot.destinations = std::move(frame.ledger);
+    snapshot.omitted = frame.omitted_destinations;
+    return snapshot;
+}
+
+group_grow::DashboardFrame::Row replot_activity_row(std::string_view activity)
+{
+    using Section = group_grow::DashboardFrame::Section;
+    auto const [condition, action] = replot_wait_guidance(activity);
+    if (!condition.empty())
+    {
+        std::string label = "Waiting for farming services";
+        if (activity == "waiting-drive" || activity == "waiting-handoff-drives" || activity == "waiting-reservation-authority")
+            label = "Waiting for a drive";
+        else if (activity == "waiting-host-resources") label = "Waiting for resources";
+        else if (activity == "waiting-pace") label = "Pacing";
+        else if (activity == "waiting-source-unload") label = "Waiting for plot unload";
+        else if (activity.starts_with("waiting-source-") || activity == "waiting-revalidation-readers") label = "Waiting for source reader";
+        else if (activity == "waiting-farming-confirmation" || activity == "waiting-independent-farming" ||
+                 activity == "waiting-periodic-farming" || activity == "waiting-restored-publication") label = "Waiting for confirmation";
+        return {std::move(label), std::string(condition) + " " + std::string(action), Section::waiting};
+    }
+    if (activity == "paused" || activity == "drained")
+        return {activity == "paused" ? "Replot paused" : "Replot drained",
+            "Run xchplot2 resume DIR with a saved destination to allow more work.", Section::waiting};
+    if (activity == "constructing")
+        return {"Building replacement", "The new group stays private until verification succeeds.", Section::active};
+    if (activity == "verifying-full-proof")
+        return {"Checking proofs", "Validating full proofs before publishing the replacement.", Section::active};
+    if (activity == "verifying-structure")
+        return {"Checking plot structure", "Checking the replacement before publication.", Section::active};
+    if (activity == "handoff")
+        return {"Finishing replot", "Checking farming and saving the completed farm across the reviewed drives.", Section::active};
+    if (activity == "complete")
+        return {"Replot complete", "The completed farm is saved. Use status to inspect it.", Section::general};
+    if (activity == "preparing")
+        return {"Preparing replot", "Checking source plots, destinations and farming services.", Section::active};
+    return {"Replacing plots", "Checking space, farming readiness and the deletion allowance before each change.", Section::active};
+}
+
 int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -25969,11 +25092,13 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             if (proof.value_or(false)) ++completed_proof_groups;
             bounded();
         }
-        uint64_t retired = saved.present ? saved.state.retired_prefix : 0, debt = 0;
+        auto const pending = saved.present ? replot_pending(review, inputs.inventory, saved.state) : ReplotPending{};
+        auto const debt = pending.early_bytes;
+        uint64_t retired = saved.present ? saved.state.retired_prefix : 0;
         comma = false;
         // Between receipt consolidation and queue adoption, this position is
         // already audited by the queue or destination completion chain below.
-        bool const completed_cursor = saved.present && !saved.state.verified_stage && replot_lane_completed(saved.state, saved.state.batch);
+        bool const completed_cursor = saved.present && !saved.state.verified_stage && replot_lane_completed(review, saved.state, saved.state.batch);
         if (saved.present && saved.state.batch < review.batches.size() && !replot_cursor_queued(saved.state) && !completed_cursor)
         {
             auto const& batch = review.batches[size_t(saved.state.batch)];
@@ -25982,8 +25107,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 check_cancel(args); auto const index = review.sources.at(size_t(batch.first_source) + source);
                 auto const& plot = inputs.inventory.plots.at(size_t(index)); auto const& root = inputs.inventory.roots.at(plot.root);
                 auto const& progress = saved.state.retirements[source];
-                if (progress.state == ReplotRetirement::retired && !replot_lane_completed(saved.state, saved.state.batch)) retired = sum(retired, 1);
-                if (progress.predelete && !saved.state.ready) debt = sum(debt, plot.identity.allocated_bytes);
+                if (progress.state == ReplotRetirement::retired) retired = sum(retired, 1);
                 auto const original = file_io::native_path(root.path) / file_io::native_path(plot.relative_path);
                 auto claim = file_io::native_path(root.path) / replot_claim_path(review.farm.job_id, index);
                 std::string observed, issue;
@@ -26118,7 +25242,6 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                     details << "  queued replacement " << path << ", source " << file_io::native_path(root.path) / file_io::native_path(plot.relative_path)
                         << ", claim " << file_io::native_path(root.path) / file_io::native_path(claim) << ": " << error.what() << '\n';
                 }
-                if (progress.predelete && !output.ready) debt = sum(debt, inputs.inventory.plots.at(size_t(index)).identity.allocated_bytes);
                 if (progress.state == ReplotRetirement::retired) retired = sum(retired, 1);
                 if (source) queued_outputs << ',';
                 queued_outputs << "{\"index\":" << index << ",\"durable_state\":" << json_string(replot_retirement_name(progress.state))
@@ -26168,6 +25291,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 prefix = sum(prefix, review.farm.directories[lane].layout.files); bounded();
             }
         }
+        bool const completed_proofs_known = !saved.present || (receipts_verified && completion_chains_verified);
         auto controls = farming_control_view(saved.present ? saved.state.farm : review.farm, {});
         std::string coordinator_activity = "not-recorded", coordinator_status = "not-recorded";
         bool current_coordinator = false;
@@ -26291,7 +25415,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             if (!condition.empty())
             {
                 diagnosis.status = coordinator_activity; diagnosis.condition = condition; diagnosis.next = action;
-                diagnosis.evidence = "current coordinator heartbeat and held owner lock"; diagnosis.blocking = true;
+                diagnosis.evidence = "current coordinator heartbeat and held owner lock"; diagnosis.blocking = coordinator_activity != "waiting-pace";
             }
         }
         auto services = StatusServiceObservation{};
@@ -26328,6 +25452,15 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         {
             using Frame=group_grow::DashboardFrame;
             auto frame=status_dashboard(diagnosis,compute); frame.title="migration status   read-only";
+            if (saved.present)
+            {
+                replot_dashboard(review, saved, pending).describe(frame);
+                frame.state = !completed_proofs_known || !available ? "Needs attention" :
+                    current_coordinator ? replot_activity_row(coordinator_activity).value :
+                    saved.state.phase == ReplotPhase::complete ? "Replot complete" : "Saved replot";
+                if (!completed_proofs_known)
+                    frame.add(Frame::overview, "Completion records need attention", diagnosis.next);
+            }
             frame.add(Frame::resources,"Saved destinations",available ? "Available" : "Some destinations unavailable");
             if (local_owner)
             {
@@ -26336,7 +25469,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 {
                     live->title += "   attached   "+std::to_string(age/1000)+" s ago";
                     live->add(Frame::decisions, diagnosis.condition, diagnosis.next);
-                    frame = std::move(*live);
+                    attach_status_owner(frame, std::move(*live), compute);
                 }
             }
             frame.add(Frame::farm, "Migration service checks", services.diagnosis.status + ". " + services.diagnosis.condition,
@@ -26346,11 +25479,10 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             for (auto const& reader : services.readers)
                 frame.add(Frame::farm, reader.role + " reader", reader.route + ". " + reader.status + ". " + reader.reason,
                     Frame::Section::farm_reader);
-            if (saved.present || review.reclaim_before_bytes)
-                frame.add(Frame::farm, "Early deletion allowance in use", (saved.present ?
-                    group_grow::dashboard_bytes(debt) + " charged." : "No saved journal available for the amount in use.") +
-                    " The reviewed limit is " + group_grow::dashboard_bytes(review.reclaim_before_bytes) +
-                    " for source removals before their replacements are ready.", Frame::Section::farm_status);
+            if (!saved.present)
+                frame.add(Frame::farm, "Early deletion allowance", "Reviewed limit " +
+                    group_grow::dashboard_bytes(review.reclaim_before_bytes) +
+                    ". No saved journal available for the amount in use.", Frame::Section::farm_status);
             args.dashboard->observe(std::move(frame));
             if (!args.json) return available && observations_ok && live_complete && !saved.authority_missing ? 0 : 2;
         }
@@ -26372,6 +25504,9 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 << ",\"destination_completion_chains_verified\":" << (completion_chains_verified ? "true" : "false")
                 << ",\"queued_outputs\":[" << queued_outputs.str() << "],\"pending_output_limit\":" << replot_pending_output_limit
                 << ",\"unconfirmed_outputs\":" << (saved.present ? saved.state.queued.size() + size_t(saved.state.published && !saved.state.ready) : 0)
+                << ",\"replacement_groups\":" << review.batches.size()
+                << ",\"awaiting_farming_confirmation\":" << pending.awaiting_confirmation
+                << ",\"confirmed_pending_retirement\":" << pending.ready_for_retirement
                 << ",\"effective_control\":" << json_string(controls.control) << ",\"control_digest\":" << json_string(controls.digest)
                 << ",\"coordinator\":{\"status\":" << json_string(coordinator_status) << ",\"activity\":" << json_string(coordinator_activity)
                 << ",\"wait_reason\":" << (coordinator_activity.starts_with("waiting-") || coordinator_activity == "paused" || coordinator_activity == "drained" ? json_string(coordinator_activity) : "null")
@@ -26383,7 +25518,6 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 << ",\"active_verified_stage\":" << (saved.present && saved.state.verified_stage ? "true" : "false")
                 << ",\"active_published\":" << (saved.present && saved.state.published ? "true" : "false") << ",\"active_ready_history\":" << (saved.present && saved.state.ready ? "true" : "false")
                 << ",\"completed_full_proof_validated_groups\":";
-            bool const completed_proofs_known = !saved.present || !saved.state.batch || receipts_verified;
             if (completed_proofs_known) std::cout << completed_proof_groups; else std::cout << "null";
             std::cout << ",\"active_full_proof_validated\":" << (saved.present && saved.state.verified_stage ?
                     saved.state.full_proof_validated.value_or(true) ? "true" : "false" : "null")
@@ -26401,14 +25535,18 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         {
             print_status_diagnosis(std::cout, diagnosis, false);
             print_status_compute(std::cout, compute, false); print_status_services(std::cout, services, false);
-            std::cout << "Migration durable phase: " << phase << "; " << (saved.present ? saved.state.batch : 0) << " replacements and " << retired << " retirements completed.\n"
+            if (!completed_proofs_known)
+                std::cout << "Saved counts only. Some completion records could not be verified. The retirement count may be incomplete.\n";
+            std::cout << "Replot: " << farmable_replacements << " of " << review.batches.size() << " replacement groups completed, "
+                << pending.awaiting_confirmation << " awaiting farming confirmation, " << pending.ready_for_retirement << " finishing retirement.\n"
+                << "Old plots retired: " << retired << " of " << review.sources.size() << ".\n"
+                << "Migration durable phase: " << phase << "; " << (saved.present ? saved.state.batch : 0) << " groups in the sequential receipt chain.\n"
                 << "Coordinator: " << coordinator_status << "; activity " << coordinator_activity << "; control " << controls.control << ".\n"
-                << "Farmable replacements across destinations: " << farmable_replacements << ".\n"
                 << "Queued replacements: " << (saved.present ? saved.state.queued.size() : 0) << "; pending output limit " << replot_pending_output_limit << ".\n"
                 << "Selected policy: " << policy_binding << ".\n"
                 << "Farming confirmation: " << (review.directory_confirmation ? "once per directory" : "every replacement file") << ".\n"
                 << "Verification policy: " << replot_verification_name(replot_verification(inputs).mode)
-                << "; completed groups with a validated full proof: " << (!saved.present || !saved.state.batch || receipts_verified ? std::to_string(completed_proof_groups) : "unknown") << ".\n";
+                << "; completed groups with a validated full proof: " << (completed_proofs_known ? std::to_string(completed_proof_groups) : "unknown") << ".\n";
             print_replot_delete_ahead(review.reclaim_before_bytes, debt);
             std::cout << "Current filesystem observations are separate from saved history. "
                 << (args.status_live ? "Live prerequisite observations are bounded; execution still rechecks protected actions.\n" :
@@ -26642,7 +25780,7 @@ void apply_replot_job(Arguments& args, ReplotInputs const& inputs)
     apply_replot_local_bindings(args, local, inputs.policy_digest);
     if (!args.seed) args.seed = inputs.job->seed;
     // Directory lookup can infer a temporary owner before discovering the saved migration.
-    args.seed_owner = inputs.job->seed_owner;
+    restore_seed_owner(args, inputs.job->seed_owner);
     if (!args.farmer) args.farmer = inputs.job->farmer;
     if (!args.pool_pk && !args.pool_ph && !args.pool_address)
     {
@@ -26683,7 +25821,7 @@ void restore_replot_keys(Arguments& args, group_grow::FarmingState const& state)
     if (!args.farmer) args.farmer = state.farmer;
     if (!args.pool_pk && !args.pool_ph && !args.pool_address)
     { if (state.pool_public_key) args.pool_pk = state.pool; else args.pool_ph = state.pool; }
-    args.seed_owner = state.seed_owner;
+    restore_seed_owner(args, state.seed_owner);
 }
 constexpr char status_service_time_budget[] = "reader/service query reached its time budget";
 std::string status_service_issue(std::string_view reason, bool deadline)
@@ -26953,19 +26091,8 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         { InventorySourcePin object(root, plot, replot_inventory_limits(args), progress.state == ReplotRetirement::claimed && !progress.directory_binding.empty() ? plot.relative_path : ""); }
         else if (progress.state != ReplotRetirement::claimed) replot_source_conflict(root, plot, relative, false);
     }
-    if (!journal.ready && journal.batch < review.batches.size())
-    {
-        uint64_t debt = 0; auto const& batch = review.batches[size_t(journal.batch)];
-        for (size_t source = 0; source < journal.retirements.size(); ++source) if (journal.retirements[source].predelete)
-            debt = sum(debt, inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source) + source))).identity.allocated_bytes);
-        for (auto const& output : journal.queued) if (!output.ready)
-        {
-            auto const& plan = review.batches.at(size_t(output.batch));
-            for (size_t source = 0; source < output.retirements.size(); ++source) if (output.retirements[source].predelete)
-                debt = sum(debt, inventory.plots.at(size_t(review.sources.at(size_t(plan.first_source) + source))).identity.allocated_bytes);
-        }
-        require(debt <= review.reclaim_before_bytes, "revalidation cannot reset the global early-deletion allowance already used by pending or completed removals");
-    }
+    require(replot_pending(review, inventory, journal).early_bytes <= review.reclaim_before_bytes,
+        "revalidation cannot reset the global early-deletion allowance already used by pending or completed removals");
     FarmingRun identities; identities.state = journal.farm; std::string previous; uint64_t retired = 0;
     ReplotPublications publications(review, [&]() -> Keys const& { return keys; }, (args.max_ram - inputs.memory_bytes) / 8,
         [&](size_t lane) { return !defer_lane(lane); }, args.cancelled);
@@ -27019,7 +26146,7 @@ ReplotObjectAudit audit_replot_objects(Arguments const& args, ReplotInputs const
         audit_output(batch, publications.locate(batch, receipt.replacement), receipt.replacement, false, true, receipt.replacement_identity, receipt.content_digest);
     }
     require(retired == journal.retired_prefix && previous == journal.receipt_digest, "revalidation completed prefix lost its original receipt chain");
-    bool const active = journal.batch < review.batches.size() && !replot_lane_completed(journal, journal.batch) && !replot_cursor_queued(journal);
+    bool const active = journal.batch < review.batches.size() && !replot_lane_completed(review, journal, journal.batch) && !replot_cursor_queued(journal);
     bool const active_deferred = active && defer_lane(size_t(review.batches[size_t(journal.batch)].lane));
     if (active && !active_deferred)
     {
@@ -27241,7 +26368,7 @@ group_grow::farm::PublishedPlotAllowance replot_audited_publications(ReplotInput
 struct ReplotCurrentCounts
 {
     std::vector<group_grow::farm::Remaining> remaining;
-    std::set<std::string> unloaded;
+    std::set<std::string_view> unloaded;
 };
 ReplotCurrentCounts replot_current_counts(Arguments const& args, ReplotInputs const& inputs, group_grow::ReplotJournal const& journal,
     std::function<group_grow::farm::HarvesterAdapterOptions(group_grow::farm::InventoryPlot const&)> const& source_options,
@@ -27251,34 +26378,11 @@ ReplotCurrentCounts replot_current_counts(Arguments const& args, ReplotInputs co
     auto const until = replot_operation_deadline(product(args.farm_adapter_timeout_ms, 1000));
     auto running = [&]
     { check_cancel(args); require(std::chrono::steady_clock::now() < until, "revalidation source registry phase exceeded its bounded deadline"); };
-    ReplotCurrentCounts result; result.remaining = replot_inventory_counts(inputs.inventory);
-    std::map<std::string, uint64_t> retired;
-    for (uint64_t source = 0; source < journal.retired_prefix; ++source)
-        ++retired[inputs.inventory.plots.at(size_t(inputs.review.sources.at(size_t(source)))).workload_id];
-    if (journal.batch < inputs.review.batches.size() && !replot_lane_completed(journal, journal.batch))
-    {
-        auto const first = inputs.review.batches[size_t(journal.batch)].first_source;
-        for (size_t source = 0; source < journal.retirements.size(); ++source) if (journal.retirements[source].state == ReplotRetirement::retired)
-            ++retired[inputs.inventory.plots.at(size_t(inputs.review.sources.at(size_t(first) + source))).workload_id];
-    }
-    for (auto const& output : journal.queued)
-    {
-        auto const first = inputs.review.batches.at(size_t(output.batch)).first_source;
-        for (size_t source = 0; source < output.retirements.size(); ++source) if (output.retirements[source].state == ReplotRetirement::retired)
-            ++retired[inputs.inventory.plots.at(size_t(inputs.review.sources.at(size_t(first) + source))).workload_id];
-    }
-    for (uint64_t source = journal.retired_prefix; source < inputs.review.sources.size(); ++source) if (replot_source_completed(inputs.review, journal, source))
-        ++retired[inputs.inventory.plots.at(size_t(inputs.review.sources.at(size_t(source)))).workload_id];
+    ReplotWorkloads workloads(inputs.inventory, inputs.review, journal);
+    ReplotCurrentCounts result;
+    result.unloaded = workloads.unload_candidates();
     using Route = std::tuple<HarvesterAdapterKind, fs::path, fs::path, std::string>;
     std::map<Route, std::pair<HarvesterAdapterOptions, std::map<std::string_view, std::vector<uint64_t>>>> routes;
-    for (auto& count : result.remaining) if (auto at = retired.find(count.workload); at != retired.end())
-    {
-        running();
-        require(at->second <= count.count, "revalidation retirement count exceeds original workload accounting");
-        if (at->second < count.count) { count.count -= at->second; continue; }
-        result.unloaded.insert(count.workload);
-        count.count = 1;
-    }
     for (uint64_t index = 0; index < inputs.inventory.plots.size(); ++index)
     {
         running(); auto const& plot = inputs.inventory.plots[size_t(index)];
@@ -27298,10 +26402,10 @@ ReplotCurrentCounts replot_current_counts(Arguments const& args, ReplotInputs co
         auto observations = observe_source_batches_retired(options, inputs.inventory, batches, published);
         size_t batch = 0;
         for (auto const& [workload, indices] : route.second)
-        { (void)indices; running(); if (!observations.no_loaded_records.at(batch++)) result.unloaded.erase(std::string(workload)); }
+        { (void)indices; running(); if (!observations.no_loaded_records.at(batch++)) result.unloaded.erase(workload); }
     }
     running();
-    for (auto& count : result.remaining) if (result.unloaded.contains(count.workload)) count.count = 0;
+    result.remaining = workloads.remaining(result.unloaded);
     return result;
 }
 void replot_revalidate_target(Arguments const& args, ReplotInputs const& inputs, group_grow::ReplotJournal const& journal,
@@ -27322,7 +26426,7 @@ void replot_revalidate_target(Arguments const& args, ReplotInputs const& inputs,
     for (auto const& output : audit.publications)
     {
         check_cancel(args); auto const& plan = inputs.review.batches.at(size_t(output.batch)); auto const& directory = inputs.review.farm.directories.at(size_t(plan.lane));
-        if (output.batch >= journal.batch && !replot_lane_completed(journal, output.batch) &&
+        if (output.batch >= journal.batch && !replot_lane_completed(inputs.review, journal, output.batch) &&
             !(output.batch == journal.batch && journal.ready) &&
             std::none_of(journal.queued.begin(), journal.queued.end(), [&](auto const& queued) { return queued.batch == output.batch && queued.ready; })) continue;
         if (inputs.review.directory_confirmation && plan.ordinal) continue;
@@ -27517,11 +26621,22 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
 {
     using namespace group_grow; using namespace group_grow::farm;
     auto args = supplied;
-    std::string startup_wait_reason;
-    auto startup_wait = [&](std::string const& reason)
+    auto replot_notice = [&](std::string message)
     {
-        if (startup_wait_reason != reason && !args.quiet)
-            std::cerr << "[fill] waiting for native resources: " << reason << ". Let competing work release the constrained resource. The coordinator retries automatically.\n";
+        if (args.dashboard_job) args.dashboard_job->decision("Replot", message);
+        progress_notice(args, message);
+    };
+    std::string startup_wait_reason;
+    auto startup_wait = [&](std::string const& reason, bool running = false)
+    {
+        if (startup_wait_reason != reason)
+        {
+            auto const message = "waiting for native resources: " + reason +
+                ". Let competing work release the constrained resource. The coordinator retries automatically.";
+            // Before the reporter starts there is no dashboard to show a wait.
+            if (running) replot_notice(message);
+            else if (!args.quiet) std::cerr << "[fill] " << message << '\n';
+        }
         startup_wait_reason = reason; check_cancel(args); std::this_thread::sleep_for(std::chrono::milliseconds(100));
     };
     bool const explicit_connections = (args.farm_adapter_set && args.chia_root_set && args.chia_executable_set) ||
@@ -27551,7 +26666,10 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         replot_local_compute_settings(args), replot_local_destination_temp(args, inputs.review)};
     auto const local_body = replot_local_bindings_text(selected_local);
     require(inputs.stamp && !args.from_plan.empty(), "execution requires the original saved migration review");
+    check_discovered_mounts(args);
     auto const startup_journal = load_replot_journals(inputs.review, inputs.digest, args.max_ram - inputs.memory_bytes, true);
+    require(!startup_journal.present || !args.resume_set || args.resume,
+        "--no-resume cannot continue a saved migration. Inspect it with xchplot2 status");
     require(!startup_journal.authority_missing, "migration controller authority is unavailable; restore its saved native state directory before recovery");
     inputs.allow_missing_roots = startup_journal.authority.has_value();
     if (inputs.policy_digest.empty())
@@ -27595,29 +26713,36 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     std::function<void()> refresh_controls;
     std::function<void()> revalidation_root_check;
     std::set<std::string_view> deferred_revalidation_roots;
-    std::string activity = "preparing";
+    std::string activity;
     auto publish_activity = [&](std::string_view value)
     {
         if (activity != value && args.dashboard_job)
-            args.dashboard_job->decision(std::string(value), "Protected migration coordinator");
+        {
+            auto row = replot_activity_row(value);
+            args.dashboard_job->decision(row.value, row.detail);
+            args.dashboard_job->replot_activity(std::move(row));
+        }
         activity = value;
         for (auto const& owner : migration_owners) if (owner) owner->activity(activity, controls.digest);
         if (controller_owner) controller_owner->activity(activity, controls.digest);
     };
+    publish_activity("preparing");
     auto service_retry = [&](std::string_view reason, auto operation)
     {
+        auto const previous = activity;
         uint64_t retry_ms = 0;
         for (;;)
         {
             check_cancel(args); if (refresh_controls) refresh_controls();
             if (revalidation_root_check) revalidation_root_check();
-            try { operation(); return; }
+            try { operation(); break; }
             catch (FarmServiceUnavailable const& error)
             {
                 publish_activity(reason);
                 retry_ms = replot_verification_retry_delay(replot_resources(inputs).gate, retry_ms);
-                if (!args.quiet && retry_ms == replot_verification_retry_delay(replot_resources(inputs).gate, 0))
-                    std::cerr << "[fill] waiting for farming services; owned migration work is retained: " << error.what() << ". " << replot_wait_guidance(reason).second << '\n';
+                if (retry_ms == replot_verification_retry_delay(replot_resources(inputs).gate, 0))
+                    replot_notice(std::string("waiting for farming services; owned migration work is retained: ") +
+                        error.what() + ". " + std::string(replot_wait_guidance(reason).second));
                 auto const until = std::chrono::steady_clock::now() + std::chrono::milliseconds(retry_ms);
                 while (std::chrono::steady_clock::now() < until)
                 {
@@ -27626,6 +26751,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 }
             }
         }
+        if (retry_ms && activity == reason) publish_activity(previous);
     };
     auto routes = replot_adapter_table(args);
     auto target_options = routes.routes.empty() ? replot_adapter(args) : resolve_target(routes, inventory.network.target_route);
@@ -27743,13 +26869,13 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     publish_activity("waiting-host-resources");
                     farming_io->observe_pressure(true);
                 }
-                if (!args.quiet) std::cerr << "[fill] migration paused: " << replot_pause_reason(admission) << '\n';
+                replot_notice("migration paused: " + replot_pause_reason(admission));
             });
         farming_io->observe_pressure(false);
         if (previous_activity)
         {
             if (activity == "waiting-host-resources") publish_activity(*previous_activity);
-            if (!args.quiet) std::cerr << "[fill] migration resource admission resumed\n";
+            replot_notice("migration resource admission resumed");
         }
     };
     // Before reading a journal, any previously published prefix is possible.
@@ -27840,61 +26966,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         else require(inputs.allow_missing_roots, "migration root is unavailable before durable controller authority is established");
     std::unique_ptr<DirectoryLock> authority_lock;
     if (startup_journal.authority) authority_lock = std::make_unique<DirectoryLock>(file_io::native_path(startup_journal.state.authority_directory));
-    std::vector<ReplotMetadataFile> private_reviews;
-    if (inputs.job)
-    {
-        auto const body = replot_job_text(*inputs.job); auto const digest = stream_state::digest(body);
-        private_reviews.resize(destinations.size());
-        for (size_t lane = 0; lane < destinations.size(); ++lane)
-        {
-            if (inputs.allow_missing_roots && !replot_destination_available(review, lane)) continue;
-            auto const& destination = destinations[lane];
-            check_cancel(args); FarmingMetadataDirectory metadata(destination, false); metadata.require_fresh(); metadata.create();
-            auto const path = metadata.path / "grow-replot.review";
-            if (fs::exists(path)) require(read_farming_state(path, args.max_ram).digest == digest,
-                "private migration job copies conflict; preserve them and restore the matching job");
-            else stream_state::atomic_save(path, body + digest + '\n', false);
-            private_reviews[lane] = {path, stream_state::stamp(path)}; metadata.check();
-        }
-    }
+    check_discovered_mounts(args);
+    auto copies = ReplotReviewCopies::restore(args, inputs, startup_journal);
     std::vector<std::unique_ptr<FarmingReplotDirectory>> bookkeeping;
-    std::optional<stream_state::Stamp> authority_review_stamp;
-    fs::path authority_review_path;
-    if (startup_journal.authority)
-    {
-        auto const& metadata = *startup_journal.authority->metadata;
-        authority_review_path = metadata.path / "grow-replot.review";
-        auto local = read_farming_state(authority_review_path, args.max_ram);
-        require(bool(metadata.private_pin), "migration controller review requires its private native directory");
-        inventory_detail::SourceHandle source(*metadata.private_pin, "grow-replot.review");
-        auto const info = inventory_detail::stat(source.handle);
-#ifdef _WIN32
-        pos2gpu::validate_private_file_handle(file_io::handle(source.handle.fd), false);
-#else
-        require(info.st_uid == ::geteuid() && !(info.st_mode & 0077), "migration controller review must have owner-only permissions");
-#endif
-        require(info.st_nlink == 1 && inventory_detail::stamp(info) == local.stamp,
-            "migration controller review changed while loading");
-        authority_review_stamp = local.stamp;
-        if (inputs.job) require(local.body == replot_job_text(*inputs.job), "migration controller review differs from its selected immutable job");
-        if (local.body.starts_with("ordinary-group-replot-job-v1\n"))
-        {
-            auto job = parse_replot_job(local.body, args.max_ram); auto const& farm = startup_journal.state.farm;
-            require(job.bindings.review_digest == inputs.digest && job.bindings.job_id == review.farm.job_id &&
-                job.seed == farm.seed && job.seed_owner == farm.seed_owner && job.farmer == farm.farmer &&
-                job.pool == farm.pool && job.pool_public_key == farm.pool_public_key,
-                "migration controller job differs from its private saved identity");
-            local.body = std::move(job.review);
-        }
-        if (local.body.starts_with("ordinary-group-replot-revalidation-v1\n") || local.body.starts_with("ordinary-group-replot-revalidation-v2\n") ||
-            local.body.starts_with("ordinary-group-replot-revalidation-v3\n"))
-            local.body = parse_replot_revalidation(local.body, args.max_ram).origin_review;
-        // Authority retains the immutable origin, including a direct job's
-        // private identity; flat reviewed successors select a separate policy.
-        require(local.body == (inputs.revalidation ? inputs.revalidation->origin_review : inputs.origin_review_body) &&
-            stream_state::digest(local.body) == inputs.digest, "migration controller review differs from its selected immutable origin");
-        metadata.check();
-    }
     auto metadata_present = [&](fs::path const& path)
     {
         if (inputs.allow_missing_roots)
@@ -27909,16 +26983,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     auto check = [&]
     {
         check_cancel(args);
-        if (metadata_present(args.from_plan)) require(stream_state::stamp(args.from_plan) == *inputs.stamp, "migration review changed during execution");
-        else require(authority_review_stamp.has_value(), "migration review became unavailable before controller authority retained it");
-        if (authority_review_stamp) require(stream_state::stamp(authority_review_path) == *authority_review_stamp, "migration controller review changed during execution");
-        for (size_t lane = 0; lane < private_reviews.size(); ++lane)
-        {
-            auto const& [path, stamp] = private_reviews[lane];
-            if (path.empty() || (inputs.allow_missing_roots && !replot_destination_available(review, lane))) continue;
-            if (fs::exists(path)) require(stream_state::stamp(path) == stamp, "private migration job copy changed during execution");
-            else require(inputs.allow_missing_roots, "private migration job copy disappeared before controller authority");
-        }
+        copies.check(args.from_plan, metadata_present(args.from_plan));
         if (local_profile_stamp && metadata_present(args.farming_profile_path)) require(stream_state::stamp(args.farming_profile_path) == *local_profile_stamp, "explicit local farm adapter profile changed during migration");
         if (local_bindings && metadata_present(local_bindings->path)) require(stream_state::stamp(local_bindings->path) == local_bindings->stamp, "private migration bindings changed during execution");
         if (authority_lock) authority_lock->check();
@@ -27938,6 +27003,35 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         if (revalidation_root_check) revalidation_root_check();
     };
     check(); auto journal = load_replot_journals(inputs.review, inputs.digest, args.max_ram - inputs.memory_bytes);
+    auto report_journal = [&]
+    {
+        if (args.dashboard_job && journal.present)
+            args.dashboard_job->replot_progress(replot_dashboard(review, journal, replot_pending(review, inventory, journal.state)));
+    };
+    report_journal();
+    auto publish_journal = [&](ReplotJournal const& revision)
+    {
+        publish_replot_journals(journal, revision, args.max_ram - inputs.memory_bytes, check, [&](size_t lane)
+        {
+            check_cancel(args);
+            if (authority_lock) authority_lock->check();
+            copies.check_authority();
+            if (journal.authority)
+            {
+                auto const& controller = *journal.authority;
+                controller.metadata->check();
+                require(replot_journal_stamp(controller.path()) == controller.published &&
+                    replot_journal_stamp(controller.path(true)) == controller.pending,
+                    "migration controller journal changed during publication");
+            }
+            auto const& identity = review.farm.directories.at(lane).directory_identity;
+            require(exact_root(identity, destinations[lane]), "migration destination changed during journal publication");
+            locks.at(identity)->check();
+            copies.check_destination(lane);
+            if (lane < bookkeeping.size() && bookkeeping[lane]) bookkeeping[lane]->check();
+        });
+        report_journal();
+    };
     bool const legacy_metadata = journal.replicas.front().metadata->legacy;
     bool const resuming = journal.present;
     require(journal.present || !inputs.revalidation, "a reviewed successor requires its existing private migration journal");
@@ -28020,28 +27114,12 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         auto const& plot = inventory.plots.at(size_t(index));
         retirement_configuration.authorize(source_options(plot), inventory.roots.at(plot.root));
     };
-    if (journal.present)
-    {
-        bool const active = journal.state.batch < review.batches.size();
-        auto const first = active ? review.batches[size_t(journal.state.batch)].first_source : review.sources.size();
-        for (uint64_t source = 0; source < journal.state.retired_prefix; ++source)
-            authorize_retirement_configuration(review.sources.at(size_t(source)));
-        for (size_t source = 0; source < journal.state.retirements.size(); ++source)
-            if (journal.state.retirements[source].state != ReplotRetirement::active)
-                authorize_retirement_configuration(review.sources.at(size_t(first) + source));
-    }
-    if (journal.present) for (auto const& output : journal.state.queued)
-    {
-        auto const& plan = review.batches.at(size_t(output.batch));
-        for (size_t source = 0; source < output.retirements.size(); ++source) if (output.retirements[source].state != ReplotRetirement::active)
-            authorize_retirement_configuration(review.sources.at(size_t(plan.first_source) + source));
-    }
-    if (journal.present) for (uint64_t position = journal.state.retired_prefix; position < review.sources.size(); ++position)
-        if (replot_source_completed(review, journal.state, position)) authorize_retirement_configuration(review.sources.at(size_t(position)));
+    if (journal.present) visit_replot_retirements(review, journal.state,
+        [&](uint64_t index, ReplotRetirement) { authorize_retirement_configuration(index); });
     Keys keys(args); FarmingRun identity_run; identity_run.state = review.farm;
     std::optional<ReplotObjectAudit> revalidated_objects;
     std::unique_ptr<RevalidationReaderAllowance> revalidation_readers;
-    std::set<std::string> revalidated_unloaded;
+    std::set<std::string_view> revalidated_unloaded;
     if (inputs.revalidation)
     {
         revalidated_objects = audit_replot_objects(args, inputs, journal.state, keys, &request, !activate_policy);
@@ -28186,7 +27264,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         bool const exposed = journal.state.published.has_value() || (include_visible && journal.state.verified_stage &&
             journal.state.batch < review.batches.size() && fs::exists(final_path(journal.state.batch)));
         uint64_t members = journal.state.completed_lanes.empty() ? replot_ready_members(journal.state.farm, journal.state.batch) : replot_completed_members(journal.state);
-        if (exposed && !replot_lane_completed(journal.state, journal.state.batch))
+        if (exposed && !replot_lane_completed(review, journal.state, journal.state.batch))
         {
             auto const& plan = review.batches.at(size_t(journal.state.batch));
             members = sum(members, review.farm.directories.at(size_t(plan.lane)).layout.file_members(plan.ordinal));
@@ -28203,7 +27281,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         uint64_t files = 0;
         if (journal.state.completed_lanes.empty()) files = journal.state.batch;
         else for (auto const& lane : journal.state.completed_lanes) files = sum(files, lane.files);
-        if (journal.state.batch < review.batches.size() && !replot_lane_completed(journal.state, journal.state.batch) && journal.state.published) ++files;
+        if (journal.state.batch < review.batches.size() && !replot_lane_completed(review, journal.state, journal.state.batch) && journal.state.published) ++files;
         for (auto const& output : journal.state.queued) if (output.published) ++files;
         args.dashboard_job->inherited_snapshot(files, service_members(false));
     }
@@ -28318,13 +27396,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 local_bindings->path.parent_path() == bookkeeping.front()->path) credit(local_bindings->path, local_bindings->stamp);
             for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"})
             {
-                auto const path = replica.metadata->path / name; file_io::Stat info{};
-                if (file_io::inspect_link(path, &info)) { require(errno == ENOENT, "cannot inspect migration handoff metadata"); continue; }
-                require(journal.present && (journal.state.phase == ReplotPhase::handoff || journal.state.phase == ReplotPhase::complete),
-                    "ordinary farming metadata appeared before migration handoff");
-                auto const file = read_farming_state(path, args.max_ram / 8);
-                require(file.digest == stream_state::digest(farming_state_text(journal.state.farm)), "unrelated farming metadata cannot supply migration allocation credit");
-                credit(path, file.stamp);
+                auto const path = replica.metadata->path / name;
+                if (auto stamp = check_replot_handoff(journal, path, args.max_ram)) credit(path, *stamp);
             }
             replica.metadata->admit_account_bytes(replot_metadata_remaining(review.space[lane].metadata_allowance_bytes, allocated));
             remaining = sum(remaining, replot_metadata_remaining(review.space[lane].metadata_allowance_bytes,
@@ -28370,29 +27443,33 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     if (!journal.present)
     {
         std::vector<ReplotMetadataFile> metadata{{args.from_plan, *inputs.stamp}};
-        metadata.insert(metadata.end(), private_reviews.begin(), private_reviews.end());
+        metadata.insert(metadata.end(), copies.destinations().begin(), copies.destinations().end());
         if (local_profile_stamp) metadata.emplace_back(args.farming_profile_path, *local_profile_stamp);
         if (local_bindings) metadata.emplace_back(local_bindings->path, local_bindings->stamp);
-        std::set<std::string> checked_space;
-        for (size_t lane = 0; lane < destinations.size(); ++lane)
         {
-            require_fresh_replot_metadata(destinations[lane], inputs);
-            replot_destination_coverage(args, inventory, destinations[lane], metadata);
-            for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"})
+            ReplotDestinationCoverage coverage(replot_inventory_limits(args), inventory, metadata);
+            std::set<std::string> checked_space;
+            for (size_t lane = 0; lane < destinations.size(); ++lane)
             {
-                file_io::Stat info{};
-                require(file_io::inspect_link(journal.replicas[lane].metadata->path / name, &info) && errno == ENOENT,
-                    "an ordinary farming job appeared after migration review");
+                require_fresh_replot_metadata(destinations[lane], inputs);
+                coverage.check(destinations[lane]);
+                for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"})
+                {
+                    file_io::Stat info{};
+                    require(file_io::inspect_link(journal.replicas[lane].metadata->path / name, &info) && errno == ENOENT,
+                        "an ordinary farming job appeared after migration review");
+                }
+                auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane]);
+                if (checked_space.insert(filesystem).second)
+                {
+                    file_io::Space space{}; require(!file_io::space_path(destinations[lane], &space), "cannot reserve initial private migration metadata");
+                    auto const available = product(space.f_bavail, space.f_frsize);
+                    auto const needed = metadata_remaining(filesystem);
+                    if (available < needed)
+                        throw std::runtime_error(replot_record_space_shortfall(file_io::path_text(destinations[lane]), available, needed));
+                }
             }
-            auto const& filesystem = replot_filesystem(inputs, review.farm.directories[lane]);
-            if (checked_space.insert(filesystem).second)
-            {
-                file_io::Space space{}; require(!file_io::space_path(destinations[lane], &space), "cannot reserve initial private migration metadata");
-                auto const available = product(space.f_bavail, space.f_frsize);
-                auto const needed = metadata_remaining(filesystem);
-                if (available < needed)
-                    throw std::runtime_error(replot_record_space_shortfall(file_io::path_text(destinations[lane]), available, needed));
-            }
+            coverage.check_metadata();
         }
         for (uint64_t batch = 0; batch < review.batches.size(); ++batch)
             for (auto const& path : {final_path(batch), stage_path(batch)})
@@ -28423,7 +27500,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require(local_bindings_fit, "private migration directory allocation exceeds the reviewed metadata allowance");
         save_local_bindings();
         grow_failpoint("replot-local-bindings-durable");
-        publish_replot_journals(journal, initial, args.max_ram - inputs.memory_bytes, check);
+        publish_journal(initial);
     }
     require(journal.state.farm.fingerprint == farming_fingerprint(keys), "migration farmer, pool or seed differs from its private saved identity");
 
@@ -28461,7 +27538,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     journal_allocation(journal.state);
     if (activate_policy) journal_allocation(next_replot_revision(journal.state, journal.digest,
         [&](auto& state) { state.policy_digest = inputs.policy_digest; }));
-    publish_replot_journals(journal, journal.state, args.max_ram - inputs.memory_bytes, check);
+    publish_journal(journal.state);
     std::function<void()> checkpoint_gate;
     auto persist = [&](auto change)
     {
@@ -28471,7 +27548,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         auto const expected = stream_state::digest(replot_journal_text(next));
         for (;;)
         {
-            try { publish_replot_journals(journal, next, args.max_ram - inputs.memory_bytes, check); break; }
+            try { publish_journal(next); break; }
             catch (std::runtime_error const&)
             {
                 check_cancel(args);
@@ -28526,11 +27603,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require(product(authority_space.f_bavail, authority_space.f_frsize) >= sum(sum(authority_receipts, authority_journals), authority_auxiliary),
             "controller state filesystem cannot retain the migration journal and its complete receipt chain");
         ReplotJournalReplica authority; authority.metadata = std::make_shared<FarmingMetadataDirectory>(root, false); authority.metadata->create();
-        authority_review_path = authority.metadata->path / "grow-replot.review";
-        auto const saved_review = read_farming_state(args.from_plan, args.max_ram);
-        if (fs::exists(authority_review_path)) require(read_farming_state(authority_review_path, args.max_ram).body == saved_review.body, "controller review conflicts with the selected job");
-        else stream_state::atomic_save(authority_review_path, saved_review.body + saved_review.digest + '\n', false);
-        authority_review_stamp = stream_state::stamp(authority_review_path);
+        auto const authority_review_path = copies.retain_authority(args, *authority.metadata);
         require(!fs::exists(authority.path()) && !fs::exists(authority.path(true)), "unrelated migration controller state already exists");
         auto const local_defaults = cache_authority_bindings(*authority.metadata);
         file_io::Space saved_defaults{}; require(!file_io::space_path(root, &saved_defaults) && saved_defaults.f_frsize,
@@ -28582,7 +27655,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     auto identity_for = [&](uint64_t batch) -> Identity const&
     {
         if (batch < receipts.size()) return receipts[size_t(batch)].identity;
-        if (batch != receipts.size() && replot_lane_completed(journal.state, batch))
+        if (batch != receipts.size() && replot_lane_completed(review, journal.state, batch))
         {
             if (!completed_identity || completed_identity->first != batch)
             { auto const& plan = review.batches.at(size_t(batch)); completed_identity.emplace(batch, identity_run.identity(keys, size_t(plan.lane), plan.ordinal)); }
@@ -28619,7 +27692,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         }
         if (journal.state.batch == batch && journal.state.verified_stage) return journal.state.content_digest;
         for (auto const& output : journal.state.queued) if (output.batch == batch && output.verified_stage) return output.content_digest;
-        if (replot_lane_completed(journal.state, batch))
+        if (replot_lane_completed(review, journal.state, batch))
         {
             auto receipt = parse_replot_receipt(read_farming_state(completion_path(batch), args.max_ram / 8).body);
             require(receipt.lane_chain && receipt.batch == batch && receipt.review_digest == inputs.digest,
@@ -28660,7 +27733,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         bool const published = review.canonical_publications && !known_digest.empty() && path != stage_path(batch);
         auto checked = audit_replot_replacement(review, identity_run.state, identity_for(batch), batch, path, stamp, rename_allowed,
             owner, capture, legacy_metadata, known_digest, args.cancelled, published ? &site : nullptr);
-        if (batch == journal.state.batch && (replot_cursor_queued(journal.state) || replot_lane_completed(journal.state, batch)) && path != stage_path(batch))
+        if (batch == journal.state.batch && (replot_cursor_queued(journal.state) || replot_lane_completed(review, journal.state, batch)) && path != stage_path(batch))
             require(!farm_metadata_detail::present(stage_path(batch)), "active migration stage and publication both exist; preserve both objects");
         if (checked.needs_confirmation)
         {
@@ -28702,7 +27775,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             save_replot_restored_binding(directory, binding, checked.previous);
             unchanged();
             publications.witness(batch, path, checked.stamp);
-            if (!args.quiet) std::cerr << "[fill] Confirmed restored replacement " << path << " with the harvester and farmer.\n";
+            replot_notice("Confirmed restored replacement " + file_io::path_text(path) + " with the harvester and farmer.");
             grow_failpoint("replot-restored-binding-durable");
         }
         return capture ? checked.identity : file_io::DurableIdentity{};
@@ -28908,7 +27981,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         else if (batch == journal.state.batch && journal.state.published) { authorized = *journal.state.published; owner = &journal.state.published_identity; }
         else if (batch == journal.state.batch && journal.state.verified_stage && fs::exists(final_path(batch)))
         { authorized = *journal.state.verified_stage; rename_allowed = true; owner = &journal.state.verified_stage_identity; }
-        else if (replot_lane_completed(journal.state, batch))
+        else if (replot_lane_completed(review, journal.state, batch))
         { completed_receipt = read_completion(batch).first; authorized = completed_receipt->replacement; owner = &completed_receipt->replacement_identity; }
         else
         {
@@ -29051,7 +28124,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             return true;
         };
         if (batch < receipts.size()) return accepted(receipts[batch].replacement, receipt_owner(batch), false, {});
-        if (replot_lane_completed(journal.state, batch))
+        if (replot_lane_completed(review, journal.state, batch))
         {
             auto const completed = read_completion(batch).first;
             return accepted(completed.replacement, completed.replacement_identity, false, completed.content_digest);
@@ -29065,62 +28138,34 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         for (auto const& output : journal.state.queued) if (output.batch == batch) return pending(output);
         return false;
     };
-    auto const original_counts = replot_inventory_counts(inventory);
-    // Views reference the immutable inventory. Per-source retained admission
-    // state reserves map nodes, nested route vectors and allocator overhead;
-    // no catalog path or identifier strings are copied into these indexes.
-    std::map<std::string_view, uint64_t> retired_counts;
+    ReplotWorkloads workloads(inventory, review, journal.state);
+    // Route indexes and unload evidence borrow the immutable inventory.
     std::map<HarvesterAdapterOptions const*, std::map<std::string_view, std::vector<uint64_t>>> route_workloads;
-    std::set<std::string_view> confirmed_unloaded;
-    for (auto const& count : original_counts) if (revalidated_unloaded.contains(count.workload)) confirmed_unloaded.insert(count.workload);
+    auto confirmed_unloaded = std::move(revalidated_unloaded);
     for (auto index : review.sources)
     { auto const& plot = inventory.plots.at(size_t(index)); route_workloads[&source_options(plot)][plot.workload_id].push_back(index); }
-    auto record_retired = [&](uint64_t index) { ++retired_counts[inventory.plots.at(size_t(index)).workload_id]; };
-    for (uint64_t source = 0; source < journal.state.retired_prefix; ++source) record_retired(review.sources.at(size_t(source)));
-    if (journal.state.batch < review.batches.size() && !replot_lane_completed(journal.state, journal.state.batch))
-    {
-        auto const& batch = review.batches[size_t(journal.state.batch)];
-        for (size_t source = 0; source < journal.state.retirements.size(); ++source)
-            if (journal.state.retirements[source].state == ReplotRetirement::retired)
-                record_retired(review.sources.at(size_t(batch.first_source) + source));
-    }
-    for (auto const& output : journal.state.queued)
-    {
-        auto const& plan = review.batches.at(size_t(output.batch));
-        for (size_t source = 0; source < output.retirements.size(); ++source) if (output.retirements[source].state == ReplotRetirement::retired)
-            record_retired(review.sources.at(size_t(plan.first_source) + source));
-    }
-    for (uint64_t batch = journal.state.batch; batch < review.batches.size(); ++batch) if (replot_lane_completed(journal.state, batch))
-    {
-        auto const& plan = review.batches[size_t(batch)];
-        for (uint64_t source = 0; source < plan.sources; ++source)
-        { auto const index = review.sources.at(size_t(plan.first_source + source)); record_retired(index); authorize_retirement_configuration(index); }
-    }
+    visit_replot_completed_sources(review, journal.state, authorize_retirement_configuration);
     std::string unload_blocker, reported_unload;
     auto report_unload = [&]
     {
         if (reported_unload == unload_blocker) return;
-        if (!args.quiet) std::cerr << (unload_blocker.empty() ? "[fill] retired source readers unloaded\n" :
-            "[fill] waiting for retired source readers: " + unload_blocker + '\n');
+        replot_notice(unload_blocker.empty() ? "retired source readers unloaded" :
+            "waiting for retired source readers: " + unload_blocker);
         reported_unload = unload_blocker;
     };
     auto refresh_source_registries_attempt = [&]
     {
         auto const until = replot_operation_deadline(request.adapter_timeout_us);
-        confirmed_unloaded.clear(); std::string next_blocker;
-        for (auto const& count : original_counts)
-        {
-            auto const at = retired_counts.find(count.workload);
-            if (at != retired_counts.end() && at->second == count.count) confirmed_unloaded.insert(count.workload);
-        }
+        auto unloaded = workloads.unload_candidates();
+        std::string next_blocker;
         bool target_seen = false;
         for (auto const* route : source_routes)
         {
             bool const target = target_route(*route); target_seen = target_seen || target;
-            std::vector<std::string_view> workloads; std::vector<std::span<uint64_t const>> batches;
+            std::vector<std::string_view> workload_ids; std::vector<std::span<uint64_t const>> batches;
             if (auto at = route_workloads.find(route); at != route_workloads.end())
-                for (auto const& [workload, indices] : at->second) if (confirmed_unloaded.contains(workload))
-                { check_cancel(args); workloads.push_back(workload); batches.emplace_back(indices); }
+                for (auto const& [workload, indices] : at->second) if (unloaded.contains(workload))
+                { check_cancel(args); workload_ids.push_back(workload); batches.emplace_back(indices); }
             if (batches.empty())
             {
                 observe_route(*route, until, route != source_routes.front(), [&](auto const& options) {
@@ -29143,8 +28188,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             for (size_t batch = 0; batch < batches.size(); ++batch)
                 if (!observations.no_loaded_records.at(batch))
                 {
-                    confirmed_unloaded.erase(workloads[batch]);
-                    if (next_blocker.empty()) next_blocker = "workload=" + replot_diagnostic_label(workloads[batch]) +
+                    unloaded.erase(workload_ids[batch]);
+                    if (next_blocker.empty()) next_blocker = "workload=" + replot_diagnostic_label(workload_ids[batch]) +
                         ", route=" + replot_diagnostic_label(route->harvester) + ": " +
                         replot_unload_reason(observations.lookup_bounded.at(batch) ? "still registered" : "bounded lookup memory");
                 }
@@ -29154,28 +28199,16 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         });
         if (source_routes.size() + size_t(!target_seen) > 1 && std::chrono::steady_clock::now() >= until) throw joint_reader_timeout();
         (void)bounded_adapter(target_options, until);
+        confirmed_unloaded = std::move(unloaded);
         unload_blocker = std::move(next_blocker);
         report_unload();
     };
     auto refresh_source_registries = [&]
     { service_retry("waiting-source-registry", [&] { refresh_source_registries_attempt(); }); };
-    auto remaining = [&]
-    {
-        auto counts = original_counts;
-        for (auto& count : counts) if (auto at = retired_counts.find(count.workload); at != retired_counts.end())
-        {
-            require(at->second <= count.count, "migration retirement count exceeds its workload");
-            // Native retirement releases known per-file demand. Until the next
-            // bounded phase observes complete unload, retain the full burst at
-            // a positive count; opaque/resident/queued demand stays separate.
-            if (at->second < count.count) count.count -= at->second;
-            else count.count = confirmed_unloaded.contains(count.workload) ? 0 : 1;
-        }
-        return counts;
-    };
     auto refresh_native_request = [&]
     {
-        last_remaining = remaining(); auto selection = args; selection.compute_session = effective.compute_session;
+        last_remaining = workloads.remaining(confirmed_unloaded);
+        auto selection = args; selection.compute_session = effective.compute_session;
         selection.compute_worker_reservation = effective.compute_worker_reservation;
         request = replot_request(selection, inputs, true, &last_remaining, service_members());
         effective = replot_execution_options(effective, request);
@@ -29184,7 +28217,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     {
         for (bool future : {false, true})
             wait_for_resources(replot_stage(replot_resources(inputs), request, last_remaining, ready, false, false, future, "observe-live-farm-resources"));
-        auto counts = remaining();
+        auto counts = workloads.remaining(confirmed_unloaded);
         auto fits = [&]
         {
             for (bool future : {false, true})
@@ -29193,11 +28226,9 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         };
         while ((building || verifying) && !fits())
         {
-            bool const pending_unload = std::any_of(original_counts.begin(), original_counts.end(), [&](auto const& original)
-            { auto at = retired_counts.find(original.workload); return at != retired_counts.end() && at->second == original.count && !confirmed_unloaded.contains(original.workload); });
-            if (!pending_unload) break;
+            if (!workloads.pending_unload(confirmed_unloaded)) break;
             refresh_source_registries();
-            counts = remaining();
+            counts = workloads.remaining(confirmed_unloaded);
             if (fits()) break;
             check_cancel(args); refresh_controls(); publish_activity("waiting-source-unload");
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -29243,8 +28274,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     if (!observed.ready)
                     {
                         require(observed.retryable, "periodic replacement reconciliation found a changed target identity: " + observed.reason);
-                        if (!periodic_reconciliation_wait && !args.quiet)
-                            std::cerr << "[fill] periodic farming reconciliation is waiting; further source retirement is fenced: " << observed.reason << '\n';
+                        if (!periodic_reconciliation_wait)
+                            replot_notice("periodic farming reconciliation is waiting; further source retirement is fenced: " + observed.reason);
                         periodic_reconciliation_wait = true; publish_activity("waiting-periodic-farming");
                         throw FarmServiceUnavailable(observed.reason);
                     }
@@ -29320,22 +28351,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
           require(replot_claim_missing(inventory.roots.at(plot.root), plot, review.farm.job_id, index), "a retired source or claim reappeared; preserve the new file and inspect the migration"); }
         if (journal.state.batch < review.batches.size() && journal.replicas[size_t(review.batches[size_t(journal.state.batch)].lane)].available && journal.state.published)
             audit_file(journal.state.batch, final_path(journal.state.batch), *journal.state.published, false, journal.state.published_identity);
-        {
-            uint64_t outstanding = 0;
-            if (journal.state.batch < review.batches.size() && !journal.state.ready)
-            {
-                auto const& batch = review.batches[size_t(journal.state.batch)];
-                for (size_t source = 0; source < journal.state.retirements.size(); ++source) if (journal.state.retirements[source].predelete)
-                    outstanding = sum(outstanding, inventory.plots.at(size_t(review.sources.at(size_t(batch.first_source) + source))).identity.allocated_bytes);
-            }
-            for (auto const& output : journal.state.queued) if (!output.ready)
-            {
-                auto const& queued_plan = review.batches.at(size_t(output.batch));
-                for (size_t source = 0; source < output.retirements.size(); ++source) if (output.retirements[source].predelete)
-                    outstanding = sum(outstanding, inventory.plots.at(size_t(review.sources.at(size_t(queued_plan.first_source) + source))).identity.allocated_bytes);
-            }
-            require(outstanding <= review.reclaim_before_bytes, "saved migration exceeds its global early-deletion limit for sources awaiting ready replacements");
-        }
+        require(replot_pending(review, inventory, journal.state).early_bytes <= review.reclaim_before_bytes,
+            "saved migration exceeds its global early-deletion limit for sources awaiting ready replacements");
         std::unique_ptr<TargetReadinessSnapshot> legacy_reader;
         auto historical = [&](uint64_t batch, fs::path const& path)
         {
@@ -29353,7 +28370,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 return true;
             };
             if (batch < receipts.size()) { published = receipts[size_t(batch)].replacement; owner = receipt_owner(batch); }
-            else if (replot_lane_completed(journal.state, batch))
+            else if (replot_lane_completed(review, journal.state, batch))
             { receipt = read_completion(batch).first; published = receipt->replacement; owner = receipt->replacement_identity; }
             else if (batch == journal.state.batch && journal.state.verified_stage) { if (pending(journal.state)) return; }
             else
@@ -29383,7 +28400,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 if (!journal.replicas[lane].available) continue;
                 auto const path = final_path(batch);
                 if (path.empty() || !fs::exists(path)) continue;
-                require(batch < journal.state.batch || replot_lane_completed(journal.state, batch) ||
+                require(batch < journal.state.batch || replot_lane_completed(review, journal.state, batch) ||
                     replot_pending_seal(journal.state, batch).has_value(),
                     "A group with the assigned identity already exists without a verified publication at " + file_io::path_text(path) +
                     ". Preserve it and restore the matching job state before continuing");
@@ -29405,18 +28422,19 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             audit_file(journal.state.batch, final_path(journal.state.batch), *journal.state.verified_stage, true, journal.state.verified_stage_identity);
     };
     auto supervised_preflight = [&] { checkpoint_gate(); preflight(); };
-    auto early_debt = [&]
+    // Migration stages bypass ordinary private-output creation. Check the
+    // actual stage-to-public move before either queue can retire a source.
+    auto check_replacement_publication = [&](uint64_t batch)
     {
-        uint64_t debt = 0;
-        auto charge = [&](uint64_t batch, auto const& retirements)
-        {
-            auto const& plan = review.batches.at(size_t(batch));
-            for (size_t source = 0; source < retirements.size(); ++source) if (retirements[source].predelete)
-                debt = sum(debt, inventory.plots.at(size_t(review.sources.at(size_t(plan.first_source) + source))).identity.allocated_bytes);
-        };
-        if (journal.state.batch < review.batches.size() && !journal.state.ready) charge(journal.state.batch, journal.state.retirements);
-        for (auto const& output : journal.state.queued) if (!output.ready) charge(output.batch, output.retirements);
-        return debt;
+#ifdef __linux__
+        auto const stage = stage_path(batch);
+        publication::check_publication_support(stage, publications.root(batch), review.canonical_publications);
+        bool const pending = ExternalEngine::pending(file_io::path_text(stage));
+        if (pending || (!fs::exists(stage) && (request.engine == "external" || request.engine == "auto")))
+            publication::external_retirement_supported(stage, !pending && request.engine == "auto");
+#else
+        (void)batch;
+#endif
     };
     auto retire_output_source = [&](uint64_t batch, size_t source, bool predelete, auto output_for, auto save_progress, auto early_check, auto target_check)
     {
@@ -29430,7 +28448,15 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             supervised_preflight();
             require_historical_destinations();
             require_farming_write_access(destinations.at(size_t(plan.lane)));
-            require_farming_write_access((file_io::native_path(root.path) / file_io::native_path(plot.relative_path)).parent_path());
+            auto const directory = file_io::native_path(root.path);
+            auto const relative = file_io::native_path(plot.relative_path);
+            require_farming_write_access((directory / relative).parent_path());
+            if (!args.excluded_destinations.empty())
+            {
+                FarmingPathExclusions const exclusions(args.excluded_destinations);
+                require(!exclusions.contains(directory / relative) && !exclusions.excludes_backing(file_placement(directory), relative),
+                    "migration source now overlaps excluded storage. Check the mounted drives before resuming");
+            }
             if (legacy_receipts) preflight(true);
         };
         fs::path ready_path;
@@ -29531,7 +28557,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         clear_replot_removal_receipt(root, plot, review.farm.job_id, source_index, progress.directory_binding);
         grow_failpoint("replot-removal-cleaned");
         save_progress(ReplotCandidateProgress{ReplotRetirement::retired, progress.predelete});
-        record_retired(source_index);
+        workloads.record_retired(source_index);
     };
     auto construct_output = [&](uint64_t index, std::vector<fs::path> const& scratch_paths, auto save_verified)
     {
@@ -29650,7 +28676,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 require(elapsed >= 0 && uint64_t(elapsed) < construction_remaining_us, "replacement construction exceeded its reviewed active-work deadline");
                 construction_remaining_us -= uint64_t(elapsed);
                 publish_activity("waiting-host-resources");
-                if (!args.quiet) std::cerr << "[fill] protected construction drained; waiting for farm resources: " << pause_reason << '\n';
+                replot_notice("protected construction drained; waiting for farm resources: " + pause_reason);
                 refresh_controls();
                 if (controls.effective(size_t(plan.lane)) == "paused") throw ReplotWorkParked{};
                 control_boundary(size_t(plan.lane), true);
@@ -29721,7 +28747,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 refresh_controls(); if (controls.effective(size_t(plan.lane)) == "paused") throw ReplotWorkParked{};
                 publish_activity("waiting-host-resources");
                 retry_ms = replot_verification_retry_delay(replot_resources(inputs).gate, retry_ms);
-                if (!args.quiet) std::cerr << "[fill] protected verification stopped; cooling down before fresh resource admission: " << pause_reason << '\n';
+                replot_notice("protected verification stopped; cooling down before fresh resource admission: " + pause_reason);
             }
         }
         bool const capture_owner = !review.owned_roots.empty() && file_io::has_durable_identity(review.owned_roots.at(size_t(plan.lane)).durable);
@@ -29741,7 +28767,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             if (!replot_root_available(inventory.roots.at(plot.root))) return false;
         }
         bool const verified = queued != journal.state.queued.end() ? queued->verified_stage.has_value() : batch == journal.state.batch && journal.state.verified_stage;
-        if (verified || replot_lane_completed(journal.state, batch)) return true;
+        if (verified || replot_lane_completed(review, journal.state, batch)) return true;
         auto const stage = stage_path(batch);
         if (ExternalEngine::pending(file_io::path_text(stage)))
         {
@@ -29884,7 +28910,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 sum(plan.final_bound_bytes, plan.workspace_bound_bytes), stage_path(batch), std::move(roots), project(ScratchRoot::inspect(destinations[lane])),
                 request.generation_peak_bytes, false, recovery, auxiliary, replot_inventory_limits(args).memory_bytes / 2, published_retirements);
         };
-        uint64_t outstanding = early_debt(); std::vector<size_t> pending;
+        uint64_t outstanding = replot_pending(review, inventory, journal.state).early_bytes; std::vector<size_t> pending;
         for (size_t source = 0; source < progress.size(); ++source) if (progress[source].predelete && progress[source].state != ReplotRetirement::retired) pending.push_back(source);
         return select_replot_predeletions(progress.size(), review.reclaim_before_bytes, outstanding, std::move(pending),
             [&](size_t source)
@@ -29910,8 +28936,15 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         catch (std::runtime_error const&)
         {
             check_cancel(args);
-            if (!args.quiet) std::cerr << "[fill] Inspect the reviewed source and private claim paths with " <<
-                farming_next_command({"xchplot2", "status", "--from-plan", file_io::path_text(args.from_plan), "--live"}) << '\n';
+            if (!args.quiet)
+            {
+                auto print = [&] {
+                    std::cerr << "[fill] Inspect the reviewed source and private claim paths with " <<
+                        farming_next_command({"xchplot2", "status", "--from-plan", file_io::path_text(args.from_plan), "--live"}) << '\n';
+                };
+                if (args.dashboard) args.dashboard->output(print);
+                else print();
+            }
             throw;
         }
     };
@@ -29976,12 +29009,35 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 report_output(args, final_path(batch), review.farm.directories[lane].layout.file_members(plan.ordinal), output.ready->bytes); progressed = true;
             }
             catch (FarmServiceUnavailable const& error)
-            { publish_activity("waiting-independent-farming"); if (!args.quiet) std::cerr << "[fill] independent destination is waiting for farming acknowledgement: " << error.what() << '\n'; }
+            {
+                publish_activity("waiting-independent-farming");
+                replot_notice(std::string("independent destination is waiting for farming acknowledgement: ") + error.what());
+            }
             catch (ReplotWorkParked const&) { publish_activity("paused"); }
         }
         return progressed;
     };
-    auto build_ahead = [&]() -> bool
+    FarmAdmission pace(args);
+    std::optional<uint64_t> admitted_head;
+    auto remaining_work = [&] {
+        auto const& state = journal.state;
+        bool const started = admitted_head == state.batch || replot_replacement_owed(state);
+        return replot_unstarted_members(review, state, started, [&](size_t lane) {
+            return controls.effective(lane) == "active" &&
+                exact_root(review.farm.directories[lane].directory_identity, destinations[lane]);
+        });
+    };
+    auto pace_delay = [&] { return pace.delay(args, [&] { return target_options; }, remaining_work); };
+    auto group_members = [&](uint64_t batch) {
+        auto const& plan = review.batches.at(size_t(batch));
+        return review.farm.directories.at(size_t(plan.lane)).layout.file_members(plan.ordinal);
+    };
+    auto charge_group = [&](uint64_t batch) {
+        if (!pace.active(args)) return;
+        auto const count = group_members(batch);
+        pace.admitted(args, batch, count, count * farming_detail::member_bytes(review.farm.config));
+    };
+    auto build_ahead = [&](bool resume_only = false) -> bool
     {
         refresh_controls();
         bool const reconciled = reconcile_ahead();
@@ -29990,14 +29046,17 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         std::optional<uint64_t> selected;
         for (auto const& output : journal.state.queued) if (!output.published && batch_available(output.batch) && controls.effective(size_t(review.batches.at(size_t(output.batch)).lane)) != "paused")
             { selected = output.batch; break; }
-        if (!selected && journal.state.queued.size() + 1 >= replot_pending_output_limit) return reconciled;
+        // Recover any durable queue entry first. A new one can authorize
+        // early deletion, so pacing must precede even its journal insertion.
+        if (!selected && (resume_only || journal.state.queued.size() + 1 >= replot_pending_output_limit ||
+            pace_delay() > 0)) return reconciled;
         if (!selected) for (uint64_t batch = journal.state.batch + 1; batch < review.batches.size(); ++batch)
         {
             auto const& plan = review.batches[size_t(batch)];
             uint64_t queued_on_lane = 0;
             for (auto const& output : journal.state.queued) if (review.batches.at(size_t(output.batch)).lane == plan.lane) ++queued_on_lane;
-            auto const head = review.batches.at(size_t(journal.state.batch)).lane == plan.lane && !replot_lane_completed(journal.state, journal.state.batch);
-            if (replot_lane_completed(journal.state, batch) || plan.ordinal != sum(sum(journal.state.completed_lanes[size_t(plan.lane)].files, queued_on_lane), uint64_t(head)) ||
+            auto const head = review.batches.at(size_t(journal.state.batch)).lane == plan.lane && !replot_lane_completed(review, journal.state, journal.state.batch);
+            if (replot_lane_completed(review, journal.state, batch) || plan.ordinal != sum(sum(journal.state.completed_lanes[size_t(plan.lane)].files, queued_on_lane), uint64_t(head)) ||
                 !batch_available(batch) || controls.effective(size_t(plan.lane)) != "active" ||
                 std::any_of(journal.state.queued.begin(), journal.state.queued.end(), [&](auto const& output) { return output.batch == batch; })) continue;
             auto selection = ahead_selection(batch, std::vector<ReplotCandidateProgress>(size_t(plan.sources)));
@@ -30012,6 +29071,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             persist([&](auto& state) { state.queued_publications = true; ReplotQueuedOutput output; output.batch = batch;
                 output.retirements.resize(size_t(plan.sources)); auto const at = std::lower_bound(state.queued.begin(), state.queued.end(), batch,
                     [](auto const& value, uint64_t index) { return value.batch < index; }); state.queued.insert(at, std::move(output)); });
+            charge_group(batch);
             grow_failpoint("replot-queue-admitted");
         }
         auto queued = [&]() -> ReplotQueuedOutput const&
@@ -30024,6 +29084,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         };
         if (!queued().verified_stage)
         {
+            check_replacement_publication(batch);
             for (;;)
             {
                 auto const selected = ahead_selection(batch, queued().retirements);
@@ -30062,6 +29123,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             auto const stamp = publish_verified(batch, saved, "replot-queue-publication-renamed");
             persist([&](auto& state) { auto& output = *std::find_if(state.queued.begin(), state.queued.end(), [&](auto const& value) { return value.batch == batch; });
                 output.published = stamp; output.published_identity = saved.verified_stage_identity; });
+            pace.published(batch, group_members(batch), stamp.bytes);
             grow_failpoint("replot-queue-published");
         }
         return true;
@@ -30078,7 +29140,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         {
             check();
             if (reconcile_ahead()) continue;
-            if (replot_lane_completed(journal.state, journal.state.batch))
+            if (replot_lane_completed(review, journal.state, journal.state.batch))
             {
                 auto const index = journal.state.batch; auto const& plan = review.batches.at(size_t(index)); auto [completed, completion_digest] = read_completion(index);
                 auto receipt = completed; receipt.lane_chain = false; receipt.previous_digest = journal.state.receipt_digest;
@@ -30103,6 +29165,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             }
             if (replot_cursor_queued(journal.state))
             {
+                admitted_head = journal.state.batch;
                 auto const output = journal.state.queued.front();
                 persist([&](auto& state) { state.verified_stage = output.verified_stage; state.published = output.published;
                     state.verified_stage_identity = output.verified_stage_identity; state.published_identity = output.published_identity;
@@ -30120,7 +29183,25 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 if (build_ahead()) continue;
                 check_cancel(args); std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue;
             }
-            control_boundary(size_t(plan.lane), journal.state.verified_stage || journal.state.published || fs::exists(stage_path(index)));
+            if (admitted_head != index && args.pace.kind != FillPace::Kind::unlimited)
+            {
+                if (!admitted && !replot_replacement_owed(journal.state) &&
+                    !ExternalEngine::pending(file_io::path_text(stage_path(index))))
+                {
+                    if (auto const delay = pace_delay(); delay > 0)
+                    {
+                        if (!journal.state.queued.empty() && build_ahead(true)) continue;
+                        publish_activity("waiting-pace"); pace.report(args, delay);
+                        check_cancel(args);
+                        std::this_thread::sleep_for(FarmAdmission::poll_interval(delay));
+                        continue;
+                    }
+                    charge_group(index);
+                }
+                admitted_head = index;
+            }
+            pace.report(args, 0);
+            control_boundary(size_t(plan.lane), admitted);
             publish_activity("replacing"); supervised_preflight();
             bool const proof_required = replot_requires_proof(replot_verification(inputs), index);
             require(journal.state.retirements.size() == plan.sources, "active migration batch differs from the review");
@@ -30194,20 +29275,6 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                         !assess_stage(replot_resources(inputs), replot_stage(replot_resources(inputs), request, counts, service_members(), false, proof_required, future)).feasible) return false;
                 return true;
             };
-            auto projected_remaining = [&](std::span<size_t const> prospective)
-            {
-                auto counts = original_counts;
-                auto removed = retired_counts;
-                for (auto source : prospective)
-                    ++removed[inventory.plots.at(size_t(review.sources.at(size_t(plan.first_source) + source))).workload_id];
-                for (auto& count : counts)
-                {
-                    auto const at = removed.find(count.workload); if (at == removed.end()) continue;
-                    require(at->second <= count.count, "projected retirement exceeds its reviewed workload population");
-                    count.count -= at->second;
-                }
-                return counts;
-            };
             auto construction_fits = [&](std::span<size_t const> prospective,
                 std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max())
             {
@@ -30255,7 +29322,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 }
                 bool const fits_phase = placement.accepts_file(stage_path(index), plan.final_bound_bytes, branches, !prospective.empty(),
                     needed - plan.final_bound_bytes, pending_branches(index, placement)) &&
-                    sum(free, credit[filesystem]) >= needed && resource_capacity(projected_remaining(prospective));
+                    sum(free, credit[filesystem]) >= needed && resource_capacity(workloads.projected(review, plan, prospective));
                 check_selection(); if (!fits_phase) return false;
                 if (request.engine != "external") return joint_output_capacity(index, credit);
                 target_snapshot.reset();
@@ -30292,7 +29359,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             };
             auto viable_predelete = [&]
             {
-                uint64_t outstanding = early_debt(); std::vector<size_t> projected;
+                uint64_t outstanding = replot_pending(review, inventory, journal.state).early_bytes; std::vector<size_t> projected;
                 for (size_t source = 0; source < journal.state.retirements.size(); ++source)
                 {
                     auto const& progress = journal.state.retirements[source];
@@ -30326,6 +29393,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             early_admission = [&] { (void)viable_predelete(); };
             if (!journal.state.verified_stage && !journal.state.published)
             {
+                check_replacement_publication(index);
                 for (size_t source = 0; source < journal.state.retirements.size(); ++source)
                     if (journal.state.retirements[source].predelete && journal.state.retirements[source].state != ReplotRetirement::retired)
                     { (void)viable_predelete(); retire(source, true); }
@@ -30349,6 +29417,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                 control_boundary(size_t(plan.lane), true);
                 auto const stamp = publish_verified(index, journal.state, "replot-replacement-published");
                 persist([&](auto& state) { state.published = stamp; state.published_identity = state.verified_stage_identity; });
+                pace.published(index, group_members(index), stamp.bytes);
             }
             if (!journal.state.ready)
             {
@@ -30369,8 +29438,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                         if (readiness_report != error.what())
                         {
                             readiness_report = error.what();
-                            if (!args.quiet) std::cerr << "[fill] waiting for farming services; owned migration work is retained: " << readiness_report
-                                << ". " << replot_wait_guidance("waiting-farming-confirmation").second << '\n';
+                            replot_notice("waiting for farming services; owned migration work is retained: " + readiness_report
+                                + ". " + std::string(replot_wait_guidance("waiting-farming-confirmation").second));
                         }
                         publish_activity(periodic_reconciliation_wait ? "waiting-periodic-farming" : "waiting-farming-confirmation");
                         if (review.directory_confirmation && build_ahead()) continue;
@@ -30405,7 +29474,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         }
         catch (ReplotResourcesUnavailable const& error)
         {
-            publish_activity("waiting-host-resources"); startup_wait(error.what());
+            publish_activity("waiting-host-resources"); startup_wait(error.what(), true);
         }
         catch (ReplotWorkParked const& error)
         {
@@ -30413,7 +29482,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
             if (error.reason == "waiting-reservation-authority")
             {
                 try { (void)build_ahead(); }
-                catch (ReplotResourcesUnavailable const& pressure) { publish_activity("waiting-host-resources"); startup_wait(pressure.what()); }
+                catch (ReplotResourcesUnavailable const& pressure) { publish_activity("waiting-host-resources"); startup_wait(pressure.what(), true); }
                 catch (ReplotWorkParked const& parked) { publish_activity(parked.reason); }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -30462,6 +29531,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
     if (journal.state.phase == ReplotPhase::replacing) persist([](auto& state) { state.phase = ReplotPhase::handoff; });
     if (journal.state.phase == ReplotPhase::handoff)
     {
+        publish_activity("handoff");
         auto farm_body = farming_state_text(journal.state.farm); auto const digest = stream_state::digest(farm_body); farm_body += digest + '\n';
         for (auto const& replica : journal.replicas)
         {
@@ -30492,6 +29562,8 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require(audited->feasible(), "completed migration failed ordinary farming handoff audit");
         persist([](auto& state) { state.phase = ReplotPhase::complete; }); grow_failpoint("replot-handoff-complete");
     }
+    if (args.dashboard_job) args.dashboard_job->replot_activity(replot_activity_row("complete"));
+    migration_progress.finish();
     auto const proof_groups = std::count_if(receipts.begin(), receipts.end(), [](auto const& receipt) { return receipt.full_proof_validated; });
     if (args.json)
     {
@@ -30759,6 +29831,8 @@ std::unique_ptr<FarmingRun> farming_guided_plan(Arguments& args, FarmingJob& job
 int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_mounts = {})
 {
     auto const cancelled = args.cancelled;
+    // Retain the clock when membership changes or compute reconnects.
+    FarmAdmission admission(args);
     bool use_selected_compute = false, try_other_compute = false;
     bool release_forecast_ram = false, release_automatic_log_ram = false;
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -31564,7 +30638,8 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                 execution.disk_io = monitor->governor;
             }
             result = multiple_destinations(execution, &*keys, farm.get(), {},
-                monitor && !monitor->governor->scoped() ? file_io::path_text(monitor->local_log()) : std::string{});
+                monitor && !monitor->governor->scoped() ? file_io::path_text(monitor->local_log()) : std::string{},
+                args.pace.kind == group_grow::FillPace::Kind::unlimited ? nullptr : &admission);
         }
         catch (Interrupted const&)
         { if (!noticed->load() || (cancelled && cancelled())) throw; interrupted = true; }
@@ -31865,6 +30940,7 @@ int start_replot(Arguments args, ReplotInputs inputs, uint64_t initial_bytes)
     {
         std::vector<std::unique_ptr<DirectoryLock>> locks;
         for (auto const& [identity, path] : paths) locks.push_back(std::make_unique<DirectoryLock>(path));
+        check_discovered_mounts(args);
         for (auto const& [identity, path] : paths)
         {
             check_cancel(args); FarmingMetadataDirectory metadata(path, false); metadata.require_fresh();
@@ -31886,480 +30962,88 @@ int start_replot(Arguments args, ReplotInputs inputs, uint64_t initial_bytes)
     return execute_replot(args, std::move(inputs));
 }
 #endif
-// A positional directory may be a saved member, an ordinary destination,
-// or a container of mounted drives. File lists and reviewed inputs are exact.
-void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::string>& explicit_mounts)
+int run_new_replot(Arguments& args)
 {
-    using namespace group_grow;
-    bool const explicit_resume = (args.command == "plan" || args.command == "fill") && args.resume_set && args.resume;
-    bool const management = args.replot_status || !args.farm_action.empty() || args.update || args.extend || args.cancel_update || explicit_resume;
-    if (args.directory_only || (!management && args.command != "plan" && args.command != "fill") ||
-        !args.from_plan.empty() || !args.manifest.empty() || args.inventory || args.replot || args.metadata_only ||
-        args.assess_jobs || args.calibrate || !args.relocations.empty() || args.upgrade_job || !args.farming_alternative.empty()) return;
-
-    auto positions = args.positional_destination_indices;
-    std::vector<fs::path> inputs;
-    if (!args.target.empty()) inputs.push_back(args.target);
-    inputs.insert(inputs.end(), args.destinations.begin(), args.destinations.end());
-    if (inputs.empty() && management) { inputs.push_back(fs::current_path()); positions.push_back(0); }
-    if (positions.empty()) return;
-    FarmingPathExclusions const exclusions(args.excluded_destinations);
-    std::vector<fs::path> roots;
-    std::vector<fs::path> parent(inputs.size());
-    for (auto index : positions)
+    // Fresh reviews may select the installed Chia CLI. Saved reviews and
+    // resumed directories restore the reader accepted for that job.
+    if (replot_adapter_table(args).routes.empty())
     {
-        auto const& input = inputs.at(index);
-        std::error_code error;
-        if (!fs::is_directory(input, error) || farming_metadata_namespace(input) || exclusions.contains(input)) continue;
-        parent[index] = farming_mount_path(file_io::resolved_path(input));
-        roots.push_back(parent[index]);
+        if (args.chia_executable.empty() && args.farm_adapter == "chia")
+            args.chia_executable = group_grow::profile_detail::find_chia_executable();
+        if (!args.chia_executable.empty() && args.chia_root.empty())
+            args.chia_root = group_grow::profile_detail::chia_root({});
     }
-    if (roots.empty()) return;
-    std::sort(roots.begin(), roots.end());
-    roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
-    std::map<fs::path, farming_parent_detail::Selection> saved;
-    for (auto const& root : roots)
-        if (auto record = saved_farming_parent(root, args.max_ram)) saved.emplace(root, std::move(*record));
-    if (management && saved.empty()) return; // Explicit member directories and unregistered parents stay literal.
-    auto const mounted = farming_destination_discovery(roots, true, !saved.empty(), args.max_ram);
-    std::vector<fs::path> alternatives;
-    for (auto const& path : mounted.selected)
-        if (!exclusions.contains(path)) alternatives.push_back(path);
-    for (auto const& [path, identity] : mounted.read_only)
-        if (!exclusions.contains(path)) alternatives.push_back(path);
-    for (auto const& path : inputs)
-    {
-        std::error_code error;
-        if (fs::is_directory(path, error) && !exclusions.contains(path)) alternatives.push_back(path);
-    }
-    std::set<fs::path> expanded, chosen;
-    for (auto const& root : roots)
-    {
-        auto below = [&](fs::path const& path) { return farming_mount_below(path, root); };
-        std::vector<fs::path> children;
-        bool has_mounts = false;
-        for (auto const& mount : mounted.selected) if (below(mount))
-        {
-            has_mounts = true;
-            if (!exclusions.contains(mount)) children.push_back(mount);
-        }
-        auto const record = saved.find(root);
-        std::optional<std::vector<fs::path>> remembered;
-        if (record != saved.end())
-        {
-            for (auto const& [path, identity] : mounted.read_only)
-                if (below(path) && !exclusions.contains(path)) children.push_back(path);
-            remembered = remembered_farming_parent(root, record->second, children, args.max_ram, alternatives, management);
-            if (management && remembered)
-            {
-                require(args.parent_farming_job.empty() || args.parent_farming_job == record->second.job,
-                    "the recorded parents select different farming jobs. Supply one job's member or manifest");
-                args.parent_farming_job = record->second.job;
-            }
-        }
-        if (!remembered)
-        {
-            if (management) continue;
-            if (!has_mounts && std::none_of(mounted.skipped.begin(), mounted.skipped.end(),
-                [&](auto const& skip) { return below(skip.first); })) continue;
-            if (FarmingMetadataDirectory(root).recorded) continue;
-        }
-        expanded.insert(root);
-        for (auto const& [path, reason] : mounted.skipped)
-            if (below(path) && !exclusions.contains(path)) args.skipped_destinations.emplace(path, reason);
-        if (remembered)
-        {
-            chosen.insert(remembered->begin(), remembered->end());
-            for (auto const& path : children)
-                if (std::find(remembered->begin(), remembered->end(), path) == remembered->end())
-                    args.skipped_destinations.emplace(path, "outside the saved job. Supply this drive explicitly alongside a saved member to review adding it");
-        }
-        else chosen.insert(children.begin(), children.end());
-        if ((!management || explicit_resume) && (remembered || !children.empty())) args.positional_mount_roots.push_back(root);
-    }
-    if (expanded.empty()) return;
-    std::vector<fs::path> selected;
-    std::set<fs::path> exact;
-    for (size_t i = 0; i < inputs.size(); ++i) if (!expanded.contains(parent[i]))
-    {
-        selected.push_back(inputs[i]);
-        exact.insert(file_io::resolved_path(inputs[i]));
-    }
-    for (auto const& path : chosen)
-    {
-        args.skipped_destinations.erase(path);
-        auto const resolved = file_io::resolved_path(path);
-        auto const blocked = mounted.read_only.find(path);
-        if (blocked != mounted.read_only.end())
-            require(args.plan_only || args.replot_status, "The saved farm drive is read-only: " + file_io::path_text(path) +
-                ". Restore write access to the original drive and retry. Inspect the job with " +
-                farming_next_command({"xchplot2", "status", "--", file_io::path_text(path)}));
-        auto const& identities = blocked == mounted.read_only.end() ? mounted.identities : mounted.read_only;
-        auto const at = identities.find(path);
-        if (!exact.insert(resolved).second)
-        {
-            if (at != identities.end()) explicit_mounts.emplace(path, at->second);
-            continue;
-        }
-        if (at != identities.end())
-        {
-            args.implicit_mount_destinations.emplace(path, at->second);
-            if (resolved != path) args.implicit_mount_destinations.emplace(resolved, at->second);
-        }
-        selected.push_back(resolved);
-    }
-    if (selected.empty() && args.mounts_under.empty() && args.farm_configs.empty() && !args.discover_farm)
-    {
-        auto const root = file_io::path_text(*expanded.begin());
-        std::string message = "no eligible mounted drives beneath " + root +
-            ". Check mounts, permissions and exclusions, then repeat the command. To target the parent itself, preview it with " +
-            farming_next_command({"xchplot2", "plan", "--directory-only", "--", root});
-        for (auto const& [path, reason] : args.skipped_destinations)
-            message += "\n  " + file_io::path_text(path) + ": " + reason;
-        throw std::runtime_error(message);
-    }
-    args.target = selected.empty() ? fs::path{} : selected.front();
-    args.destinations.assign(selected.empty() ? selected.end() : std::next(selected.begin()), selected.end());
+    if (!args.save_profile.empty()) return print_replot_setup(args);
+    std::function<void(ReplotInputs&)> prepare;
+#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
+    uint64_t bytes = 0;
+    if (!args.plan_only || (args.save_plan.empty() && !args.metadata_only))
+        prepare = [&](ReplotInputs& inputs) { bytes = prepare_direct_replot(args, inputs); };
+#endif
+    auto inputs = make_replot_review(args, prepare);
+#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
+    if (!args.plan_only) return start_replot(args, std::move(inputs), bytes);
+#endif
+    if (args.plan_only) return print_replot_review(args, std::move(inputs), false);
+    throw std::runtime_error("migration execution requires an installed xchplot2 command with native retirement support");
 }
 
-void discover_farm_destinations(Arguments& args, std::map<fs::path, std::string>& explicit_mounts)
+int run_saved_replot(Arguments& args, ReplotInputs& migration)
 {
-    using namespace group_grow;
-    bool const configured = args.discover_farm || !args.farm_configs.empty() ||
-        (args.replot && args.replot_inventory.empty() && !args.discover_farm_set);
-    if (!configured && args.mounts_under.empty() && args.excluded_destinations.empty() && args.positional_mount_roots.empty()) return;
-    std::vector<fs::path> roots;
-    std::set<std::string> identities;
-    bool const inventory_scope = args.inventory || args.replot;
-    FarmingPathExclusions const exclusions(args.excluded_destinations);
-    auto add = [&](fs::path const& input, bool from_config = false)
+#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
+    if (!args.farm_action.empty())
     {
-        check_cancel(args); auto const path = file_io::resolved_path(input);
-        bool const excluded = !inventory_scope && exclusions.contains(input);
-        std::error_code error;
-        bool const present = !excluded && fs::is_directory(path, error);
-        if (excluded || (from_config && !inventory_scope && !present))
+        auto const result = control_replot(args, migration);
+        if (args.farm_action != "resume" || args.policy_only) return result;
+        auto const journal = group_grow::load_replot_journals(migration.review, migration.digest, args.max_ram - migration.memory_bytes, true);
+        if (journal.authority)
         {
-            if (from_config)
-            {
-                args.skipped_destinations.emplace(path, excluded ? "excluded by --exclude-destination" :
-                    "configured plot directory is unavailable. Check its path, permissions and original mount, then repeat discovery");
-                args.skipped_farm_config_paths.insert(path);
-            }
-            return;
+            auto const policy = replot_authority_owner_policy(journal.state.farm, file_io::native_path(journal.state.authority_directory));
+            if (group_grow::observe_farming_owner(*journal.authority->metadata, policy, 0, args.max_ram).lock_held) return result;
         }
-        if (present)
-        {
-            if (!identities.insert(farming_directory_identity(path)).second) return;
-        }
-        else require(!inventory_scope, "farm directory is unavailable: " + file_io::path_text(input) +
-            ". Reconnect the original drive so the complete farm workload can be inventoried");
-        roots.push_back(path);
-    };
-    if (!args.target.empty()) add(args.target);
-    for (auto const& path : args.destinations) add(path);
-    std::map<fs::path, bool> configs;
-    if (configured)
-    {
-        auto config = [&](fs::path path, bool required)
-        {
-            if (fs::is_directory(path)) path /= "config/config.yaml";
-            path = file_io::resolved_path(path); configs[path] = configs[path] || required;
-        };
-        for (auto const& path : args.farm_configs) config(path, true);
-        auto const adapters = replot_adapter_table(args);
-        for (auto const& route : adapters.routes) config(route.options.root, true);
-        if (!args.chia_root.empty()) config(args.chia_root, true);
-        else if (adapters.routes.empty() && args.farm_configs.empty())
-        {
-            auto const root = profile_detail::chia_root({});
-            if (!root.empty()) config(root / "config/config.yaml", false);
-        }
-        for (auto const& [path, required] : configs)
-        {
-            if (!required && !fs::exists(path)) continue;
-            auto input = replot_text_file(path);
-            auto const memory = args.max_ram / 16;
-            auto const text = profile_detail::read_text(input, memory / 4);
-            auto const dirs = farm::adapter_detail::RetirementConfigReader(text, memory).read(false);
-            for (auto const& directory : dirs.directories) add(profile_detail::chia_root(file_io::native_path(directory)), true);
-        }
+        for (size_t lane = 0; lane < journal.replicas.size(); ++lane) if (journal.replicas[lane].available)
+            if (group_grow::observe_farming_owner(*journal.replicas[lane].metadata, journal.state.farm, lane, args.max_ram).lock_held) return result;
+        args.farm_action.clear();
     }
-    for (auto const& root : args.mounts_under)
+    apply_replot_job(args, migration);
+#endif
+    if (args.replot_status)
     {
-        auto const found = farming_destination_discovery(root, args.max_ram);
-        if (args.verbose) for (auto const& [path, reason] : found.skipped)
-            std::cerr << "[fill] skipped " << file_io::path_text(path) << ": " << reason << '\n';
-        for (auto const& path : found.selected)
-        {
-            add(path);
-            if (!inventory_scope && args.command == "fill" && !args.plan_only && !exclusions.contains(path))
-                explicit_mounts.emplace(path, found.identities.at(path));
-        }
+#if defined(__linux__) || defined(_WIN32)
+        // Journal publication produces its own partial observation. Other
+        // failures need attention even after a successful watch refresh.
+        return print_watched_status(args, [&] { return print_replot_status(args, migration); }, false);
+#else
+        throw std::runtime_error("migration status requires a supported native filesystem identity implementation");
+#endif
     }
-    if (inventory_scope)
+    if (args.replot_revalidate)
     {
-        args.inventory_roots = roots;
-        std::erase_if(roots, [&](auto const& path) { return exclusions.contains(path); });
+#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
+        return revalidate_replot(args, std::move(migration));
+#else
+        throw std::runtime_error("migration revalidation requires an installed native xchplot2 command");
+#endif
     }
-    if (std::erase_if(args.temporary, [&](auto const& path) { return exclusions.contains(path); }) && args.temporary.empty())
-        args.destination_temp_set = true; // An explicitly empty selection must survive saved-policy restoration.
-    if (roots.empty() && !(args.inventory && !args.inventory_roots.empty()))
-    {
-        std::string const preview = args.replot ? "xchplot2 plan --replot --no-discover-farm DIR" : "xchplot2 plan --directory-only DIR";
-        if (!configured && args.excluded_destinations.empty() && !args.mounts_under.empty())
-        {
-            std::vector<std::string> inspect{"xchplot2", "plan", "--verbose"};
-            if (args.replot) inspect.insert(inspect.end(), {"--replot", "--no-discover-farm"});
-            for (auto const& scope : args.mounts_under)
-                inspect.insert(inspect.end(), {"--discover-drives", file_io::path_text(scope)});
-            throw std::runtime_error("no eligible drives found. Check that the intended drives are mounted. "
-                "To inspect the selection, run " + farming_next_command(inspect) +
-                ". To preview a specific plot directory, use " + preview);
-        }
-        std::string message = "no eligible farm directories. ";
-        if (args.replot)
-        {
-            if (configs.size() == 1) message += "Check the harvester plot directories in " + file_io::path_text(configs.begin()->first) + ". ";
-            else if (!configs.empty()) message += "Check the plot directories in the selected farm configurations. ";
-            if (!args.excluded_destinations.empty()) message += "Check --exclude-destination. ";
-            message += "If your Chia data is elsewhere, set --chia-root DIR. To preview a specific plot directory, use " + preview;
-        }
-        else message += "Check --exclude-destination and the plot paths in your selected farm configuration, or use " + preview +
-            " with an existing plot directory";
-        for (auto const& [path, reason] : args.skipped_destinations)
-            message += "\n  " + file_io::path_text(path) + ": " + reason;
-        throw std::runtime_error(message);
-    }
-    args.target = roots.empty() ? fs::path{} : roots.front();
-    args.destinations.assign(roots.empty() ? roots.end() : std::next(roots.begin()), roots.end());
+    if (args.plan_only || args.metadata_only) return print_replot_review(args, std::move(migration), true);
+#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
+    return execute_replot(args, std::move(migration));
+#else
+    throw std::runtime_error("migration execution requires an installed xchplot2 command with a native handle-bound retirement protocol");
+#endif
 }
-void require_external_replot_review(Arguments const& args, group_grow::FarmingMetadataDirectory const& metadata)
-{
-    using namespace group_grow;
-    for (auto const* name : {"grow-replot.plan.next", "grow-replot.plan"})
-    {
-        auto const path = metadata.path / name;
-        if (!farm_metadata_detail::present(path)) continue;
-        auto const directory = file_io::path_text(metadata.root);
-        std::string help = "A saved migration journal is present at " + directory +
-            ". Use the original saved review with xchplot2 status --from-plan REVIEW to inspect its recovery";
-        try
-        {
-            auto const file = read_farming_state(path, args.max_ram / 4);
-            auto const state = parse_replot_journal(file.body, args.max_ram / 4);
-            auto const identity = metadata.directory_identity();
-            require(std::any_of(state.farm.directories.begin(), state.farm.directories.end(),
-                [&](auto const& drive) { return drive.directory_identity == identity; }),
-                "the migration journal belongs to a different native destination. Restore the original drive");
-            if (!state.authority_directory.empty())
-            {
-                auto const controller = replot_authority_directory(state.review_digest);
-                require_replot_authority(state, controller);
-                auto inspect = args;
-                inspect.max_ram -= args.max_ram / 4;
-                inspect.from_plan = FarmingMetadataDirectory(controller).path / "grow-replot.review";
-                auto const review = load_replot_review(inspect);
-                require(review.digest == state.review_digest && review.review.farm.job_id == state.farm.job_id,
-                    "the controller review does not match this destination's journal");
-                auto const saved = file_io::path_text(inspect.from_plan);
-                help = "This destination has a reviewed migration at " + directory + ". Inspect it with " +
-                    farming_next_command({"xchplot2", "status", "--from-plan", saved});
-                auto const current = load_replot_journals(review.review, review.digest, inspect.max_ram - review.memory_bytes, true);
-                if (current.present && current.state.policy_digest == review.policy_digest)
-                    help += ". To resume that reviewed job, run " + farming_next_command({"xchplot2", "fill", "--from-plan", saved});
-                else if (current.present)
-                    help += ". To resume, use xchplot2 fill --from-plan with the saved successor matching active policy " +
-                        current.state.policy_digest;
-            }
-        }
-        catch (std::runtime_error const& error) { help += ". "; help += error.what(); }
-        throw std::runtime_error(help);
-    }
-}
+
 int run(Arguments const& supplied)
 {
-    Arguments args = supplied;
     require(std::endian::native == std::endian::little, "upstream format requires little endian");
-    check_cancel(args);
-    if (!args.save_plan.empty()) group_grow::require_farming_export_path(args.save_plan);
-    if (!args.save_profile.empty()) group_grow::require_farming_export_path(args.save_profile);
-    std::map<fs::path, std::string> explicit_mounts;
-    select_positional_farming_mounts(args, explicit_mounts);
-    discover_farm_destinations(args, explicit_mounts);
-    for (auto const& [path, identity] : args.implicit_mount_destinations)
-        require(group_grow::farming_directory_identity(file_io::resolved_path(path)) == identity, "mounted destination changed during selection: " +
-            file_io::path_text(path) + ". Check the original drive and retry");
-    if (!args.farm_action.empty() && !args.manifest.empty() &&
-        (args.manifest.filename() == "grow-replot.plan" || args.manifest.filename() == "grow-replot.plan.next"))
-    {
-        args.from_plan = args.manifest.parent_path() / "grow-replot.review";
-        require(fs::exists(args.from_plan), "migration manifest controls require its saved private review beside the journal");
-        args.manifest.clear();
-    }
-    if (args.from_plan.empty() && args.manifest.empty() &&
-        (args.command == "fill" || args.command == "plan" || args.replot_status || !args.farm_action.empty()) && !args.inventory &&
-        !args.metadata_only && !args.assess_jobs && !args.calibrate)
-    {
-        std::vector<fs::path> selectors = args.destinations;
-        if (!args.target.empty()) selectors.insert(selectors.begin(), args.target);
-        for (auto const& root : selectors)
-        {
-            // Private records belong to their enclosing job. Ordinary discovery
-            // checks whether a reserved path is itself a saved legacy member.
-            if (!fs::is_directory(root) || group_grow::farming_metadata_namespace(root)) continue;
-            auto const moved = std::find_if(args.relocations.begin(), args.relocations.end(), [&](auto const& entry) {
-                std::error_code error; return fs::equivalent(root, entry.second, error) && !error;
-            });
-            group_grow::FarmingMetadataDirectory metadata(file_io::resolved_path(root), {}, true,
-                moved == args.relocations.end() ? fs::path{} : file_io::resolved_path(moved->first));
-            auto const path = metadata.path / "grow-replot.review";
-            if (!fs::exists(path))
-            {
-                // Let the ordinary job identify its remaining replicas before
-                // inspecting bookkeeping at any further mountpoint.
-                if (fs::exists(metadata.path / "grow-farm.plan") || fs::exists(metadata.path / "grow-farm.plan.next")) break;
-                if (metadata.recorded) require_external_replot_review(args, metadata);
-                continue;
-            }
-            auto inspect = args; inspect.from_plan = path;
-#ifdef XCHPLOT2_GROUP_COMMANDS
-            // An ordinary fill may discover its reviewed admission only after
-            // reading this destination. Restore its complete command budget.
-            if (!inspect.deferred_reader_selection)
-            {
-                if (inspect.local_compute && !inspect.workers_set) inspect.workers = 0;
-                pos2gpu::restore_group_compute_request(inspect);
-                pos2gpu::configure_group_compute(inspect);
-            }
-#endif
-            auto const saved = load_replot_review(inspect);
-            require(args.parent_farming_job.empty() || saved.review.farm.job_id == args.parent_farming_job,
-                "The mounted destination belongs to a different job than its recorded parent. Restore an original drive and retry");
-            if (!args.replot_status)
-            {
-                auto const journal = group_grow::load_replot_journals(saved.review, saved.digest, inspect.max_ram - saved.memory_bytes, true);
-                if (journal.present && journal.state.phase == group_grow::ReplotPhase::complete &&
-                    std::all_of(journal.replicas.begin(), journal.replicas.end(), [&](auto const& replica)
-                    { return !replica.available || (replica.published && !replica.pending && replica.digest == journal.digest); }))
-                {
-                    // The completed handoff belongs to ordinary fill recovery.
-                    args.replot = false; args.replot_inventory.clear(); break;
-                }
-            }
-            require(!args.extend && !args.update && !args.cancel_update && args.relocations.empty() && !args.allow_missing,
-                "migration jobs resume their saved scope; use a reviewed revalidation to change it");
-            for (auto const& directory : args.skipped_farm_config_paths)
-                require(fs::is_directory(directory), "farm directory is unavailable: " + file_io::path_text(directory) +
-                    ". Reconnect the original drive to check the complete configured farm for this migration");
-            if (inspect.deferred_reader_selection) pos2gpu::configure_group_reader_options(inspect, true);
-            args = std::move(inspect);
-            for (auto const& selected : selectors)
-            {
-                auto const path = file_io::resolved_path(selected);
-                if (std::any_of(saved.review.farm.directories.begin(), saved.review.farm.directories.end(), [&](auto const& directory)
-                { return path == file_io::native_path(directory.directory) ||
-                    (fs::is_directory(selected) && group_grow::farming_directory_identity(selected) == directory.directory_identity); })) continue;
-                require(args.implicit_mount_destinations.contains(path) && !group_grow::FarmingMetadataDirectory(path).recorded,
-                    "supplied directories do not all belong to the saved migration job. Select one job through a member directory or its saved review: " +
-                    file_io::path_text(path));
-            }
-            group_grow::FarmingPathExclusions const exclusions(args.excluded_destinations);
-            for (auto const& directory : saved.review.farm.directories)
-                require(!exclusions.contains(file_io::native_path(directory.directory)),
-                    "a saved migration destination is excluded; resume its original selection or revalidate the job");
-            for (auto const& path : saved.review.scratch_directories)
-                require(!exclusions.contains(file_io::native_path(path)),
-                    "saved migration scratch is excluded; resume its original selection or revalidate the job");
-            for (auto index : saved.review.sources)
-            {
-                auto const& plot = saved.inventory.plots.at(size_t(index));
-                require(!exclusions.contains(file_io::native_path(saved.inventory.roots.at(plot.root).path) /
-                    file_io::native_path(plot.relative_path)),
-                    "a saved migration source is excluded; resume its original selection or revalidate the job");
-            }
-            args.target.clear(); args.destinations.clear(); args.replot = false; break;
-        }
-    }
-    if (args.deferred_reader_selection) pos2gpu::configure_group_reader_options(args, false);
+    check_cancel(supplied);
+    if (!supplied.save_plan.empty()) group_grow::require_farming_export_path(supplied.save_plan);
+    if (!supplied.save_profile.empty()) group_grow::require_farming_export_path(supplied.save_profile);
+    auto selection = resolve_farm_selection(supplied);
+    auto& args = selection.options;
     if (args.inventory) return print_farm_inventory(args);
-    if (args.replot)
-    {
-        // Fresh reviews may select the installed Chia CLI. Saved reviews and
-        // resumed directories restore the reader accepted for that job.
-        if (replot_adapter_table(args).routes.empty())
-        {
-            if (args.chia_executable.empty() && args.farm_adapter == "chia")
-                args.chia_executable = group_grow::profile_detail::find_chia_executable();
-            if (!args.chia_executable.empty() && args.chia_root.empty())
-                args.chia_root = group_grow::profile_detail::chia_root({});
-        }
-        if (!args.save_profile.empty()) return print_replot_setup(args);
-        std::function<void(ReplotInputs&)> prepare;
-#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
-        uint64_t bytes = 0;
-        if (!args.plan_only || (args.save_plan.empty() && !args.metadata_only))
-            prepare = [&](ReplotInputs& inputs) { bytes = prepare_direct_replot(args, inputs); };
-#endif
-        auto inputs = make_replot_review(args, prepare);
-#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
-        if (!args.plan_only) return start_replot(args, std::move(inputs), bytes);
-#endif
-        if (args.plan_only) return print_replot_review(args, std::move(inputs), false);
-        throw std::runtime_error("migration execution requires an installed xchplot2 command with native retirement support");
-    }
-    if (!args.from_plan.empty() && group_grow::farm::inventory_detail::is_replot_review(args.from_plan))
-    {
-#ifdef XCHPLOT2_GROUP_COMMANDS
-        if (args.local_compute || !args.local_devices.empty()) pos2gpu::configure_group_compute(args);
-#endif
-        auto migration = load_replot_review(args);
-        if (auto cap = args.replot_delete_ahead_bytes; cap && migration.review.reclaim_before_bytes > *cap)
-            throw std::runtime_error("the saved job permits " + std::to_string(migration.review.reclaim_before_bytes) +
-                " allocated bytes of early deletion, exceeding the requested --replot-delete-ahead " +
-                (*cap ? std::to_string(*cap) : "off") + ". Inspect the saved policy with xchplot2 status");
-#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
-        if (!args.farm_action.empty())
-        {
-            auto const result = control_replot(args, migration);
-            if (args.farm_action != "resume" || args.policy_only) return result;
-            auto const journal = group_grow::load_replot_journals(migration.review, migration.digest, args.max_ram - migration.memory_bytes, true);
-            if (journal.authority)
-            {
-                auto const policy = replot_authority_owner_policy(journal.state.farm, file_io::native_path(journal.state.authority_directory));
-                if (group_grow::observe_farming_owner(*journal.authority->metadata, policy, 0, args.max_ram).lock_held) return result;
-            }
-            for (size_t lane = 0; lane < journal.replicas.size(); ++lane) if (journal.replicas[lane].available)
-                if (group_grow::observe_farming_owner(*journal.replicas[lane].metadata, journal.state.farm, lane, args.max_ram).lock_held) return result;
-            args.farm_action.clear();
-        }
-        apply_replot_job(args, migration);
-#endif
-        if (args.replot_status)
-        {
-#if defined(__linux__) || defined(_WIN32)
-            // Journal publication produces its own partial observation. Other
-            // failures need attention even after a successful watch refresh.
-            return print_watched_status(args, [&] { return print_replot_status(args, migration); }, false);
-#else
-            throw std::runtime_error("migration status requires a supported native filesystem identity implementation");
-#endif
-        }
-        if (args.replot_revalidate)
-        {
-#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
-            return revalidate_replot(args, std::move(migration));
-#else
-            throw std::runtime_error("migration revalidation requires an installed native xchplot2 command");
-#endif
-        }
-        if (args.plan_only || args.metadata_only) return print_replot_review(args, std::move(migration), true);
-#if defined(XCHPLOT2_GROUP_COMMANDS) && (defined(__linux__) || defined(_WIN32))
-        return execute_replot(args, std::move(migration));
-#else
-        throw std::runtime_error("migration execution requires an installed xchplot2 command with a native handle-bound retirement protocol");
-#endif
-    }
+    if (args.replot) return run_new_replot(args);
+    if (selection.migration) return run_saved_replot(args, *selection.migration);
 #ifdef XCHPLOT2_GROUP_COMMANDS
     if (args.calibration_worker) return reader_calibration_worker(args);
     if (args.calibrate) return calibrate_harvester_reader(args);
@@ -32377,7 +31061,7 @@ int run(Arguments const& supplied)
     bool const key_options = args.farmer || args.pool_pk || args.pool_ph || args.pool_address || args.seed;
     require(!key_options || (!args.group && !args.memo && args.fixtures.empty()),
             "key-derived identities cannot be combined with --group-id, --memo or fixtures");
-    if (args.directory_farm) return run_farming(args, explicit_mounts);
+    if (args.directory_farm) return run_farming(args, selection.explicit_mounts);
     std::optional<Keys> keys;
     if (!args.plan_only && (key_options || args.group_members || !args.destinations.empty())) keys.emplace(args);
     if (!args.destinations.empty()) return multiple_destinations(args, &*keys);
@@ -32563,7 +31247,7 @@ void pos2gpu::locate_saved_plot_outputs(std::vector<BatchEntry>& entries, BatchO
                 (entry->grouped && publication::existing_sibling(path, ".external", "external", work, use))) continue;
             if (!fs::is_directory(pos2gpu::private_storage_path(directory))) continue;
             if (!index) index.emplace(directory, budget, [] { check_plot_cancelled(); return false; },
-                std::span<fs::path const>{}, use);
+                std::span<fs::path const>{}, use, true);
             auto const match = index->find_manifest_output(expected);
             if (!match) continue;
             // The alternate locator does not release the original assignment's

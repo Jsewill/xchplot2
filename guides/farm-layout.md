@@ -63,6 +63,9 @@ drive advances once per file. Space and farming limits can stop it before
 50 files. If your plots go in subdirectories inside the mounts, supply their
 exact paths. [Select mounts or explicit directories](fill.md#select-mounts-or-explicit-directories)
 
+To see the first collection numbers for each folder in a new plan, omit
+`--json`. In the TUI, open **Resources** and press **Enter** on a folder.
+
 Destinations with the same `resource` share one sequence. With two directories
 on one HDD, the first files in one are `m001` and `m003`, and in the other
 they are `m002` and `m004`. `--max-groups 50` allows up to 50 files **in
@@ -240,7 +243,10 @@ reader and storage's actual service costs.
 Cold-reader admission reserves up to eight compressed bytes per index entry,
 the valid format's maximum codeword size. Capacity forecasting uses an expected
 index size separately. This avoids treating the average compressed index as a
-worst-case read bound.
+worst-case read bound. A fully cached reader skips index reads in the lookup
+time estimate. The memory limit still covers concurrent index loading at
+startup or after eviction, even though each reader frees its compressed
+buffer once it has expanded the index.
 
 ### Model HDDs, SSDs and NVMe
 
@@ -337,10 +343,14 @@ policies or memory power. `--farming-objective latency` instead minimizes the
 response bound, with work as a tie-break. Both modes must satisfy the same hard
 deadline and eligibility limits.
 
-The JSON report includes `response_bound_seconds`, `feasible` and
-`infeasibility_reason`, along with `dynamic_work_seconds_per_sp` and its CPU/I/O
-components. `max_eligible_groups` is the configured per-resource limit;
-`certified_max_eligible_groups` is the assessed maximum. An infeasible profile
+In the JSON report, `response_bound_seconds`, `reader_memory_bytes` and
+`dynamic_work_seconds_per_sp` describe the recorded layout forecast. When
+the planner reassesses current allocations and storage, `extent_assessment`
+shows the corresponding admission bounds. Check both when a drive changes.
+`feasible` and `infeasibility_reason` cover the combined result.
+`max_eligible_groups` is the configured per-resource limit and
+`certified_max_eligible_groups` is the assessed maximum. A destination's
+`families` counts the identity families its files occupy. An infeasible profile
 produces a report and an error exit, without publishing a new plan or starting
 plot production. Adding destinations must pass a joint assessment of the new
 and existing assignments using the saved identities and profile.

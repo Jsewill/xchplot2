@@ -1,11 +1,11 @@
-// Compare mapped-host bucket boundaries and complete rows with the CPU input.
+// Check complete matching rows and stable order across lanes and GPU blocks.
 #include "gpu/CudaError.hpp"
 #include "gpu/StreamingPartition.cuh"
+#include "host/GpuPipeline.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <memory>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -14,95 +14,105 @@ namespace {
 
 #define CHECK(call) pos2gpu::check_cuda((call), #call)
 
-template<class T>
-auto pinned(size_t count)
+bool host_buckets(unsigned lanes, unsigned bits, uint32_t count, bool skewed, bool triples)
 {
-    T* p = nullptr;
-    CHECK(cudaMallocHost(&p, count * sizeof(T)));
-    return std::unique_ptr<T[], decltype(&cudaFreeHost)>(p, cudaFreeHost);
+    constexpr unsigned shift = 12;
+    auto const bins = 1u << bits;
+    std::mt19937 random(327);
+    std::vector<uint32_t> keys(count), xbits(count), starts(bins + 1), expected(bins + 1);
+    std::vector<uint64_t> meta(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto const bucket = skewed ? bins - 1 : random() % bins;
+        keys[i] = (bucket << shift) | (random() % 4);
+        xbits[i] = random();
+        meta[i] = (uint64_t(i) << 32) | random();
+        ++expected[bucket + 1];
+    }
+    std::partial_sum(expected.begin(), expected.end(), expected.begin());
+    constexpr uint32_t canary = 0xdace1234u;
+    std::vector<uint32_t> out_keys(count + 2, canary), out_xbits(count + 2, canary);
+    std::vector<uint64_t> out_meta(count + 2, canary);
+    pos2gpu::GpuPipelineConfig cfg;
+    cfg.host_threads = lanes;
+    unsigned granted = 0;
+    cfg.reserve_host_threads = [&](unsigned n) { granted = n; return std::shared_ptr<void>{}; };
+    pos2gpu::detail::partition_match_rows(cfg, keys, meta.data(), triples ? xbits.data() : nullptr,
+        out_keys.data() + 1, out_meta.data() + 1, triples ? out_xbits.data() + 1 : nullptr, starts, shift);
+    if (starts != expected || !granted || granted > lanes) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto const j = 1 + expected[keys[i] >> shift]++;
+        if (out_keys[j] != keys[i] || out_meta[j] != meta[i] ||
+            out_xbits[j] != (triples ? xbits[i] : canary)) return false;
+    }
+    for (auto i : {0u, count + 1})
+        if (out_keys[i] != canary || out_meta[i] != canary || out_xbits[i] != canary) return false;
+    return true;
 }
 
-enum class Columns { pair, triple, indexed };
-
-bool run_case(uint32_t count, int bits, uint64_t tiles, bool skewed, Columns columns)
+bool indexed(uint32_t count, bool skewed, bool park_keys)
 {
-    constexpr int shift = 12;
-    uint32_t const buckets = 1u << bits;
-    std::mt19937 random(327);
-    std::vector<uint32_t> keys(count), expected_starts(buckets + 1);
-    auto vals = pinned<uint64_t>(count + 1);
-    auto vals2 = pinned<uint32_t>(count + 1);
-    for (uint32_t row = 0; row < count; ++row) {
-        uint32_t const bucket = skewed ? buckets - 1 : random() % buckets;
-        keys[row] = (bucket << shift) | (random() % 4);
-        vals[row] = (uint64_t(row) << 32) | random();
-        vals2[row] = random();
-        ++expected_starts[bucket + 1];
-    }
-    std::partial_sum(expected_starts.begin(), expected_starts.end(), expected_starts.begin());
-
-    uint32_t* device_keys = nullptr;
-    CHECK(cudaMalloc(&device_keys, std::max(1u, count) * sizeof(uint32_t)));
-    if (count) CHECK(cudaMemcpy(device_keys, keys.data(), count * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    auto out_keys = pinned<uint32_t>(count + 2);
-    auto out_vals = pinned<uint64_t>(count + 2);
-    auto out_vals2 = pinned<uint32_t>(count + 2);
-    auto starts = pinned<uint32_t>(buckets + 1);
-    constexpr uint32_t canary = 0xdace1234u;
-    for (auto i : {0u, count + 1}) {
-        out_keys[i] = canary;
-        out_vals[i] = canary;
-        out_vals2[i] = canary;
-    }
-    auto partition = [&](void* scratch, size_t& bytes) {
-        if (columns == Columns::pair) {
-            return pos2gpu::launch_streaming_partition_u32_u64(scratch, bytes, device_keys, vals.get(),
-                out_keys.get() + 1, out_vals.get() + 1, starts.get(), count, shift, bits, tiles);
-        }
-        return pos2gpu::launch_streaming_partition_u32_u64_u32(scratch, bytes, device_keys, vals.get(),
-            columns == Columns::indexed ? nullptr : vals2.get(), out_keys.get() + 1, out_vals.get() + 1,
-            out_vals2.get() + 1, starts.get(), count, shift, bits, tiles);
-    };
+    std::mt19937 random(17);
+    std::vector<uint32_t> keys(count), order(count), parked(count), result(count);
+    for (auto& key : keys) key = ((skewed ? 15u : random() % 16) << 24) | (random() % 256);
+    std::iota(order.begin(), order.end(), 0u);
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return keys[a] < keys[b]; });
+    uint32_t* input = nullptr;
+    uint64_t* rows = nullptr;
     void* scratch = nullptr;
     size_t bytes = 0;
-    CHECK(partition(nullptr, bytes));
+    bool sorted = false;
+    CHECK(pos2gpu::launch_indexed_k28_sort(nullptr, bytes, nullptr, nullptr, nullptr, count, sorted));
+    if (count < 2) return !sorted && !bytes;
+    CHECK(cudaMalloc(&input, count * sizeof(uint32_t)));
+    CHECK(cudaMalloc(&rows, count * sizeof(uint64_t)));
     CHECK(cudaMalloc(&scratch, bytes));
-    CHECK(partition(scratch, bytes));
-    CHECK(cudaFree(scratch));
-    CHECK(cudaFree(device_keys));
-
-    if (!std::equal(expected_starts.begin(), expected_starts.end(), starts.get())) return false;
-    std::vector<bool> seen(count);
-    for (uint32_t bucket = 0; bucket < buckets; ++bucket) {
-        for (uint32_t i = starts[bucket]; i < starts[bucket + 1]; ++i) {
-            uint32_t const row = static_cast<uint32_t>(out_vals[i + 1] >> 32);
-            if (row >= count || seen[row] || out_keys[i + 1] != keys[row] ||
-                (keys[row] >> shift) != bucket || out_vals[i + 1] != vals[row]) return false;
-            if (columns == Columns::indexed && out_vals2[i + 1] != row) return false;
-            if (columns == Columns::triple && out_vals2[i + 1] != vals2[row]) return false;
-            seen[row] = true;
+    CHECK(cudaMemcpy(input, keys.data(), count * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    auto short_bytes = bytes - 1;
+    bool ok = pos2gpu::launch_indexed_k28_sort(scratch, short_bytes, input, rows, nullptr, count, sorted)
+        == cudaErrorInvalidValue;
+    CHECK(pos2gpu::launch_indexed_k28_sort(scratch, bytes, input, rows, park_keys ? parked.data() : nullptr,
+                                            count, sorted));
+    if (skewed || park_keys) {
+        CHECK(cudaMemcpy(result.data(), input, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (skewed) ok &= !sorted && result == keys;
+        else {
+            ok &= sorted && result == order;
+            for (uint32_t i = 0; i < count; ++i) ok &= parked[i] == keys[order[i]];
         }
+    } else {
+        std::vector<uint64_t> packed(count);
+        CHECK(cudaMemcpy(packed.data(), rows, count * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        ok &= sorted;
+        for (uint32_t i = 0; i < count; ++i)
+            ok &= packed[i] == (uint64_t(order[i]) << 32 | keys[order[i]]);
     }
-    for (auto i : {0u, count + 1}) {
-        if (out_keys[i] != canary || out_vals[i] != canary || out_vals2[i] != canary) return false;
-    }
-    return true;
+    CHECK(cudaFree(scratch));
+    CHECK(cudaFree(rows));
+    CHECK(cudaFree(input));
+    return ok;
 }
 
 } // namespace
 
 int main()
 {
-    struct Input { uint32_t count; int bits; uint64_t tiles; bool skewed; };
-    for (auto columns : {Columns::pair, Columns::triple, Columns::indexed}) {
-        for (auto [count, bits, tiles, skewed] : {Input{0, 4, 0, false}, {1, 8, 3, false},
-                 {65539, 4, 3, false}, {131083, 8, 3, false}, {65539, 8, 2, true}, {32771, 9, 3, false}}) {
-            if (!run_case(count, bits, tiles, skewed, columns)) {
-                std::fprintf(stderr, "partition mismatch for %u rows, %d bits, %llu tiles, skew=%d, columns=%d\n",
-                    count, bits, static_cast<unsigned long long>(tiles), skewed, static_cast<int>(columns));
+    for (auto lanes : {1u, 3u, 5u, 8u}) {
+        for (bool triples : {false, true}) {
+            if (!host_buckets(lanes, 4, 0, false, triples) || !host_buckets(lanes, 6, 1, true, triples) ||
+                !host_buckets(lanes, 4, 65539, false, triples) || !host_buckets(lanes, 6, 131083, false, triples) ||
+                !host_buckets(lanes, 6, 65539, true, triples)) {
+                std::fprintf(stderr, "host partition mismatch with %u lanes, triples=%d\n", lanes, triples);
                 return 1;
             }
         }
     }
-    std::puts("CUDA streaming partition matches CPU bucket and row identities");
+    for (auto count : {0u, 1u, 2047u, 2048u, 2049u, 131083u, 1048579u}) {
+        for (bool park : {false, true}) {
+            if (!indexed(count, false, park) || !indexed(count, true, park)) {
+                std::fprintf(stderr, "indexed sort mismatch with %u rows, parked=%d\n", count, park);
+                return 1;
+            }
+        }
+    }
+    std::puts("Streaming partitions match stable CPU row order");
 }

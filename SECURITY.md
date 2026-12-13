@@ -13,7 +13,7 @@ Report unintended disclosure of plot or enrollment keys, writes outside selected
 | Data | How to handle it |
 |---|---|
 | Farmer public key and pool identity | Supply only the public values requested by the plotter. Keep your wallet recovery phrase private. |
-| Plot seed | By default xchplot2 takes randomness from the OS. Protect an explicit `--seed`. A weak or reused seed can let observers correlate plot identities. |
+| Plot seed | Omit `--seed` for independent jobs so each gets fresh randomness from the OS. Protect an explicit seed. A weak or reused seed can let observers correlate plot identities. Reusing one with the same owner, keys and layout can duplicate plots. |
 | Plot memo and `xchplot2-job-*.tsv` | Both contain private plot keys. Keep the manifest while you may need to resume an unseeded job. Protect backups and redact both from reports. |
 | `.xchplot2` records and account state | Back up the records on the destination and the account state on the plotting host. A destination that cannot protect private data may hold only a locator. Keep migration journals and reader bindings with the job. |
 | Compute invitation files | Each file carries one machine’s private key. Issue one per machine, transfer it privately and remove transferred copies after enrollment. |

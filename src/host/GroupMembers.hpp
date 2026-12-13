@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <bit>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <iterator>
@@ -105,6 +106,31 @@ public:
         uint64_t value = data_[word] >> shift;
         if (width > 64 - shift) value |= data_[word + 1] << (64 - shift);
         return (packed_base_ & ~uint64_t(8191)) + (value & ((1ull << width) - 1));
+    }
+    void copy_to(size_t first, std::span<uint64_t> output) const
+    {
+        group_tools::require(first <= count_ && output.size() <= count_ - first, "fragment read outside region");
+        unsigned const width = unsigned(packed_base_ & 63);
+        if (!width)
+        {
+            if (!output.empty()) std::copy_n(data_ + first, output.size(), output.data());
+            return;
+        }
+        // A word loaded at the first byte covers any 24..34-bit field.
+        // Three complete fields guarantee eight readable bytes even when
+        // the caller has received only part of the chunk. Decode the tail
+        // with the scalar reader to avoid looking past the supplied tile.
+        uint64_t const prefix = packed_base_ & ~uint64_t(8191);
+        uint64_t const mask = (1ull << width) - 1;
+        size_t bit = size_t((packed_base_ >> 6) & 63) + first * width;
+        size_t i = 0;
+        for (; i + 2 < output.size(); ++i, bit += width)
+        {
+            uint64_t word;
+            std::memcpy(&word, reinterpret_cast<uint8_t const*>(data_) + (bit >> 3), sizeof(word));
+            output[i] = prefix | ((word >> (bit & 7)) & mask);
+        }
+        for (; i < output.size(); ++i) output[i] = (*this)[first + i];
     }
     // A bounded scratch reader owns these little-endian low-field words until
     // every codec task borrowing the region has joined.
@@ -471,8 +497,10 @@ private:
                 auto const region = view.region(chunk);
                 size_t const end = std::min({available, view.boundary(chunk + 1),
                                             offset + values.size() - count});
-                size_t index = offset - view.boundary(chunk);
-                while (offset < end) { values[count++] = region[index++]; ++offset; }
+                size_t const index = offset - view.boundary(chunk);
+                region.copy_to(index, std::span(values).subspan(count, end - offset));
+                count += end - offset;
+                offset = end;
             }
             group_tools::require(pos2_sha256_state_update(state,
                 reinterpret_cast<uint8_t const*>(values.data()), count * sizeof(uint64_t)) == POS2_OK,
@@ -963,7 +991,7 @@ inline std::array<uint8_t, 32> members_digest(uint8_t k, Members members,
             {
                 auto const region = view.region(reader.chunk);
                 size_t const count = std::min(region.size() - reader.offset, reader.decoded.size() - filled);
-                for (size_t i = 0; i < count; ++i) reader.decoded[filled + i] = region[reader.offset + i];
+                region.copy_to(reader.offset, std::span(reader.decoded).subspan(filled, count));
                 reader.offset += count; filled += count;
                 if (reader.offset == region.size()) { ++reader.chunk; reader.offset = 0; }
             }

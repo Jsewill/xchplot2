@@ -1,26 +1,21 @@
-# Build artifacts (out-of-source, copied per Containerfile)
-build/
-build-*/
-target/
+# Only Cargo and CMake build inputs enter the builder. Plot directories,
+# saved jobs and account state may also be present in a checkout.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!README.md
+!CMakeLists.txt
+!cmake/
+!contrib/
+!src/
+!tools/
+!keygen-rs/
 
-# pos2-chip is FetchContent-cloned at CMake configure time inside the
-# container; no need to ship a host-side copy.
-third_party/
-
-# Generated plot files left over from local benchmarks.
-*.plot2
-
-# Editor / tooling
-.vscode/
-.idea/
-.cache/
-compile_commands.json
-
-# Profiling artifacts
-*.nsys-rep
-*.qdrep
-*.qdstrm
-*.ncu-rep
-
-# git history is irrelevant to the build itself.
-.git/
+**/target/
+**/__pycache__/
+**/*.plot2
+**/*.gplot
+**/*.partial
+**/xchplot2-job-*.tsv*
+**/.xchplot2*

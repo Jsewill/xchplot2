@@ -279,6 +279,11 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
             if pin_failed:
                 result.update(status="skipped", reason="host slot allocation refused")
             result["full_proofs_validated"] = verify("group-proofs", plot)
+    # A streaming GPU returns tiles synchronously. It can hash the sealed
+    # first member while generating the second without another device slot.
+    plot = generate("group-compact", 2, "gpu0", "--tier", "compact", "--generation-overlap", "on")
+    if not filecmp.cmp(reference, plot, shallow=False):
+        raise RuntimeError("group-compact: grouped bytes differ from the CPU reference")
     # The first member exceeds its 60-row Tiny T2 staging estimate.
     # The producer must retain every match on the bounded retry.
     reference = generate("group-strength11-cpu", 11, "cpu")

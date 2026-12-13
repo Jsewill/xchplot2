@@ -965,30 +965,24 @@ inline uint8_t base_plot_filter_bits(LiveNetworkProjection const& projection, ui
     auto const reached = std::find_if(heights.begin(), heights.end(), [&](uint32_t offset) { return relative_height >= offset; });
     return uint8_t(initial - std::min<size_t>(initial, size_t(heights.end() - reached)));
 }
-inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, LiveNetworkProjection const& projection)
+inline Json const& synced_peak(Json const& response, char const* reason)
 {
-    require(projection.available && expected.network == projection.network && expected.genesis_challenge == projection.genesis_challenge,
-        "replacement target network/genesis differs from the reviewed live network");
-    require(expected.k == projection.plot_size && expected.strength >= projection.min_strength && expected.strength <= projection.max_strength,
-        "replacement parameters are outside the live network's consensus bounds");
-    auto harvester_network = session.rpc(AdapterOperation::harvester_network);
-    require(inventory_detail::string(harvester_network, "network_name") == expected.network, "harvester and full node report different networks");
-    auto response = session.rpc(AdapterOperation::full_node_state); auto const& state = inventory_detail::required_field(response, "blockchain_state");
+    auto const& state = inventory_detail::required_field(response, "blockchain_state");
     auto const& sync = inventory_detail::required_field(state, "sync");
-    require_service_available(inventory_detail::boolean(sync, "synced") && !inventory_detail::boolean(sync, "sync_mode"), "replacement requires a synced full node outside sync mode");
-    auto const& peak = inventory_detail::required_field(state, "peak");
+    require_service_available(inventory_detail::boolean(sync, "synced") && !inventory_detail::boolean(sync, "sync_mode"), reason);
+    return inventory_detail::required_field(state, "peak");
+}
+inline uint64_t transaction_height(Json const& block, uint64_t height)
+{
+    auto const last = inventory_detail::required_field(block, "timestamp").kind == Json::null ?
+        inventory_detail::integer(block, "prev_transaction_block_height") : height;
+    require(height <= UINT32_MAX && last <= height, "invalid transaction height in the live full-node peak");
+    return last;
+}
+inline uint64_t recent_transaction_time(Session& session, HarvesterAdapterOptions const& options,
+    Json const& peak, uint64_t last_transaction)
+{
     auto const& peak_time = inventory_detail::required_field(peak, "timestamp");
-    auto const peak_height = inventory_detail::integer(peak, "height");
-    // Chia broadcasts its most recent transaction block at each signage point.
-    // A peak with its own timestamp is itself that transaction block.
-    auto const last_transaction = peak_time.kind == Json::null ? inventory_detail::integer(peak, "prev_transaction_block_height") : peak_height;
-    require(peak_height <= UINT32_MAX && last_transaction <= peak_height, "invalid transaction height in the live full-node peak");
-    require(last_transaction >= projection.hard_fork2_height,
-        "replacement PoS2 consensus is not active at the observed last transaction height");
-    // Chia's max_plot_strength subtracts the base filter bits still in effect.
-    int const active_max = int(projection.max_strength) - base_plot_filter_bits(projection, last_transaction);
-    require(int(expected.strength) <= active_max, "replacement strength " + std::to_string(expected.strength) +
-        " exceeds the active maximum " + std::to_string(active_max) + " at last transaction height " + std::to_string(last_transaction));
     uint64_t timestamp = 0;
     if (peak_time.kind != Json::null) timestamp = profile_detail::integer(peak_time);
     else
@@ -1004,6 +998,48 @@ inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& 
     require_service_available(options.max_peak_age_seconds && now >= 0 && timestamp <= uint64_t(now) && uint64_t(now) - timestamp <= options.max_peak_age_seconds,
         "replacement full-node peak has no sufficiently recent transaction timestamp");
     return timestamp;
+}
+// Chia's cutoff is HARD_FORK2_HEIGHT plus 2^bits complete epochs.
+// An unset activation height or an unknown consensus schedule gives no target.
+inline long double transition_remaining(Json const& constants, uint64_t last_transaction)
+{
+    auto get = [&](char const* name) { return inventory_detail::integer(constants, name); };
+    auto const start = get("HARD_FORK2_HEIGHT"), bits = get("PLOT_V1_PHASE_OUT_EPOCH_BITS");
+    auto const epoch = get("EPOCH_BLOCKS"), seconds = get("SUB_SLOT_TIME_TARGET"), blocks = get("SLOT_BLOCKS_TARGET");
+    require(start <= UINT32_MAX && bits <= 8 && epoch && epoch <= UINT32_MAX && seconds && seconds <= UINT16_MAX &&
+        blocks && blocks <= UINT32_MAX, "unsupported Chia transition constants");
+    auto const end = start + (epoch << bits);
+    if (last_transaction < start || end > UINT32_MAX || last_transaction >= end) return 0;
+    return static_cast<long double>(end - last_transaction) * seconds / blocks;
+}
+inline long double observe_transition(HarvesterAdapterOptions const& options)
+{
+    Session session(options);
+    auto const response = session.rpc(AdapterOperation::full_node_state);
+    auto const& peak = synced_peak(response, "transition pacing requires a synced full node");
+    auto const transaction = transaction_height(peak, inventory_detail::integer(peak, "height"));
+    (void)recent_transaction_time(session, options, peak, transaction);
+    auto const constants = session.rpc(AdapterOperation::full_node_constants);
+    return transition_remaining(inventory_detail::required_field(constants, "constants"), transaction);
+}
+inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, LiveNetworkProjection const& projection)
+{
+    require(projection.available && expected.network == projection.network && expected.genesis_challenge == projection.genesis_challenge,
+        "replacement target network/genesis differs from the reviewed live network");
+    require(expected.k == projection.plot_size && expected.strength >= projection.min_strength && expected.strength <= projection.max_strength,
+        "replacement parameters are outside the live network's consensus bounds");
+    auto harvester_network = session.rpc(AdapterOperation::harvester_network);
+    require(inventory_detail::string(harvester_network, "network_name") == expected.network, "harvester and full node report different networks");
+    auto const response = session.rpc(AdapterOperation::full_node_state);
+    auto const& peak = synced_peak(response, "replacement requires a synced full node outside sync mode");
+    auto const last_transaction = transaction_height(peak, inventory_detail::integer(peak, "height"));
+    require(last_transaction >= projection.hard_fork2_height,
+        "replacement PoS2 consensus is not active at the observed last transaction height");
+    // Chia's max_plot_strength subtracts the base filter bits still in effect.
+    int const active_max = int(projection.max_strength) - base_plot_filter_bits(projection, last_transaction);
+    require(int(expected.strength) <= active_max, "replacement strength " + std::to_string(expected.strength) +
+        " exceeds the active maximum " + std::to_string(active_max) + " at last transaction height " + std::to_string(last_transaction));
+    return recent_transaction_time(session, options, peak, last_transaction);
 }
 inline uint64_t reviewed_target(Session& session, HarvesterAdapterOptions const& options, NetworkProjection const& reviewed,
     LiveNetworkProjection const& observed, uint8_t k, uint8_t strength)

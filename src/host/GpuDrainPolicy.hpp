@@ -13,17 +13,17 @@ namespace pos2gpu {
 // times in order so an occasional slow publication and a persistently slow writer
 // have different effects on the value of an additional slot.
 struct GpuDrainTiming {
-    struct Sample { double generate = 0, publish = 0; };
+    struct Sample { double generate = 0, publish = 0, before_slot = 0; };
     static constexpr size_t capacity = 8;
     std::array<Sample, capacity> samples{};
     size_t count = 0, next = 0;
     double scratch_bytes_per_second = 0;
     double scratch_wait_fraction = 1;
 
-    void add(double generate, double publish)
+    void add(double generate, double publish, double before_slot = 0)
     {
         if (!(generate > 0 && publish > 0)) return;
-        samples[next] = {generate, publish};
+        samples[next] = {generate, publish, std::clamp(before_slot, 0.0, generate)};
         next = (next + 1) % capacity;
         count = std::min(count + 1, capacity);
     }
@@ -38,7 +38,9 @@ struct GpuDrainTiming {
         for (size_t i = 0; i < rows; ++i) {
             auto const& sample = samples[(first + i) % capacity];
             double const available = i < size_t(slots) ? 0 : published[i - slots];
-            generated = std::max(generated, available) + sample.generate + scratch_seconds;
+            // Only the tail of generation needs the output slot. Even
+            // the smallest ring can hide the previous publication.
+            generated = std::max(generated, available - sample.before_slot) + sample.generate + scratch_seconds;
             written = std::max(generated, written) + sample.publish;
             published[i] = written;
         }
@@ -77,7 +79,7 @@ Plan choose_gpu_drain_layout(Inputs const& in, uint64_t temp_space, unsigned tab
     Plan best{};
     // Keep the lowest reachable peak when a grant cannot be met. Among plans
     // that fit, prefer measured completion time. Until there are measurements
-    // keep the producer and writer overlapping, then avoid extra scratch traffic.
+    // avoid spilling working tables just to get another output slot.
     using Score = std::tuple<uint64_t, bool, double, double, uint64_t, int, uint64_t>;
     Score best_score{UINT64_MAX, true, std::numeric_limits<double>::infinity(),
                      std::numeric_limits<double>::infinity(), UINT64_MAX, 0, UINT64_MAX};
@@ -104,8 +106,8 @@ Plan choose_gpu_drain_layout(Inputs const& in, uint64_t temp_space, unsigned tab
             auto const available_for_mapping = in.budget - std::min(in.budget, plan.resident);
             auto const paging = in.budget && !measured ?
                 plan.reclaimable - std::min(plan.reclaimable, available_for_mapping) : 0;
-            bool const loses_overlap = in.budget && !measured && in.pending > 1 && (slots < 2 || paging);
-            Score const score{excess, loses_overlap, in.budget ? seconds : 0,
+            bool const evicts_pages = paging != 0;
+            Score const score{excess, evicts_pages, in.budget ? seconds : 0,
                 in.budget ? traffic : -double(plan.spilled_bytes), paging, in.budget ? -slots : slots,
                 plan.spilled_bytes};
             if (score < best_score) { best_score = score; best = plan; }

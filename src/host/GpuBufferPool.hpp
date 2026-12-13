@@ -60,31 +60,12 @@ std::optional<size_t> worker_gpu_headroom(int device, size_t resident = 0, bool 
 // model the picker weighs VRAM only, and a small card on a modest host walks
 // straight into the OOM killer with no diagnostic.
 //
-// | tier    | B/entry | k=28 modelled | k=28 measured |
-// |---------|--------:|--------------:|--------------:|
-// | plain   |      24 |     7.36 GiB  |     7.210     |
-// | compact |      44 |    12.44 GiB  |    12.288     |
-// | minimal |      48 |    13.46 GiB  |    13.304     |
-// | tiny    |      52 |    14.47 GiB  |    14.361     |
-//
-// Measured on this branch, k=28, n=3, peak RSS from VmHWM, 2026-08-02. Every
-// reconstruction lands 0.11-0.16 GiB ABOVE its reading, which is the safe
-// direction for a gate.
-//
-// These are NOT the SYCL branch's constants and must never be copied from it.
-// That branch measures 24/52/68/80 for the same four tiers — its tiny needs
-// 21.45 GiB where this one needs 14.36. Taking its numbers would over-state
-// this branch's tiny by 7 GiB and refuse hosts that plot fine.
-//
-// CALIBRATE AT n>=3, NOT n=1. Tiny is the only tier whose peak grows with batch
-// depth, because the producer runs ahead of the file writer and tiny also
-// aliases the rotating D2H slots as device-visible working buffers. A one-plot
-// calibration understates exactly one tier, and it is the tier whose users have
-// the least RAM to spare.
-// Tiny's T2 match holds separate output metadata, match_info and xbits.
-// Its per-bucket sort holds the partitioned metadata and row indices alongside
-// the sorted xbits destination. These lifetimes still set the host requirement
-// when the partition generates original row numbers on the GPU.
+// Per-entry charge with three output slots (24 bytes):
+//   Plain      24 bytes
+//   Compact    40 bytes (metadata, keys, x-bits)
+//   Minimal    48 bytes (Compact plus two-column tile merge workspace)
+//   Tiny       56 bytes (Compact plus an independent set of T2 outputs)
+// The charge covers every slot even when a fast writer leaves some idle.
 //
 // The fixed term is what does not scale with cap: the CUDA context, the binary,
 // and the file writer's compressed-chunk heap. Keeping it separate matters at

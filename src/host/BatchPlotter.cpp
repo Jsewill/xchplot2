@@ -3,6 +3,7 @@
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/BatchOutputSlots.hpp"
+#include "host/BatchWorkerRates.hpp"
 #include "host/BatchGpuSelection.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
@@ -175,6 +176,7 @@ struct WorkItem {
     BatchEntry        entry;
     GpuPipelineResult result;
     double generate_seconds = 0;
+    double before_slot_seconds = 0;
     size_t            index = 0;
 };
 
@@ -528,140 +530,6 @@ inline double cpu_plot_seconds_prior(double scale)
     return 40.0 * scale;
 }
 inline constexpr double kGpuPlotSecondsPrior = 3.0;
-
-// Defined below, next to cpu_worker_auto_count; CpuRateGovernor needs it here.
-int cpu_target_for_gpu_rate(double s_gpu_seconds);
-
-struct LiveWorker {
-    std::atomic<bool> available{true};
-    std::atomic<std::size_t> written{0};
-    std::atomic<std::size_t> in_flight{0};  // pulled off the queue, not retired
-    std::atomic<double>      busy_since{0.0};
-    std::atomic<double>      work_start{0.0};
-    std::atomic<double>      first_done{0.0};
-    std::atomic<double>      last_done{0.0};
-    cpu::BatchWorker         cpu_worker{};
-    std::optional<uint64_t>  gpu_host_share;
-    uint64_t gpu_temp_share = UINT64_MAX;
-
-    // What to call this worker in a log line — "gpu0", "cpu#1". Written by
-    // run_batch before any worker thread exists, read-only thereafter (the
-    // vector is sized once and never resized, so no reallocation can race a
-    // reader). Empty on the single-worker fast path, which keeps its historical
-    // device-derived prefix.
-    std::string label;
-};
-
-// A worker's measured seconds-per-plot from its own completions, anchored on its
-// first (cold) plot the way the ETA and the governor do — 0 until it has two, so
-// a single cold plot cannot fake a rate. The tail guard falls back to the seeded
-// prior while this is 0.
-inline double worker_measured_s_per_plot(LiveWorker const& w)
-{
-    std::size_t const n = w.written.load(std::memory_order_relaxed);
-    if (n < 2) return 0.0;
-    double const first = w.first_done.load(std::memory_order_relaxed);
-    double const last  = w.last_done.load(std::memory_order_relaxed);
-    if (last <= first) return 0.0;
-    return (last - first) / static_cast<double>(n - 1);
-}
-
-// Adaptive admission for CPU workers, complementing CpuMemoryGate.
-//
-// CpuMemoryGate answers "does the host have RAM for one more plot?" — a question
-// about the box. This answers "does the GPU's measured speed justify one more CPU
-// worker?" — a question about the peer. cpu_worker_auto_count picks 1 beside a GPU
-// because at t=0 it cannot know the GPU's speed; here, a few plots in, we can.
-//
-// The pattern mirrors the memory gate: spawn the RAM-capped knee of CPU workers,
-// then keep only cpu_target_for_gpu_rate(measured) of them ACTIVE. A surplus
-// worker parks in wait_active() holding no RAM and (having never claimed a plot)
-// no cores, ready to step in if the GPU turns out slow. Two deliberate choices
-// keep the bimodal rate noise (the very thing that defeated the crossover sweep)
-// from thrashing workers:
-//
-//   * MEASURE FIRST. Until the GPUs have a few WARM plots (rate anchored on each
-//     one's first completion, cold plot excluded — as the ETA does), hold at the
-//     floor of 1. A cold first plot must not fake a slow reading and over-spawn on
-//     a fast card.
-//   * MONOTONIC UP. The active count only ever rises — we raise it once we learn
-//     the GPU is slow, and never kill an already-running worker on a later wobble.
-//
-// Bound to BatchProgress::workers (constructed first). No notification path: a
-// parked worker re-checks on a 1 s tick, which is immaterial against ~seconds per
-// plot and needs no producer to remember to wake it.
-class CpuRateGovernor {
-public:
-    // gpu_slots / cpu_ordinal index into the same `workers` vector: gpu_slots are
-    // the GPU workers whose rate we read; cpu_ordinal[i] is worker i's 0-based
-    // rank among CPU workers, or -1 if it is not one.
-    CpuRateGovernor(std::vector<LiveWorker> const& workers,
-                    std::vector<std::size_t>       gpu_slots,
-                    std::vector<int>               cpu_ordinal)
-        : workers_(workers)
-        , gpu_slots_(std::move(gpu_slots))
-        , cpu_ordinal_(std::move(cpu_ordinal))
-    {}
-
-    // Blocks until worker `worker_id`'s CPU ordinal is within the active count the
-    // GPU's rate currently allows. Returns false (→ the worker retires) when the
-    // work is gone, so a parked worker can never outlive the batch and hang join.
-    bool wait_active(int worker_id, std::function<bool()> const& still_wanted)
-    {
-        int const ord = (worker_id >= 0 &&
-                         worker_id < static_cast<int>(cpu_ordinal_.size()))
-                            ? cpu_ordinal_[static_cast<std::size_t>(worker_id)]
-                            : -1;
-        if (ord < 0) return true;  // not a CPU worker — nothing to govern
-
-        std::unique_lock<std::mutex> lk(m_);
-        for (;;) {
-            if (still_wanted && !still_wanted()) return false;
-            if (ord < target_locked()) return true;
-            cv_.wait_for(lk, std::chrono::seconds(1));  // re-check as rate settles
-        }
-    }
-
-private:
-    // How many CPU workers the GPUs' current rate justifies. Only ever grows.
-    int target_locked()
-    {
-        std::size_t gpu_done = 0;
-        double      sum_s    = 0.0;
-        int         rated    = 0;
-        for (std::size_t slot : gpu_slots_) {
-            LiveWorker const& w = workers_[slot];
-            std::size_t const n = w.written.load(std::memory_order_relaxed);
-            gpu_done += n;
-            if (n >= 2) {
-                double const first = w.first_done.load(std::memory_order_relaxed);
-                double const last  = w.last_done.load(std::memory_order_relaxed);
-                if (last > first) {
-                    sum_s += (last - first) / static_cast<double>(n - 1);
-                    ++rated;
-                }
-            }
-        }
-        // Still measuring: hold at whatever we have committed (the floor at start).
-        if (gpu_done < kMeasurePlots || rated == 0) return committed_target_;
-
-        int const want = cpu_target_for_gpu_rate(sum_s / rated);  // mean per-GPU
-        if (want > committed_target_) committed_target_ = want;   // monotonic up
-        return committed_target_;
-    }
-
-    // Warm GPU plots (across all GPUs) required before the rate is trusted. The
-    // first is cold and excluded from the rate, so this leaves ~kMeasurePlots-1
-    // warm intervals to average — enough to shrug off a single slow plot.
-    static constexpr std::size_t kMeasurePlots = 6;
-
-    std::vector<LiveWorker> const& workers_;
-    std::vector<std::size_t> const gpu_slots_;
-    std::vector<int> const         cpu_ordinal_;
-    std::mutex                     m_;
-    std::condition_variable        cv_;
-    int                            committed_target_ = 1;  // opt-in floor
-};
 
 struct BatchProgress {
     std::vector<LiveWorker>    workers;
@@ -1872,7 +1740,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     if (observe_layout)
                         trial.observe(item.entry.out_dir, item.entry.raw, item.generate_seconds,
                             std::chrono::duration<double>(Clock::now() - writing).count(),
-                            item.result.spill_bytes, item.result.spill_busy_seconds, item.result.spill_wait_seconds, plot_bytes);
+                            item.result.spill_bytes, item.result.spill_busy_seconds, item.result.spill_wait_seconds,
+                            plot_bytes, item.before_slot_seconds);
                     if (verbose) {
                         std::fprintf(stderr, "%s consumer wrote plot %zu: %s\n",
                                      log_prefix.c_str(),
@@ -1912,6 +1781,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
 
     // Producer (this thread): drives the GPU pipeline, hands off to consumer.
     try {
+        unsigned const host_threads = std::max(1u, available_cpu_threads());
         std::size_t& local_idx = trial.local_index;
         std::size_t matching_end = 0;
         while (true) {
@@ -2003,6 +1873,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 cfg.strength = entries[i].strength;
                 cfg.testnet  = entries[i].testnet;
                 cfg.profile  = tuning.phase_timing;
+                cfg.host_threads = host_threads;
 
                 item.entry  = entries[i];
                 item.index  = index;
@@ -2019,7 +1890,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                         }
                         catch (std::bad_alloc const&) { return false; }
                     });
-                    if (observe_layout) output_wait = Clock::now() - waiting;
+                    if (observe_layout) {
+                        item.before_slot_seconds = std::chrono::duration<double>(waiting - generating).count();
+                        output_wait = Clock::now() - waiting;
+                    }
                     return slot;
                 };
                 if (pool_ptr) {
@@ -2027,9 +1901,9 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     // host slot until this member submits its final D2H.
                     item.result = run_gpu_pipeline(cfg, *pool_ptr, acquire_slot);
                 } else {
-                    acquire_slot();
-                    item.result = run_gpu_pipeline_streaming(
-                        cfg, stream_pinned[slot].get(), stream_pinned_cap, workspace->scratch());
+                    item.result = run_gpu_pipeline_streaming(cfg, workspace->scratch(), [&] {
+                        return std::span<uint64_t>(stream_pinned[acquire_slot()].get(), stream_pinned_cap);
+                    });
                     match_extra = std::max(match_extra, item.result.match_extra_bytes);
                 }
                 if (observe_layout)
@@ -2652,49 +2526,6 @@ std::uint64_t cpu_budget_bytes(std::optional<uint64_t> available, uint64_t ceili
 }
 
 
-// The default was calibrated with the reference producer on a 5950X. Limit
-// concurrency beside a GPU because its compression and submission use host
-// cores too. Explicit worker settings remain available for other systems.
-int cpu_worker_auto_count(int node_cores, bool gpu_peer)
-{
-    int const cores = node_cores > 0 ? node_cores : 8;
-    int const knee  = std::min(4, std::max(1, cores / 2));
-    // Beside a GPU the safe pick is 1 (see the table above) — UNLESS the adaptive
-    // governor is on, in which case we spawn the knee and let CpuRateGovernor
-    // throttle the ACTIVE count down from it by the GPU's measured rate.
-    if (gpu_peer) return pos2gpu::plot_runtime_options().adaptive_cpu ? knee : 1;
-    return knee;
-}
-
-// Adaptive CPU-worker target from the GPU's MEASURED plot rate.
-//
-// cpu_worker_auto_count cannot know the GPU's speed — it sees only cores and RAM
-// — so beside a GPU it plays safe and picks 1. But the right count is a steep
-// function of how fast the GPU actually is, and that becomes knowable a few plots
-// in. This maps a measured GPU s/plot to the worker count that maximised rig
-// throughput in the 2026-07-17 k=28 bench-A/B sweeps (RTX 4090 + 5950X):
-//
-//   s_gpu (s/plot)   n*   evidence
-//   2.56 (native)    ~0   1 was a wash, 4 ran 2.39x slower whole-run
-//   6.86 (1005 MHz)  1    gains 13.3 / 11.2 / 10.7 — decreasing in n
-//   9.45-9.50        4    two runs agree: native 510 MHz + bracket-validated 705
-//
-// The 6.9-9.5 gap is UNMEASURED: the throttled 4090's rate proved too bimodal to
-// pin the crossover. The ramp across it is a monotone interpolation between the
-// two solid endpoints — and as an adaptive input (re-evaluated against the live
-// rate, not frozen at t=0) it is a forgiving place for a guess. The floor is 1,
-// never 0: --cpu is opt-in, so resolving a request to zero would ignore it, and 1
-// is a wash at worst on a card this fast. The ceiling is 4 (measured); RAM trims
-// it further at the call site, so this need not know the host's memory.
-int cpu_target_for_gpu_rate(double s_gpu_seconds)
-{
-    if (s_gpu_seconds <= 0.0) return 1;   // no rate yet — the safe opt-in floor
-    if (s_gpu_seconds < 7.0)  return 1;   // fast GPU: 6.86 measured n*=1
-    if (s_gpu_seconds < 8.0)  return 2;   // crossover ramp (interpolated)
-    if (s_gpu_seconds < 9.0)  return 3;   // crossover ramp (interpolated)
-    return 4;                             // slow GPU: 9.45-9.50 measured n*=4
-}
-
 // How many CPU workers actually fit, resolving the cpu_workers request against
 // host RAM. `asked` is PER NODE; the return is the HOST-WIDE TOTAL across
 // `nodes` of them, because RAM is a host resource and gating per node would let
@@ -2724,7 +2555,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
     uint64_t total = 0;
     for (auto const& node : nodes) {
         auto const cores = node.cpus.empty() ? host_cores : std::min(host_cores, unsigned(node.cpus.size()));
-        unsigned const automatic = cpu_worker_auto_count(cores, gpu_peer);
+        unsigned const automatic = cpu::automatic_workers(k, cores, gpu_peer, plot_runtime_options().adaptive_cpu);
         knee += automatic;
         node_limits.push_back(is_auto ? automatic : is_max ? cores : std::min(cores, unsigned(asked)));
         total += node_limits.back();
@@ -3591,7 +3422,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
 
     // Adaptive CPU throttle: only when opted in, and only on a mixed GPU+CPU team
     // — it reads GPU rate to gate CPU workers, so it needs both present. The spawn
-    // count stayed the knee (cpu_worker_auto_count under adaptive); the governor
+    // count stayed the knee (automatic_workers under adaptive); the governor
     // decides how many of those workers actually run.
     if (pos2gpu::plot_runtime_options().adaptive_cpu && live.gpu_peer_present) {
         std::vector<std::size_t> gpu_slots;
@@ -3647,7 +3478,8 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
                 // cancel saves the wasted work + the partial cleanup.
                 request_cancel();
             }
-            live.workers[i].available.store(false, std::memory_order_relaxed);
+            if (live.cpu_rate_gov) live.cpu_rate_gov->retire(i);
+            else live.workers[i].available.store(false, std::memory_order_relaxed);
             live.rate_changed.notify_all();
         });
     }

@@ -299,8 +299,29 @@ group_grow::farm::inventory_detail::Handle open_plot_destination(
     int const fd = io::open_file(filename, flags, 0600, use);
     require(fd >= 0, "Cannot open plot destination: " + filename);
     group_grow::farm::inventory_detail::Handle target(fd);
-    if (lock) require(!io::lock_file(target.fd, io::lock_exclusive | io::lock_nonblocking, use),
-        "Plot destination is already in use: " + filename);
+    if (lock) {
+#ifdef __linux__
+        // Linux emulates server-managed NFS flock with a whole-file range
+        // lock. Only its exclusive lock requires a writable descriptor.
+        struct statfs volume{};
+        if (::fstatfs(target.fd, &volume))
+            throw std::filesystem::filesystem_error("inspect plot destination filesystem", io::native_path(filename), {errno, std::generic_category()});
+        if (volume.f_type == NFS_SUPER_MAGIC) {
+            int const writable = io::open_file(filename, flags | io::read_write, 0600, use);
+            if (writable < 0)
+                throw std::filesystem::filesystem_error("open NFS plot for writable replacement", io::native_path(filename), {errno, std::generic_category()});
+            target = group_grow::farm::inventory_detail::Handle(writable);
+            require(!io::inspect_fd(target.fd, &held, use) && io::same_file(held, current),
+                "Plot destination changed before acquiring its NFS lock: " + filename);
+        }
+#endif
+        if (io::lock_file(target.fd, io::lock_exclusive | io::lock_nonblocking, use)) {
+            int const error = errno;
+            if (error == EAGAIN || error == EBUSY)
+                throw std::runtime_error("Plot destination is already in use: " + filename);
+            throw std::filesystem::filesystem_error("lock plot destination for replacement", io::native_path(filename), {error, std::generic_category()});
+        }
+    }
     require(!io::inspect_fd(target.fd, &held, use) && io::same_file(held, current),
         "Plot destination changed during inspection: " + filename);
     io::Offset offset = 0;

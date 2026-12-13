@@ -34,6 +34,9 @@ int main(int argc, char** argv)
         config.listen = {"127.0.0.1", 0, argv[7]}; config.server_name = argv[7];
         config.tls = {argv[3], argv[4], argv[5], 1000, 65536}; config.tls.membership_directory = argv[6];
         config.capacity = {1, 1, uint64_t(512) << 20, 0}; config.generation_threads = 1;
+        // Keep a live CPU-pressure hold from racing a compatible grant or
+        // masking the enrolled admission intent after the process restarts.
+        config.available_resources = pool_test::fixed_resources(config.capacity);
         config.max_task_bytes = uint64_t(1) << 20; config.task_timeout_ms = 10000;
         std::signal(SIGTERM, stop); std::signal(SIGINT, stop);
         WorkerService service(config); service.start();
@@ -181,6 +184,9 @@ void process_controls(fs::path const& binaries)
     {
         Process worker(binary, ready, server.server.endpoint(), tls);
         auto const requested = WorkerService::remote_control(worker.endpoint, tls, control);
+        auto const expected = control == WorkerControl::Pause ? pool::WorkerAdmission::Paused :
+            control == WorkerControl::Drain ? pool::WorkerAdmission::Drained : pool::WorkerAdmission::Accepting;
+        require(requested.admission == expected, "worker did not apply the requested admission intent before restart");
         worker.terminate(true);
         Process restarted(binary, ready, server.server.endpoint(), tls);
         auto const restored = WorkerService::remote_status(restarted.endpoint, tls);

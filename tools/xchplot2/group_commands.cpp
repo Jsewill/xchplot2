@@ -6,6 +6,11 @@
 #include <iostream>
 
 namespace {
+constexpr std::string_view fill_pace_help =
+    "  --pace VALUE              space out new groups across this run (default unlimited)\n"
+    "                           transition follows Chia's PoS1 phase-out when the node is synced\n"
+    "                           120/day (members), 2T/day (TiB), 500G/6h, 2.5s/member or 1w2d\n"
+    "                           use s, m, h, d, w or full words. Dates are UTC (YYYY-MM-DD or YYYY-MM-DDTHH:MMZ)\n";
 constexpr std::string_view replot_delete_ahead_help =
     "  --replot-delete-ahead auto|off|SIZE\n"
     "                           auto deletes old plots before replacements are ready only as needed (default)\n"
@@ -87,6 +92,7 @@ void command_help_all(std::string_view command)
     else
         std::cout << "A new fill needs -f and exactly one of -c, --pool-ph or -p. Use --plan-only for an optional preview.\n"
             "A saved job restores its keys. Use fill DIR, fill --manifest FILE, or fill -r from a destination directory.\n";
+    if (command == "fill") std::cout << fill_pace_help;
     if (command == "plan") std::cout <<
         "  --alternative NAMES      review assessed resource changes, or capacity alone\n"
         "  --upgrade-job            review additional space for a stopped job's recovery records\n";
@@ -315,6 +321,7 @@ void command_help(std::string_view command, bool all)
             "  --status DIR|PLAN        inspect ordinary job or migration progress without plotting\n"
             "  -r, --resume              recover the saved job without changing its future policy\n"
             "  --no-resume               stop if the directory already belongs to a job\n"
+            << fill_pace_help <<
             "  --extend                  add destinations or refresh capacity during fill\n"
             "  --update                  revise capacity or future group parameters during fill\n"
             "  --cancel-update           cancel a waiting update\n"

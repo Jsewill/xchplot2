@@ -519,7 +519,7 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
     uint64_t exposed_members = completed_members, total_members = 0;
     for (auto const& directory : review.farm.directories) total_members = add(total_members, directory.layout.total_members);
     std::set<size_t> known_ready;
-    if (journal.batch < review.batches.size() && !replot_lane_completed(journal, journal.batch) && (journal.verified_stage || journal.published || journal.ready))
+    if (journal.batch < review.batches.size() && !replot_lane_completed(review, journal, journal.batch) && (journal.verified_stage || journal.published || journal.ready))
     {
         exposed_members = add(exposed_members, members(size_t(journal.batch)));
         if (journal.published || journal.ready) known_ready.insert(size_t(journal.batch));
@@ -545,15 +545,8 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
         if (queued != journal.queued.end()) return &queued->retirements;
         return index == journal.batch ? &journal.retirements : nullptr;
     };
-    auto debt = [&](size_t index)
-    {
-        uint64_t bytes = 0;
-        if (auto const values = progress(index)) for (size_t source = 0; source < values->size(); ++source)
-            if ((*values)[source].predelete) bytes = add(bytes, workload(review.batches.at(index), source).identity.allocated_bytes);
-        return bytes;
-    };
-    uint64_t outstanding_debt = journal.batch < review.batches.size() ? debt(size_t(journal.batch)) : 0;
-    for (auto const& output : journal.queued) if (output.batch != journal.batch) outstanding_debt = add(outstanding_debt, debt(size_t(output.batch)));
+    uint64_t outstanding_debt = replot_pending(review, inventory, journal).early_bytes;
+    require(outstanding_debt <= review.reclaim_before_bytes, "outstanding early deletions exceed the reviewed allowance");
     auto reduce = [&](std::vector<Remaining>& counts, InventoryPlot const& plot)
     {
         auto at = std::find_if(counts.begin(), counts.end(), [&](auto const& item) { return item.workload == plot.workload_id; });
@@ -568,7 +561,7 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
     phase(remaining, ready_members, false, false, "current-confirmed-boundary-supervision");
     for (size_t index = size_t(journal.batch); index < review.batches.size(); ++index)
     {
-        if (replot_lane_completed(journal, index)) continue;
+        if (replot_lane_completed(review, journal, index)) continue;
         auto const& batch = review.batches[index]; bool const current = index == journal.batch;
         bool const proof = replot_requires_proof(policy, index);
         auto const queued = std::find_if(journal.queued.begin(), journal.queued.end(), [&](auto const& output) { return output.batch == index; });
@@ -618,7 +611,9 @@ inline Assessment assess_replot_remaining(Profile const& profile, NativeRequest 
             bool const retired = retirements && (*retirements)[source].state == ReplotRetirement::retired;
             if (!retired && std::find(early.begin(), early.end(), source) == early.end()) reduce(remaining, workload(batch, source));
         }
-        outstanding_debt -= debt(index);
+        bool const ready = queued != journal.queued.end() ? queued->ready.has_value() : current && journal.ready;
+        if (retirements && !ready)
+            outstanding_debt -= replot_pending_bytes(review, inventory, index, *retirements);
     }
     accumulation.add(replot_stage(checks.preparation(), request, remaining, ready_members, false, false, true,
         "remaining-final-after-conditional-confirmed-source-unload"));

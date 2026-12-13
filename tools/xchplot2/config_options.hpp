@@ -3,6 +3,7 @@
 #include "device_options.hpp"
 #include "firewall_options.hpp"
 #include "group_commands.hpp"
+#include "pace_options.hpp"
 #include "runtime_options.hpp"
 #include "host/ConfigFile.hpp"
 #include "host/ComputePool.hpp"
@@ -54,7 +55,7 @@ inline bool applies(std::string_view sections, std::string_view section)
 }
 
 enum class Value { flag, text, filename, integer, bytes, choice, hex, plot_k, device, devices, verify_devices, runtime, decimal,
-    address, tiers, pool_id, endpoint, alternatives, owner_share, identifier, printable_name,
+    address, tiers, pool_id, endpoint, pace, alternatives, owner_share, identifier, printable_name,
     saved_interface, firewall_source, firewall_interface };
 struct Rule {
     std::string_view names, sections;
@@ -123,6 +124,7 @@ constexpr Rule rules[] = {
     {"max-members", "grow", Value::integer, {}, 1, 65535},
     {"group-members", "plot", Value::integer, {}, 1, 65535}, {"group-members", farm, Value::integer, "auto", 1, 65535},
     {"max-groups max-total-members", farm, Value::integer, {}, 1},
+    {"pace", "fill", Value::pace},
     {"alternative", "plan", Value::alternatives},
     {"destination", farm_control, Value::text},
     {"from-plan", "plan fill status pause drain resume retire", Value::text},
@@ -279,6 +281,7 @@ inline bool valid_scalar(Rule const& rule, std::string_view section, std::string
         return pos2_keygen_decode_address(value.c_str(), hash.data()) == POS2_OK;
     }
     case Value::tiers: parse_pipeline_tiers(value); return true;
+    case Value::pace: parse_fill_pace(value); return true;
     case Value::alternatives: farming_alternative_names(value); return true;
     case Value::endpoint:
         if (value.size() > rule.maximum) return false;
@@ -305,6 +308,21 @@ struct Argument {
     std::string flag;
     std::optional<std::string> value;
 };
+
+// Shared sections are validated against the whole command family. Resolve
+// overloaded short options again in the command that will consume them.
+inline bool accepts(std::string_view command, Argument const& argument)
+{
+    auto name = long_option(argument.flag, command);
+    if (name.starts_with("no-")) name.remove_prefix(3);
+    std::string alias;
+    if (name.starts_with("pool-") && is_group_command(command))
+        alias = "compute-" + std::string(name.substr(5));
+    for (auto const& rule : rules)
+        if ((has_word(rule.names, name) || has_word(rule.names, alias)) && applies(rule.sections, command))
+            return true;
+    return false;
+}
 
 inline Argument argument(ConfigFile const& config, std::string const& section, std::string const& key, std::string const& value)
 {
