@@ -1827,7 +1827,7 @@ void farming_log(fs::path const& directory)
     auto const sibling = directory / "job-output"; fs::create_directory(sibling);
     if (auto id = farming_cached_directory_mount(sibling); id && farming_cached_directory_mount("/proc"))
     {
-        FarmingFilterScope allowed({{*id, {}}});
+        FarmingFilterScope allowed(FarmingFilterScope::Locations{{*id, {}}});
         auto const link = log.parent_path() / "outside.gplot";
         fs::create_symlink(log, link);
         require(allowed.memory_bytes() > FarmingFilterScope::initial_bytes() && allowed.allows(log.parent_path(), log) &&
@@ -1842,7 +1842,7 @@ void farming_log(fs::path const& directory)
     require(::read(events.fd, &opened, sizeof(opened)) < 0 && errno == EAGAIN,
         "automatic farm observation opened an unrelated configured directory");
 #else
-    FarmingFilterScope allowed({log.parent_path().native()});
+    FarmingFilterScope allowed(FarmingFilterScope::Locations{log.parent_path().native()});
     require(allowed.memory_bytes() > FarmingFilterScope::initial_bytes() && allowed.allows(log.parent_path(), log) &&
         !allowed.allows(directory, directory / "other.gplot"), "automatic plot inspection escaped its known directory");
 #endif

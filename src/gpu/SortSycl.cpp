@@ -140,7 +140,7 @@ inline uint64_t scan_block_count(uint64_t n)
 // dropped rows in large grids. All lanes must participate, including tails.
 uint32_t wg_exclusive_scan(sycl::nd_item<1> const& it,
                            sycl::local_accessor<uint32_t, 1> scratch,
-                           int tid, uint32_t v, uint32_t* total = nullptr)
+                           int tid, uint32_t v)
 {
     scratch[tid] = v;
     it.barrier(sycl::access::fence_space::local_space);
@@ -150,7 +150,6 @@ uint32_t wg_exclusive_scan(sycl::nd_item<1> const& it,
         scratch[tid] += add;
         it.barrier(sycl::access::fence_space::local_space);
     }
-    if (total) *total = scratch[WG_SIZE - 1];
     uint32_t const excl = scratch[tid] - v;   // inclusive - own value = exclusive
     it.barrier(sycl::access::fence_space::local_space);   // before caller reuses scratch
     return excl;
@@ -167,10 +166,13 @@ void single_wg_scan(sycl::queue& q, uint32_t const* in, uint32_t* out, uint64_t 
             uint32_t running = 0;
             for (uint64_t base = 0; base < n; base += WG_SIZE) {
                 uint64_t const i = base + lane;
-                uint32_t total;
-                auto const prefix = wg_exclusive_scan(it, scratch, lane, i < n ? in[i] : 0u, &total);
+                auto const prefix = wg_exclusive_scan(it, scratch, lane, i < n ? in[i] : 0u);
                 if (i < n) out[i] = running + prefix;
-                running += total;
+                // Passing a private output pointer across the scan barriers
+                // loses lane offsets on AdaptiveCpp's OpenMP backend. Read
+                // the inclusive total before any lane reuses the scratch.
+                running += scratch[WG_SIZE - 1];
+                it.barrier(sycl::access::fence_space::local_space);
             }
         });
     }).wait();

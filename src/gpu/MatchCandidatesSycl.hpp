@@ -51,6 +51,18 @@ inline bool batch_match_slots(sycl::queue const& q, int num_test_bits)
     return num_test_bits == 2 && q.get_device().get_backend() == sycl::backend::cuda;
 }
 
+// Select on the host so the scalar kernel never contains conditional
+// workgroup barriers. AdaptiveCpp's OpenMP backend can otherwise lose
+// live lane values even when batching is disabled for the whole launch.
+template<class Submit>
+sycl::event submit_match_phase(sycl::queue& q, bool batch, Submit submit)
+{
+    return q.submit([&](sycl::handler& h) {
+        if (batch) submit.template operator()<true>(h);
+        else submit.template operator()<false>(h);
+    });
+}
+
 // All lanes enter, including the tail with zero matches. The caller clears
 // used before the AES-table barrier. Very long duplicate runs reserve their
 // own range so the sum of the remaining lanes always fits the local counter.
@@ -75,21 +87,26 @@ inline uint64_t reserve_group_match_slots(sycl::nd_item<1> it, MatchGroupReserva
     return n > max_run ? direct : group.base + offset;
 }
 
-inline uint64_t reserve_tested_match(sycl::nd_item<1> it, MatchGroupReservation& group, bool batch,
+template<bool Batch>
+inline uint64_t reserve_tested_match(sycl::nd_item<1> it, MatchGroupReservation& group,
                                      bool keep, uint64_t* count, uint64_t capacity)
 {
-    if (!batch) return keep ? reserve_match_slot(count, capacity) : capacity;
-    auto const slot = reserve_group_match_slots(it, group, count, keep);
-    return keep ? slot : capacity;
+    if constexpr (Batch) {
+        auto const slot = reserve_group_match_slots(it, group, count, keep);
+        return keep ? slot : capacity;
+    } else {
+        return keep ? reserve_match_slot(count, capacity) : capacity;
+    }
 }
 
-inline void store_match_candidates(sycl::nd_item<1> it, MatchGroupReservation& group, bool batch,
+template<bool Batch>
+inline void store_match_candidates(sycl::nd_item<1> it, MatchGroupReservation& group,
                                    uint64_t l, uint64_t lo, uint64_t end, uint32_t const* mi,
                                    uint32_t mask, uint32_t target, uint32_t* left, uint32_t* right,
                                    uint64_t* count, uint64_t capacity, uint32_t* overflow)
 {
     sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> failed{*overflow};
-    if (batch) {
+    if constexpr (Batch) {
         uint64_t r = lo;
         while (r < end && (mi[r] & mask) == target) ++r;
         auto const n = r - lo;

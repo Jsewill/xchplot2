@@ -143,7 +143,7 @@ namespace {
         });
 
         // ---- Phase A: enumerate candidate (l, r) index pairs ----
-        auto e_phase_a = q.submit([&](sycl::handler& h) {
+        auto e_phase_a = submit_match_phase(q, batch, [&]<bool Batch>(sycl::handler& h) {
             h.depends_on(e_memset);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
@@ -164,7 +164,7 @@ namespace {
 
                     uint32_t* sT = &sT_local[0];
                     size_t local_id = it.get_local_id(0);
-                    if (batch && local_id == 0) group[0].used = 0;
+                    if (Batch && local_id == 0) group[0].used = 0;
                     #pragma unroll 1
                     for (size_t i = local_id; i < 4 * 256; i += threads) {
                         sT[i] = d_aes_tables[i];
@@ -182,13 +182,13 @@ namespace {
                         end = d_fine_offsets[fine + 1];
                         lo = fine_bucket_lower_bound(d_sorted_mi, d_fine_offsets[fine], end, target, target_mask);
                     }
-                    store_match_candidates(it, group[0], batch, l, lo, end, d_sorted_mi, target_mask, target,
+                    store_match_candidates<Batch>(it, group[0], l, lo, end, d_sorted_mi, target_mask, target,
                                            d_cand_l, d_cand_r, d_cand_count, cand_cap, d_overflow);
                 });
         });
 
         // ---- Phase B: process this bucket's candidates convergently ----
-        auto e_phase_b = q.submit([&](sycl::handler& h) {
+        auto e_phase_b = submit_match_phase(q, batch, [&]<bool Batch>(sycl::handler& h) {
             h.depends_on(e_phase_a);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
@@ -206,7 +206,7 @@ namespace {
 
                     uint32_t* sT = &sT_local[0];
                     size_t local_id = it.get_local_id(0);
-                    if (batch && local_id == 0) group[0].used = 0;
+                    if (Batch && local_id == 0) group[0].used = 0;
                     #pragma unroll 1
                     for (size_t i = local_id; i < 4 * 256; i += threads) {
                         sT[i] = d_aes_tables[i];
@@ -223,7 +223,7 @@ namespace {
                         uint32_t const mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
                         keep = !(res.r[3] & mask);
                     }
-                    auto const out_idx = reserve_tested_match(it, group[0], batch, keep, d_out_count, out_capacity);
+                    auto const out_idx = reserve_tested_match<Batch>(it, group[0], keep, d_out_count, out_capacity);
                     if (out_idx >= out_capacity) return;
                     uint64_t const bits = (uint64_t(d_sorted_xbits[l]) << k) | d_sorted_xbits[r];
                     d_out_pairings[out_idx].proof_fragment = feistel_encrypt(fk_copy, bits);
@@ -328,7 +328,7 @@ namespace {
         });
 
         // ---- Phase A: enumerate candidate (l, r) index pairs ----
-        auto e_phase_a = q.submit([&](sycl::handler& h) {
+        auto e_phase_a = submit_match_phase(q, batch, [&]<bool Batch>(sycl::handler& h) {
             h.depends_on(e_memset);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
@@ -349,7 +349,7 @@ namespace {
 
                     uint32_t* sT = &sT_local[0];
                     size_t local_id = it.get_local_id(0);
-                    if (batch && local_id == 0) group[0].used = 0;
+                    if (Batch && local_id == 0) group[0].used = 0;
                     #pragma unroll 1
                     for (size_t i = local_id; i < 4 * 256; i += threads) {
                         sT[i] = d_aes_tables[i];
@@ -367,13 +367,13 @@ namespace {
                         end = d_fine_offsets[fine + 1];
                         lo = fine_bucket_lower_bound(d_sorted_mi, d_fine_offsets[fine], end, target, target_mask);
                     }
-                    store_match_candidates(it, group[0], batch, l, lo, end, d_sorted_mi, target_mask, target,
+                    store_match_candidates<Batch>(it, group[0], l, lo, end, d_sorted_mi, target_mask, target,
                                            d_cand_l, d_cand_r, d_cand_count, cand_cap, d_overflow);
                 });
         });
 
         // ---- Phase B: process this bucket's candidates convergently ----
-        auto e_phase_b = q.submit([&](sycl::handler& h) {
+        auto e_phase_b = submit_match_phase(q, batch, [&]<bool Batch>(sycl::handler& h) {
             h.depends_on(e_phase_a);
             sycl::local_accessor<uint32_t, 1> sT_local{
                 sycl::range<1>{4 * 256}, h};
@@ -388,7 +388,7 @@ namespace {
 
                     uint32_t* sT = &sT_local[0];
                     size_t local_id = it.get_local_id(0);
-                    if (batch && local_id == 0) group[0].used = 0;
+                    if (Batch && local_id == 0) group[0].used = 0;
                     #pragma unroll 1
                     for (size_t i = local_id; i < 4 * 256; i += threads) {
                         sT[i] = d_aes_tables[i];
@@ -405,7 +405,7 @@ namespace {
                         uint32_t const mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
                         keep = !(res.r[3] & mask);
                     }
-                    auto const out_idx = reserve_tested_match(it, group[0], batch, keep, d_out_count, out_capacity);
+                    auto const out_idx = reserve_tested_match<Batch>(it, group[0], keep, d_out_count, out_capacity);
                     if (out_idx >= out_capacity) return;
                     uint64_t const bits = (uint64_t(d_sorted_xbits[l]) << k) | d_sorted_xbits[r];
                     d_out_pairings[out_idx].proof_fragment = feistel_encrypt(fk_copy, bits);
