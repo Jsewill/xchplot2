@@ -2,7 +2,68 @@
 
 <a name="benchmarks"></a>
 
-Use **seconds per newly published member** to compare group fills. It counts generation, transfer, assembly and durable publication through the last file. A single-member `bench` run measures a different workload. Its steady-state figure reports completion intervals after warmup.
+**December 13, 2026 · k28 · strength 2 · Linux · RAM output**
+
+These are steady-state **seconds per completed plot**. Lower is faster.
+Each single-worker run measured ten plots after one warmup. For a farm
+`fill`, compare **seconds per newly published member** instead. That
+includes transfer, group assembly and the wait for the destination drive.
+
+## Single-GPU plotting
+
+The table uses the latest runs from the December 13 development builds, including
+warm-cache repeats. Automatic selection chose Pool on every GPU.
+Leave `--tier auto` on and set `--max-vram` if another application needs
+GPU memory. Pinned is available only in the SYCL build.
+
+| GPU | Build | Auto (Pool) | Plain | Compact | Minimal | Tiny | Pinned |
+|---|---|---:|---:|---:|---:|---:|---:|
+| RTX 4090 | Native CUDA | 0.956 | 1.165 | 1.414 | 2.994 | 3.600 | — |
+| RTX 4090 | SYCL | 1.000 | 1.206 | 1.452 | 2.699 | 3.643 | 3.659 |
+| RTX 3070 | Native CUDA | 3.405 | 3.870 | 4.136 | 5.696 | 7.117 | — |
+| RTX 3070 | SYCL | 3.482 | 3.946 | 4.200 | 5.537 | 7.067 | 7.059 |
+| RX 6700 XT | SYCL | 3.769 | 4.117 | 4.452 | 5.756 | 8.201 | 8.192 |
+| Arc B580 | SYCL | 4.419 | 4.628 | 5.351 | 7.439 | 10.074 | 10.077 |
+
+The **RTX 4090** averaged **0.956 s/plot** with native CUDA in the
+final sweep. Its fastest earlier ten-plot run averaged **0.951 s/plot**.
+SYCL was faster on Minimal on both NVIDIA cards. The faster build
+depends on the available memory and tier.
+
+### Fastest runs and later comparisons
+
+These are complete ten-plot averages from the same day. They show how
+much individual runs can vary across development builds. The fastest
+single interval in a run is never used as the average.
+
+| GPU | Build | Tier | Best observed (s/plot) | Latest comparison (s/plot) |
+|---|---|---|---:|---:|
+| RTX 4090 | Native CUDA | Pool | 0.951 | 0.956 |
+| RTX 4090 | Native CUDA | Plain | 1.164 | 1.165 |
+| RTX 3070 | SYCL | Compact | 4.195 | 4.200 |
+| RX 6700 XT | SYCL | Pool | 3.758 | 3.769 |
+| RX 6700 XT | SYCL | Plain | 4.099 | 4.117 |
+| Arc B580 | SYCL | Compact | 5.349 | 5.351 |
+
+[SYCL on the RTX 4090](guides/measurements/gpus.md#december-13-rtx-4090-tier-comparison) · [SYCL on NVIDIA, AMD and Intel](guides/measurements/gpus.md#december-13-sycl-tier-comparison) · [Native CUDA on the RTX 4090](https://github.com/Jsewill/xchplot2/blob/cuda-only/guides/measurements/gpus.md#december-13-rtx-4090-tier-comparison) · [Native CUDA on the RTX 3070](https://github.com/Jsewill/xchplot2/blob/cuda-only/guides/measurements/gpus.md#december-13-rtx-3070-comparison)
+
+## Ten-plot CPU benchmark
+
+The SYCL build’s native C++ CPU plotter ran with GPU plotting off. The one-worker
+column uses the latest comparison. The two-worker column shows the
+**combined output rate** when automatic scheduling chose two workers.
+With `-n 10` per worker, the common timing window covered 19 completions.
+A dash means there was no comparable two-worker measurement.
+
+| CPU | One worker (s/plot) | Two workers (s/plot) |
+|---|---:|---:|
+| Core Ultra 7 270K Plus | 5.904 | — |
+| Ryzen 5 7500X3D | 10.481 | — |
+| Ryzen 9 5950X | 12.040 | 9.685 |
+| Ryzen 7 5800X | 12.979 | 10.970 |
+
+The Ryzen 9 5950X also averaged **11.811 s/plot** in an earlier
+single-worker run. [CPU timing ranges, worker counts and RAM limits](guides/measurements/processors.md#december-13-cpu-comparison)
 
 ## Measure your system
 
@@ -14,14 +75,7 @@ xchplot2 bench --devices gpu0 -k 28 -s 2 -n 10 --warmup 1 -o /mnt/plots
 
 Record whether the farm was running, the output filesystem, available memory and the chosen tier. For an actual `fill`, use the Operations view or the final summary. Record the members newly published, elapsed time and any members inherited on resume. [Benchmark controls and output](guides/verify-and-bench.md#benchmark-a-device)
 
-## Ten-plot CPU benchmark
-
-On December 13, 2026, the Core Ultra 7 270K Plus delivered one plot
-every **5.90–6.00 seconds** with one CPU worker. Automatic scheduling
-chose two workers on the Ryzen 9 5950X and Ryzen 7 5800X, averaging
-**9.685** and **10.970 s/plot** respectively. These k28 strength-2 runs
-wrote to RAM with GPU plotting off.
-[Before and after, worker counts and timing ranges](guides/measurements/processors.md#december-13-cpu-comparison)
+## Earlier CPU comparisons
 
 On December 12, 2026, each Linux host ran one native C++ CPU worker in
 the SYCL build. It published ten k28 strength-2 plots to RAM after one
@@ -40,30 +94,13 @@ On six cores of a Ryzen 7 5800X, the CPU plotter averaged **22.429 s/plot** with
 
 In a separate build comparison on the Ryzen 9 5950X, automatic CPU plotting averaged **14.07 s/plot**, down from **16.68 s/plot** on the previous build. Both used all 32 logical CPUs as their starting allowance and wrote to RAM. The updated generator can select one thread per physical core as it measures completed work. [CPU placement and memory use](guides/measurements/processors.md#cpu-placement-and-fragment-export-on-the-ryzen-9-5950x)
 
-## Single-GPU plotting
-
-**Keep `--tier auto` even with a memory limit.** Use `--max-vram` to
-cap GPU memory use. On December 13, 2026, automatic selection chose
-Pool on all four Linux GPUs below. Each SYCL run
-measured ten k28 strength-2 plots published to RAM after one warmup.
-
-| GPU | Auto (s/plot) | Compact (s/plot) | Tiny (s/plot) |
-|---|---:|---:|---:|
-| GeForce RTX 4090 | 1.000 | 1.452 | 3.671 |
-| GeForce RTX 3070 | 3.482 | 4.200 | 7.067 |
-| Radeon RX 6700 XT | 3.769 | 4.452 | 8.201 |
-| Arc B580 | 4.419 | 5.351 | 10.100 |
-
-All six tiers fit without disk scratch on these hosts.
-[RTX 4090 results and ranges](guides/measurements/gpus.md#december-13-rtx-4090-tier-comparison) · [RTX 3070, Radeon and Arc comparisons](guides/measurements/gpus.md#december-13-sycl-tier-comparison)
+## Earlier comparisons
 
 In the [December 12 comparison of all six SYCL tiers](guides/measurements/gpus.md#december-12-sycl-tier-comparison),
 automatic selection chose Pool on every GPU. At k28 strength 2, the
 RTX 4090 averaged **1.307 s/plot**, the RTX 3070 **3.568**, the RX 6700 XT
 **7.439** and the Arc B580 **9.655**. Each average covers ten plots
 published to RAM after one warmup.
-
-### Earlier comparisons
 
 On the RTX 4090, SYCL Pool averaged **1.140–1.141 s/plot** at k28
 strength 2 with the new matcher, down from **1.447 s/plot**. At strength

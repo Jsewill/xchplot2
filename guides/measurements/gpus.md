@@ -21,7 +21,7 @@ spill were off. The desktop shared the GPU during these runs.
 | Tiny | 3.671 | 3.599–3.705 |
 | Pinned | 3.659 | 3.610–3.682 |
 
-Tiny averaged **3.643 s/plot** in a separate ten-plot repeat. The driver
+A later ten-plot Tiny run averaged **3.643 s/plot** (3.511–3.675 s). The driver
 reported a peak increase of 1,148 MiB against a 1,292 MiB allowance. One
 repeat with other GPU clients starting exceeded the strict memory check.
 That check measures the change across the whole GPU. For a reproducible
@@ -70,7 +70,7 @@ The first ten averaged **10.173 s/plot** and ranged from 7.377 to 26.731 s.
 The runtime reported new kernel compilation. The repeat ranged from 7.378
 to 7.545 s. For short jobs, allow time for compilation even after warmup.
 
-Two later Tiny runs that compiled new kernels averaged 11.658 and
+Two later Arc Tiny runs that compiled new kernels averaged 11.658 and
 10.940 s/plot. Rerunning the latter build with the kernels cached took
 10.074 s/plot (10.023–10.167 s).
 
