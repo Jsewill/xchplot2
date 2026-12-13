@@ -117,9 +117,11 @@ void replot_actionable_ranking()
     large.quality_burst = large.proof_burst = large.future_quality_burst = large.future_proof_burst = 1;
     large.period_us = large.deadline_us = 10000;
     Use use; use.resource = "cpu"; use.required_units = 1; use.quality_us = use.proof_us = 100; use.blocking_us = 1;
-    large.uses = {use}; auto small = large; small.id = "small"; small.plot_count = 1;
-    small.uses[0].quality_us = small.uses[0].proof_us = 80; profile.workloads = {large, small};
-    FarmInventory inventory; inventory.plots.resize(large.plot_count + small.plot_count); std::vector<uint64_t> candidates;
+    large.uses = {use};
+    auto single_plot = large; single_plot.id = "small"; single_plot.plot_count = 1;
+    single_plot.uses[0].quality_us = single_plot.uses[0].proof_us = 80;
+    profile.workloads = {large, single_plot};
+    FarmInventory inventory; inventory.plots.resize(large.plot_count + single_plot.plot_count); std::vector<uint64_t> candidates;
     for (size_t index = 0; index < inventory.plots.size(); ++index)
     {
         inventory.plots[index].workload_id = index < large.plot_count ? "large" : "small";
