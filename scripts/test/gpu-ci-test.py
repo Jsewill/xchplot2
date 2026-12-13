@@ -466,7 +466,9 @@ if kind == "batch":
             if auto and failure == "group-pin-refused":
                 print("[grow-gpu-timing] event=host-output-allocation member=0 end_ns=1 status=failed")
             events = (("generation-borrowed", "output-borrowed") if auto and failure in ("group-compact-parity", "correctness", "shared-correctness")
-                      else ("generation-tiled",))
+                      else ("generation-packed",))
+            if failure == "group-unpacked":
+                events = ("generation-tiled",)
             for member in (1, 2):
                 for event in events:
                     print(f"[grow-gpu-timing] event={event} member={member} end_ns=1 status=complete")
@@ -481,7 +483,10 @@ if kind == "batch":
         sys.exit(2)
     if "--temp-dir" in sys.argv and Path(sys.argv[sys.argv.index("--temp-dir") + 1]).is_file():
         if sys.argv[sys.argv.index("--max-host-ram") + 1] == "min":
-            print("unrelated failure" if failure == "spill-rejection" else "no spill file can be created")
+            attempted = Path(sys.argv[sys.argv.index("--temp-dir") + 1]) / "xchplot2-spill-XXXXXX"
+            print("unrelated failure" if failure == "spill-rejection" else f"tiny: TempFile: mkstemp({attempted}) failed")
+            if failure == "spill-output":
+                Path(row[8]).write_bytes(b"unexpected plot")
             sys.exit(1)
     tier = sys.argv[sys.argv.index("--tier") + 1]
     print(f"streaming tier: {tier} (")
@@ -556,11 +561,13 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("vector-parity", "index-collection-max-tiny-parity", "RuntimeError", None),
              ("wrong-host-budget", "tiny-host-budget", "RuntimeError", None),
              ("spill-rejection", "index-collection-max-tiny-unusable-spill", "RuntimeError", None),
+             ("spill-output", "index-collection-max-tiny-unusable-spill", "RuntimeError", None),
              ("none", "complete", None, None),
              ("opencl", "complete", None, None),
              ("shared-quick", "complete", None, None),
              ("correctness", "complete", None, None),
-             ("group-always-tiled", "group-auto", "RuntimeError", None),
+             ("group-unpacked", "group-off", "RuntimeError", None),
+             ("group-always-packed", "group-auto", "RuntimeError", None),
              ("group-pin-refused", "complete", None, None),
              ("group-compact-parity", "group-compact", "RuntimeError", None),
              ("group-low-host", "complete", None, None),
