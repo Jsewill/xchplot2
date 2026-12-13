@@ -183,14 +183,14 @@ int main()
             cache_layout(normal, 2, grant, 32u << 20).buckets == normal.buckets &&
             cache_layout(normal, 2, wide.peak_bytes() - 1, 96u << 20).buckets == normal.buckets,
             "tables: keep the default layout when cache or RAM is insufficient") && all_ok;
-        PlacementTrials trials(true, TablePages::small);
+        PlacementTrials trials(true, TablePages::prefer_small);
         auto sample = [&](PlacementTrials& trials, Placement expected, int ms) {
             all_ok = check(trials.next() == expected, "placement: expected trial order") && all_ok;
             auto const sequence = trials.sequence();
             trials.observe(sequence, Ms(ms));
             trials.observe(sequence, Ms(1));  // An overlapping member cannot fill the next trial.
         };
-        Placement const cores{true}, pages{false, TablePages::small}, both{true, TablePages::small};
+        Placement const cores{true}, pages{false, TablePages::prefer_small}, both{true, TablePages::prefer_small};
         sample(trials, {}, 20); sample(trials, cores, 15); sample(trials, cores, 15); sample(trials, {}, 20);
         sample(trials, cores, 15); sample(trials, both, 14); sample(trials, both, 14); sample(trials, cores, 15);
         sample(trials, both, 14); sample(trials, pages, 17);
@@ -199,7 +199,7 @@ int main()
         sample(losing, {}, 15); sample(losing, cores, 18); sample(losing, {}, 15); sample(losing, {}, 16);
         sample(losing, {}, 15); sample(losing, cores, 18);
         all_ok = check(losing.next() == Placement{}, "placement: separated losses keep the inherited baseline") && all_ok;
-        PlacementTrials recovered(true, TablePages::small);
+        PlacementTrials recovered(true, TablePages::prefer_small);
         sample(recovered, {}, 20); sample(recovered, cores, 25); sample(recovered, {}, 20);
         sample(recovered, pages, 18); sample(recovered, pages, 18); sample(recovered, {}, 20);
         sample(recovered, pages, 18); sample(recovered, both, 17); sample(recovered, both, 17); sample(recovered, pages, 18);
@@ -207,7 +207,7 @@ int main()
         for (unsigned i = 0; i < first_pass; ++i) sample(recovered, both, 17);
         sample(recovered, both, 17); sample(recovered, cores, 15); sample(recovered, cores, 14); sample(recovered, both, 16);
         all_ok = check(recovered.next() == cores, "placement: a deferred candidate can beat the confirmed winner") && all_ok;
-        PlacementTrials noisy(false, TablePages::small);
+        PlacementTrials noisy(false, TablePages::prefer_small);
         for (int ms : {10, 6, 15, 10}) noisy.observe(noisy.sequence(), Ms(ms));
         all_ok = check(noisy.next() == Placement{}, "placement: one fast sample preserves the inherited default") && all_ok;
         PlacementTrials unsupported(true, TablePages::system);
@@ -220,7 +220,7 @@ int main()
         Placement const advised{false, TablePages::prefer_large};
         sample(large, advised, 20); sample(large, {}, 15); sample(large, {}, 14); sample(large, advised, 20);
         all_ok = check(large.next() == Placement{}, "pages: revert to system pages after two faster samples") && all_ok;
-        for (auto policy : {TablePages::system, TablePages::small, TablePages::prefer_large}) {
+        for (auto policy : {TablePages::system, TablePages::prefer_small, TablePages::prefer_large}) {
             auto rows = table_rows<unsigned>(8192, policy);
             rows[0] = 11;
             rows[8191] = 31;
