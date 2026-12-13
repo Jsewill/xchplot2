@@ -248,9 +248,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    Selected plotting pools enable automatic shared compute.\n"
         << "    -f, --farmer-pk HEX             : 96 hex chars (48 B G1 public key).\n"
         << "    -p, --pool-pk HEX               : 96 hex chars. Pool public key mode.\n"
-        << "        --pool-ph HEX               : 64 hex chars (raw puzzle hash).\n"
-        << "    -c, --pool-contract-address ADR : Chia bech32m address (xch1.../txch1...);\n"
-        << "                                      decoded internally to a 32-byte hash.\n"
+        << "        --pool-ph HEX               : Plot NFT p2_singleton_puzzle_hash (64 hex digits, optional 0x).\n"
+        << "    -c, --pool-contract-address ADR : Plot NFT pool contract address (v1 or v2), xch1... or txch1...\n"
+        << "                                      For v2 pooling, confirm current.version is 2 with chia plotnft inspect -i ID.\n"
         << "    -k, --k K                       : k size: 28 for farming (default); smaller sizes for testing.\n"
         << "    -n, --num N                     : number of output files (default 1).\n"
         << "    --group-members N               : members per file, 1..65535.\n"
@@ -420,8 +420,9 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
         out << " -f FARMER_KEY (-c POOL_ADDRESS | --pool-ph HEX | -p POOL_KEY) [OPTIONS]\n"
             "Create plots and save a resumable job. The default is one k28 file. Smaller sizes are for testing.\n"
             "  -f, --farmer-pk HEX   farmer public key\n"
-            "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address\n"
-            "  --pool-ph HEX         pool contract puzzle hash\n"
+            "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address (v1 or v2)\n"
+            "                        For v2 pooling, confirm current.version is 2 with chia plotnft inspect -i ID\n"
+            "  --pool-ph HEX         Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
             "  -p, --pool-pk HEX     OG pool public key\n"
             "  -n, --num N           number of output files\n"
             "  -o, --out DIR         output directory (default current directory)\n"
@@ -2689,7 +2690,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if ((a == "--out"        || a == "-o") && need(1)) out_dir  = argv[++i];
             else if ((a == "--farmer-pk"  || a == "-f") && need(1)) farmer_pk_hex = argv[++i];
             else if ((a == "--pool-pk"    || a == "-p") && need(1)) pool_pk_hex   = argv[++i];
-            else if  (a == "--pool-ph"                  && need(1)) pool_ph_hex   = argv[++i];
+            else if  (a == "--pool-ph"                  && need(1)) pool_ph_hex   = pos2gpu::pool_puzzle_hash_hex(argv[++i]);
             else if ((a == "--pool-contract-address" || a == "-c") && need(1)) pool_addr = argv[++i];
             else if ((a == "--plot-index" || a == "-i") && need(1)) { if (!parse_integer_arg(argv[++i], plot_index_base, a)) return 1; }
             else if ((a == "--collection" || a == "-g") && need(1)) { if (!parse_integer_arg(argv[++i], collection, a)) return 1; }
@@ -2887,7 +2888,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             pool_kind = POS2_POOL_PK;
         } else if (!pool_ph_hex.empty()) {
             if (!parse_hex_bytes(pool_ph_hex, pool_key) || pool_key.size() != 32) {
-                std::cerr << "Error: --pool-ph must be 64 hex chars (32 bytes)\n";
+                std::cerr << "Error: --pool-ph must be 64 hex chars (32 bytes, optional 0x prefix). "
+                             "Use the selected Plot NFT's p2_singleton_puzzle_hash.\n";
                 return 1;
             }
             pool_kind = POS2_POOL_PH;
@@ -2897,7 +2899,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             int rc = pos2_keygen_decode_address(pool_addr.c_str(), pool_key.data());
             if (rc != POS2_OK) {
                 std::cerr << "Error: --pool-contract-address invalid (rc=" << rc
-                          << "; expected xch1.../txch1...)\n";
+                          << "; expected xch1.../txch1...). Use the selected Plot NFT's Pool contract address from chia plotnft show.\n";
                 return 1;
             }
             pool_kind = POS2_POOL_PH;
@@ -3573,7 +3575,7 @@ _xchplot2() {
         '--target-size[Target size in TiB]:size:' '--json[Print machine-readable JSON on stdout]' \
         '-k[Plot size]:k:' '-n[Plot count]:count:' '-s[Strength]:strength:' \
         '-f[Farmer public key]:hex:' '-p[Pool public key]:hex:' \
-        '--pool-ph[Pool puzzle hash]:hex:' '-c[Pool contract address]:address:' \
+        '--pool-ph[Plot NFT contract puzzle hash (v1 or v2)]:hex:' '-c[Plot NFT pool contract address (v1 or v2)]:address:' \
         '-i[Plot index]:index:' '-g[Collection number]:collection:' '--collection[Collection number]:collection:' '-S[Seed]:hex:' \
         '--raw[Temporary raw group member (test only)]' '--no-raw[Write a group file]' \
         {-G,--gpu-all}'[Run the GPU test pipeline]' '--no-gpu-all[Run the CPU test pipeline]' \
@@ -3815,12 +3817,12 @@ complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s k -l k -x -d
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s s -l strength -x -d 'Strength'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s f -l farmer-pk -x -d 'Farmer public key'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s p -l pool-pk -x -d 'Pool public key'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s c -l pool-contract-address -x -d 'Pool contract address'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s c -l pool-contract-address -x -d 'Plot NFT pool contract address (v1 or v2)'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s i -l plot-index -x -d 'Plot index'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s g -l collection -x -d 'Collection number'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s S -l seed -x -d 'Seed'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s n -l num -x -d 'Plot count'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l pool-ph -x -d 'Pool puzzle hash'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l pool-ph -x -d 'Plot NFT contract puzzle hash (v1 or v2)'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l raw -d 'Temporary raw group member'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-raw -d 'Write a group file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -s G -l gpu-all -d 'Run the GPU test pipeline'

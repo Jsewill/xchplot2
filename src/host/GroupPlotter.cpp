@@ -809,7 +809,7 @@ struct Keys
     explicit Keys(Arguments const& args)
     {
         require(args.farmer.has_value(), "supply your farmer public key with -f FARMER_PK. "
-            "For a new pool-contract job, use -f FARMER_PK -c POOL_ADDRESS");
+            "For a new pool-contract job, use -f FARMER_PK -c POOL_ADDRESS with the selected Plot NFT's Pool contract address.");
         require(args.seed.has_value(), "key-derived output requires --seed");
         unsigned const sources = unsigned(args.pool_pk.has_value()) +
             unsigned(args.pool_ph.has_value()) + unsigned(args.pool_address.has_value());
@@ -831,13 +831,14 @@ struct Keys
         else if (args.pool_ph)
         {
             pool = hex(*args.pool_ph);
-            require(pool.size() == 32, "--pool-ph must be 64 hex chars");
+            require(pool.size() == 32, "--pool-ph must be 64 hex chars (optional 0x prefix). Use the selected Plot NFT's p2_singleton_puzzle_hash.");
         }
         else
         {
             pool.resize(32);
             require(pos2_keygen_decode_address(args.pool_address->c_str(), pool.data()) == POS2_OK,
-                    "invalid --pool-contract-address; expected xch1... or txch1...");
+                    "invalid --pool-contract-address; expected xch1... or txch1... "
+                    "(use the selected Plot NFT's Pool contract address from chia plotnft show)");
         }
         k = uint8_t(args.k.value_or(28));
         strength = uint8_t(args.strength.value_or(2));
@@ -25823,6 +25824,16 @@ void restore_replot_keys(Arguments& args, group_grow::FarmingState const& state)
     { if (state.pool_public_key) args.pool_pk = state.pool; else args.pool_ph = state.pool; }
     restore_seed_owner(args, state.seed_owner);
 }
+std::string replot_pool_notice(group_grow::farm::TargetPoolState const& pool)
+{
+    if (!pool.protocol_version) return {}; // OG public key
+    if (pool.protocol_version == 2) return "The farmer reports a v2 Plot NFT for replacement plots.";
+    // Older farmers omit the version. Their protocol default is not a wallet observation.
+    auto const* observation = pool.version_reported ? "The farmer reports a v1 Plot NFT." :
+        "The farmer did not report the Plot NFT version.";
+    return std::string(observation) + " For v2 pooling, confirm version 2 with chia plotnft inspect -i ID "
+        "and use that wallet's Pool contract address from chia plotnft show.";
+}
 constexpr char status_service_time_budget[] = "reader/service query reached its time budget";
 std::string status_service_issue(std::string_view reason, bool deadline)
 {
@@ -25832,6 +25843,8 @@ std::string status_service_issue(std::string_view reason, bool deadline)
         return status_service_time_budget;
     if (reason == group_grow::farm::adapter_detail::process_memory_shortage)
         return group_grow::farm::adapter_detail::process_memory_shortage;
+    if (reason.find("pool-contract") != reason.npos || reason.find("pooling protocol") != reason.npos)
+        return "check the target farmer's pool configuration and the selected Plot NFT's Pool contract address with chia plotnft show";
     if (reason.find("config") != reason.npos) return "selected reader configuration changed or is unavailable";
     for (auto const* role : {"harvester", "farmer", "full_node", "solver"})
         if (reason.find(std::string("native ") + role + " RPC") != reason.npos)
@@ -25975,6 +25988,7 @@ StatusServiceObservation inspect_status_replot_services(Arguments const& supplie
                 require(observation.ready, observation.reason); result.checked = true;
                 reader.status = "prerequisites-observed";
                 reader.reason = "reviewed target reader/network, farmer/node/solver connections, completed harvester sync and public pool route observed; no replacement acknowledged";
+                if (auto notice = replot_pool_notice(observation.pool); !notice.empty()) reader.reason += " " + notice;
             }
         }
         catch (std::exception const& error)
@@ -27298,6 +27312,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require_target_pool_difficulty(replot_resources(inputs), prerequisites.pool.difficulty, prerequisites.pool.external ? prerequisites.pool.protocol_version : 0);
         require_target_service_scope(replot_resources(inputs), target_service_hosts(target_options), prerequisites.other_harvesters);
         check();
+        if (auto notice = replot_pool_notice(prerequisites.pool); !notice.empty()) replot_notice(notice);
     };
     bool local_bindings_fit = false;
     auto journal_allocation = [&](ReplotJournal const& state)

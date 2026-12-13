@@ -163,6 +163,9 @@ on each member. Shards exchange data over CUDA peer links when available
 and use bounded pinned host transfers between GPUs without a peer link.
 `--host-bounce` selects host staging for every exchange.
 
+Use the [Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft)
+for `POOL_ADDRESS`.
+
 ```bash
 xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots --devices gpu0,gpu1 --shard-plot
 ```

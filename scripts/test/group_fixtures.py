@@ -166,6 +166,8 @@ def replot_rpc_fixture(args):
                                                  "launcher_id": "11" * 32, "target_puzzle_hash": "22" * 32,
                                                  "owner_public_key": FARMER, "version": fixture.get("pool_protocol_version", 1),
                                                  "pool_url": "https://pool.example" if fixture.get("pool_external") else ""}}]}
+        if fixture.get("omit_pool_version"):
+            del result["pool_state"][0]["pool_config"]["version"]
     elif endpoint == "get_constants":
         assert service == "full_node"
         result = {"constants": {"GENESIS_CHALLENGE": "a1" * 32, "HARD_FORK2_HEIGHT": 100,

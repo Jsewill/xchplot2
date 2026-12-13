@@ -267,9 +267,11 @@ inline bool valid_scalar(Rule const& rule, std::string_view section, std::string
         set_plot_runtime_option(flag, value, options);
         return true;
     }
-    case Value::hex:
-        return value.size() % 2 == 0 && value.size() / 2 >= rule.minimum && value.size() / 2 <= rule.maximum &&
-            value.find_first_not_of("0123456789ABCDEFabcdef") == value.npos;
+    case Value::hex: {
+        auto const digits = flag == "--pool-ph" ? pool_puzzle_hash_hex(value) : std::string_view(value);
+        return digits.size() % 2 == 0 && digits.size() / 2 >= rule.minimum && digits.size() / 2 <= rule.maximum &&
+            digits.find_first_not_of("0123456789ABCDEFabcdef") == digits.npos;
+    }
     case Value::decimal: {
         char* end = nullptr;
         errno = 0;

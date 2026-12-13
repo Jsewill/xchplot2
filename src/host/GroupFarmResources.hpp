@@ -790,9 +790,14 @@ inline void require_target_pool_difficulty(Profile const& profile, uint64_t curr
         resource_detail::require(current ? protocol == 1 || protocol == 2 : !protocol, "unsupported target pool protocol");
         return;
     }
-    resource_detail::require(((!current && !profile.native.min_pool_difficulty) || (current && profile.native.min_pool_difficulty && current >= profile.native.min_pool_difficulty)) &&
-        profile.native.pool_protocol_version == protocol,
-        "current target pool difficulty is below the reviewed full-solver floor or its protocol differs");
+    resource_detail::require(bool(profile.native.pool_protocol_version) == bool(protocol),
+        "target pool membership differs from the review. Check whether the farmer is using an external pool.");
+    resource_detail::require(profile.native.pool_protocol_version == protocol,
+        "target pool protocol differs from the review. Check the Plot NFT version with chia plotnft inspect -i ID "
+        "and confirm the farmer uses the reviewed pool.");
+    resource_detail::require((!current && !profile.native.min_pool_difficulty) ||
+        (current && profile.native.min_pool_difficulty && current >= profile.native.min_pool_difficulty),
+        "current target pool difficulty is below the reviewed full-solver floor");
 }
 
 inline Assessment assess_stage(AssessmentPreparation const& preparation, Stage const& stage)

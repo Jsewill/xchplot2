@@ -229,8 +229,8 @@ void reference_help(char const* program)
         "  --farming-index-ns-per-entry N  final per-core index-decode cost\n"
         "  -f, --farmer-pk HEX        farmer public key for key-derived destinations\n"
         "  -p, --pool-pk HEX          pool public key (choose exactly one pool source)\n"
-        "  --pool-ph HEX             pool contract puzzle hash\n"
-        "  -c, --pool-contract-address ADDRESS  pool contract address\n"
+        "  --pool-ph HEX             Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
+        "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address (v1 or v2)\n"
         "  -S, --seed HEX             base seed (required for rollover/additional destinations)\n"
         "  --k EVEN                  18..28, default 28\n"
         "  --strength N              default 2\n"
@@ -733,7 +733,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--memo") result.memo = value;
             else if (key == "--farmer-pk" || key == "-f") result.farmer = value;
             else if (key == "--pool-pk" || key == "-p") result.pool_pk = value;
-            else if (key == "--pool-ph") result.pool_ph = value;
+            else if (key == "--pool-ph") result.pool_ph = pool_puzzle_hash_hex(value);
             else if (key == "--pool-contract-address" || key == "-c") result.pool_address = value;
             else if (key == "--seed" || key == "-S") result.seed = value;
             else if (key == "--fixture-inputs") result.fixtures = fs::path(reinterpret_cast<char8_t const*>(value.c_str()));

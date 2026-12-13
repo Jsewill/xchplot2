@@ -11,6 +11,11 @@ network, the farmer and compatible harvester are connected, and the solver
 is running. Use the account that can read the Chia configuration and access
 the drives.
 
+**Check the replacement contract before starting.** For `-c`, use the
+[Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft).
+The old plots can belong to a different NFT. A keyless preview cannot
+check your choice, and resuming a job keeps its original contract.
+
 **The default can delete old plots before replacements are ready.** Decide
 which old files the job may replace and how much free space you have.
 
@@ -202,11 +207,11 @@ current authentication token, possession of an OG signing key or acceptance of
 a future proof. By default the first replacement in each destination establishes
 its exact public-key route after publication; migration does not wait for a
 random winning proof or pool partial.
-The selected membership and contract hash must already be appropriate for the
-pool. The [current Pool2 protocol](https://github.com/Chia-Network/pool2-reference#how-it-works)
-uses a RewardPuzzle route tied to the launcher ID and versioned authentication;
-an older contract address is not evidence of that membership. Migration does
-not create or upgrade a Plot NFT or change the wallet's pool membership.
+When the target farmer reports a matching contract, the startup message and
+`status --live` show its Plot NFT version if available. If the farmer reports
+v1 or omits the version, check the [wallet entry](plot.md#choose-the-right-plot-nft)
+before proceeding with v2 pooling. xchplot2 cannot upgrade a Plot NFT,
+switch a saved job to another contract or change pool membership.
 
 ### Inventory existing plots
 

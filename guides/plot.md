@@ -12,6 +12,35 @@ Create a fixed number of plot files, recover an interrupted batch, or add member
 
 Protect the private manifest named at startup. It lets you resume the same plot identities.
 
+## Choose the right Plot NFT
+
+xchplot2 writes PoS2 plots with either Plot NFT version. Choose the
+contract you intend to farm on this network, even if you self-pool.
+
+| Your setup | What to use |
+|---|---|
+| Your pool uses v2 | The **v2 Plot NFT** you chose for that pool |
+| Your wallet or pool still uses v1, including on testnet | Your **v1 Plot NFT** |
+| An OG plot | The pool public key (`-p`). Skip the NFT steps below. |
+
+1. On the wallet machine, run `chia plotnft show`. Find the **Wallet ID**
+   of the Plot NFT you want. The list can include both versions.
+2. Check the version for that ID. For example, for wallet ID 7, run
+   `chia plotnft inspect -i 7`. Under `pool_wallet_info`, look in
+   `current` for `version`. Expect `2` for v2 pooling and `1` for v1.
+3. In the same wallet's `chia plotnft show` entry, copy **Pool contract
+   address** into `-c POOL_ADDRESS`. Avoid the target address, payout
+   address and launcher ID. Only the pool contract address is for plotting.
+
+If you're switching to v2 pooling, check that your wallet and pool support
+it first. When creating the new NFT, select version 2 explicitly. Check
+`chia plotnft create --help` for `--version 2` support. Some Chia versions
+default to 1.
+
+The plotter can work offline. The address alone cannot tell it the NFT
+version. A plot stays bound to the contract used to create it, even if
+you later create a different NFT. [How Chia's v2 pool checks the contract](https://github.com/Chia-Network/pool2-reference#how-it-works)
+
 ## Create and resume a plot
 
 To make one k28 file with one member at strength 2, replace
@@ -42,8 +71,8 @@ collection 7. For a sequence of collection numbers on each drive,
 | `-s`, `--strength S` | Proof strength from 2 through `min(17, k - 3)` (default 2) |
 | `-f`, `--farmer-pk HEX` | Required for a new plot. Farmer public key, 96 hex characters. |
 | `-p`, `--pool-pk HEX` | Choose one pool identity. This form takes a 96-character hex public key. |
-| `--pool-ph HEX` | Alternative pool identity for a 64-character hex puzzle hash. |
-| `-c`, `--pool-contract-address ADDRESS` | Alternative pool identity for a contract address starting with `xch1` or `txch1`. |
+| `--pool-ph HEX` | The chosen Plot NFT's `p2_singleton_puzzle_hash`, 64 hex digits with an optional `0x` prefix. |
+| `-c`, `--pool-contract-address ADDRESS` | [Plot NFT pool contract address (v1 or v2)](#choose-the-right-plot-nft) starting with `xch1` or `txch1`. |
 | `-o`, `--out DIR` | Output directory; default current directory |
 | `-d`, `--devices SPEC` | Select [GPUs and CPU workers](hardware.md#identify-your-device) |
 | `-M`, `--max-host-ram SIZE` | Host-memory budget, such as `8G` or `512M` |

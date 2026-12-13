@@ -222,6 +222,9 @@ Outputs:
 
 ## Container
 
+Before using a plotting example, replace [the public plotting values](README.md#quick-start).
+Use the [Plot NFT’s pool contract address](guides/plot.md#choose-the-right-plot-nft) for `POOL_ADDRESS`.
+
 The CUDA Toolkit + Rust toolchain live inside the image — the host
 only needs an engine plus `nvidia-container-toolkit` for GPU
 pass-through. `scripts/install-container-deps.sh` installs both, then

@@ -235,7 +235,7 @@ struct TargetPoolState
 {
     std::string mode, pool_url, launcher_id, owner_public_key, target_puzzle_hash;
     uint64_t protocol_version = 0, difficulty = 0, authentication_token_timeout = 0;
-    bool external = false;
+    bool external = false, version_reported = false;
     bool operator==(TargetPoolState const&) const = default;
 };
 struct OtherHarvesterObservation
@@ -1213,7 +1213,9 @@ class TargetServices
             require(hex_string(inventory_detail::required_field(config, "p2_singleton_puzzle_hash"), 32) == id, "target farmer pool-contract route is inconsistent");
             observed.pool_url = inventory_detail::string(config, "pool_url");
             inventory_detail::bounded_text(observed.pool_url, 2048);
-            auto const* version = profile_detail::field(config, "version"); observed.protocol_version = version ? profile_detail::integer(*version) : 1;
+            auto const* version = profile_detail::field(config, "version");
+            observed.version_reported = version != nullptr;
+            observed.protocol_version = version ? profile_detail::integer(*version) : 1;
             require(observed.protocol_version == 1 || observed.protocol_version == 2, "target farmer reports an unsupported pooling protocol version");
             // These are public pool route fields in both Plot NFT and
             // RewardPuzzle v2. They identify the route, not the auth secret.
@@ -1236,7 +1238,8 @@ class TargetServices
                 // particular file, startup partial or arbitrary age is required.
             }
         }
-        require(selected, "target farmer has no configured route matching the supplied pool-contract hash");
+        require(selected, "target farmer has no configured route matching the supplied pool-contract hash. "
+            "Check the selected Plot NFT's Pool contract address in chia plotnft show on the wallet machine.");
         if (!pool.mode.empty())
         {
             auto previous = pool; previous.difficulty = observed.difficulty;

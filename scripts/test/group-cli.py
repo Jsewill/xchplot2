@@ -2788,6 +2788,47 @@ def check_physical_plot_paths(run, root, keys):
     assert digest(group) == original
 
 
+def check_plot_nft_inputs(run, verify, root):
+    # Chia RewardPuzzle for a synthetic launcher ID of 32 0x11 bytes, encoded by Chia's encode_puzzle_hash.
+    puzzle = "c85791d51a3f0e0d8905f8157f6b2155378cdbad47946e58c51f45825a0745a2"
+    address = "xch1epter4g68u8qmzg9lq2h76ep25mcekadg72xukx9razcyks8gk3qaq3mw4"
+    testnet = "txch1epter4g68u8qmzg9lq2h76ep25mcekadg72xukx9razcyks8gk3qs8kd0x"
+    for command in ("plot", "fill"):
+        for option in ("--help", "--help-all"):
+            help_text = run(command, option).stdout
+            assert "v1 or v2" in help_text and "For v2 pooling" in help_text and "chia plotnft inspect -i" in help_text
+    options = ["-k", 18, "-f", FARMER, "--seed", SEED, "--devices", "cpu", "--compute", "off",
+               "--workers", 2, "--max-host-ram", "512M", "--quiet"]
+    plots = []
+    for flag, value in (("-c", address), ("--pool-contract-address", testnet),
+                        ("--pool-ph", puzzle), ("--pool-ph", "0x" + puzzle)):
+        output = root / f"plot nft {len(plots)}"
+        plot = Path(run("plot", *options, flag, value, "-o", output).stdout.strip())
+        assert header(plot)[-1].startswith(puzzle)
+        plots.append(digest(plot))
+    assert len(set(plots)) == 1
+    verify(plot)
+    # The same launcher with Chia's v1 puzzle, a 3600-second delay and 32 0x22 bytes as the delayed hash.
+    legacy_hash = "bb39c91aa00797c87ec5e4712bbe688d454b039690e3c26bb23aacf96eb52528"
+    legacy_address = "txch1hvuujx4qq7tuslk9u3cjh0ng34z5kqukjr3uy6aj82k0jm44y55qpataw7"
+    legacy = Path(run("plot", *options, "-c", legacy_address, "-o", root / "v1 testnet").stdout.strip())
+    assert header(legacy)[-1].startswith(legacy_hash) and digest(legacy) != plots[0]
+    verify(legacy)
+    config = root / "plot nft.toml"
+    config.write_text(f'[fill]\npool-ph = "0x{puzzle}"\n', encoding="utf-8")
+    job = root / "plot nft fill"
+    job.mkdir()
+    run("fill", job, *options, "--config", config, "--max-total-members", 1)
+    published, = job.glob("*.gplot")
+    assert header(published)[-1].startswith(puzzle)
+    before = digest(published)
+    run("fill", job, "--compute", "off", "-c", address)
+    assert digest(published) == before
+    for malformed in ("0x" + puzzle[:-2], "0x0x" + puzzle, "0x" + puzzle[:-1] + "z"):
+        run("plot", *options, "--pool-ph", malformed, "-o", root / "bad pool hash", code=(1, 2))
+    assert not list((root / "bad pool hash").glob("*.gplot"))
+
+
 def check(binary, root, reference=None, suite="all"):
     counter = 0
 
@@ -2819,6 +2860,7 @@ def check(binary, root, reference=None, suite="all"):
         check_farm(run, command, verify, root)
         return
 
+    check_plot_nft_inputs(run, verify, root)
     check_farm_exports(run, root)
     keys = ["-f", FARMER, "--pool-ph", POOL]
     check_physical_plot_paths(run, root, keys)
@@ -6596,13 +6638,16 @@ def check_replot(binary, root, reference=None):
         assert snapshot(farm) == before and not private_record(farm, "grow-replot.plan").exists()
         if failure == "pool_external":
             assert "pool" in (unavailable.stdout + unavailable.stderr).lower()
+        else:
+            assert "Plot NFT" in unavailable.stderr and "chia plotnft show" in unavailable.stderr
     flags()
     for name in ("farmer_version", "solver_version"):
         flags(**{name: "changed-service-version"})
         drift = run(*execute, *keys, code=2)
         assert "service version changed since review" in drift.stdout + drift.stderr and snapshot(farm) == before
     flags()
-    run(*execute, *keys, point="replot-journal-all-staged", code=86)
+    staged = run(*execute, *keys, point="replot-journal-all-staged", code=86)
+    assert "v1 Plot NFT" in staged.stderr and "chia plotnft inspect" in staged.stderr
     # Reproduce an older preparing journal that preceded its local bindings.
     # Reviewing a successor must not create its directory or activate policy.
     assert private_record(farm, "grow-replot.plan.next").is_file()
@@ -6726,6 +6771,13 @@ def check_replot(binary, root, reference=None):
     assert live_status["inspection_complete"] and live_status["live_service_health"] == "prerequisites-observed"
     assert live_status["diagnosis"]["status"] == "live-prerequisites-observed" and live_status["blocking_reason"] is None
     assert "farming confirmation policy" in live_status["services"]["diagnosis"]["unknowns"]
+    for pool_flags, version_message in (({"pool_protocol_version": 2}, "v2 Plot NFT"),
+                                        ({"omit_pool_version": True}, "did not report the Plot NFT version")):
+        flags(**pool_flags)
+        pool_status = json.loads(run(*live_status_options, "--json", environment=other_chia).stdout)
+        target_entry = next(row for row in pool_status["services"]["readers"] if row["role"] == "target")
+        assert target_entry["status"] == "prerequisites-observed" and version_message in target_entry["reason"]
+    flags()
     check_replot_status_publication(run, command, flags, review_file, private_record(farm, "grow-replot.plan"), status["journal_digest"])
     assert migration_snapshot() == before_status, "observing a busy migration changed saved progress or native objects"
     human_status = run(*live_status_options).stdout
@@ -7328,6 +7380,8 @@ def check_replot(binary, root, reference=None):
         rejected_pool = run("fill", routed_review, *keys, "--harvester", routed_file, *external_options, code=2)
         failure = (rejected_pool.stdout + rejected_pool.stderr).lower()
         assert ("pool" in failure or (change.get("pool_uninitialized") and "integer" in failure)) and snapshot(routed_farm) == before
+        if "pool_protocol_version" in change:
+            assert "chia plotnft inspect" in failure
     target_fixture.write_bytes(target_original)
     run("fill", routed_review, *keys, *adapter, *external_options, code=2)
     assert snapshot(routed_farm) == before, "saved public route IDs authorized a missing local adapter profile"
