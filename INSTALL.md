@@ -67,6 +67,23 @@ its full path.
 
 [Practice without keys on Linux](guides/first-plot.md) · [Fill with a remote worker](README.md#fill-drives-with-one-remote-worker) · [Select devices and memory limits](guides/hardware.md)
 
+### Upgrade from 0.15.0
+
+1. Stop a running fill with Ctrl-C and wait for it to exit. Keep the old
+   installation and [back up the job records](guides/fill.md#locate-and-back-up-job-records).
+2. [Verify and extract the new archive](#verify-the-download-and-start-the-cli)
+   in a separate directory. Check `xchplot2 --version` before resuming.
+3. Run `xchplot2 status /mnt/farm/disk1 --inspect` with one of your actual
+   destinations. [Resume the saved job](README.md#continue-a-stopped-or-interrupted-fill)
+   if compatible. If a checkpoint requires its original build, use the old
+   installation to finish it.
+
+**Check scripts that set `--collection`.** For new `plan` and `fill` jobs,
+`--collection 7` starts each drive at `m007`, then advances to `m008` for
+the next file. [Folders on the same drive share the sequence](guides/farm-layout.md#start-a-collection-sequence-on-each-drive).
+Saved jobs keep their assignments. The `plot` command still uses `m007`
+for every file in this example.
+
 ### GPU drivers and platform details
 
 The Linux archive includes native GPU code for Maxwell through Blackwell and the CUDA runtime. Use a compatible NVIDIA driver. The pinned CUDA 12.9.1 build recommends driver 575.57.08 or newer. The Windows x86-64 CUDA 12.9.1 package recommends driver 576.57 or newer. Windows ARM64 uses CUDA 13.4.2 and requires a compatible ARM64 driver and Turing or newer GPU. [Windows requirements and source builds](#windows)

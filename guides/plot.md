@@ -151,11 +151,14 @@ preserve its members and can still reconstruct missing files in the same job.
 Grouped construction normally appends `.partial` to a `.gplot` or `.plot2`
 filename. For other output names, or when a working name exceeds the
 filesystem's component limit, xchplot2 keeps the checkpoint under
-`.xchplot2-work-<owner>/<requested filename>/` on the same destination.
-Directory jobs also use this workspace when extending a published group,
-so a filename chosen by the operator survives interrupted growth.
-`<owner>` is the account's numeric user ID on Linux or security
-identifier on Windows. In a shared destination, other accounts can look up
+a directory named after the requested file on the same destination. For
+example, a Linux account with user ID 1000 might have a checkpoint under
+`.xchplot2-work-1000/harvest.gplot/`. Windows uses the account's security
+identifier in place of the numeric user ID. Directory jobs also use this
+workspace when extending a published group, so a filename chosen by the
+operator survives interrupted growth.
+
+In a shared destination, other accounts can look up
 reserved filenames. Working plot data uses the destination's permissions on
 FAT and exFAT. Job records that require private access stay in the account's
 private state directory when the destination cannot protect them.
@@ -250,8 +253,8 @@ Comparing ambiguous new names can briefly create a directory in their
 destination or its nearest existing parent.
 Each output reserves its `.partial` checkpoint. Grouped outputs also reserve
 their `.external` checkpoint directory and `.external.retired-*` siblings.
-Leave `.xchplot2-work` and `.xchplot2-work-<owner>` for xchplot2 when
-choosing plot and manifest paths. Linux also uses temporary index directories
+When choosing plot and manifest paths, avoid `.xchplot2-work` and names
+starting with `.xchplot2-work-`. Linux also uses temporary index directories
 named `.xchplot2-index-` followed by six ASCII letters or digits.
 Prefer the automatically saved manifest for recovery; see
 [Security](../SECURITY.md) before sharing manifests containing private keys.

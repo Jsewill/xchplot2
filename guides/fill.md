@@ -11,7 +11,7 @@ Use `fill` to put new plots on one directory, a tree of mounted drives, or a lis
 | The harvester’s configured plot directories | `--discover-farm` |
 | Eligible old plots on a full drive | [Replot a full PoS1 farm](replot.md) |
 
-[Preview capacity](#preview-capacity-and-completion-time) · [Save a plan](#save-a-plan-and-run-it-later) · [Set limits](#keys-limits-and-resume) · [Add drives](#add-drives-to-an-existing-fill) · [Back up a job](#locate-and-back-up-job-records)
+[Preview capacity](#preview-capacity-and-completion-time) · [Save a plan](#save-a-plan-and-run-it-later) · [Set limits](#keys-limits-and-resume) · [Pace a fill](#pace-a-fill) · [Add drives](#add-drives-to-an-existing-fill) · [Back up a job](#locate-and-back-up-job-records)
 
 ## Start with one member
 
@@ -313,7 +313,7 @@ a path containing invalid UTF-8 is represented as `{"bytes_hex":"..."}`.
 The hex covers the entire native path. For example, the UTF-8 name `ÿ`
 is a string. A name consisting of the single byte `0xff` is `{"bytes_hex":"ff"}`.
 
-### Keys, limits and resume
+## Keys, limits and resume
 
 To **start a new fill**, supply the farmer public key (`-f`) and exactly one
 pool identity. Choose a pool contract address (`-c`), a pool public key
@@ -348,10 +348,11 @@ You can resume the job with that group in place.
 `--headroom-bytes` remains an alias.
 Sizes accept bytes or suffixes such as `512M` and `14G`.
 
-### Pace a fill
+## Pace a fill
 
-By default, `fill` runs as fast as available resources allow. Add `--pace`
-to spread the work across all drives and workers in one job.
+By default, `fill` runs as fast as available resources allow. Use `--pace`
+to set one schedule across all drives and workers in the job. A saved plan
+doesn't store the pace. Set it when you start or resume `fill`.
 
 For example, to start a new fill at about 2 TiB per day, run
 
@@ -377,11 +378,12 @@ the next two weeks, run
 xchplot2 fill /mnt/farm/disk1/plots --pace 2w
 ```
 
-Use [a UTC deadline](../REFERENCE.md#fill-pace) to keep the same finish
-date across restarts. Supply it each time or set `pace` in the `[fill]`
+Each restart with `--pace 2w` starts a new two-week period. Use
+[a UTC deadline](../REFERENCE.md#fill-pace) to keep the same finish date
+across restarts. Supply it each time or set `pace` in the `[fill]`
 configuration section. Use `--pace unlimited` to override a configured limit.
 
-### Locate and back up job records
+## Locate and back up job records
 
 New jobs keep a private, checksummed `grow-farm.plan` for every member
 directory. Each copy contains the seed, farmer and pool identity, destination
@@ -435,7 +437,7 @@ beyond an original forecast. Status reports completed observations separately.
 Metadata-only inspection reads the supplied record; refresh a preview with
 `plan` to include validated local progress before inspecting that preview.
 
-### Share a harvester budget across jobs
+## Share a harvester budget across jobs
 
 To assess several managed jobs under one harvester budget, save an updated
 plan for each job, then assess the plans together. These plans contain no
@@ -483,7 +485,7 @@ the job is idle; if a coordinator is already running, it shows that job's status
 Explicit future-policy options request a [revision](manage-a-fill.md#change-a-saved-plan).
 Use `--no-resume` when an existing job should be an error.
 
-### How a capacity fill expands
+## How a capacity fill expands
 
 The initial member count is a size forecast. As compression leaves room, new
 jobs can extend the final unsealed file or admit another file within the
@@ -505,7 +507,7 @@ can remain. Existing jobs retain their saved fill policy.
 recovery metadata. That limit can also leave space unused. `fill -r` retains
 the stop; repeating `fill DIR` reassesses future capacity and metadata needs.
 
-### Add drives to an existing fill
+## Add drives to an existing fill
 
 Preview a new directory on drive C together with an existing directory
 on drive B. All original drives must be available for expansion.
