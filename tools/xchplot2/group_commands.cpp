@@ -26,8 +26,9 @@ constexpr std::string_view chia_path_help =
     "  --chia-executable FILE    override the reader path (a new Chia replot searches PATH, then install locations)\n";
 constexpr std::string_view fill_key_help =
     "  -f, --farmer-pk HEX       farmer public key, required for a new fill\n"
-    "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address\n"
-    "  --pool-ph HEX             pool contract puzzle hash\n"
+    "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address (v1 or v2)\n"
+    "                            For v2 pooling, confirm current.version is 2 with chia plotnft inspect -i ID\n"
+    "  --pool-ph HEX             Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
     "  -p, --pool-pk HEX         OG pool public key\n";
 void require(bool condition, std::string const& message)
 { if (!condition) throw std::invalid_argument(message); }

@@ -18,6 +18,10 @@ After the proof count, look for this final line.
 
 The count can differ between runs. One challenge can yield several proofs or none. Success confirms that the sampled proofs in this file were valid. To check that a **copy** contains exactly the same bytes as its original, compare their checksums.
 
+`verify` cannot confirm your Plot NFT version or pool membership. For v2
+pooling, [check the contract in Chia](plot.md#choose-the-right-plot-nft) before
+creating more plots.
+
 ## Read the result
 
 | What you see | Next action |

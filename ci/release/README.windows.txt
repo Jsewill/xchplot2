@@ -6,9 +6,16 @@ Keep the extracted tree together. Use --version to identify the build.
 
 Replot a full PoS1 farm
 
-On the harvester, replace FARMER_KEY with the public key from chia keys show
-and POOL_ADDRESS with the Plot NFT contract address from chia plotnft show.
-An OG pool uses -p POOL_KEY in place of -c POOL_ADDRESS.
+For v2 pooling, use a v2 Plot NFT. A v1 Plot NFT still works with xchplot2
+when your wallet or pool uses v1, including on testnet. On the wallet
+machine, run chia plotnft show. Replace ID with the chosen Wallet ID.
+
+  chia plotnft inspect -i ID
+
+Check pool_wallet_info.current.version (1 or 2). Copy the Pool contract
+address for that ID from chia plotnft show into POOL_ADDRESS. Avoid the
+target address and launcher ID. For OG plots, replace -c POOL_ADDRESS
+with -p POOL_KEY. Use the farmer public key from chia keys show for FARMER_KEY.
 
 On a full drive the default can delete old plots before replacements are
 ready. Add --replot-delete-ahead off to wait for replacements if space

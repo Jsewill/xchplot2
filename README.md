@@ -10,14 +10,17 @@ Use the `-sycl` download for CPU plotting or NVIDIA, AMD and Intel GPUs. [Native
 
 ## Quick start
 
-For a new farming job, [find your public plotting values](https://docs.chia.net/reference-client/plotting/plotting-how-to/).
-Replace the example paths and the two names below. Keep your private keys
-and recovery phrase out of these commands.
+**For v2 pooling, use a v2 Plot NFT.** You can still plot with a v1 Plot NFT,
+including on testnet while your wallet or pool uses v1. Both produce PoS2
+plots. [Check your Plot NFT before you start](guides/plot.md#choose-the-right-plot-nft).
+
+Replace the example paths and the two names below. Use public values only.
+Keep your private keys and recovery phrase out of these commands.
 
 | Replace | With | Where to find it |
 |---|---|---|
 | `FARMER_KEY` | Farmer public key | `chia keys show` |
-| `POOL_ADDRESS` | Pool contract address for your Plot NFT | `chia plotnft show` |
+| `POOL_ADDRESS` | **Pool contract address** for the chosen Plot NFT | `chia plotnft show` |
 
 For an original (OG) plot, replace `-c POOL_ADDRESS` with `-p POOL_KEY` using the pool
 public key from `chia keys show`.
@@ -62,7 +65,8 @@ members once their file reaches disk. [Read progress](guides/dashboard.md) · [M
 
 Run this on a compatible harvester. Your network must have active PoS2,
 with a synced full node, connected farmer and running solver. A new replot
-includes the harvester's configured plot directories. To use remote workers,
+includes the harvester's configured plot directories. For `-c`, use the
+[Plot NFT](guides/plot.md#choose-the-right-plot-nft) for the replacements. To use remote workers,
 [set up the pool first](guides/replot.md#start-a-replot).
 
 **Old plots can be deleted before replacements are ready.** To keep each

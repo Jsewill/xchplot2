@@ -151,6 +151,9 @@ For the NVIDIA-only implementation, use the [native CUDA installation guide](htt
 
 ## Container
 
+Before using a plotting example, replace [the public plotting values](README.md#quick-start).
+Use the [Plot NFT’s pool contract address](guides/plot.md#choose-the-right-plot-nft) for `POOL_ADDRESS`.
+
 On a fresh host, `scripts/install-container-deps.sh` installs the engine,
 GPU discovery tools and driver passthrough. `scripts/build-container.sh`
 detects the GPU on the host and passes the target to Compose as build

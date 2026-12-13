@@ -37,8 +37,8 @@ Supply `-f` and **exactly one** pool identity for a new plotting job.
 | Option | Value |
 |---|---|
 | `-f`, `--farmer-pk HEX` | Required farmer public key, 96 hex characters. |
-| `-c`, `--pool-contract-address ADDRESS` | Plot NFT pool contract address, beginning with `xch1` or `txch1`. |
-| `--pool-ph HEX` | Pool contract puzzle hash, 64 hex characters. |
+| `-c`, `--pool-contract-address ADDRESS` | [Plot NFT pool contract address (v1 or v2)](guides/plot.md#choose-the-right-plot-nft), beginning with `xch1` or `txch1`. |
+| `--pool-ph HEX` | The same contract's `pool_wallet_info.p2_singleton_puzzle_hash` from `chia plotnft inspect`. Accepts 64 hex digits with an optional `0x` prefix. |
 | `-p`, `--pool-pk HEX` | OG pool public key, 96 hex characters. |
 
 `-S` / `--seed HEX` takes 64 hex characters. Omit it to generate a fresh seed.

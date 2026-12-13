@@ -6,6 +6,13 @@
 #include <optional>
 
 namespace pos2gpu {
+// chia plotnft inspect prints p2_singleton_puzzle_hash with a 0x prefix.
+// Keep other hex options (keys, seeds and IDs) on their existing syntax.
+inline std::string_view pool_puzzle_hash_hex(std::string_view value)
+{
+    if (value.size() == 66 && (value.starts_with("0x") || value.starts_with("0X"))) value.remove_prefix(2);
+    return value;
+}
 inline bool is_group_command(std::string_view command)
 {
     return command == "plan" || command == "fill" || command == "grow" || command == "status" ||

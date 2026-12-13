@@ -157,8 +157,11 @@ visible, runs a multi-GPU smoke test.
 ## Single-plot multi-GPU strategies
 
 `--shard-plot` makes the selected GPUs cooperate on each plot. Peer transport
-is the default; `--host-bounce` uses explicit host-pinned staging when the
-peer staging does not fit:
+is the default. `--host-bounce` uses explicit host-pinned staging when the
+peer staging does not fit.
+
+Use the [Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft)
+for `POOL_ADDRESS`.
 
 ```bash
 xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots --devices gpu0,gpu1 --shard-plot
