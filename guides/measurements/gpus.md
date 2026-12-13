@@ -20,6 +20,10 @@ spill were off. The desktop shared the GPU during these runs.
 | Minimal | 2.994 | 2.907–3.486 |
 | Tiny | 3.600 | 3.501–3.663 |
 
+An earlier native CUDA run averaged **0.951 s/plot** on Pool
+(0.939–0.962 s) and another averaged **1.164 s/plot** on Plain
+(1.156–1.174 s). Both used the same ten-plot workload as the table.
+
 Tiny previously averaged **4.052 s/plot** in a ten-plot run on the
 same machine. The updated CUDA pipeline sorts larger partitions and
 overlaps transfers in opposite directions. These times measure steady output. A farm fill also

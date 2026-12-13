@@ -34,6 +34,10 @@ updated build under the same 14 GiB RAM limit. Its slowest plot took
 10.872 s. The updated build used larger working sets for the CPU cache
 and avoided requesting large memory pages when too few were free.
 
+An earlier ten-plot run on the Ryzen 9 5950X with one worker averaged
+**11.811 s/plot** (11.124–14.460 s). The later comparison above used
+the same 24 GiB host RAM limit.
+
 **Automatic worker selection** helped most on the Ryzen systems with
 room for two workers. Both started 22 plots, including one warmup per
 worker. The timing window with both workers active covered 19 completions.
