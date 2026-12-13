@@ -6,7 +6,7 @@ for farming.
 
 Use the `-sycl` download for CPU plotting or NVIDIA, AMD and Intel GPUs. [Native CUDA build for NVIDIA](https://github.com/Jsewill/xchplot2/tree/cuda-only)
 
-[Install](INSTALL.md#binary-archives) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [Troubleshooting](guides/troubleshooting.md)
+[Install](INSTALL.md#binary-archives) · [Upgrade from 0.15.0](INSTALL.md#upgrade-from-0150) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [Troubleshooting](guides/troubleshooting.md)
 
 ## Quick start
 

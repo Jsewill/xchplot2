@@ -237,6 +237,11 @@ can start a broker automatically. The default enrollment policy is `open`.
 `compute join --broker HOST:PORT` connects by address. The plotting
 machine also needs a route to the worker's port. [Discovery and network checks](guides/compute-network.md#discover-a-broker-or-connect-by-address)
 
+For a worker running inside `fill`, `--compute-listen HOST:PORT` sets the
+local address to bind. `--compute-advertise HOST:PORT` gives other plotting
+machines the address to reach that worker. Omit both for a normal fill.
+Neither option sets the broker's address.
+
 ### Overrides and interruption
 
 | Setting | Default | Applies to |

@@ -59,11 +59,10 @@ Check the resulting job with `xchplot2 status /disk/plots`.
 ### Keep completed work when revising limits
 
 Completed plots and started groups retain their identities and reservations.
-A combined file uses the cpos plotter's naming convention. For example, in
-`gplot-<group-id>-s02-m007-x00024-2026-12-02-19-30.gplot`, the ID belongs
-to the plot group, `s02` is strength 2, `m007` is collection 7 and `x00024`
-means the file contains 24 members. The timestamp is in UTC. If you supply
-a filename, xchplot2 uses it as given.
+A combined filename starts with `gplot-` and the plot group ID. For
+example, the ending `-s02-m007-x00024-2026-12-02-19-30.gplot` means
+strength 2, collection 7 and 24 members, published at 19:30 UTC on
+December 2, 2026. If you supply a filename, xchplot2 uses it as given.
 
 To check a saved fill after moving or renaming a completed group within its
 destination, run `xchplot2 status DIR --inspect`. The writer matches the

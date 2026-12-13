@@ -28,7 +28,7 @@ preview only.
 xchplot2 plan "$preview_dir" --capacity-bytes 2G --devices cpu --config /dev/null
 ```
 
-A run with room for the full budget printed this summary.
+With enough free space and RAM for local plotting, look for this summary.
 
 ```text
 Plan: feasible; k28; 1 destination, 1 file, 2 members initially; 2.00 GiB budget
@@ -41,9 +41,10 @@ forecast, and actual plot sizes depend on compression.
 If your report shows a smaller budget, clean up the directory and repeat on
 a drive with more free space.
 
-`Plan: feasible` describes the layout. You may also see a warning about
-available CPU memory. The forecast still works, but a real fill needs
-enough memory to build the plots. [Check the memory requirements](hardware.md#memory-requirements)
+If you see `farming layout fits, needs a pool worker or more local RAM`,
+you can still read the forecast and finish this exercise. Before a real
+fill, [check the memory requirements](hardware.md#memory-requirements)
+or [join a worker with enough RAM](compute.md#start-the-pool-and-join-a-worker).
 
 ## Check that the destination is empty
 
