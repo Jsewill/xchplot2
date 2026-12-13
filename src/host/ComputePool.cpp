@@ -2462,8 +2462,12 @@ struct BrokerServer::Impl
             }
             ++index; if (index >= cursor && index - cursor >= count) break;
         }
-        else for (auto const& [key, job] : jobs)
+        // Paginate active work first. The dashboard omits terminal tasks,
+        // but status clients can still page through the entire history.
+        else for (bool history : {false, true}) for (auto const& [key, job] : jobs)
         {
+            if (index >= cursor && index - cursor >= count) break;
+            if ((job.state == State::Finished || job.state == State::Expired) != history) continue;
             if (selected())
             {
                 auto owner = owners.find(job.owner);
@@ -2477,7 +2481,7 @@ struct BrokerServer::Impl
                 response.u64(uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - job.created).count()));
                 response.u8(task.k); response.u8(task.strength);
             }
-            ++index; if (index >= cursor && index - cursor >= count) break;
+            ++index;
         }
         if (performance)
         {

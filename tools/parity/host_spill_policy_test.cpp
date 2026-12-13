@@ -113,6 +113,17 @@ void test_tier_gating()
     check(m.tables.h_t3 && m.tables.h_frags && m.tables.h_t2_xbits,
           "minimal: h_t3 + h_frags + h_t2_xbits routed");
 
+    auto shared = minimal_at(0);
+    shared.reuse_fragment_storage = true;
+    shared.host_required -= 2 * kTable8;
+    auto const reuse = pos2gpu::plan_host_ram_spill(shared);
+    check(!reuse.tables.h_frags && !reuse.reclaimable && !reuse.tables.h_t3 && reuse.tables.h_t2_xbits,
+          "minimal: reused key and merge buffers cannot also be spilled");
+    check_eq(reuse.resident, m.resident, "minimal: reuse preserves the resident floor");
+    check_eq(reuse.spilled_bytes + 2 * kTable8, m.spilled_bytes, "minimal: reuse frees two scratch tables");
+    auto const bounded = pos2gpu::plan_host_ram_spill(shared, kTable4, false);
+    check_eq(bounded.resident, m.resident, "minimal: reuse works without filesystem mappings");
+
     // Tiny: h_t1_meta + h_t3 + h_t2_meta + h_t2_xbits. NOT h_frags — tiny
     // aliases the rotating D2H slots as device-visible working memory, so the
     // fragment buffer cannot become an mmap.
@@ -121,6 +132,43 @@ void test_tier_gating()
               && t.tables.h_t2_xbits,
           "tiny: all four DMA tables routed");
     check(!t.tables.h_frags, "tiny: h_frags stays device-visible");
+
+    auto tiny = tiny_at(0);
+    tiny.shared_t3 = true;
+    tiny.host_required -= 2 * kTable8 + kTable4;
+    auto const shared_tiny = pos2gpu::plan_host_ram_spill(tiny);
+    check(shared_tiny.share_writer_slot && shared_tiny.tables.h_t2_xbits &&
+          !shared_tiny.tables.h_t3 && !shared_tiny.tables.h_t1_meta && !shared_tiny.tables.h_t2_meta,
+          "tiny: minimum RAM only needs to spill X-bits when the writer can borrow T1");
+    check_eq(shared_tiny.resident + kTable4, t.resident, "tiny: reuse saves the temporary Xbits table");
+    check_eq(shared_tiny.spilled_bytes, kTable4, "tiny: no metadata scratch extent");
+    check_eq(shared_tiny.traffic_written, 2 * kTable4, "tiny: write the original and sorted X-bits");
+    check_eq(shared_tiny.traffic_read, 3 * kTable4, "tiny: read X-bits for the sort and both match inputs");
+    check_eq(shared_tiny.released_bytes, kTable8 + kTable4, "tiny: only charge the shared slot once");
+    tiny.forced_slots = true;
+    tiny.pinned_slots = 1;
+    tiny.budget = tiny.host_required - 2 * kTable8;
+    auto const resident = pos2gpu::plan_host_ram_spill(tiny, false);
+    check(resident.meets_budget && !resident.share_writer_slot && !resident.tables.any() && resident.resident == tiny.budget,
+          "tiny: both idle metadata tables replace the T3 allocation without scratch");
+    tiny.budget -= kTable8;
+    auto const borrowed = pos2gpu::plan_host_ram_spill(tiny, false);
+    check(borrowed.meets_budget && borrowed.share_writer_slot && !borrowed.tables.any() &&
+          borrowed.resident == tiny.budget, "tiny: one writer borrows T1 before spilling anything");
+    tiny.budget -= kTable4;
+    auto const xbits = pos2gpu::plan_host_ram_spill(tiny, kTable4, false);
+    check(xbits.meets_budget && xbits.share_writer_slot && xbits.tables.h_t2_xbits && xbits.spilled_bytes == kTable4 &&
+          xbits.resident == tiny.budget, "tiny: keep both metadata tables and spill only X-bits");
+    --tiny.budget;
+    auto const narrow = pos2gpu::plan_host_ram_spill(tiny, kTable8 + kTable4, false);
+    check(!narrow.meets_budget && narrow.resident == tiny.budget + 1,
+          "tiny: spilling only one metadata table cannot lower the resident floor");
+    tiny.pinned_slots = 2;
+    tiny.budget = tiny.host_required - 2 * kTable8;
+    auto const pair = pos2gpu::plan_host_ram_spill(tiny, 2 * kTable8, false);
+    check(pair.meets_budget && !pair.share_writer_slot && pair.tables.h_t1_meta && pair.tables.h_t2_meta && !pair.tables.h_t2_xbits &&
+          pair.released_bytes == kTable8 && pair.spilled_bytes == 2 * kTable8,
+          "tiny: both metadata spills still leave room for their replacement workspace");
 }
 
 // ---- no-op case ------------------------------------------------------------
@@ -146,8 +194,8 @@ void test_output_overlap_and_scratch_cost()
 
     input.budget -= kTable8;
     p = pos2gpu::plan_host_ram_spill(input);
-    check(p.pinned_slots == 2 && p.tables.h_t3 && p.spilled_bytes == kTable8,
-          "retain overlap using the two-pass T3 table before either five-pass metadata table");
+    check(p.pinned_slots == 1 && !p.spilled_bytes,
+          "keep all tables resident when one output slot can overlap publication");
     input.pending = 1;
     p = pos2gpu::plan_host_ram_spill(input);
     check(p.meets_budget && p.pinned_slots == 1 && !p.spilled_bytes, "one remaining member gets no speculative overlap");
@@ -155,7 +203,7 @@ void test_output_overlap_and_scratch_cost()
     auto compact = minimal_at(kMinNeed - kTable8 - 1);
     compact.tier_tiled_gather = false;
     auto c = pos2gpu::plan_host_ram_spill(compact);
-    check(c.pinned_slots == 2 && c.spilled_bytes == kTable4, "half-table Compact parks are eligible with a full ring slot reclaimed");
+    check(c.pinned_slots == 1 && !c.spilled_bytes, "keep Compact in RAM when one output slot fits");
     auto minimal = minimal_at(kMinNeed - 3 * kTable8 - kTable4);
     auto const resident = pos2gpu::plan_host_ram_spill(minimal);
     minimal.pinned_slots = 2;
@@ -173,6 +221,33 @@ void test_output_overlap_and_scratch_cost()
 
 void test_measured_publication()
 {
+    pos2gpu::GpuDrainTiming delayed;
+    delayed.add(4, 2, 3);
+    delayed.add(4, 2, 3);
+    check(delayed.seconds_per_member(1, 0, 2) == 5, "one output slot overlaps generation before the handoff");
+    delayed.add(4, 2, 1);
+    check(delayed.seconds_per_member(1, 0, 2) == 5.5, "only the unhidden publication tail blocks generation");
+    check(delayed.seconds_per_member(2, 0, 2) == 5, "a second output slot can hide the remaining wait");
+    // With one slot, sharing T1 avoids a trip to scratch but can delay
+    // matching while the previous publication is still using that slot.
+    pos2gpu::GpuDrainTiming handoff;
+    for (unsigned i = 0; i < 8; ++i) handoff.add(7, 3, 6, 0.5);
+    check(handoff.seconds_per_member(1, 0, 2, true) == 9.75 &&
+          handoff.seconds_per_member(1, 0, 2) == 8.5,
+          "shared and independent slots have different handoff deadlines");
+    auto constrained = tiny_at(0);
+    constrained.shared_t3 = true;
+    constrained.host_required -= 2 * kTable8 + kTable4;
+    constrained.budget = constrained.host_required - 2 * kTable8 - kTable4;
+    constrained.timing = &handoff;
+    handoff.scratch_bytes_per_second = 1e10;
+    auto const fast = pos2gpu::plan_host_ram_spill(constrained, kTable4, false);
+    check(fast.meets_budget && !fast.share_writer_slot && fast.tables.h_t2_xbits && fast.pinned_slots == 1,
+          "fast scratch buys a later handoff without a second writer slot");
+    handoff.scratch_bytes_per_second = 1e8;
+    auto const slow = pos2gpu::plan_host_ram_spill(constrained, kTable4, false);
+    check(slow.meets_budget && slow.share_writer_slot && !slow.spilled_bytes,
+          "slow scratch costs more than waiting for a shared slot");
     pos2gpu::GpuDrainTiming tail;
     for (size_t i = 1; i <= tail.capacity + 2; ++i) tail.add(1, double(i));
     check(tail.seconds_per_member(1, 0, 2) == 10.5, "a short tail uses the most recent publications after wraparound");
@@ -395,30 +470,24 @@ void test_k28_tiny_ladder()
     // the policy enforces, so it is what is pinned here.
     check_eq(kTinyNeed, 23173529600ull, "ladder: tiny k=28 requirement");
 
-    // Two spilled full tables and one fewer output slot.
+    // One spilled full table and two fewer output slots.
     auto const r1 = pos2gpu::plan_host_ram_spill(
         tiny_at(kTinyNeed - 3 * kTable8));
     check_eq(r1.resident, kTinyNeed - 3 * kTable8, "ladder: 3x 8-B tables");
-    check_eq(r1.pinned_slots, 2, "ladder: rung 1 retains pipeline overlap");
+    check_eq(r1.pinned_slots, 1, "ladder: rung 1 leaves one output slot");
 
     // The extra half-table of RAM comes from X-bits.
     auto const r2 = pos2gpu::plan_host_ram_spill(
         tiny_at(kTinyNeed - 3 * kTable8 - kTable4));
-    check_eq(r2.spilled_bytes, 2 * kTable8 + kTable4, "ladder: three tables need scratch");
-    check_eq(r2.pinned_slots, 2, "ladder: rung 2 retains pipeline overlap");
+    check_eq(r2.spilled_bytes, kTable8 + kTable4, "ladder: two tables need scratch");
+    check_eq(r2.pinned_slots, 1, "ladder: rung 2 leaves one output slot");
 
     // Rung 3 — the drain walk, ending on the floor.
     auto const r3 = pos2gpu::plan_host_ram_spill(tiny_at(0));
     check_eq(r3.resident, 11177820160ull, "ladder: floor is 10.41 GiB");
 }
 
-// Temp-dir traffic. These numbers size a drive's endurance, and the figure
-// they replaced was a flat 2x — "written once, read back once" — which is true
-// only of h_t3. The meta tables are sorted IN PLACE, so each makes five
-// passes. Pinning the per-table counts here is the point: they mirror control
-// flow in GpuPipeline.cpp rather than deriving from it, so nothing else can
-// notice when a new call site makes them stale. If one of these fails, go and
-// recount the sites before changing the constant.
+// Keep the per-table pass counts in sync with the GPU pipeline.
 void test_traffic_estimate()
 {
     // Tiny, min: h_t1_meta 2W+3R, h_t2_meta 2W+3R, h_t3 1W+1R (all 8-B),
@@ -435,26 +504,21 @@ void test_traffic_estimate()
     check(t.traffic_written + t.traffic_read > 2 * t.spilled_bytes,
           "traffic: tiny exceeds the old flat 2x model");
 
-    // Minimal — no h_t1_meta / h_t2_meta (not routable), h_frags is mmap and
-    // contributes no engine traffic, and the tiled gather puts xbits at 3W+3R.
+    // Minimal parks unsorted X-bits once. The sorted values replace
+    // the index column on the device, even when the source was spilled.
     auto min_in = minimal_at(0);
     min_in.tier_tiled_gather = true;
     auto const m = pos2gpu::plan_host_ram_spill(min_in);
-    check_eq(m.traffic_written, 1 * kTable8 + 2 * kTable4,
-             "traffic: minimal writes h_t3 once + xbits 2x");
-    check_eq(m.traffic_read, 1 * kTable8 + 2 * kTable4,
-             "traffic: minimal reads h_t3 once + xbits 2x");
+    check_eq(m.traffic_written, kTable8 + kTable4, "traffic: minimal writes T3 and X-bits once");
+    check_eq(m.traffic_read, m.traffic_written, "traffic: minimal reads T3 and X-bits once");
 
-    // Compact — same routable set as minimal, but its single-shot T2-sort
-    // gather saves xbits two passes.
     auto cmp_in = minimal_at(0);
     cmp_in.tier_tiled_gather = false;
     auto const c = pos2gpu::plan_host_ram_spill(cmp_in);
     check(!c.tables.h_frags, "compact sorts its fragments on the device");
     check_eq(c.traffic_written, 2 * kTable4, "traffic: compact parks half of T3 and all xbits");
     check_eq(c.traffic_read, c.traffic_written, "traffic: compact reloads the two parked columns");
-    check(c.traffic_read < m.traffic_read,
-          "traffic: compact's flat gather reads less than minimal's tiled one");
+    check_eq(m.traffic_read - c.traffic_read, kTable4, "traffic: compact saves half of T3");
 
     // A table that stays pinned costs no disk I/O — a budget that needs no
     // spill must estimate zero, not "the tables it would have routed".

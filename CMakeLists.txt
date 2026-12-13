@@ -733,9 +733,11 @@ endif()
 xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}"
     ${_pos2_apple_header_tree}
     HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
+            plot/PlotFile.hpp
     ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
     PATCHES ${_pos2_apple_aes_patch} "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch")
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")
 # CCCL 2.x uses long2 for 64-bit PTX operands; Windows long is only 32 bits.
 # Backport NVIDIA's fix to a build-local header, as with the solver below.
 if(WIN32 AND XCHPLOT2_BUILD_CUDA)

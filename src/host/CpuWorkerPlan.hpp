@@ -8,6 +8,18 @@
 
 namespace pos2gpu::cpu {
 
+inline unsigned automatic_workers(unsigned k, unsigned threads, bool gpu_peer, bool adaptive)
+{
+    // GPU compression needs CPU time too. The adaptive governor can park
+    // surplus workers as it learns the GPU publication rate.
+    if (gpu_peer && !adaptive) return 1;
+    auto const limit = std::clamp(threads / 2, 1u, 4u);
+    // Two independent tables can hide a worker's serial phases. At k28
+    // leave eight lanes per worker before starting a third or fourth.
+    if (!gpu_peer && k == 28) return std::min(limit, std::max(2u, threads / 8));
+    return limit;
+}
+
 struct BatchWorker {
     int node;
     unsigned lanes;

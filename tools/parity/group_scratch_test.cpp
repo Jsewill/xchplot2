@@ -159,6 +159,40 @@ void backing_capacity(fs::path const& directory)
     pool.seal_recovery();
     pool.cancel(1); pool.cancel(0);
     require(pool.available_for_output(2, b) == 90 * unit, "released storage failed to return to the shared pool");
+    a.device.rotating = b.device.rotating = true;
+    for (size_t width : {1, 2})
+    {
+        ScratchPool shared({a, b}, 0);
+        require(shared.try_reserve_output(0, a, 20 * unit), "shared-pool output reservation failed");
+        shared.seal_recovery();
+        auto request = [&](uint64_t minimum, bool preview, size_t probes = 0)
+        { return shared.grant(0, 80 * unit, minimum, unit, 2, false, 0, 0, width, 1, {}, preview, probes); };
+        require(!request(80 * unit, true) && !request(80 * unit, false) && !request(80 * unit, true, 2),
+            "a single scratch request spent the same backing space twice");
+        auto preview = request(70 * unit, true);
+        require(preview && quota(*preview) == 70 * unit && shared.available_for_output(1, b) == 70 * unit,
+            "a rejected or previewed shared-pool grant retained capacity");
+        auto grant = request(70 * unit, false);
+        require(grant && quota(*grant) == 70 * unit && grant->striped == (width > 1) &&
+            !shared.available_for_output(1, b) && shared.available_for_output(1, b, true) == 70 * unit,
+            "partial scratch admission lost the backing limit or the queued writer's cleanup credit");
+        ScratchPool recovered({a, b}, 0);
+        require(recovered.try_reserve_output(0, a, 20 * unit), "shared-pool recovery output reservation failed");
+        recovered.restore(0, *grant, std::vector<uint64_t>(grant->scratch.size()));
+        recovered.seal_recovery();
+        require(!recovered.available_for_output(1, b, true), "a queued writer borrowed a restored shared-pool grant");
+        shared.release_scratch_after_cleanup(0);
+        require(shared.available_for_output(1, b) == 70 * unit, "scratch cleanup stranded shared backing");
+    }
+    auto c = root(directory / "c", "volume-c", {"drive-c"}, false, 80 * unit);
+    c.device.rotating = true;
+    ScratchPool striped({a, b, c}, 0);
+    require(striped.try_reserve_output(0, root(directory / "d", "target", {"target"}), unit),
+        "independent output reservation failed");
+    striped.seal_recovery();
+    auto balanced = striped.grant(0, 150 * unit, 150 * unit, unit, 2, false, 0, 0, 3);
+    require(balanced && balanced->striped && quota(*balanced) == 150 * unit && !striped.available_for_output(1, a) &&
+        striped.available_for_output(1, c) == 20 * unit, "a constrained stripe failed to use independent spare capacity");
     guaranteed.available = 5 * unit; guaranteed.reservations = {{"parent", 70 * unit}};
     a.backing = b.backing = {guaranteed};
     ScratchPool reserved({a}, 0);
@@ -167,6 +201,11 @@ void backing_capacity(fs::path const& directory)
         reserved.try_reserve_output(1, b, 15 * unit), "a newly added sibling spent an outstanding scratch or output grant twice");
     reserved.seal_recovery(); reserved.cancel(0);
     require(reserved.available_for_output(1, b) == 75 * unit, "unused reserved space did not return to the active child");
+    ScratchPool subtree({a, b}, 0);
+    require(subtree.try_reserve_output(0, a, 10 * unit), "subtree output reservation failed");
+    subtree.seal_recovery();
+    auto grant = subtree.grant(0, 100 * unit, unit, unit, 2, false, 0, 0, 2);
+    require(grant && quota(*grant) == 65 * unit, "a stripe reused the same parent dataset reservation");
 }
 
 void whole_file_placement(fs::path const& directory)

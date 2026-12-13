@@ -455,13 +455,17 @@ if kind == "batch":
         sys.exit(0)
     if row[4] == "gplot-v2-grouped":
         assert row[0] == "18" and row[9] == "2" and sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
+        if "--tier" in sys.argv and sys.argv[sys.argv.index("--tier") + 1] == "compact":
+            assert sys.argv[sys.argv.index("--generation-overlap") + 1] == "on"
+            Path(row[8]).write_bytes(b"mismatch" if failure == "group-compact-parity" else b"group")
+            sys.exit(0)
         Path(row[8]).write_bytes(b"group")
         if "--generation-overlap" in sys.argv:
             assert sys.argv[sys.argv.index("--max-vram") + 1] == "145M"
             auto = sys.argv[sys.argv.index("--generation-overlap") + 1] == "auto"
             if auto and failure == "group-pin-refused":
                 print("[grow-gpu-timing] event=host-output-allocation member=0 end_ns=1 status=failed")
-            events = (("generation-borrowed", "output-borrowed") if auto and failure in ("correctness", "shared-correctness")
+            events = (("generation-borrowed", "output-borrowed") if auto and failure in ("group-compact-parity", "correctness", "shared-correctness")
                       else ("generation-tiled",))
             for member in (1, 2):
                 for event in events:
@@ -558,6 +562,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("correctness", "complete", None, None),
              ("group-always-tiled", "group-auto", "RuntimeError", None),
              ("group-pin-refused", "complete", None, None),
+             ("group-compact-parity", "group-compact", "RuntimeError", None),
              ("group-low-host", "complete", None, None),
              ("group-low-budget", "complete", None, None),
              ("shared-low-host", "complete", None, None),
@@ -636,7 +641,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             device_batches = sum(call[0] == "batch" and "--cpu-workers" not in call for call in calls)
             host_cap_checks = int(suite in ("quick", "correctness"))
             assert sum(sample["stage"] == "tiny-host-budget" for sample in samples) == host_cap_checks
-            assert device_batches == tier_runs + 2 + host_cap_checks + (3 if group_ran else 0)
+            assert device_batches == tier_runs + 2 + host_cap_checks + (4 if group_ran else 0)
             proof_runs = [call for call in calls if call[0] == "verify"]
             controls = [call for call in proof_runs if Path(call[1]).name == "reference.plot2"]
             assert [call[call.index("--devices") + 1] for call in controls] == ["cpu", "cpu", "gpu0"]

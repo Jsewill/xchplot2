@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <utility>
 
 namespace pos2gpu {
 
@@ -63,6 +64,14 @@ void cub_sort_pairs_u32_u64(
     uint64_t* vals_in, uint64_t* vals_out,
     uint64_t count,
     int begin_bit, int end_bit);
+
+// Packed T2 keys carry Xbits in the low word. Return the actual sorted
+// key and value buffers so the caller can reuse the other two immediately.
+std::pair<uint64_t*, uint64_t*> cub_sort_pairs_u64_u64(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint64_t* keys_in, uint64_t* keys_out,
+    uint64_t* vals_in, uint64_t* vals_out,
+    uint64_t count, int begin_bit, int end_bit);
 
 // CUB segmented radix sort of (key, value) pairs. Sorts each of
 // num_segments contiguous ranges of the (keys_in, vals_in) arrays

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/AesFixslice.hpp"
 #include "gpu/MatchDispatch.hpp"
 #include "gpu/MatchKernelCommon.cuh"
 #include "host/PoolSizing.hpp"
@@ -124,10 +125,19 @@ bool local_match_pairs_fit(sycl::device const& device)
             4 * 256 * sizeof(uint32_t) + match_pair_capacity * sizeof(MatchPair<Word>) + sizeof(uint32_t);
 }
 
+inline bool supports_paired_matches(sycl::device const& device)
+{
+    auto const backend = device.get_backend();
+    return (backend == sycl::backend::level_zero || backend == sycl::backend::hip) &&
+        !device.get_info<sycl::info::device::host_unified_memory>() && local_match_pairs_fit<uint64_t>(device);
+}
+
 inline bool supports_match_targets(sycl::device const& device, int k)
 {
     auto const backend = device.get_backend();
-    return k == 28 && (backend == sycl::backend::cuda || backend == sycl::backend::hip) &&
+    if (k != 28) return false;
+    if (supports_paired_matches(device)) return true;
+    return (backend == sycl::backend::cuda || backend == sycl::backend::hip) &&
         device.get_info<sycl::info::device::local_mem_size>() >=
             16 * 256 * sizeof(uint32_t) + match_pair_capacity * sizeof(MatchPair<uint64_t>) + sizeof(uint32_t);
 }
@@ -149,6 +159,8 @@ inline uint32_t match_key_at(Row const* rows, uint64_t i)
     else return rows[i].match_info;
 }
 
+enum class MatchKernel { Tables, Replicated, Paired };
+
 // Exact batches stay within one section so the right-side buckets are
 // contiguous. A row owns all targets after its predecessor through its
 // own key. Equal adjacent keys leave the first offset intact. The extra
@@ -158,11 +170,15 @@ void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t
                           Row const* rows, uint64_t row_start, uint64_t const* coarse, uint64_t const* fine,
                           uint32_t* targets, uint32_t keys, int section_bits, int target_bits, Submit submit)
 {
-    auto const limits = match_dispatch_limits(left_groups, 0,
-        q.get_device().get_backend() == sycl::backend::level_zero);
+    auto const device = q.get_device();
+    bool const paired = supports_paired_matches(device);
+    auto const limits = match_dispatch_limits(left_groups, 0, device.get_backend() == sycl::backend::level_zero);
     if (!targets) {
         for_match_buckets(begin, end, limits.buckets, [&](uint32_t first, uint32_t count) {
-            q.submit([&](sycl::handler& h) { submit(h, first, count, fine); }).wait();
+            q.submit([&](sycl::handler& h) {
+                if (paired) submit.template operator()<MatchKernel::Paired>(h, first, count, fine);
+                else submit.template operator()<MatchKernel::Tables>(h, first, count, fine);
+            }).wait();
         });
         return;
     }
@@ -185,10 +201,24 @@ void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t
         });
         q.submit([&](sycl::handler& h) {
             h.depends_on(built);
-            submit(h, begin, count, targets);
+            // Discrete Level Zero and HIP devices hash two inputs together
+            // without AES tables. CUDA benefits from replicated tables.
+            if (paired) submit.template operator()<MatchKernel::Paired>(h, begin, count, targets);
+            else submit.template operator()<MatchKernel::Replicated>(h, begin, count, targets);
         }).wait();
         begin += count;
     }
+}
+
+template<class Row, class Index>
+inline Index match_lower_bound(Row const* rows, Index lo, Index hi, uint32_t key)
+{
+    while (lo < hi) {
+        auto const mid = lo + ((hi - lo) >> 1);
+        if (match_key_at(rows, mid) < key) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
 }
 
 template<class Offset, class Row, class Visit>
@@ -202,17 +232,154 @@ inline void visit_matching_rows(Offset const* index, Row const* rows, uint64_t r
         for (uint32_t r = index[i]; r < end; ++r) visit(r);
     } else {
         uint32_t const i = (bucket << fine_bits) | (target >> (target_bits - fine_bits));
-        uint64_t lo = index[i] - row_start;
+        uint64_t const lo = index[i] - row_start;
         uint64_t const end = index[i + 1] - row_start;
-        uint64_t hi = end;
         uint32_t const key = (bucket << target_bits) | target;
-        while (lo < hi) {
-            auto const mid = lo + ((hi - lo) >> 1);
-            if (match_key_at(rows, mid) < key) lo = mid + 1;
-            else hi = mid;
-        }
-        for (uint64_t r = lo; r < end && match_key_at(rows, r) == key; ++r) visit(r);
+        auto const first = match_lower_bound(rows, lo, end, key);
+        for (uint64_t r = first; r < end && match_key_at(rows, r) == key; ++r) visit(r);
     }
+}
+
+// Dispatch ranges use 256-row units, including T1's strength-dependent splits.
+struct PairedMatchRange {
+    uint64_t const* offsets;
+    uint32_t first_bucket, keys, first_group, groups;
+    int target_bits;
+    uint32_t target_mask;
+};
+
+// Both indexes describe contiguous runs of equal keys. Only the prefix
+// lookup needs the right-hand rows and the origin of the current slice.
+template<class Offset, class Row>
+auto paired_match_lookup(Offset const* index, Row const* rows, uint64_t row_start,
+                         int section_bits, int fine_bits)
+{
+    if constexpr (std::is_same_v<Offset, uint32_t>) {
+        return [=](PairedMatchRange range, uint32_t batch, uint32_t target, uint32_t& first, uint32_t& last) {
+            auto const i = (batch << range.target_bits) | target;
+            first = index[i];
+            last = index[i + 1];
+        };
+    } else {
+        return [=](PairedMatchRange range, uint32_t batch, uint32_t target, uint32_t& first, uint32_t& last) {
+            auto const bucket = range.first_bucket + batch;
+            auto const right = matching_section_r(bucket / range.keys, section_bits) * range.keys + bucket % range.keys;
+            auto const shift = range.target_bits - fine_bits;
+            auto const i = (right << fine_bits) | (target >> shift);
+            auto const key = (right << range.target_bits) | target;
+            auto lo = static_cast<uint32_t>(index[i] - row_start);
+            auto const end = static_cast<uint32_t>(index[i + 1] - row_start);
+            auto hi = end;
+            // With about one row per key, a key difference predicts a
+            // useful step. Each probe also tightens the exact lower-bound
+            // interval. Finish by bisection on skewed or duplicate keys.
+            // k <= 28 keeps row positions plus key differences in int32.
+            int guess = lo + (target & ((1u << shift) - 1));
+            for (int step = 0; step < 8 && lo < hi; ++step) {
+                uint32_t const mid = sycl::clamp(guess, int(lo), int(hi - 1));
+                auto const value = match_key_at(rows, mid);
+                if (value < key) lo = mid + 1;
+                else hi = mid;
+                guess = int(mid) + int(key) - int(value);
+            }
+            first = match_lower_bound(rows, lo, hi, key);
+            last = first;
+            while (last < end && match_key_at(rows, last) == key) ++last;
+        };
+    }
+}
+
+template<uint32_t Table, class Lookup, class Left, class Right, class LeftMeta, class RightMeta, class Emit>
+void submit_fixsliced_matches(sycl::handler& h, uint32_t buckets, PairedMatchRange range, Lookup lookup,
+                              AesHashKeys const& keys, int extra_rounds_bits, Left left, Right right,
+                              LeftMeta left_meta, RightMeta right_meta, Emit emit)
+{
+    // Keeping even T1's x values in the 64-bit pairing layout avoids
+    // register spills on Xe2. The 256 pairs occupy 4 KiB in every table.
+    using Pair = MatchPair<uint64_t>;
+    constexpr unsigned lanes = match_threads / 4;
+    constexpr uint32_t batch = 2 * lanes;
+    constexpr uint32_t capacity = 2 * batch;
+    constexpr uint32_t tile = 4 * match_threads;
+    static_assert(2 * lanes <= (UINT32_MAX - batch) / (capacity + 1));
+    size_t const tiles = (size_t{range.groups} * match_threads + tile - 1) / tile;
+    auto const expanded = fixslice::prepare(keys);
+    sycl::local_accessor<Pair, 1> pairs{sycl::range<1>{capacity}, h};
+    sycl::local_accessor<uint32_t, 1> used{sycl::range<1>{1}, h};
+    sycl::nd_range<2> grid{sycl::range<2>{buckets, tiles * lanes},
+                           sycl::range<2>{1, lanes}};
+    h.parallel_for(grid, [=](sycl::nd_item<2> it) {
+        auto const lane = it.get_local_id(1);
+        auto test = [&](Pair a, Pair b, bool both) {
+            auto const hashes = fixslice::hash<kAesPairingRounds>(
+                expanded, left_meta(a.left), right_meta(a.right),
+                left_meta(b.left), right_meta(b.right), extra_rounds_bits);
+            emit(a, hashes.first);
+            if (both) emit(b, hashes.second);
+        };
+
+        uint32_t const bucket = range.first_bucket + it.get_group(0);
+        auto const section = bucket / range.keys;
+        auto const key = bucket % range.keys;
+        auto const start = range.offsets[section * range.keys] + uint64_t{range.first_group} * match_threads;
+        uint64_t const first = start + it.get_group(1) * tile;
+        auto const limit = sycl::min(first + tile, start + uint64_t{range.groups} * match_threads);
+        auto const end = sycl::min(range.offsets[(section + 1) * range.keys], limit);
+
+        // Keep the tail of an incomplete batch in the local ring. Only the
+        // last block in this tile needs a partially occupied pairing pass.
+        uint32_t head = 0, carried = 0;
+        #pragma unroll 1
+        for (auto block = first; block < end; block += batch) {
+            auto const l = block + 2 * lane;
+            bool const final = block + batch >= end;
+            uint64_t a = 0, b = 0;
+            uint32_t begin0 = 0, end0 = 0, begin1 = 0, end1 = 0;
+            if (l < end) {
+                a = left(l);
+                b = l + 1 < end ? left(l + 1) : a;
+                auto const low = Table | (uint64_t{key} << 32);
+                auto const hashes = fixslice::hash<kAesMatchingTargetRounds>(
+                    expanded, low, left_meta(a), low, left_meta(b), extra_rounds_bits);
+                lookup(range, it.get_group(0), hashes.first.r[0] & range.target_mask, begin0, end0);
+                if (l + 1 < end)
+                    lookup(range, it.get_group(0), hashes.second.r[0] & range.target_mask, begin1, end1);
+            }
+            // Reserve one contiguous range per target. If a duplicate run
+            // exceeds the tile, keep each lane's cursor and drain another
+            // tile together. Capping reservations at capacity + 1 preserves
+            // the overflow signal without letting the counter wrap.
+            for (;;) {
+                if (lane == 0) used[0] = carried;
+                it.barrier(sycl::access::fence_space::local_space);
+                auto stage = [&](uint64_t value, uint32_t& begin, uint32_t last) {
+                    if (begin == last) return;
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                        sycl::access::address_space::local_space> count{used[0]};
+                    auto const slot = count.fetch_add(sycl::min(last - begin, capacity + 1));
+                    for (uint32_t j = slot; j < capacity && begin < last; ++j)
+                        pairs[(head + j) % capacity] = {value, right(begin++)};
+                };
+                stage(a, begin0, end0);
+                stage(b, begin1, end1);
+                it.barrier(sycl::access::fence_space::local_space);
+                auto const total = used[0];
+                auto const n = sycl::min(total, capacity);
+                auto const drain = final ? n : n - n % batch;
+                for (uint32_t i = 2 * lane; i < drain; i += batch) {
+                    // head advances by whole batches until the final drain,
+                    // so adjacent partners never straddle the end of the ring.
+                    auto const j = (head + i) % capacity;
+                    bool const both = i + 1 < drain;
+                    test(pairs[j], pairs[both ? j + 1 : j], both);
+                }
+                carried = n - drain;
+                head = (head + drain) % capacity;
+                it.barrier(sycl::access::fence_space::local_space);
+                if (total <= capacity) break;
+            }
+        }
+    });
 }
 
 // The search visits zero or more exact pairs per lane. Redistributing them

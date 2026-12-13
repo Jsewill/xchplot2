@@ -172,18 +172,23 @@ public:
     {
         std::lock_guard lock(mutex_);
         size_t const root = add_root(std::move(directory), false);
-        auto& filesystem = fs_for(root); uint64_t room = free_bytes(filesystem);
+        // A queued farm output may wait for temporary grants made by this
+        // run, including those drawing on a sibling's shared backing pool.
+        // Restored grants can belong to preserved or offline jobs.
+        std::vector<uint64_t> reserved;
+        if (after_fresh_scratch)
+        {
+            reserved = reservations();
+            for (auto const& entry : owners_) if (!entry.restored)
+                for (size_t i = 0; i < entry.roots.size(); ++i)
+                    reserved[roots_[entry.roots[i]].filesystem] -= entry.external.scratch[i].capacity_bytes;
+        }
+        uint64_t room = free_bytes(fs_for(root), reserved);
         if (auto* entry = find(owner); entry && entry->output)
         {
             require(entry->output->root == root, "destination reservation directory changed");
             room = grow_add(room, entry->output->peak);
         }
-        // A queued farm output may wait for temporary grants made by this
-        // run. Restored grants can belong to preserved or offline jobs.
-        if (after_fresh_scratch) for (auto const& entry : owners_) if (!entry.restored)
-            for (size_t i = 0; i < entry.roots.size(); ++i)
-                if (roots_[entry.roots[i]].filesystem == roots_[root].filesystem)
-                    room = grow_add(room, entry.external.scratch[i].capacity_bytes);
         return room;
     }
     uint64_t available_for_output(uint64_t owner, std::filesystem::path const& directory, bool after_fresh_scratch = false)
@@ -280,7 +285,7 @@ public:
             "fresh scratch requires an idle destination reservation");
         ExternalConfig external; external.segment_bytes = segment_bytes; external.fan_in = fan_in;
         bind_runtime(external);
-        std::vector<size_t> selected; std::vector<size_t> seen;
+        std::vector<size_t> selected;
         std::vector<size_t> order, ssds;
         order.reserve(roots_.size()); ssds.reserve(roots_.size());
         for (size_t i = 0; i < roots_.size(); ++i)
@@ -360,6 +365,9 @@ public:
         }
         uint64_t const extent = std::min(segment_bytes, read_buffer_bytes ? std::max(uint64_t(1), read_buffer_bytes / 8) : segment_bytes);
         size_t const width = std::min<uint64_t>(parallel_roots, std::max<uint64_t>(1, desired / extent));
+        // Price the whole grant against a private copy of the ledger. Each
+        // root consumes shared backing before we consider the next one.
+        auto reserved = reservations();
         std::vector<std::pair<size_t, uint64_t>> shares;
         if (probe_slots > 1 && width > 1)
         {
@@ -367,8 +375,12 @@ public:
             // trial. Give it a second HDD only from its share after reserving
             // destinations for the other receivers and their output writers.
             auto const slots = std::max(open_slots, probe_slots);
-            shares = rotating_shares(owner, destination, order, desired, segment_bytes, automatic, 2, slots, successor_rate);
-            if (shares.size() != 2 || shares.front().second + shares.back().second < minimum) shares.clear();
+            shares = rotating_shares(owner, destination, order, desired, segment_bytes, automatic, 2, slots, successor_rate, reserved);
+            if (shares.size() != 2 || shares.front().second + shares.back().second < minimum)
+            {
+                for (auto [i, quota] : shares) reserved[roots_[i].filesystem] -= quota;
+                shares.clear();
+            }
         }
         if (probe_slots && shares.empty())
         {
@@ -387,11 +399,11 @@ public:
         if (parallel_roots > 1)
         {
             if (shares.empty()) shares = rotating_shares(owner, destination, order, desired, segment_bytes,
-                automatic, probe_slots ? 1 : width, open_slots, successor_rate);
+                automatic, probe_slots ? 1 : width, open_slots, successor_rate, reserved);
             for (auto [i, quota] : shares)
             {
                 auto const& root = roots_[i]; root.value.check();
-                selected.push_back(i); seen.push_back(root.filesystem);
+                selected.push_back(i);
                 external.scratch.push_back({root.value.directory, quota}); remaining -= quota;
             }
             external.striped = selected.size() > 1;
@@ -405,16 +417,17 @@ public:
             if (!remaining) break;
             auto const& root = roots_[i];
             if (probe_slots && !root.value.device.nonrotating && !selected.empty()) continue;
-            if (!root.grantable || std::find(seen.begin(), seen.end(), root.filesystem) != seen.end()) continue;
+            if (!root.grantable || reserved[root.filesystem] != filesystems_[root.filesystem].reserved) continue;
             bool const cold_rotating = automatic && !measured && !root.value.device.nonrotating;
             if (speed != unsigned(cold_rotating)) continue;
             if (automatic && destination.nonrotating && !root.value.device.drives.empty() &&
                 !root.value.device.nonrotating && (!write_cost[i] || write_cost[i] >= destination_cost)) continue;
             if (shared_rotating(i, owner) != sharing) continue;
-            seen.push_back(root.filesystem); root.value.check();
+            root.value.check();
             if (segment_bytes > root.value.file_limit) continue;
-            uint64_t const quota = std::min(remaining, grant_room(i)) / root.value.alignment * root.value.alignment;
+            uint64_t const quota = std::min(remaining, grant_room(i, reserved)) / root.value.alignment * root.value.alignment;
             if (!quota) continue;
+            reserved[root.filesystem] += quota;
             selected.push_back(i); external.scratch.push_back({root.value.directory, quota}); remaining -= quota;
         }
         if (desired - remaining < minimum) return {};
@@ -559,14 +572,14 @@ public:
         for (auto const& root : roots_)
         {
             bytes = grow_add(bytes, root.value.directory.capacity() + 1 + group_grow::storage_snapshot_bytes(root.value.device) - sizeof(StorageDevice));
-            // One in-progress grant can own selected/seen tables and both
+            // One in-progress grant can own a selection and both
             // candidate/result grant arrays before their storage is moved.
-            bytes = grow_add(bytes, 8 * sizeof(size_t) + 3 * sizeof(long double) + sizeof(WriteQueue) +
+            bytes = grow_add(bytes, 7 * sizeof(size_t) + 3 * sizeof(long double) + sizeof(WriteQueue) +
                 2 * sizeof(ScratchGrant) + 2 * (root.value.directory.capacity() + 1));
         }
         for (auto const& filesystem : filesystems_)
         {
-            bytes = grow_add(bytes, filesystem.name.capacity() + 1 + filesystem.backing.capacity() * sizeof(BackingCapacity));
+            bytes = grow_add(bytes, sizeof(uint64_t) + filesystem.name.capacity() + 1 + filesystem.backing.capacity() * sizeof(BackingCapacity));
             for (auto const& backing : filesystem.backing)
             {
                 bytes = grow_add(bytes, backing.pool.capacity() + 1 + backing.reservations.capacity() * sizeof(BackingCapacity::Reservation));
@@ -610,7 +623,15 @@ private:
     std::shared_ptr<DiskIoGovernor> io_governor_;
     std::shared_ptr<DiskIoGovernor> bandwidth_;
     mutable std::mutex mutex_;
-    uint64_t backing_room(Filesystem const& filesystem) const
+    std::vector<uint64_t> reservations() const
+    {
+        std::vector<uint64_t> result; result.reserve(filesystems_.size());
+        for (auto const& filesystem : filesystems_) result.push_back(filesystem.reserved);
+        return result;
+    }
+    uint64_t reserved_bytes(Filesystem const& filesystem, std::span<uint64_t const> reserved) const
+    { return reserved.empty() ? filesystem.reserved : reserved[&filesystem - filesystems_.data()]; }
+    uint64_t backing_room(Filesystem const& filesystem, std::span<uint64_t const> reservations = {}) const
     {
         uint64_t room = filesystem.budget;
         for (auto const& backing : filesystem.backing)
@@ -624,11 +645,12 @@ private:
                 {
                     if (share.available) reported = std::min(reported.value_or(UINT64_MAX), *share.available);
                     visible = std::max(visible, share.physical(share.unreserved(other.budget)));
+                    auto const bytes = reserved_bytes(other, reservations);
                     if (!share.reservations.empty())
-                        reserved.push_back({&share, &other == &filesystem ? other.budget : other.reserved});
+                        reserved.push_back({&share, &other == &filesystem ? other.budget : bytes});
                     else if (&other != &filesystem)
                     {
-                        auto const allocated = share.physical(other.reserved - std::min(other.reserved, share.committed));
+                        auto const allocated = share.physical(bytes - std::min(bytes, share.committed));
                         used += std::min(allocated, UINT64_MAX - used);
                     }
                 }
@@ -644,10 +666,10 @@ private:
         }
         return room;
     }
-    uint64_t free_bytes(Filesystem const& filesystem) const
+    uint64_t free_bytes(Filesystem const& filesystem, std::span<uint64_t const> reserved = {}) const
     {
-        auto const room = backing_room(filesystem);
-        return filesystem.headroom_available ? room - std::min(room, filesystem.reserved) : 0;
+        auto const room = backing_room(filesystem, reserved);
+        return filesystem.headroom_available ? room - std::min(room, reserved_bytes(filesystem, reserved)) : 0;
     }
     Filesystem& fs_for(size_t root) { return filesystems_[roots_[root].filesystem]; }
     Owner* find(uint64_t id)
@@ -729,17 +751,22 @@ private:
     }
     static bool overlap(StorageDevice const& left, StorageDevice const& right)
     { return storage_may_overlap(left, right); }
-    uint64_t grant_room(size_t i) const
+    uint64_t grant_room(size_t i, std::span<uint64_t const> reserved = {}) const
     {
         auto const& fs = filesystems_[roots_[i].filesystem]; auto const alignment = roots_[i].value.alignment;
-        uint64_t room = free_bytes(fs);
-        if (capacity_) room = std::min(room, capacity_ - std::min(capacity_, fs.scratch));
+        uint64_t room = free_bytes(fs, reserved);
+        if (capacity_)
+        {
+            auto const scratch = fs.scratch + (reserved_bytes(fs, reserved) - fs.reserved);
+            room = std::min(room, capacity_ - std::min(capacity_, scratch));
+        }
         return room / alignment * alignment;
     }
     // Reserve the spindles needed by simultaneous output writers and balance
     // the remaining drives by throughput before splitting a capacity grant.
     std::vector<std::pair<size_t, uint64_t>> rotating_shares(uint64_t owner, StorageDevice const& destination,
-        std::span<size_t const> order, uint64_t desired, uint64_t segment_bytes, bool automatic, size_t width, size_t open_slots, long double successor_rate) const
+        std::span<size_t const> order, uint64_t desired, uint64_t segment_bytes, bool automatic, size_t width, size_t open_slots,
+        long double successor_rate, std::span<uint64_t> reserved) const
     {
         struct Candidate { size_t root; uint64_t room; long double rate; bool lookup_pressure, spare, cold_zoned; };
         std::vector<Candidate> disks;
@@ -931,10 +958,20 @@ private:
             auto const& disk = disks[i];
             auto const& root = roots_[disk.root];
             uint64_t const share = i + 1 == disks.size() ? remaining : uint64_t(remaining * (disk.rate / total_rate));
-            uint64_t const quota = std::min(disk.room, share) / root.value.alignment * root.value.alignment;
+            uint64_t const quota = std::min(grant_room(disk.root, reserved), share) / root.value.alignment * root.value.alignment;
             total_rate -= disk.rate;
             if (!quota) continue;
+            reserved[root.filesystem] += quota;
             shares.emplace_back(disk.root, quota); remaining -= quota;
+        }
+        // A late stripe may lose room to an earlier sibling. Try the
+        // remaining capacity on the selected disks before borrowing others.
+        for (auto& [index, quota] : shares)
+        {
+            if (!remaining) break;
+            auto const& root = roots_[index];
+            auto const extra = std::min(remaining, grant_room(index, reserved)) / root.value.alignment * root.value.alignment;
+            quota += extra; reserved[root.filesystem] += extra; remaining -= extra;
         }
         return shares;
     }

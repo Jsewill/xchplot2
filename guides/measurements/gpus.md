@@ -4,6 +4,315 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 13 RTX 4090 tier comparison
+
+Automatic selection chose Pool. The table shows one SYCL GPU worker
+on an RTX 4090 with 24 GiB of VRAM and a Core Ultra 7 270K Plus. Each
+Linux run wrote ten k28 strength-2 single-member plots to RAM after one
+excluded warmup. The host RAM limit was 14 GiB. CPU plotting and disk
+spill were off. The desktop shared the GPU during these runs.
+
+| Tier | Mean (s/plot) | Shortest–longest interval (s) |
+|---|---:|---:|
+| Pool (auto) | 1.000 | 0.972–1.041 |
+| Plain | 1.206 | 1.181–1.224 |
+| Compact | 1.452 | 1.410–1.468 |
+| Minimal | 2.699 | 2.630–2.936 |
+| Tiny | 3.671 | 3.599–3.705 |
+| Pinned | 3.659 | 3.610–3.682 |
+
+Tiny averaged **3.643 s/plot** in a separate ten-plot repeat. The driver
+reported a peak increase of 1,148 MiB against a 1,292 MiB allowance. One
+repeat with other GPU clients starting exceeded the strict memory check.
+That check measures the change across the whole GPU. For a reproducible
+comparison, keep other GPU workloads steady throughout the run.
+
+In earlier ten-plot runs on this machine, Tiny averaged **3.903 s/plot**
+and Pinned **3.880**. The updated pipeline overlaps transfers in opposite
+directions and can give the host sort more threads within the worker's CPU
+allowance. These times measure steady output. A farm fill also
+has to assemble each group and publish it on the destination drive.
+
+## December 13 SYCL tier comparison
+
+**Auto chose the fastest tier on all three GPUs.** If you need to leave
+VRAM free for another application, use `--max-vram` and let the plotter
+select the tier. Lower tiers can use more host RAM.
+
+The table shows **seconds per completed plot, earlier build → updated
+build**. Each Linux run published ten k28 strength-2 single-member plots
+to tmpfs after one excluded warmup. CPU plotting was off. Each worker
+could use up to 24 GiB of host RAM, subject to available memory.
+
+| Tier | RTX 3070, 8 GiB | RX 6700 XT, 12 GiB | Arc B580, 12 GiB |
+|---|---:|---:|---:|
+| Pool (auto) | 3.559 → 3.482 | 7.044 → 3.769 | 4.527 → 4.419 |
+| Plain | 4.012 → 3.946 | 7.374 → 4.117 | 4.701 → 4.628 |
+| Compact | 4.764 → 4.200 | 8.189 → 4.452 | 6.086 → 5.351 |
+| Minimal | 8.760 → 5.537 | 12.111 → 5.756 | 8.481 → 7.439 |
+| Tiny | 14.449 → 7.067 | 13.370 → 8.201 | 11.442 → 10.100 |
+| Pinned | 13.602 → 7.059 | 13.527 → 8.192 | 11.453 → 10.077 |
+
+- **RTX 3070**. The largest reduction was on Tiny, which took
+  about half as long. Compact used 6,328 MiB of VRAM at peak and Minimal
+  used 3,982 MiB, measured by the drop in driver-reported free memory.
+- **RX 6700 XT**. Processing hashes in pairs and writing adjacent sorted
+  rows together helped every tier. The earlier Pool run shown here was
+  a repeat. The first run averaged 8.387 s/plot.
+- **Arc B580**. The [earlier runs](#arc-b580-after-the-matching-and-merge-changes)
+  used NVMe scratch on the three smallest tiers. These tiers now fit in
+  RAM on the same machine with one output slot and a modeled 10.60 GiB
+  host memory peak. Tiny and Pinned shared the output buffer with the
+  first table after matching finished.
+
+The updated Arc Minimal result is a repeat with a populated kernel cache.
+The first ten averaged **10.173 s/plot** and ranged from 7.377 to 26.731 s.
+The runtime reported new kernel compilation. The repeat ranged from 7.378
+to 7.545 s. For short jobs, allow time for compilation even after warmup.
+
+Two later Tiny runs that compiled new kernels averaged 11.658 and
+10.940 s/plot. Rerunning the latter build with the kernels cached took
+10.074 s/plot (10.023–10.167 s).
+
+### Compact group publication
+
+With [generation overlap](../construction.md), the GPU can start the
+next member while a CPU worker hashes the previous one for recovery.
+These times include assembling and publishing the group to RAM.
+
+| GPU | Members | Sequential (s/group) | Overlapped (s/group) | Overlapped (s/member) |
+|---|---:|---:|---:|---:|
+| RX 6700 XT | 4 | 27.14 | 23.96 | 5.99 |
+| Arc B580 | 2 | 15.51 | 14.39 | 7.20 |
+
+Each pair used the same k28 strength-2 group with `batch`, the Compact
+tier, compact member storage and phase timing enabled. The table shows
+one repeat per setting with cached kernels. On the first pass, which
+included compilation, the Radeon went from 27.26 to 26.83 seconds and
+the Arc from 15.49 to 16.21 seconds. The output files matched in each
+pair.
+
+### What limits throughput on Pool?
+
+The hash calculation alone would take about **2.5–2.7 seconds** per
+k28 strength-2 plot at the best sustained rates measured below. Matching
+also needs to find candidates, sort them and transfer the results. A
+faster destination cannot remove these costs.
+
+| GPU | Hashes/s (billions) | Hashing alone (s) | Sequential VRAM traffic (GB/s) | GPU to host (GB/s) |
+|---|---:|---:|---:|---:|
+| RTX 3070 | 2.71 | 2.47 | 407 | 24.6 |
+| RX 6700 XT | 2.52 | 2.67 | 328 | 28.6 |
+| Arc B580 | 2.51 | 2.68 | 396 | 11.3 |
+
+Hashing, memory traffic and transfers were timed separately. For hashing, the
+fastest tested kernel on each GPU processed 2²⁵ inputs per run. The
+median of six runs after two warmups, multiplied by 200, estimates the
+time for [about 25 × 2²⁸ hashes](#arc-b580-after-the-matching-and-merge-changes).
+Actual candidate counts vary. These rates describe the tested kernels
+and hardware, so they do not establish a theoretical speed limit.
+
+## Arc B580 after the matching and merge changes
+
+In the earlier December 13 runs on the 12 GiB Arc B580, `--tier auto` chose Pool
+and averaged **4.527 s/plot**, about **795 plots per hour**. On the same
+host, the preceding build averaged 4.701 s/plot. Batching more independent
+hashes and keeping partial matches for the next batch increased throughput
+by **3.8%**.
+
+**Minimal** averaged **8.481 s/plot** and used less than 4 GiB of VRAM.
+This build sorted the initial table and match indices on the GPU and kept the
+sorted X-bits there. Scratch traffic fell from 4 to 2 GiB per plot.
+Compared with the earlier 11.628-second repeat, each plot took **27% less
+time**.
+
+### December 13, 2026
+
+Each row covers ten k28 strength-2 plots written to RAM after one
+excluded warmup on the same Linux host. CPU plotting was off. Peak VRAM
+is the largest observed drop in free device memory.
+
+| Tier | Seconds per plot | Interval range (s) | Peak VRAM (MiB) | Scratch reads + writes (GiB/plot) |
+|---|---:|---:|---:|---:|
+| Pool (auto) | 4.527 | 4.494–4.545 | 8,417 | 0 |
+| Plain | 4.701 | 4.691–4.713 | 8,450 | 0 |
+| Compact | 6.086 | 6.072–6.092 | 6,354 | 0 |
+| Minimal | 8.481 | 8.447–8.648 | 3,965 | 2 |
+| Tiny | 11.442 | 11.417–11.479 | 1,360 | 5 |
+| Pinned | 11.453 | 11.395–11.481 | 1,410 | 5 |
+
+Pool, Plain and Compact chose their own output buffering. Minimal, Tiny
+and Pinned used one output slot and local NVMe scratch. Tiny and Pinned
+reused idle metadata buffers and spilled only X-bits. That cut temporary
+writes from 6 to 2 GiB per plot and reads from 9 to 3 GiB. The amount
+depends on [available host RAM](../hardware.md#memory-requirements).
+
+### Wider sort on December 12
+
+Pool averaged **4.716 s/plot** with the six-bit sort. A repeat of the
+four-bit build on the same host averaged 4.961 s/plot. That's **5.2% more
+plots per hour** with the wider sort.
+
+Each average covers **ten k28 strength-2 plots** published to RAM after
+one excluded warmup. All runs used the same Linux host on December 12,
+2026 with CPU plotting off. Lower times are faster.
+
+| Tier | Four-bit sort (s/plot) | Six-bit sort (s/plot) | Six-bit intervals (s) | Peak VRAM (MiB) | Scratch reads + writes (GiB/plot) |
+|---|---:|---:|---:|---:|---:|
+| Pool (auto) | 4.961 | **4.716** | 4.702–4.728 | 8,417 | 0 |
+| Plain | 5.117 | **4.867** | 4.841–4.898 | 8,450 | 0 |
+| Compact | 6.476 | **6.265** | 6.246–6.283 | 6,369 | 0 |
+| Minimal | 11.856 | 12.025 | 11.656–14.627 | 3,967 | 4 |
+| Tiny | 12.330 | 12.159 | 12.058–12.256 | 1,361 | 15 |
+| Pinned | 12.713 | 13.746 | 12.120–20.455 | 1,409 | 15 |
+
+The first three tiers used automatic output buffering. Minimal, Tiny
+and Pinned used one output slot and local NVMe scratch. The last two
+columns describe the six-bit runs. Peak VRAM is the largest observed
+drop in free device memory.
+
+**Minimal and Pinned varied between runs.** In a second ten-plot run,
+Minimal averaged **11.628 s/plot** (11.614–11.651) and Pinned averaged
+**12.460 s/plot** (12.034–15.400). Both repeats used the same scratch
+traffic per plot as the first runs. The variation was larger than the
+differences between sort versions, so these results don't establish a
+consistent speedup for those tiers.
+
+The wider sort processes 4,096 rows at a time on discrete Level Zero
+GPUs with room for 512 work-items and 34 KiB of local memory per group.
+Devices below either limit keep the four-bit sort. Both layouts use
+the same amount of GPU memory for the k28 sort buffers.
+
+In isolation, sorting 2²⁸ key and value pairs took 103 ms, down from
+144 ms. Sorting the same number of 56-bit fragments took 229 ms, down
+from 316 ms. These are the best of five trials after warmup, with the
+inputs already on the GPU.
+
+### Earlier Arc measurements
+
+These ten-plot runs used the same setup with the four-bit sort. The range
+and peak memory columns describe the paired hashing run.
+
+| Tier | [Earlier](#december-12-sycl-tier-comparison) | Matching and merge | Column sort | Paired hashing and buffer reuse | Interval range (s) | Peak VRAM (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Pool (auto) | 9.655 | 9.155 | 7.929 | **4.971** | 4.955–4.990 | 8,417 |
+| Plain | 11.756 | 9.314 | 8.050 | **5.117** | 5.109–5.123 | 8,449 |
+| Compact | 14.788 | 11.310 | 10.167 | **6.476** | 6.469–6.487 | 6,369 |
+| Minimal | 25.990 | 15.482 | 14.739 | **11.856** | 11.824–11.881 | 3,964 |
+| Tiny | 24.458 | 18.471 | 18.118 | **12.330** | 12.194–12.836 | 1,360 |
+| Pinned | 24.740 | 18.533 | 17.268 | **12.713** | 12.304–15.943 | 1,410 |
+
+The table shows the second Pool run. The first averaged 4.970 s/plot.
+
+The paired hashing build processes two independent AES inputs together on
+discrete Level Zero GPUs. It can reuse a writer buffer as soon as the
+previous file is finished. With the same VRAM budget, Tiny and Pinned
+also reuse the T3 buffer for earlier tables. On this host, scratch traffic
+fell from 24 to 15 GiB per plot, including both reads and writes.
+Forcing `--max-host-ram min` in a separate Tiny check moved an extra
+table to scratch. It used 5.08 GiB of space and transferred 25 GiB
+across repeated writes and reads.
+
+Pool, Plain and Compact can use [spare VRAM](../hardware.md#memory-requirements)
+to sort related data together. If the exact lookup table won't fit,
+the GPU uses a smaller index. At a 5,330 MiB cap, Compact averaged
+**9.398 s/plot** over three plots after warmup, with a 5,267 MiB peak.
+At that cap, the strength-2 and strength-3 plots each matched the CPU
+reference byte for byte. With enough VRAM for the larger index and sort
+buffer, Compact averaged **6.476 s/plot** at strength 2.
+
+**Minimal depends on host RAM.** The first run had 11,884 MiB
+available to the plotter and used a 2.03 GiB temporary file for the final
+merge. Subsequent runs reused existing buffers for that merge.
+The paired hashing run wrote about 2 GiB of other
+temporary data per plot. [An earlier run with the merge in RAM](#arc-b580-at-k28-strength-2)
+averaged 19.062 s/plot.
+
+### What limits Pool throughput?
+
+The three matching stages took **3.46 of 4.52 seconds** per plot in a
+separate three-plot run with phase timing enabled. Sorting the results of
+those stages took 0.56 seconds, down from 0.77 with the four-bit sort.
+Generating and sorting the initial table took 0.26 seconds. The final
+transfer to host RAM took 0.25 seconds. A faster PCIe link alone would
+change little here.
+
+The following estimate applies to the k28 strength-2 Pool implementation
+in that 4.527 s/plot run. It assumes successive phases on one GPU, full lanes
+and no stalls. The [B580 specifications](https://www.intel.com/content/www/us/en/products/sku/241598/intel-arc-b580-graphics/specifications.html)
+give 160 vector engines, 456 GB/s of memory bandwidth and PCIe 4.0 ×8.
+The GPU reached 2.85 GHz during the tests.
+
+| Work per member | Optimistic time | How it was estimated |
+|---|---:|---|
+| AES rounds | 2.62 s | About 6.71 billion hashes × 2,844 lane instructions at 7.30 trillion per second |
+| Radix sorts | 0.40 s | About 181 GB of key and value traffic at 456 GB/s |
+| Transfer of sorted fragments | 0.14 s | 2 GiB at 15.75 GB/s before PCIe packet overhead |
+
+Using unrounded times gives a **3.15 s/plot target**, or about 1,143 plots
+per hour. The measured 4.527 s/plot works out to 795 plots per hour, about
+**69.6% of that modeled rate**. Actual pair counts vary. The estimate
+omits bucket indexing, partial groups, synchronization and file writing.
+Different kernels or overlapping phases would change the target.
+
+Separate tests on this card measured 6.61 trillion 32-bit XOR and add
+operations per second, 396 GB/s of sequential device memory traffic
+and 11.35 GB/s from GPU to host. Using those rates gives **3.53 s/plot**
+as a second estimate. The actual kernels mix different instructions
+and include scattered memory accesses, so this is still optimistic.
+
+To reproduce the arithmetic, start with 2²⁸ inputs. Each of three
+matching tables probes four targets per input and averages one candidate
+per target. Including the initial hash gives about 25 × 2²⁸ hashes.
+The compiled match loops used 711 logic and rotate instructions for four
+rounds on two inputs. The initial hash loop used 4,266 for twelve inputs.
+Each hash takes 32 rounds. The model assumes each
+vector engine executes one instruction on sixteen 32-bit values per cycle
+using a [512-bit register](https://www.intel.com/content/www/us/en/docs/oneapi/optimization-guide-gpu/2025-2/intel-xe-gpu-architecture.html).
+
+The six-bit sort takes five passes on each of three 28-bit
+columns and ten on the 56-bit fragments, down from seven and fourteen.
+Counting histogram reads, scatter reads and writes, and the final fragment
+copy gives `5 × (20 + 28 + 36) + 10 × 24 + 16 = 676` bytes per input.
+Caching and nonsequential access affect the actual memory traffic.
+
+## December 12 SYCL tier comparison
+
+Each value is **mean seconds per completed plot**. Lower is faster.
+On December 12, 2026, four Linux hosts ran the same xchplot2 0.15.1
+development build. Each test used one GPU with CPU plotting off and
+published ten k28 strength-2 single-member files to tmpfs after one
+excluded warmup. The times include compression and publication.
+
+| Tier | RTX 4090 | RTX 3070 | RX 6700 XT | Arc B580 |
+|---|---:|---:|---:|---:|
+| Pool (auto) | 1.307 | 3.568 | 7.439 | 9.655 |
+| Plain | 1.389 | 4.139 | 7.416 | 11.756 |
+| Compact | 2.365 | 4.813 | 8.328 | 14.788 |
+| Minimal | 5.622 | 8.871 | 12.424 | 25.990 |
+| Tiny | 10.199 | 14.818 | 14.411 | 24.458 |
+| Pinned | 10.301 | 15.127 | 14.382 | 24.740 |
+
+Automatic selection chose Pool on all four GPUs. On the RX 6700 XT,
+Plain averaged 0.3% less time per plot than Pool. Their intervals
+overlapped at 7.224–8.121 s for Plain and 7.107–8.312 s for Pool.
+
+The host RAM ceiling was 24 GiB, subject to available memory. Tiny and
+Pinned used one output slot, as did Minimal on the Arc. Other runs used
+automatic output buffering.
+
+- Desktop applications also used the RTX 4090. Tiny and Pinned
+  used RAM-backed temporary files. AdaptiveCpp reported compiling a kernel
+  during the measured Pinned run. Its intervals ranged from 8.849 to 13.135 s.
+- The RTX 3070 and RX 6700 XT kept all temporary data in RAM.
+- On the Arc B580, Compact used RAM-backed temporary files. Minimal,
+  Tiny and Pinned used NVMe scratch. Minimal had a host RAM budget of
+  11,884 MiB and mapped a 2.03 GiB fragment table to NVMe. In an
+  [earlier Minimal test](#arc-b580-at-k28-strength-2) with 11,904 MiB,
+  the table fit in RAM and the run averaged 19.062 s/plot.
+
+[CPU-only results on the same hosts](processors.md#four-machine-cpu-comparison-with-ram-output)
+
 ## RTX 4090 matching at k28
 
 On December 11, 2026, an RTX 4090 on Linux (driver 620.85.02) wrote
@@ -38,10 +347,15 @@ xchplot2 bench -k 28 -s 2 -n 10 --warmup 1 --devices gpu0 --cpu-workers off \
 ## Direct matching by tier
 
 At k28, the SYCL build can use a table of offsets to find matching rows
-directly on NVIDIA and AMD GPUs. Pool first tries to reuse its sorting
+directly on NVIDIA, AMD and discrete Intel GPUs. Pool first tries to reuse its sorting
 workspace. When that is too small, Pool and the streaming tiers can use
 about 64 MiB of spare VRAM. If that space is unavailable, the original
 lookup paths still work. You can leave tier selection on `auto`.
+
+On discrete Intel GPUs with Level Zero, Tiny and Pinned can also use
+another 195 MiB at k28 strength 2 to collect fragments on the GPU and
+transfer them in batches. If only the offset table fits, the plotter
+still uses it. Neither optimization raises the minimum VRAM requirement.
 
 These Linux runs on December 11, 2026 compare **seconds per completed
 plot before → after** extending direct matching to streaming and smaller

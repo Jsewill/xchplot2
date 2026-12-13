@@ -88,11 +88,11 @@ struct Layout {
     uint32_t n, bound, buckets, block, query_rows, right_tile, heads;
     TablePages pages = TablePages::system;
 
-    Layout(unsigned size, unsigned threads) : k(size), bound(member_bound(k))
+    Layout(unsigned size, unsigned threads, bool large_buckets = false) : k(size), bound(member_bound(k))
     {
         if (!threads) throw std::invalid_argument("CPU plotting requires a thread grant");
         n = uint32_t{1} << k;
-        bucket_bits = std::clamp(k - 14u, 4u, 12u);
+        bucket_bits = std::clamp(k - 14u, 4u, large_buckets ? 11u : 12u);
         buckets = uint32_t{1} << bucket_bits;
         // Bound partly filled bucket tails and keep useful work per lane.
         lanes = std::min(threads, n / (buckets * 512));

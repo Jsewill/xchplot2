@@ -34,12 +34,24 @@ void sliced_match_targets(sycl::queue& q)
     assert(targets && twophase_bytes_held(q) == 9 * sizeof(uint32_t));
     assert(acquire_match_targets(q, 9) == targets);
     submit_match_buckets(q, 0, 2, 1, keys, origin, offsets, nullptr, targets, 4, 2, 3,
-        [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
+        [&]<MatchKernel Kernel>(sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
+            bool const level_zero = q.get_device().get_backend() == sycl::backend::level_zero;
+            assert(Kernel == (level_zero ? MatchKernel::Paired : MatchKernel::Replicated));
             assert(count == 1);
             h.memcpy(result + first * 9, index, 9 * sizeof(uint32_t));
         });
     constexpr std::array<uint32_t, 18> expected{0, 0, 2, 2, 2, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4};
     assert(std::equal(expected.begin(), expected.end(), result));
+    // Dropping the optional target index keeps paired hashing on discrete
+    // Level Zero GPUs. Other backends return to the normal table kernel.
+    submit_match_buckets(q, 0, 1, 1, keys, origin, offsets, offsets, nullptr, 4, 2, 3,
+        [&]<MatchKernel Kernel>(sycl::handler& h, uint32_t, uint32_t, auto const* index) {
+            assert(Kernel == (supports_paired_matches(q.get_device()) ? MatchKernel::Paired : MatchKernel::Tables));
+            h.memcpy(result, index + 8, sizeof(uint64_t));
+        });
+    uint64_t copied = 0;
+    q.memcpy(&copied, result, sizeof(copied)).wait_and_throw();
+    assert(copied == origin);
     sycl::free(result, q);
     sycl::free(keys, q);
     sycl::free(offsets, q);

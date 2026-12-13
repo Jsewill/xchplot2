@@ -3,13 +3,12 @@
 // and launch_sort_keys_u64 (u64 keys, the T3 shape, bits [0,2k)) at a
 // caller-chosen count, so the scan variants can be compared on any backend:
 //
-//   ./sycl_sort_bench [count] [iters]            # single-WG scan (default)
-//   ./sycl_sort_bench <count> 3 --scan parallel  # parallel scan (B580-unsafe)
+//   ./sycl_sort_bench [count] [iters]            # automatic scan
+//   ./sycl_sort_bench <count> 3 --scan parallel  # force block scan for large inputs
 //   ./sycl_sort_bench <count> 3 --scan serial    # serial control
 //   ./sycl_sort_bench <count> 3 --scan acpp      # AdaptiveCpp lookback
 //
-// The parity tests top out at 2^20 (scan_n=16384); a real k=28 plot sorts at
-// count~2^28 (scan_n~4.2M), where the tile-offset scan's parallelism actually
+// A k=28 plot sorts at count~2^28 (scan_n~4.2M), where scan parallelism
 // matters. Reports the min wall time over `iters` timed runs after one warmup.
 // Correctness is sycl_sort_parity's job — this only asserts is_sorted as a
 // guard against a broken A/B build.
@@ -66,7 +65,8 @@ double time_pairs(uint64_t count, int iters, int end_bit, bool& sorted_ok)
     for (int it = -1; it < iters; ++it) {   // it == -1 is an untimed warmup
         // keys_in is clobbered as scratch by the radix ping-pong, so re-seed.
         q.memcpy(d_ki, h_keys.data(), sizeof(uint32_t) * count);
-        q.memcpy(d_vi, h_vals.data(), sizeof(uint32_t) * count).wait();
+        q.memcpy(d_vi, h_vals.data(), sizeof(uint32_t) * count);
+        q.wait();  // Both uploads must finish before timing on an out-of-order queue.
         auto const t0 = clock_t_::now();
         pos2gpu::launch_sort_pairs_u32_u32(
             ds ? ds : reinterpret_cast<void*>(uintptr_t{1}), sb,

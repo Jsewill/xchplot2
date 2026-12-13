@@ -653,6 +653,28 @@ void broker_rotation(pool::TlsOptions tls)
         "an unavailable saved route starved an authenticated overflow broker");
 }
 
+void refresh_fairness()
+{
+    struct Route { bool healthy, retired = false; unsigned probes = 0; };
+    std::vector<std::shared_ptr<Route>> routes;
+    for (unsigned i = 0; i < 16; ++i) routes.push_back(std::make_shared<Route>(Route{i >= 8}));
+    size_t healthy = 0, all = 0;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        auto batch = refresh_routes(routes, 8, healthy, all);
+        require(batch.size() == 8 && std::count_if(batch.begin(), batch.end(), [](auto const& route)
+            { return route->healthy; }) >= 4, "refresh lost its healthy broker share");
+        for (auto const& route : batch) ++route->probes;
+    }
+    require(std::all_of(routes.begin(), routes.end(), [](auto const& route) { return route->probes; }),
+        "refresh skipped failed routes in a stable broker roster");
+    routes[3]->retired = true;
+    routes[4]->healthy = true;
+    for (auto const& route : routes) route->probes = 0;
+    for (size_t i = 0; i < routes.size(); ++i)
+        for (auto const& route : refresh_routes(routes, 1, healthy, all)) ++route->probes;
+    for (auto const& route : routes) require(bool(route->probes) != route->retired, "single-probe rotation skipped a route or contacted a retired broker");
+}
 void many_brokers(pool::TlsOptions tls)
 {
     tls.timeout_ms = 3000;
@@ -1233,7 +1255,7 @@ int main(int argc, char** argv)
         catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
     }
 #endif
-    try { scoped_threads(); packed_word_validation(); budget(); fitted_broker_budget(); transport_limits(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
+    try { scoped_threads(); packed_word_validation(); budget(); refresh_fairness(); fitted_broker_budget(); transport_limits(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
         else if (argc == 2 && std::string_view(argv[1]) == "--network")
         { pool_test::Directory directory; auto ca = pool_test::issue(directory.path, "worker-ca");
           auto identity = pool_test::issue(directory.path, "worker-host", &ca);

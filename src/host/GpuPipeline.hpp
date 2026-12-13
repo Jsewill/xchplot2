@@ -20,13 +20,16 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pos2gpu {
@@ -34,6 +37,18 @@ namespace pos2gpu {
 struct GpuBufferPool;
 enum class StreamingTier;
 class  HostPinnedPool;
+
+// Optional match allocations for the currently bound device. Workers
+// need the same thresholds as the kernels when their VRAM grant changes.
+struct GpuMatchPlan {
+    uint64_t match_bytes = 0;
+    uint64_t staged_bytes = 0;
+    uint64_t staging_words = 0;
+    bool direct_sort = false;
+    bool indexed = false;
+};
+
+GpuMatchPlan gpu_match_plan(int k, int strength, uint64_t capacity, std::string_view tier);
 
 struct GpuPipelineConfig {
     std::array<uint8_t, 32> plot_id{};
@@ -79,6 +94,9 @@ struct GpuPipelineResult {
     // Time and traffic in the spill engine during this generation.
     uint64_t spill_bytes = 0;
     double spill_busy_seconds = 0, spill_wait_seconds = 0;
+    // When a Tiny or Pinned batch could use the other writer layout,
+    // record where that layout would have requested its output slot.
+    std::chrono::steady_clock::time_point alternate_slot_request{};
 };
 
 // A match count or bucket offset is used to size buffers and index them.
@@ -366,18 +384,10 @@ struct StreamingPinnedScratch {
     // that's [2, 16]. BatchPlotter's tier selection sets it.
     int t2_tile_count        = 2;
 
-    // Sort-gather tile count (compact path only — ignored when
-    // plain_mode is true). Each of T1-sort gather, T2-sort meta gather,
-    // and T2-sort xbits gather peaks at ~5200 MB at k=28 because the
-    // input meta + indices + output buffer are all cap-sized and live
-    // simultaneously. With gather_tile_count = N > 1, the gather runs
-    // in N tiles, D2H'ing each tile to a host pinned staging buffer
-    // (reusing the parking scratch h_meta / h_t2_xbits) and
-    // re-allocating the full sorted output afterward via H2D. Drops
-    // each gather peak from 5200 to ~3640 MB at N=4 (peak = full input
-    // 2080 + indices 1040 + tile output 520). Default 1 = no tiling
-    // (compact / plain). Minimal tier sets it to 4. Adds ~3 PCIe round
-    // trips of cap-sized data per plot.
+    // A full metadata gather needs input and output (8 bytes each)
+    // plus row indices (4 bytes). Minimal gathers the output in four
+    // tiles to stay within its device budget. T2 then replaces the
+    // consumed indices with sorted X-bits. Plain and Compact use 1.
     int gather_tile_count    = 1;
 
     // Tiny tier (host-park-everything-across-T3-match). Builds on
@@ -479,6 +489,17 @@ struct StreamingPinnedScratch {
     // BatchPlotter / orchestrator based on per-device VRAM.
     bool     t3_sort_full_cap   = false;
 
+    // The caller owns a full-cap h_meta and a separate output or T3 slot.
+    // After T3 reads the last metadata slice, merge between those buffers.
+    bool reuse_fragment_storage = false;
+
+    // Tiny/Pinned with two resident metadata tables.
+    // Borrow T2 before matching and T1 after its last read, including for T3.
+    bool reuse_tiny_metadata = false;
+    // Under RAM pressure the sole writer owns T1's column until the
+    // next member finishes Xs. The retired T2 column holds merge scratch.
+    bool share_writer_slot = false;
+
     // Optional host-pinned pool for amortising per-plot malloc_host
     // calls across a batch. When non-null, the streaming pipeline
     // reuses the h_t1_mi / h_t2_mi slots for Xs and sliced-sort inputs,
@@ -545,6 +566,12 @@ struct StreamingPinnedScratch {
     bool quiet = false;
 };
 
+// Batch generation needs its output slot only after T3 matching.
+// The previous writer owns the slot until acquire_output returns.
+GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
+                                             StreamingPinnedScratch const& scratch,
+                                             std::function<std::span<uint64_t>()> const& acquire_output);
+
 GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
                                              uint64_t* pinned_dst,
                                              size_t    pinned_capacity,
@@ -571,17 +598,28 @@ void      streaming_free_pinned_uint64(uint64_t* ptr);
 uint32_t* streaming_alloc_pinned_uint32(size_t count);
 void      streaming_free_pinned_uint32(uint32_t* ptr);
 
-// Ordinary writers keep one pageable fragment vector per admitted drain slot.
-// A single GPU producer shares this pinned transfer window across all slots.
+// A batch uses either pinned slots (zero window bytes) or pageable
+// slots with one pinned transfer window shared across the producer.
 class GpuWriterWindow {
 public:
+    using Transfer = std::shared_future<std::span<uint64_t const>>;
     static size_t bytes_for(int k, StreamingTier tier);
+    static void reserve_slot(std::vector<uint64_t>& slot, int k);
     explicit GpuWriterWindow(size_t bytes);
+    ~GpuWriterWindow() { if (pending_.valid()) pending_.wait(); }
+    // Acquire a reserved slot on the first output tile. The previous
+    // member's writer can finish while the GPU builds the next tables.
     GpuPipelineResult generate(GpuPipelineConfig const&, GpuBufferPool*,
-                               StreamingPinnedScratch const&, std::vector<uint64_t>& slot);
+                               StreamingPinnedScratch const&, std::function<std::vector<uint64_t>&()> const& acquire);
+    // The writer must get() the transfer before publishing. The next
+    // member waits for the same transfer before reusing its source.
+    GpuPipelineResult generate_pooled(GpuPipelineConfig const&, GpuBufferPool&,
+                                     std::function<int()> const& acquire,
+                                     std::span<std::vector<uint64_t>> pageable_slots, Transfer& transfer);
 private:
     size_t entries_;
     std::unique_ptr<uint64_t, decltype(&streaming_free_pinned_uint64)> pinned_;
+    Transfer pending_;
 };
 
 // Verify the --host-guard redzones on every live pinned-host

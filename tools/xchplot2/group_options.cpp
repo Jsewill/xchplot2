@@ -1,6 +1,7 @@
 #include "host/PlotParameters.hpp"
 #include "runtime_options.hpp"
 #include "group_commands.hpp"
+#include "pace_options.hpp"
 #include "device_options.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupComputeSettings.hpp"
@@ -400,8 +401,9 @@ void pos2gpu::configure_group_reader_options(GroupOptions& result, bool migratio
     require(!result.farm_adapter_set || migration, "--farm-adapter requires inventory, replot review or a saved migration plan");
     require(!result.farm_adapter_timeout_set || migration, "--farm-adapter-timeout-ms requires inventory, replot review or a saved migration plan");
     require(result.harvester_logs.empty() || !migration, "--harvester-log requires an ordinary fill or fill plan");
-    require(result.farming_detect_local || migration || (result.chia_root.empty() && result.chia_executable.empty()),
-        "--chia-root and --chia-executable require --harvester local");
+    require(result.farming_detect_local || migration || result.pace.kind == group_grow::FillPace::Kind::transition ||
+        (result.chia_root.empty() && result.chia_executable.empty()),
+        "--chia-root and --chia-executable require --harvester local, --pace transition or a migration");
     load_harvester_profile(result, migration);
     // An imported migration profile can supply compute settings, so resolve its
     // devices and budget only after choosing the applicable profile format.
@@ -472,8 +474,11 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         scope.select(key);
         if ((key == "-M" || key == "--max-host-ram") && i + 1 < argc)
             list_budget = number(argv[i + 1], argv[i]);
-        if (key == "--replot" || key == "--replot-inventory") result.replot = true;
-        else if (key == "--no-replot") result.replot = false;
+        if (key == "--replot" || key == "--replot-inventory" || key == "--no-replot")
+        {
+            result.replot_disabled = key == "--no-replot";
+            result.replot = !result.replot_disabled;
+        }
         if (key == "--replot-proof-worker") proof_worker = true;
         if (key == "--replot-structure-worker") structure_worker = true;
         if (key == "--replot-proof-cpus" || key == "--replot-proof-solves" || key == "--replot-content-digest") proof_options = true;
@@ -599,6 +604,11 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             std::string const value = argv[++i];
             if (group_grow::DashboardAppearanceOptions::accepts(key)) result.appearance.set(key, value);
             else if (key == "--group-id") result.group = value;
+            else if (key == "--pace")
+            {
+                require(command == "fill", "--pace is a fill option");
+                result.pace = parse_fill_pace(value);
+            }
             else if (key == "--alternative")
             {
                 require(!value.empty(), "--alternative requires explicit names");

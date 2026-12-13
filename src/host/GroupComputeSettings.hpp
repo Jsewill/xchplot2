@@ -36,7 +36,11 @@ inline bool set_group_compute_setting(GroupOptions& args, std::string key, std::
     { profile_require(value == "on" || value == "off", "--compute-local requires on or off"); args.automatic_local_compute = value == "on"; }
     else if (key == "--compute-directory") args.pool_directory = path();
     else if (key == "--compute-broker") args.pool_broker = value;
-    else if (key == "--compute-owner-id") { args.pool_owner = value; args.pool_owner_explicit = true; }
+    else if (key == "--compute-owner-id")
+    {
+        profile_require(!value.empty() && value.size() <= 128, "invalid --compute-owner-id");
+        args.pool_owner = value; args.pool_owner_explicit = true;
+    }
     else if (key == "--compute-ca") args.pool_ca = path();
     else if (key == "--compute-cert") args.pool_cert = path();
     else if (key == "--compute-key") args.pool_key = path();

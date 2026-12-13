@@ -62,6 +62,121 @@ bool run_merge(uint32_t left, uint32_t right)
     return ok;
 }
 
+bool run_indexed(uint32_t count, bool skewed)
+{
+    auto& q = pos2gpu::sycl_backend::queue();
+    std::vector<uint32_t> keys(count);
+    std::vector<uint64_t> rows(count), reference(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        // Duplicate keys, empty buckets and both extremes of the high digit.
+        auto const prefix = skewed ? 15u : (i % 6) * 3;
+        keys[i] = (prefix << 24) | (i % 31);
+        reference[i] = (uint64_t{i} << 32) | keys[i];
+    }
+    std::stable_sort(reference.begin(), reference.end(), [](uint64_t a, uint64_t b) {
+        return uint32_t(a) < uint32_t(b);
+    });
+    auto* input = sycl::malloc_device<uint32_t>(count, q);
+    auto* output = sycl::malloc_device<uint64_t>(count, q);
+    size_t bytes = 0;
+    pos2gpu::launch_sort_pairs_u32_u32(nullptr, bytes, nullptr, nullptr, nullptr, nullptr, count, 0, 28, q);
+    auto* scratch = sycl::malloc_device<unsigned char>(bytes, q);
+    q.memcpy(input, keys.data(), count * sizeof(uint32_t)).wait_and_throw();
+    bool const sorted = pos2gpu::try_sort_indexed_k28_sycl(scratch, bytes, input, output, count, q);
+    bool ok = sorted != skewed;
+    if (sorted) {
+        q.memcpy(rows.data(), output, count * sizeof(uint64_t)).wait_and_throw();
+        ok &= rows == reference;
+    } else {
+        std::vector<uint32_t> preserved(count);
+        q.memcpy(preserved.data(), input, count * sizeof(uint32_t)).wait_and_throw();
+        ok &= preserved == keys;
+    }
+    sycl::free(scratch, q);
+    sycl::free(output, q);
+    sycl::free(input, q);
+    std::printf("%s  k28 indexed sort count=%u skewed=%d\n", ok ? "PASS" : "FAIL", count, skewed);
+    return ok;
+}
+
+bool run_match_columns(uint32_t count, bool with_xbits)
+{
+    auto& q = pos2gpu::sycl_backend::queue();
+    std::vector<uint32_t> keys(count), xbits(count), order(count);
+    std::vector<uint64_t> meta(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        // Sparse high digits, long ties, both halves of the metadata distinct.
+        keys[i] = ((i % 4) << 26) | (i % 53);
+        meta[i] = (uint64_t{~i} << 32) | i;
+        xbits[i] = i ^ 0x5a5a5a5au;
+        order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&](auto i, auto j) { return keys[i] < keys[j]; });
+    auto* k = sycl::malloc_device<uint32_t>(2 * count, q);
+    auto* m = sycl::malloc_device<uint64_t>(2 * count, q);
+    auto* x = with_xbits ? sycl::malloc_device<uint32_t>(2 * count, q) : nullptr;
+    uint32_t* columns = nullptr;
+    uint64_t* alternate = nullptr;
+    auto* sorted_keys = k + count;
+    auto* sorted_meta = m + count;
+    auto* sorted_xbits = x ? x + count : nullptr;
+    bool ok = true;
+#ifdef XCHPLOT2_HAVE_CUB
+    auto const stride = count + 13;
+    if (x && q.get_device().get_backend() == sycl::backend::cuda) {
+        columns = sycl::malloc_device<uint32_t>(2 * stride, q);
+        alternate = sycl::malloc_device<uint64_t>(stride, q);
+    }
+#endif
+    q.memcpy(k, keys.data(), sizeof(uint32_t) * count);
+    q.memcpy(m, meta.data(), sizeof(uint64_t) * count);
+    if (x) q.memcpy(x, xbits.data(), sizeof(uint32_t) * count);
+    q.wait_and_throw();
+    size_t bytes = 0;
+    auto sort = [&](void* scratch) {
+#ifdef XCHPLOT2_HAVE_CUB
+        if (columns) {
+            auto const sorted = pos2gpu::launch_sort_match_columns_cub(
+                scratch, bytes, k, x, m, m + count, columns, alternate, stride, count, 28, q);
+            if (scratch) {
+                ok &= sorted.columns == columns || sorted.columns == reinterpret_cast<uint32_t*>(alternate);
+                ok &= (sorted.metadata == m && sorted.spare == m + count) ||
+                      (sorted.metadata == m + count && sorted.spare == m);
+                sorted_keys = sorted.columns;
+                sorted_meta = sorted.metadata;
+                sorted_xbits = sorted.columns + stride;
+            }
+            return;
+        }
+#endif
+        if (x) pos2gpu::launch_sort_match_columns_sycl(scratch, bytes, k, k + count, m, m + count,
+                                                        x, x + count, count, 0, 28, q);
+        else pos2gpu::launch_sort_pairs_u32_u64(scratch, bytes, k, k + count, m, m + count, count, 0, 28, q);
+    };
+    sort(nullptr);
+    auto* scratch = sycl::malloc_device<unsigned char>(bytes, q);
+    sort(scratch);
+    q.wait_and_throw();
+    q.memcpy(keys.data(), sorted_keys, sizeof(uint32_t) * count);
+    q.memcpy(meta.data(), sorted_meta, sizeof(uint64_t) * count);
+    if (x) q.memcpy(xbits.data(), sorted_xbits, sizeof(uint32_t) * count);
+    q.wait_and_throw();
+    sycl::free(scratch, q);
+    sycl::free(m, q);
+    sycl::free(k, q);
+    if (x) sycl::free(x, q);
+    if (columns) sycl::free(columns, q);
+    if (alternate) sycl::free(alternate, q);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto const row = order[i];
+        ok &= keys[i] == (((row % 4) << 26) | (row % 53));
+        ok &= meta[i] == ((uint64_t{~row} << 32) | row);
+        if (with_xbits) ok &= xbits[i] == (row ^ 0x5a5a5a5au);
+    }
+    std::printf("%s  match columns count=%u xbits=%d\n", ok ? "PASS" : "FAIL", count, with_xbits);
+    return ok;
+}
+
 bool run_pairs(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 32)
 {
     auto& q = pos2gpu::sycl_backend::queue();
@@ -212,20 +327,37 @@ int main()
                 q.get_device().get_info<sycl::info::device::name>().c_str());
 
     bool all_pass = true;
+    bool columns = pos2gpu::supports_direct_match_sort(q.get_device());
+#ifdef XCHPLOT2_HAVE_CUB
+    columns = columns || q.get_device().get_backend() == sycl::backend::cuda;
+#endif
+    if (columns) {
+        for (auto n : {31u, 4095u, 4096u, 4097u, 131073u}) {
+            all_pass &= run_match_columns(n, false);
+            all_pass &= run_match_columns(n, true);
+        }
+    }
+    if (pos2gpu::supports_indexed_match_sort(q.get_device())) {
+        all_pass &= run_indexed(131073, false);
+        all_pass &= run_indexed(4097, true);
+    }
     for (auto [left, right] : {std::pair{0u, 0u}, {0u, 2053u}, {1031u, 0u},
                                {9u, 3113u}, {1768u, 1875u}})
         all_pass &= run_merge(left, right);
-    for (uint64_t n : {63u, 64u, 65u, 1023u, 1024u, 1025u, 131073u}) {
+    // Both tile layouts fill the first 2048-entry scan block at 131072
+    // rows. Exercise partial masks, tile tails and duplicate keys across
+    // both that boundary and the next full scan block.
+    for (uint64_t n : {31u, 32u, 33u, 63u, 64u, 65u, 1023u, 1024u, 1025u, 4095u, 4096u, 4097u,
+                       131071u, 131072u, 131073u, 262145u}) {
         all_pass &= run_pairs(7, n, 3, 8);
         all_pass &= run_keys(7, n, 29, 38);
     }
-    // The powers of two all make scan_n (= RADIX * ceil(count/1024)) an exact
-    // multiple of the parallel scan's SCAN_TILE, so they only ever exercise
-    // clean block boundaries. The trailing non-power-of-two sizes force a
-    // RAGGED final scan block (132000 -> a 16-element tail; 1500000 -> 912;
-    // 5000003 -> 304). Real per-table plot counts are almost always ragged, so
-    // without these a ragged-block scan bug ships green (see
-    // project-sycl-sort-scan-perf).
+    // At k28, the pair and fragment sorts take odd and even pass counts
+    // respectively. Check both output locations with a partial final tile.
+    all_pass &= run_pairs(7, 4097, 0, 28);
+    all_pass &= run_keys(7, 4097, 0, 56);
+    // Real per-table counts usually leave a partial final scan block.
+    // A missed carry here would shift the start of the next digit.
     for (uint32_t seed : { 1u, 7u, 31u }) {
         for (uint64_t n : { 16ull, 1ull << 14, 1ull << 18, 1ull << 20,
                             132000ull, 1500000ull, 5000003ull }) {

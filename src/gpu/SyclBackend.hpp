@@ -201,6 +201,22 @@ inline bool is_auto_dispatchable(sycl::device const& d)
     return static_cast<int>(cus) >= min_auto_dispatch_cus();
 }
 
+// The Tiny/Pinned RAM grant assumes the partition and the final merge
+// can borrow the same host tables. Admission and execution must agree.
+inline bool supports_host_partition(sycl::device const& device, int k)
+{
+#ifdef __linux__
+    auto const backend = device.get_backend();
+    return (backend == sycl::backend::level_zero ||
+            (k == 28 && (backend == sycl::backend::cuda || backend == sycl::backend::hip))) &&
+           !device.get_info<sycl::info::device::host_unified_memory>();
+#else
+    (void)device;
+    (void)k;
+    return false;
+#endif
+}
+
 // Visible indices eligible for automatic plotting. Each needs a measured
 // memory budget. Backends for the same known adapter share one worker.
 std::vector<int> auto_dispatchable_indices();

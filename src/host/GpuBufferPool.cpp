@@ -43,6 +43,7 @@
 #include <vector>   // Level Zero Sysman handle lists
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace pos2gpu {
 
@@ -75,6 +76,8 @@ DeviceMemInfo observed_device_memory()
 }
 
 namespace {
+
+std::shared_ptr<SysmanPoolRelease> sysman_pool_release_for(int device);
 
 InsufficientVramError pool_allocation_error(size_t bytes, char const* what)
 {
@@ -180,6 +183,10 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         // the wrong quantity got it set to 512 and cost every card 384 MiB.
         size_t const margin = vram_safety_margin();
         auto const mem = observed_device_memory();
+        if (q.get_device().get_backend() == sycl::backend::level_zero) {
+            sysman_release_ = sysman_pool_release_for(sycl_backend::current_device_id());
+            free_before_pool_ = mem.free_bytes;
+        }
         auto const cap = plot_runtime_options().max_vram;
         size_t const total_b = cap ? std::min<uint64_t>(mem.total_bytes, cap) : mem.total_bytes;
         size_t free_b = std::min(mem.free_bytes, total_b);
@@ -302,6 +309,7 @@ GpuBufferPool::~GpuBufferPool() { release_allocations(); }
 
 void GpuBufferPool::release_allocations(bool partial) noexcept
 {
+    bool const released_storage = d_storage != nullptr;
     auto release = [&](auto*& pointer, uint64_t bytes, auto kind) {
         if (auto* owned = std::exchange(pointer, nullptr))
             release_gpu_memory("GPU buffer pool", bytes, kind, [&] { sycl::free(owned, sycl_backend::queue()); }, partial);
@@ -311,6 +319,7 @@ void GpuBufferPool::release_allocations(bool partial) noexcept
     release(d_pair_b, pair_b_bytes, &GpuCleanupCharges::device);
     release(d_sort_scratch, sort_scratch_bytes, &GpuCleanupCharges::device);
     release(d_counter, sizeof(uint64_t), &GpuCleanupCharges::device);
+    if (sysman_release_ && released_storage) sysman_release_->released(free_before_pool_);
     for (auto& pointer : h_pinned_t3) release(pointer, pinned_bytes, &GpuCleanupCharges::host);
 }
 
@@ -702,6 +711,7 @@ struct ProbeTarget {
     std::uint64_t global_mem = 0;  // the device's own global_mem_size, for
                                    // sanity-checking whatever the runtime says
     std::optional<bool> host_unified_memory;
+    std::shared_ptr<SysmanPoolRelease> sysman_release;
     std::optional<sycl::device> opencl;
     uint64_t metal_registry = 0;
 };
@@ -757,6 +767,8 @@ ProbeTarget probe_target_for(int device_ordinal)
 #endif
                 } else if (rt == ProbeRuntime::LevelZero) {
                     rank = sysman_rank_for_pci(gpu_physical_identity(int(idx)));
+                    if (!t.host_unified_memory.value_or(true))
+                        t.sysman_release = std::make_shared<SysmanPoolRelease>();
                 } else {
                     // CUDA and HIP interop expose the native ordinal even when
                     // AdaptiveCpp visibility filters omit other devices.
@@ -780,6 +792,11 @@ ProbeTarget probe_target_for(int device_ordinal)
     if (t.runtime == ProbeRuntime::None) return t;
     std::lock_guard<std::mutex> lk(m);
     return cache.emplace(device_ordinal, t).first->second;
+}
+
+std::shared_ptr<SysmanPoolRelease> sysman_pool_release_for(int device)
+{
+    return probe_target_for(device).sysman_release;
 }
 
 } // namespace
@@ -856,9 +873,16 @@ bool device_memory_probe(int device_ordinal,
 
     if (target.opencl)
         return sycl_backend::opencl_memory_probe(*target.opencl, free_bytes, total_bytes, physical_space);
-    if (target.runtime == ProbeRuntime::LevelZero)
-        return sysman_memory_reading(target.ordinal, target.global_mem, *target.host_unified_memory,
-                                     physical_space, free_bytes, total_bytes);
+    if (target.runtime == ProbeRuntime::LevelZero) {
+        for (;;) {
+            if (!sysman_memory_reading(target.ordinal, target.global_mem, *target.host_unified_memory,
+                                       physical_space, free_bytes, total_bytes)) return false;
+            // The physical peak sampler must see each live reading immediately.
+            if (physical_space || !target.sysman_release || !target.sysman_release->recheck(free_bytes))
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+    }
     return false;
 }
 

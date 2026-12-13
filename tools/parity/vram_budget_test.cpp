@@ -31,6 +31,18 @@ int main()
         int k, strength, num_section_bits, num_match_key_bits, num_match_target_bits, fine_bits;
     };
     static_assert(match_target_bytes(28) == 64 * MiB + sizeof(std::uint32_t));
+    auto const cap28 = match_phase_capacity(28, 2);
+    auto const index28 = match_target_bytes(28);
+    auto const stage28 = t3_bucket_stage_entries(cap28, 16) * sizeof(std::uint64_t);
+    assert(stage28 == 195 * MiB);
+    assert(t3_bucket_stage_entries(cap28, 32) * sizeof(std::uint64_t) == stage28 / 2);
+    for (auto tier : {StreamingTier::Tiny, StreamingTier::Pinned}) {
+        auto const floor = streaming_base_peak_bytes(28, tier) + buffer;
+        auto const full = floor + index28 + stage28;
+        assert(vram_scratch_budget(full, floor, 0) == index28 + stage28);
+        assert(vram_scratch_budget(full - 1, floor, 0) < index28 + stage28);
+        assert(vram_scratch_budget(full - stage28, floor, 0) == index28);
+    }
     for (auto p : {MatchParams{28, 3, 2, 3, 23, -1}, MatchParams{28, 3, 2, 3, 23, 24},
                    MatchParams{28, 3, 2, 3, 22, 8}, MatchParams{28, 3, 2, 2, 24, 8},
                    MatchParams{28, 32, 2, 32, -6, 0}}) {
@@ -55,6 +67,8 @@ int main()
             assert(first.num_buckets == 16 && first.temp_needed == match_index_bytes(16, 8));
             assert(bits <= k - bucket_bits && bits <= 8);
             assert(index <= std::max(match_index_budget, match_index_bytes(buckets, 0)));
+            auto const compact = streaming_base_peak_bytes(k, StreamingTier::Compact, strength);
+            assert(compact == 5 * match_phase_capacity(k, 2) * sizeof(std::uint32_t) + sizeof(std::uint64_t) + index);
             auto const peak = streaming_base_peak_bytes(k, StreamingTier::Tiny, strength);
             assert(peak == baseline + index - match_index_bytes(16, 8));
             assert(peak >= previous); // Mixed-strength pipeline slots admit the highest strength.

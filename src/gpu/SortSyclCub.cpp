@@ -75,6 +75,29 @@ void launch_sort_pairs_u32_u64_cub(
         count, begin_bit, end_bit);
 }
 
+SortedMatchColumns launch_sort_match_columns_cub(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint32_t const* keys, uint32_t const* xbits, uint64_t* meta, uint64_t* meta_out,
+    uint32_t* columns, uint64_t* alternate, uint64_t stride, uint64_t count, int k, sycl::queue& q)
+{
+    auto* packed = reinterpret_cast<uint64_t*>(columns);
+    if (d_temp_storage) {
+        q.parallel_for(sycl::range<1>{count}, [=](sycl::id<1> i) {
+            packed[i] = (uint64_t(keys[i]) << 32) | xbits[i];
+        }).wait_and_throw();
+    }
+    auto const [sorted, metadata] = cub_sort_pairs_u64_u64(d_temp_storage, temp_bytes,
+        packed, alternate, meta, meta_out, count, 32, 32 + k);
+    if (!d_temp_storage) return {};
+    if (sorted == packed) columns = reinterpret_cast<uint32_t*>(alternate);
+    q.parallel_for(sycl::range<1>{count}, [=](sycl::id<1> i) {
+        auto const row = sorted[i];
+        columns[i] = uint32_t(row >> 32);
+        columns[stride + i[0]] = uint32_t(row);
+    });
+    return {columns, metadata, metadata == meta ? meta_out : meta};
+}
+
 void launch_segmented_sort_pairs_u32_u32_cub(
     void* d_temp_storage,
     size_t& temp_bytes,

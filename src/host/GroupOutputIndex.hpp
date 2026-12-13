@@ -165,8 +165,7 @@ public:
                     header.magic != PlotGroupFile::MAGIC) return;
                 // An interrupted installation can leave its zero-member bootstrap
                 // under a random temporary name. It contains no completed work.
-                if (location == Entry::reserved && !header.group_size &&
-                    (header.version == incremental_bootstrap_version || header.version == 0xf2 || header.version == 0xf4) &&
+                if (location == Entry::reserved && !header.group_size && bootstrap_version(header.version) &&
                     header.chunk_index_offset == sizeof(Header) + header.memo_length &&
                     held.st_size == file_io::Offset(header.chunk_index_offset)) return;
                 memo.resize(header.memo_length);
@@ -383,6 +382,12 @@ public:
     std::optional<Observation> find_manifest_output(Identity const& expected) const
     {
         auto found = find(expected);
+        // A renamed plot may be hidden while its new owner grows it. Its
+        // checkpoint prevents regeneration but cannot satisfy the manifest.
+        if (!found)
+            if (auto work = match(pending_, expected))
+                throw std::runtime_error("Group construction is pending at " + file_io::path_text(work->path) +
+                    ". Resume the original grow or batch job there before retrying this manifest");
         Path const* blocked = !found && !unreadable_.empty() ? &unreadable_ : nullptr;
 #ifdef _WIN32
         if (auto const active = unpinned_groups_.find(group_fields(expected.header)); active != unpinned_groups_.end())

@@ -385,7 +385,7 @@ class StagingEngine
         do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
         if (status && pos2gpu::unsupported_reservation(errno))
             return "filesystem cannot reserve staged workspace while preserving file length. Use --construction incremental";
-        require(!status, "staging physical allocation preflight failed without changing original bytes");
+        if (status) reservation_failed(path_, bytes, errno);
         sync(); grow_failpoint("stage-allocated");
         return nullptr;
 #else

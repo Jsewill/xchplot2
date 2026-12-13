@@ -24,7 +24,10 @@ section such as `[plot]`, `[fill]`, or `[bench]` overrides the defaults.
 Use `[compute]` for shared compute options, `[compute.join]` or
 `[compute.broker]` for a specific compute command, and
 `[compute.plotting.add-pool]` or `[compute.plotting.remove-pool]` for a
-plotting action. Explicit command-line options take precedence. xchplot2 checks
+plotting action. A shared section only supplies settings that the command
+accepts. For example, `k` in `[defaults]` has no effect on `devices`, and
+`lend-when` in `[compute]` has no effect on `compute status`.
+Explicit command-line options take precedence. xchplot2 checks
 section names, option names, and option values throughout the file before
 starting a job. It checks paths, available resources, and options that depend
 on one another when it runs the selected command.

@@ -8,7 +8,7 @@
 // The B580 case below is the real measurement from that host, so the specific
 // mistake that cost a round trip cannot come back.
 //
-// Pure integer arithmetic — no SYCL, CUDA, Level Zero, or device.
+// No SYCL, CUDA, Level Zero, device or wall-clock delays.
 
 #include "host/VramProbe.hpp"
 #include "host/HostMemory.hpp"
@@ -94,6 +94,23 @@ void test_physical_space_for_deltas()
 }
 
 // ---- the case the probe exists for -----------------------------------------
+
+void test_pool_release()
+{
+    using namespace std::chrono_literals;
+    pos2gpu::SysmanPoolRelease arc, other;
+    auto const start = std::chrono::steady_clock::time_point{};
+    check(!arc.recheck(6567 * MiB, start), "no delay before a pool has been released");
+    arc.released(11605 * MiB, start);
+    check(arc.recheck(6567 * MiB, start) && arc.recheck(9687 * MiB, start + 32ms),
+          "B580 release can appear in more than one Sysman update");
+    check(!other.recheck(6567 * MiB, start), "other devices do not wait");
+    check(!arc.recheck(11605 * MiB, start + 64ms) && !arc.recheck(6567 * MiB, start + 65ms),
+          "recovered memory ends the wait even if new work starts immediately");
+    arc.released(9000 * MiB, start + 70ms);
+    check(arc.recheck(300 * MiB, start + 71ms) && !arc.recheck(300 * MiB, start + 170ms),
+          "new tenant can hold the memory without blocking admission indefinitely");
+}
 
 void test_tracks_real_usage()
 {
@@ -422,6 +439,7 @@ int main()
     }
     test_arc_b580_idle();
     test_physical_space_for_deltas();
+    test_pool_release();
     test_tracks_real_usage();
     test_rejects_misparse();
     test_tolerance_window();

@@ -1149,7 +1149,8 @@ int main(int argc, char** argv)
     std::string recovery;
     lose_gpu = true;
     assert(capture(failed_job, &recovery).first == 3);
-    auto const cpu_retry = "xchplot2 batch --resume --devices cpu --max-host-ram 268435456 -- ";
+    auto const cpu_retry = "xchplot2 batch --resume --devices cpu --max-host-ram 268435456 --config '" +
+        config.string() + "' -- ";
 #ifdef _WIN32
     std::string const quote_name = "worker''s job.tsv'";
 #else
@@ -1283,6 +1284,7 @@ int main(int argc, char** argv)
     auto const [fill_all_code, fill_all] = capture({"fill", "--config", config.string(), "--help-all"});
     assert(fill_all_code == 0 && fill_all.find("--paths-from") != std::string::npos && fill_all.size() > fill_help.size());
     assert(fill_help.find("Enter on an empty line") != std::string::npos && fill_all.find("Enter on an empty line") != std::string::npos);
+    assert(fill_help.find("--pace VALUE") != fill_help.npos && fill_all.find("--pace VALUE") != fill_all.npos);
     assert(fill_help.find("--collection") != std::string::npos && fill_all.find("--collection") != std::string::npos);
     assert(fill_help.find("--replot-delete-ahead auto|off|SIZE") != std::string::npos &&
         fill_all.find("--replot-delete-ahead auto|off|SIZE") != std::string::npos);
@@ -1302,6 +1304,40 @@ int main(int argc, char** argv)
     assert(cli({"fill", dir.string(), "--config", config.string(), "--devices", "cpu"}) == 0);
     assert(last_group_options.plan_only && last_group_options.json && last_group_options.backend == "cpu");
     assert(last_group_options.max_ram == 512ull * 1024 * 1024);
+    using Pace = group_grow::FillPace::Kind;
+    assert(last_group_options.pace.kind == Pace::unlimited);
+    auto paced = [&](std::string const& value) {
+        return capture({"fill", dir.string(), "--config", config.string(), "--pace", value}).first;
+    };
+    for (auto const* unit : {"2T/day", "2TiB/day", "2tb/d", "2048G/day"})
+    {
+        assert(paced(unit) == 0 && last_group_options.pace.kind == Pace::bytes &&
+            last_group_options.pace.seconds == 86400.L / (2ull << 40));
+    }
+    assert(paced("1h30m") == 0 && last_group_options.pace.seconds == 5400);
+    assert(paced("1w2d") == 0 && last_group_options.pace.seconds == 9 * 86400);
+    assert(paced("0.5TiB/6h") == 0 && last_group_options.pace.seconds == 21600.L / (1ull << 39));
+    assert(paced("1/2minutes") == 0 && last_group_options.pace.seconds == 120);
+    assert(paced("1week2days3hrs4mins5secs") == 0 && last_group_options.pace.seconds == 788645);
+    assert(paced("120members/1h30m") == 0 && last_group_options.pace.seconds == 45);
+    assert(paced("2minutes/member") == 0 && last_group_options.pace.seconds == 120);
+    assert(paced("6/second") == 0 && last_group_options.pace.seconds == 1.L / 6);
+    assert(paced("1G/week") == 0 && last_group_options.pace.seconds == 604800.L / (1ull << 30));
+    assert(paced("30m") == 0 && last_group_options.pace.kind == Pace::duration && last_group_options.pace.seconds == 1800);
+    assert(paced("1.5M/min") == 0 && last_group_options.pace.seconds == 60.L / (1536 * 1024));
+    assert(paced("120/day") == 0 && last_group_options.pace.kind == Pace::members && last_group_options.pace.seconds == 720);
+    assert(paced("2.5s/member") == 0 && last_group_options.pace.seconds == 2.5);
+    assert(paced("2028-02-29") == 0 && last_group_options.pace.kind == Pace::deadline);
+    auto const date_end = last_group_options.pace.seconds;
+    assert(paced("2028-03-01T00:00Z") == 0 && last_group_options.pace.seconds == date_end);
+    for (auto const* bad : {"-3d", "0/day", "2", "1T", "2T/week/day", "1.2.3d", "nan/h", "2T/0h",
+            "2M", "2/day/hour", "2h1day", "1w2weeks", "1/month", "1e-3M/h", "2G/1M",
+            "2027-02-29", "2027-05-01T24:00Z", "2027-05-01T12:00", "2027-05-01T12:60Z"})
+        assert(paced(bad) != 0);
+    assert(capture({"plan", dir.string(), "--config", config.string(), "--pace", "30d"}).first != 0);
+    put(config, "[fill]\npace=transition\n");
+    assert(cli({"fill", dir.string(), "--config", config.string()}) == 0 && last_group_options.pace.kind == Pace::transition);
+    assert(paced("unlimited") == 0 && last_group_options.pace.kind == Pace::unlimited);
     assert(last_group_options.destination_temp == "on" && !last_group_options.destination_temp_set);
     put(config, "[plan]\npool-local=off\n");
     assert(cli({"plan", dir.string(), "--config", config.string()}) == 0 && !last_group_options.automatic_local_compute);

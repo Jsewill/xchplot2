@@ -10,10 +10,10 @@
 //     actual = g_x_smem inside a SYCL parallel_for, reading the same
 //              T-tables from a USM buffer
 //
-// Pass criterion: ref == actual as a memcmp'd array. Slice-4 of the
-// SYCL port — exercises the real AES math on the SYCL device for the
-// first time, without the complexity of match_all_buckets around it.
+// Also check both independent states of the paired AES against the host
+// table implementation, including every output word and extra T1 rounds.
 
+#include "gpu/AesFixslice.hpp"
 #include "gpu/AesHashGpu.cuh"
 #include "gpu/AesTables.inl"
 
@@ -52,6 +52,38 @@ std::vector<uint32_t> build_sT()
         sT[3 * 256 + i] = pos2gpu::aes_tables::T3[i];
     }
     return sT;
+}
+
+bool check_paired_hashes(sycl::queue& q, uint32_t seed)
+{
+    using namespace pos2gpu;
+    auto const keys = make_keys(derive_plot_id(seed).data());
+    auto const expanded = fixslice::prepare(keys);
+    auto const tables = build_sT();
+    constexpr size_t count = 1024;
+    auto input = [](uint64_t i) { return (i + 1) * UINT64_C(0x9e3779b97f4a7c15); };
+    auto* output = sycl::malloc_device<fixslice::Hashes>(count, q);
+    std::vector<fixslice::Hashes> actual(count);
+    for (int extra : {0, 1, 4}) {
+        q.parallel_for(sycl::range<1>{count}, [=](sycl::id<1> id) {
+            auto const i = id[0];
+            output[i] = fixslice::hash<kAesPairingRounds>(
+                expanded, input(4*i), input(4*i + 1), input(4*i + 2), input(4*i + 3), extra);
+        }).wait_and_throw();
+        q.memcpy(actual.data(), output, count * sizeof(*output)).wait_and_throw();
+        for (size_t i = 0; i < 2 * count; ++i) {
+            auto const ref = pairing_smem(keys, input(2*i), input(2*i + 1), tables.data(), extra);
+            auto const& got = i & 1 ? actual[i / 2].second : actual[i / 2].first;
+            if (std::memcmp(ref.r, got.r, sizeof(ref.r)) != 0) {
+                std::fprintf(stderr, "FAIL  paired AES seed=%u extra=%d input=%zu\n", seed, extra, i);
+                sycl::free(output, q);
+                return false;
+            }
+        }
+    }
+    sycl::free(output, q);
+    std::printf("PASS  paired AES seed=%u\n", seed);
+    return true;
 }
 
 bool run_for(sycl::queue& q, uint32_t seed, int k)
@@ -112,6 +144,7 @@ int main()
 
     bool all_pass = true;
     for (uint32_t seed : { 1u, 7u, 31u }) {
+        if (!check_paired_hashes(q, seed)) all_pass = false;
         for (int k : { 14, 16, 18 }) {
             if (!run_for(q, seed, k)) all_pass = false;
         }

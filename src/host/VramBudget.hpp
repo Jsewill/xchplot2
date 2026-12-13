@@ -51,6 +51,13 @@ inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier, int st
     int const section_bits = k < 28 ? 2 : k - 26;
     auto const cap = match_phase_capacity(k, section_bits);
     auto const reference_mib = match_phase_capacity(28, 2) >> 20;
+    // The column allocations leave no room for the counter or match
+    // offsets. Account for both even when the user requests zero margin.
+    if (tier == StreamingTier::Compact) {
+        auto const bits = section_bits + strength;
+        auto const index = match_index_bytes(std::uint64_t{1} << bits, streaming_match_index_bits(bits, k - bits));
+        return (mib * cap + reference_mib - 1) / reference_mib + sizeof(std::uint64_t) + index;
+    }
     return ((mib - fixed_mib) * cap + reference_mib - 1) / reference_mib
         + (fixed_mib << 20) + streaming_match_index_growth(k, strength);
 }

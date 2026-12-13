@@ -1,14 +1,11 @@
-// sycl_sort_u32_u64_parity — Phase 1.3a of the StreamingPinned/Disk
-// plan. Validates launch_sort_pairs_u32_u64 against a reference
-// built by running launch_sort_pairs_u32_u32 with identity values
-// then gather_u64-ing the u64 payload through the resulting
-// permutation. Both paths produce the same final layout for unique
-// keys; equality of the two confirms the new primitive's correctness
-// across both the CUB-backed and the SYCL-fallback paths.
+// Compare direct metadata sorts against sorting row indices and gathering.
+// For T2 the Xbits column carries the original row number, so equal keys
+// must preserve exactly the same order in all three columns.
 
 #include "gpu/PipelineKernels.cuh"
 #include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"
+#include "host/PoolSizing.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -22,7 +19,7 @@
 
 namespace {
 
-bool run_case(uint32_t seed, uint64_t count, int begin_bit, int end_bit)
+bool run_case(uint32_t seed, uint64_t count, int begin_bit, int end_bit, bool t2 = false)
 {
     auto& q = pos2gpu::sycl_backend::queue();
 
@@ -30,7 +27,7 @@ bool run_case(uint32_t seed, uint64_t count, int begin_bit, int end_bit)
     std::vector<uint32_t> h_keys(count);
     std::vector<uint64_t> h_vals(count);
     for (uint64_t i = 0; i < count; ++i) {
-        h_keys[i] = static_cast<uint32_t>(i);
+        h_keys[i] = static_cast<uint32_t>(t2 ? i % 257 : i);
         h_vals[i] = rng();
     }
     std::shuffle(h_keys.begin(), h_keys.end(), rng);
@@ -76,22 +73,22 @@ bool run_case(uint32_t seed, uint64_t count, int begin_bit, int end_bit)
     auto const t_ref1 = std::chrono::steady_clock::now();
     double const ref_ms = std::chrono::duration<double, std::milli>(t_ref1 - t_ref0).count();
 
-    // Under test: launch_sort_pairs_u32_u64 direct.
+    // Reuse the reference sort's dead input columns for T2's Xbits.
+    if (t2) pos2gpu::launch_init_u32_identity(d_idx_in, count, q);
     size_t uut_scratch = 0;
-    pos2gpu::launch_sort_pairs_u32_u64(
-        nullptr, uut_scratch,
-        d_keys_b, d_keys_out_uut,
-        d_vals_b, d_vals_out_uut,
-        count, begin_bit, end_bit, q);
+    auto sort = [&](void* storage) {
+        if (t2)
+            pos2gpu::launch_sort_match_columns_sycl(storage, uut_scratch, d_keys_b, d_keys_out_uut,
+                d_vals_b, d_vals_out_uut, d_idx_in, d_keys_a, count, begin_bit, end_bit, q);
+        else
+            pos2gpu::launch_sort_pairs_u32_u64(storage, uut_scratch, d_keys_b, d_keys_out_uut,
+                d_vals_b, d_vals_out_uut, count, begin_bit, end_bit, q);
+    };
+    sort(nullptr);
     void* d_uut_scratch = uut_scratch ? sycl::malloc_device(uut_scratch, q) : nullptr;
 
     auto const t_uut0 = std::chrono::steady_clock::now();
-    pos2gpu::launch_sort_pairs_u32_u64(
-        d_uut_scratch ? d_uut_scratch : reinterpret_cast<void*>(uintptr_t{1}),
-        uut_scratch,
-        d_keys_b, d_keys_out_uut,
-        d_vals_b, d_vals_out_uut,
-        count, begin_bit, end_bit, q);
+    sort(d_uut_scratch ? d_uut_scratch : reinterpret_cast<void*>(uintptr_t{1}));
     q.wait();
     auto const t_uut1 = std::chrono::steady_clock::now();
     double const uut_ms = std::chrono::duration<double, std::milli>(t_uut1 - t_uut0).count();
@@ -102,7 +99,12 @@ bool run_case(uint32_t seed, uint64_t count, int begin_bit, int end_bit)
     q.memcpy(h_uut_keys.data(), d_keys_out_uut, sizeof(uint32_t) * count);
     q.memcpy(h_ref_vals.data(), d_vals_out_ref, sizeof(uint64_t) * count);
     q.memcpy(h_uut_vals.data(), d_vals_out_uut, sizeof(uint64_t) * count);
-    q.wait();   // all four, before the frees below and the host compare
+    std::vector<uint32_t> ref_bits(t2 ? count : 0), uut_bits(t2 ? count : 0);
+    if (t2) {
+        q.memcpy(ref_bits.data(), d_idx_out, sizeof(uint32_t) * count);
+        q.memcpy(uut_bits.data(), d_keys_a, sizeof(uint32_t) * count);
+    }
+    q.wait();
 
     if (d_ref_scratch) sycl::free(d_ref_scratch, q);
     if (d_uut_scratch) sycl::free(d_uut_scratch, q);
@@ -116,10 +118,29 @@ bool run_case(uint32_t seed, uint64_t count, int begin_bit, int end_bit)
                                      sizeof(uint32_t) * count) == 0;
     bool const vals_ok = std::memcmp(h_ref_vals.data(), h_uut_vals.data(),
                                      sizeof(uint64_t) * count) == 0;
-    bool const ok = keys_ok && vals_ok;
-    std::printf("%s  seed=%u n=%llu  [keys=%d vals=%d  ref%.2fms uut%.2fms]\n",
+    bool const bits_ok = ref_bits == uut_bits;
+    bool const ok = keys_ok && vals_ok && bits_ok;
+    std::printf("%s  seed=%u n=%llu  [keys=%d vals=%d t2=%d bits=%d  ref%.2fms uut%.2fms]\n",
                 ok ? "PASS" : "FAIL", seed, (unsigned long long)count,
-                keys_ok, vals_ok, ref_ms, uut_ms);
+                keys_ok, vals_ok, t2, bits_ok, ref_ms, uut_ms);
+    return ok;
+}
+
+// Check the real k28 worst-case storage queries without allocating tables.
+// Pool sizes its scratch using the index sort. Plain and Compact can also
+// lend their idle match index to the direct sort.
+bool check_column_scratch(sycl::queue& q)
+{
+    auto const cap = pos2gpu::match_phase_capacity(28, 2);
+    size_t indices = 0, metadata = 0, columns = 0;
+    pos2gpu::launch_sort_pairs_u32_u32(nullptr, indices, nullptr, nullptr, nullptr, nullptr, cap, 0, 28, q);
+    pos2gpu::launch_sort_pairs_u32_u64(nullptr, metadata, nullptr, nullptr, nullptr, nullptr, cap, 0, 28, q);
+    pos2gpu::launch_sort_match_columns_sycl(nullptr, columns, nullptr, nullptr, nullptr, nullptr,
+                                           nullptr, nullptr, cap, 0, 28, q);
+    bool const ok = indices && metadata == indices && columns == indices &&
+                    columns <= pos2gpu::match_target_bytes(28);
+    std::printf("%s  k28 radix scratch  indices=%zu metadata=%zu columns=%zu\n",
+                ok ? "PASS" : "FAIL", indices, metadata, columns);
     return ok;
 }
 
@@ -142,6 +163,14 @@ int main()
         }
     }
 
+    if (pos2gpu::supports_direct_match_sort(q.get_device())) {
+        all_pass &= check_column_scratch(q);
+        for (uint64_t n : {1023u, 1024u, 1025u, 4095u, 4096u, 4097u,
+                           131071u, 131072u, 131073u, 4194307u}) {
+            all_pass &= run_case(17, n, 0, 28, true);
+            all_pass &= run_case(31, n, 2, 9, true);
+        }
+    }
     std::printf("\n==> %s\n", all_pass ? "ALL OK" : "SOME FAILED");
     return all_pass ? 0 : 1;
 }

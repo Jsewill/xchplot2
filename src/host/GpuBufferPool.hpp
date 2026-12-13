@@ -22,12 +22,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 
 namespace pos2gpu {
+
+class SysmanPoolRelease;
 
 std::string fmt_alloc_bytes(size_t bytes);
 
@@ -130,6 +133,8 @@ struct GpuBufferPool {
 
 private:
     void release_allocations(bool partial = false) noexcept;
+    std::shared_ptr<SysmanPoolRelease> sysman_release_;
+    size_t free_before_pool_ = 0;
     std::mutex pinned_mu_[kNumPinnedBuffers];
     std::mutex pair_a_mu_;
 };

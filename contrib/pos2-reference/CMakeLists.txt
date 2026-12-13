@@ -30,9 +30,11 @@ endif()
 xchplot2_patch_headers("${POS2_REFERENCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
     ${apple_header_tree}
     HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
+            plot/PlotFile.hpp
     ARM_PATCH "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
     PATCHES ${apple_aes_patch} "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
-            "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch")
+            "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch"
+            "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")
 
 function(pos2_reference_checker target source)
     add_executable(${target} ${source} "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
@@ -126,11 +128,11 @@ foreach(target xchplot2_compute_worker_host xchplot2_compute_pool_owner_test xch
 endforeach()
 add_executable(pos2_reference_group group.cpp "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
 # Only the grouped-job tool reads the experimental persisted member-index range.
-# Keep pos2_reference_check on the unmodified upstream file format and reader.
+# Keep pos2_reference_check on the unmodified upstream file format.
 set(group_patch "${CMAKE_CURRENT_SOURCE_DIR}/plot-index-base.patch")
 xchplot2_patch_headers("${POS2_REFERENCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-group"
     HEADERS plot/PlotFile.hpp plot/ChunkCompression.hpp plot/PlotData.hpp plot/PlotIO.hpp prove/Prover.hpp
-    PATCHES "${group_patch}")
+    PATCHES "${group_patch}" "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")
 # Record consumed source content as well as HEAD, including local edits and
 # source archives without Git metadata. A resume must use the same reference.
 file(GLOB_RECURSE upstream_identity_sources CONFIGURE_DEPENDS
@@ -143,7 +145,7 @@ foreach(source IN LISTS upstream_identity_sources)
     file(RELATIVE_PATH source_name "${POS2_REFERENCE_DIR}" "${source}")
     string(APPEND upstream_identity_text "${source_name}:${source_hash}\n")
 endforeach()
-foreach(solver_patch_name pos2-solver-candidates.patch pos2-solver-thread-limit.patch)
+foreach(solver_patch_name pos2-solver-candidates.patch pos2-solver-thread-limit.patch pos2-inclusive-range.patch)
     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/../${solver_patch_name}" solver_patch_hash)
     string(APPEND upstream_identity_text "${solver_patch_name}:${solver_patch_hash}\n")
 endforeach()

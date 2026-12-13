@@ -576,7 +576,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                    "  --limit N           rows per broker section, default 128 (maximum 4096)\n"
                    "  --json              machine-readable status\n"
                 << compute_output_help
-                << "Without addresses, use saved broker settings and LAN discovery. Control commands require the worker's own enrollment.\n";
+                << "Without addresses, check the saved local worker, broker settings and LAN discovery. Control commands require the worker's own enrollment.\n";
             if (control) std::cout << "Enrolled workers keep their control setting across service restarts.\n";
             else std::cout << "  --tui               watch this machine's worker, one --worker, or the selected --broker\n"
                 "  --broker auto       find brokers for the selected saved pool, including its LAN announcements\n"
@@ -794,11 +794,10 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         errors.push_back({{}, "broker", issue});
     }
     if (auto_broker && dashboard) return watch_brokers(dashboard->terminal, brokers, tls, &*identity, limit, timeout);
-    struct WorkerRoute { pool::Endpoint endpoint; pool::TlsOptions tls; std::string pool_id, identity, instance; };
+    struct WorkerRoute { pool::Endpoint endpoint; pool::TlsOptions tls; std::string pool_id, identity, instance, local_node; };
     std::vector<WorkerRoute> worker_routes;
     std::vector<pool::OwnerBrokerRoute> broker_routes;
     for (auto& endpoint : brokers) broker_routes.push_back({std::move(endpoint), tls, {}, identity->pool_id});
-    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, identity->pool_id, local_peer, {}});
     if (additional)
     {
         for (auto route : additional->brokers())
@@ -809,14 +808,27 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         }
         for (auto const& issue : additional->issues()) errors.push_back({issue.pool_id, "enrollment", issue.reason});
     }
-    if (!auto_broker && !explicit_endpoints && !local.worker_arguments.empty())
+    if (!auto_broker && !explicit_endpoints)
     {
-        auto add_worker_brokers = [&](pool::PoolIdentity const& member)
+        auto add_worker_routes = [&](pool::PoolIdentity const& member)
         {
-            if (member.pool_id != worker_pool_id || member.certificate_expired || member.authority_expired) return;
+            if (member.certificate_expired || member.authority_expired) return;
             auto credentials = member.tls;
             credentials.max_frame_bytes = tls.max_frame_bytes; credentials.timeout_ms = tls.timeout_ms;
             credentials.read_only_membership = tls.read_only_membership;
+            // A worker can be listening without a broker or LAN discovery.
+            // The dashboard already tried this record before browsing.
+            if (!dashboard && (member.pool_id == worker_pool_id || !selector.empty())) try
+            {
+                if (auto record = pool::LocalWorkerListener::read(member))
+                {
+                    auto& [endpoint, instance] = *record; endpoint.server_name = member.server_name;
+                    worker_routes.push_back({std::move(endpoint), credentials, member.pool_id,
+                        pool::certificate_identity(credentials.cert_file), std::move(instance), member.node_id});
+                }
+            }
+            catch (std::exception const& error) { errors.push_back({member.pool_id, "worker", error.what()}); }
+            if (member.pool_id != worker_pool_id) return;
             for (size_t i = 0; i + 1 < local.worker_arguments.size(); i += 2)
                 if (local.worker_arguments[i] == "--broker")
                 {
@@ -824,9 +836,10 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                     broker_routes.push_back({std::move(endpoint), credentials, {}, member.pool_id});
                 }
         };
-        add_worker_brokers(*identity);
-        if (additional) for (auto const& member : additional->members()) add_worker_brokers(member);
+        add_worker_routes(*identity);
+        if (additional) for (auto const& member : additional->members()) add_worker_routes(member);
     }
+    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, identity->pool_id, local_peer, {}, {}});
     std::set<std::pair<std::string, std::string>> addresses;
     std::erase_if(broker_routes, [&](auto const& route)
     { return !addresses.emplace(route.pool_id, pool::endpoint_text(route.endpoint)).second; });
@@ -940,7 +953,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 for (auto const& worker : value.workers) if (worker_routes.size() < 256 && (local_peer.empty() || worker.identity == local_peer))
                 {
                     auto worker_endpoint = worker.endpoint; worker_endpoint.server_name = endpoint.server_name;
-                    worker_routes.push_back({std::move(worker_endpoint), route.tls, route.pool_id, worker.identity, worker.instance});
+                    worker_routes.push_back({std::move(worker_endpoint), route.tls, route.pool_id, worker.identity, worker.instance, {}});
                 }
             if (json) { if (comma) std::cout << ','; comma = true; broker_json(value, route.pool_id); }
             else if (!dashboard)
@@ -952,7 +965,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "broker", error.what()}); }
     }
     bool found_control_target = false;
-    std::set<std::tuple<std::string, std::string, std::string>> seen_workers;
+    std::set<std::tuple<std::string, std::string, std::string, std::string>> seen_workers;
     std::set<std::pair<std::string, std::string>> live_workers; comma = false;
     if (json) std::cout << "],\"workers\":[";
     for (size_t i = 0; i < worker_routes.size(); ++i)
@@ -961,7 +974,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         auto const& route = worker_routes[i];
         auto const& endpoint = route.endpoint;
         if (live_workers.contains({route.identity, route.instance}) ||
-            !seen_workers.emplace(route.pool_id, pool::endpoint_text(endpoint), route.identity).second) continue;
+            !seen_workers.emplace(route.pool_id, pool::endpoint_text(endpoint), route.identity, route.instance).second) continue;
         if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "worker", "status time budget exhausted"}); continue; }
         try
         {
@@ -970,11 +983,12 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
             auto observation = query_worker(dashboard ? &*dashboard : nullptr, endpoint, bounded, route.identity);
             if (!observation) return 0;
             auto& value = *observation;
+            require(route.local_node.empty() || value.node_id == route.local_node, "the saved worker listener belongs to another machine");
+            require(route.instance.empty() || route.instance == value.instance,
+                "the worker instance changed; check its current address with compute status");
             if (dashboard)
             {
                 if (!explicit_workers && value.node_id != identity->node_id) continue;
-                require(route.instance.empty() || route.instance == value.instance,
-                    "the worker instance changed; check its current address with compute status");
                 return watch_worker(*dashboard, &*identity, endpoint, route.tls, timeout, std::move(value), !explicit_workers);
             }
             auto const worker = std::pair{value.identity, value.instance};

@@ -21,11 +21,37 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 
 namespace pos2gpu {
+
+// On the B580, Sysman can still charge the previous pool for tens of
+// milliseconds after sycl::free. Only a new admission in that window needs
+// to recheck. The old reading is a stopping condition, never a memory grant.
+class SysmanPoolRelease {
+    using Clock = std::chrono::steady_clock;
+    std::mutex mutex_;
+    Clock::time_point deadline_{};
+    std::size_t before_ = 0;
+public:
+    void released(std::size_t before, Clock::time_point now = Clock::now())
+    {
+        std::lock_guard lock(mutex_);
+        before_ = before;
+        deadline_ = now + std::chrono::milliseconds(100);
+    }
+
+    bool recheck(std::size_t available, Clock::time_point now = Clock::now())
+    {
+        std::lock_guard lock(mutex_);
+        if (available >= before_ || now >= deadline_) before_ = 0;
+        return before_ != 0;
+    }
+};
 
 // CUDA and HIP both read the calling thread's currently bound adapter.
 template<class Status>

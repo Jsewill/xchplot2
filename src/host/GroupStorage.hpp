@@ -1060,7 +1060,25 @@ struct FarmingDestinationDiscovery
     std::vector<std::pair<std::filesystem::path, std::string>> skipped;
     std::map<std::filesystem::path, std::string> identities;
     std::map<std::filesystem::path, std::string> read_only; // Readable, verified mounts for an existing job.
+    std::map<std::filesystem::path, uint64_t> mount_ids;
+    std::pair<std::string, uint64_t> selection(std::filesystem::path const& path) const
+    {
+        auto const& source = read_only.contains(path) ? read_only : identities;
+        return {source.at(path), mount_ids.contains(path) ? mount_ids.at(path) : 0};
+    }
 };
+
+inline void require_discovered_mount(std::filesystem::path const& path,
+    std::pair<std::string, uint64_t> const& selected)
+{
+    bool matches = farming_directory_identity(file_io::resolved_path(path)) == selected.first;
+#ifdef __linux__
+    farm::inventory_detail::RootHandle pin(path);
+    matches = matches && selected.second && farming_mount_id(pin.handle.fd) == selected.second;
+#endif
+    require(matches, "mounted destination changed after discovery: " + file_io::path_text(path) +
+        ". Reconnect the selected drive and retry, or preview the current drives with plan");
+}
 
 // Probe the rights needed to create plots and their private recovery directory
 // without writing a test file during a preview.
@@ -1167,6 +1185,18 @@ public:
 #endif
     }
     bool empty() const { return paths_.empty(); }
+    bool excludes_backing(FilePlacement const& placement, Path const& relative = {}) const
+    {
+        if (empty() || placement.pool == FilePlacement::Pool::ordinary) return false;
+        // A share with incomplete branch information cannot prove that it
+        // respects a protection requested for its underlying storage.
+        if (!placement.identified || placement.backing_directories.empty()) return true;
+        for (auto const& branch : placement.backing_directories)
+            if (contains(relative.empty() ? branch : branch / relative)) return true;
+        return false;
+    }
+    bool excludes_directory(Path const& directory) const
+    { return !empty() && (contains(directory) || excludes_backing(file_placement(directory))); }
     bool contains(Path const& path) const
     {
         if (empty()) return false;
@@ -1297,7 +1327,7 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
     require(mounts.is_open(), "cannot open mounted filesystem list");
     std::vector<std::pair<fs::path, std::string>> skipped;
     std::map<fs::path, std::set<uint64_t>> visible_mounts;
-    auto const paths = farming_mount_paths(mounts, &skipped, descendants_only ? &visible_mounts : nullptr, include_read_only);
+    auto const paths = farming_mount_paths(mounts, &skipped, scoped ? &visible_mounts : nullptr, include_read_only);
     for (auto const& [path, reason] : skipped)
     {
         if (auto const canonical = selected(path)) result.skipped.emplace_back(*canonical, reason);
@@ -1403,13 +1433,14 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::span<std::
             // The mount may disappear between reading the OS table and
             // opening it. Never admit the directory exposed underneath.
 #ifdef __linux__
-            if (descendants_only)
+            if (scoped)
             {
                 farm::inventory_detail::RootHandle current(path);
                 auto const id = farming_mount_id(current.handle.fd);
                 auto const at = visible_mounts.find(path);
                 require(id && at != visible_mounts.end() && at->second.contains(*id),
                     "mount changed during discovery. Check its original drive and retry");
+                result.mount_ids.emplace(path, *id);
             }
 #elif defined(_WIN32)
             if (scoped)

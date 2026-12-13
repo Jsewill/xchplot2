@@ -562,17 +562,7 @@ else
 fi
 
 # ── Put nvcc on PATH ────────────────────────────────────────────────────────
-# Distro packages disagree on where nvcc lands and whether it is on PATH:
-#   Arch     /opt/cuda/bin       — reaches PATH only via /etc/profile.d/cuda.sh,
-#                                  which calls append_path(), a helper defined in
-#                                  /etc/profile. That makes it a *login*-shell
-#                                  hook: the shell running this script never
-#                                  sees it.
-#   deb/NGC  /usr/local/cuda/bin — not on PATH by default at all.
-# Either way the shell the user is sitting in cannot see nvcc when we finish, so
-# the `cargo install --path .` we print below would fail its nvcc preflight on a
-# box that just successfully installed the toolkit. Export it for the rest of
-# this script, and make it stick for future shells.
+# Use this toolkit for the current build only. It may be a private installation.
 if [[ "$GPU" == "nvidia" ]]; then
     CUDA_ROOT=$(find_cuda_toolkit)
     if [[ -n "$CUDA_ROOT" ]]; then
@@ -583,19 +573,9 @@ if [[ "$GPU" == "nvidia" ]]; then
         nvcc_release=$("$CUDA_ROOT/bin/nvcc" --version 2>/dev/null \
                        | sed -n 's/.*release \([0-9.]*\).*/\1/p' || true)
         echo "[install-deps] nvcc ${nvcc_release:-?} at $CUDA_ROOT/bin/nvcc"
-        # Only write our own snippet when the distro didn't ship one — Arch's
-        # cuda package already provides /etc/profile.d/cuda.sh (and sets
-        # NVCC_CCBIN there); clobbering it would be rude and lossy.
-        if [[ ! -f /etc/profile.d/cuda.sh ]] && [[ ! -f /etc/profile.d/xchplot2-cuda.sh ]]; then
-            echo "[install-deps] Writing /etc/profile.d/xchplot2-cuda.sh (PATH front-load $CUDA_ROOT/bin)"
-            # Single quotes on $PATH are intentional: the *file* must contain a
-            # literal $PATH that expands per-shell, not this script's PATH baked
-            # in at install time. shellcheck flags that as SC2016.
-            # shellcheck disable=SC2016
-            printf 'export CUDA_PATH=%q\nexport PATH=%q/bin:$PATH\n' "$CUDA_ROOT" "$CUDA_ROOT" \
-                | sudo tee /etc/profile.d/xchplot2-cuda.sh >/dev/null
-            sudo chmod +x /etc/profile.d/xchplot2-cuda.sh
-        fi
+        echo "[install-deps] To use this toolkit in your own shell, run"
+        # shellcheck disable=SC2016
+        printf '    export CUDA_PATH=%q\n    export PATH=%q/bin:$PATH\n' "$CUDA_ROOT" "$CUDA_ROOT"
     else
         echo "[install-deps] WARNING: packages installed but no nvcc under /opt/cuda" >&2
         echo "[install-deps] or /usr/local/cuda* — the CUDA build will not work." >&2

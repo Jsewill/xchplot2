@@ -765,7 +765,7 @@ inline char const* MergeState::reserve(uint64_t bytes)
     do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(bytes)); } while (status && errno == EINTR);
     if (status && pos2gpu::unsupported_reservation(errno))
         return "filesystem cannot reserve merged workspace while preserving file length. Use --construction incremental";
-    require(!status, "merge physical allocation preflight failed without changing committed bytes");
+    if (status) reservation_failed(path_, bytes, errno);
     sync(); grow_failpoint("merge-allocated");
 #else
     throw std::runtime_error("same-file merging requires supported native physical allocation");

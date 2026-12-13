@@ -136,6 +136,35 @@ bool lazy_pool_allocations()
     return pool.ensure_pinned(0, true) && pool.ensure_pair_a();
 }
 
+bool pooled_writer_slots(size_t window_bytes)
+{
+    using namespace pos2gpu;
+    GpuPipelineConfig cfg;
+    cfg.k = 18;
+    GpuBufferPool pool(cfg.k, cfg.strength, false);
+    std::array<std::vector<uint64_t>, 2> expected, slots;
+    std::array<GpuWriterWindow::Transfer, 2> copies;
+    GpuWriterWindow writer(window_bytes);
+    for (int i = 0; i < 2; ++i) {
+        derive_plot_id(cfg.plot_id, i + 1);
+        auto const result = run_gpu_pipeline(cfg, pool, 0);
+        auto const rows = result.fragments();
+        expected[i].assign(rows.begin(), rows.end());
+    }
+    if (expected[0].empty() || expected[0] == expected[1]) return false;
+
+    // Defer both reads until the second generation has reused the device
+    // columns. The synchronous fallback also has to preserve each slot.
+    for (int i = 0; i < 2; ++i) {
+        derive_plot_id(cfg.plot_id, i + 1);
+        auto const result = writer.generate_pooled(cfg, pool, [i] { return i; }, slots, copies[i]);
+        if (!copies[i].valid() && !std::ranges::equal(result.fragments(), expected[i])) return false;
+    }
+    for (int i = 0; i < 2; ++i)
+        if (copies[i].valid() && !std::ranges::equal(copies[i].get(), expected[i])) return false;
+    return true;
+}
+
 bool refuses_failed_pinned_output()
 {
     pos2gpu::GpuPipelineConfig cfg;
@@ -296,6 +325,10 @@ int main(int argc, char** argv)
     }
     if (!lazy_pool_allocations()) {
         std::printf("FAIL: shared pool allocation, reserve or reuse\n");
+        ++failures;
+    }
+    if (!pooled_writer_slots(0) || !pooled_writer_slots(256u << 10)) {
+        std::printf("FAIL: pooled writer changed fragments while the next plot ran\n");
         ++failures;
     }
     if (!refuses_failed_pinned_output()) {

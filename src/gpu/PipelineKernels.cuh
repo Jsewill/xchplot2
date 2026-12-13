@@ -17,7 +17,9 @@ void launch_init_u32_identity(
     uint64_t count,
     sycl::queue& q);
 
-// dst[p] = src[indices[p]]  for p in [0, count). Two width specialisations.
+// dst[p] = src[indices[p]] for p in [0, count). In the u32 version dst
+// may equal indices: each lane reads only the index it then replaces.
+// The source column must always be distinct.
 void launch_gather_u64(
     uint64_t const* d_src,
     uint32_t const* d_indices,

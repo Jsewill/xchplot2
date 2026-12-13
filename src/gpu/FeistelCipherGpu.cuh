@@ -25,24 +25,27 @@ inline FeistelKey make_feistel_key(uint8_t const* plot_id, int k)
     return {cipher.k_, cipher.round_key_};
 }
 
-POS2_HOST_DEVICE_INLINE uint64_t feistel_rotate_left(uint64_t value, uint64_t shift, uint64_t bit_length)
+// FeistelCipher validates 18 <= k <= 28 and masks each round key to k
+// bits. All four rotations are shorter than k. Only the combined fragment
+// needs a 64-bit word, even when the left shift discards high bits.
+static_assert(FeistelCipher::K_BASE < 32);
+
+POS2_HOST_DEVICE_INLINE uint32_t feistel_rotate_left(uint32_t value, uint32_t shift, uint32_t k)
 {
-    if (shift > bit_length) shift = bit_length;
-    uint64_t mask = (bit_length == 64 ? ~0ULL : ((1ULL << bit_length) - 1));
-    return ((value << shift) & mask) | (value >> (bit_length - shift));
+    return ((value << shift) & ((1u << k) - 1)) | (value >> (k - shift));
 }
 
-struct FeistelResultGpu { uint64_t left, right; };
+struct FeistelResultGpu { uint32_t left, right; };
 
 POS2_HOST_DEVICE_INLINE FeistelResultGpu feistel_round(
-    FeistelKey const& fk, uint64_t left, uint64_t right, FeistelCipher::RoundKey round_key)
+    FeistelKey const& fk, uint32_t left, uint32_t right, FeistelCipher::RoundKey round_key)
 {
-    int k = fk.k;
-    uint64_t bitmask = (k == 64 ? ~0ULL : ((1ULL << k) - 1));
-    uint64_t a = right;
-    uint64_t b = round_key.b;
-    uint64_t c = round_key.c;
-    uint64_t d = round_key.d;
+    uint32_t const k = fk.k;
+    uint32_t const bitmask = (1u << k) - 1;
+    uint32_t a = right;
+    uint32_t b = round_key.b;
+    uint32_t c = round_key.c;
+    uint32_t d = round_key.d;
 
     a = (a + b) & bitmask;
     d = feistel_rotate_left(d ^ a, 16, k);
@@ -54,25 +57,22 @@ POS2_HOST_DEVICE_INLINE FeistelResultGpu feistel_round(
     c = (c + d) & bitmask;
     b = feistel_rotate_left(b ^ c, 7, k);
 
-    FeistelResultGpu res;
-    res.left  = right;
-    res.right = (left ^ b) & bitmask;
-    return res;
+    return {right, (left ^ b) & bitmask};
 }
 
 POS2_HOST_DEVICE_INLINE uint64_t feistel_encrypt(FeistelKey const& fk, uint64_t input_value)
 {
-    int k = fk.k;
-    uint64_t bitmask = (k == 64 ? ~0ULL : ((1ULL << k) - 1));
-    uint64_t left  = (input_value >> k) & bitmask;
-    uint64_t right = input_value & bitmask;
-    for (int r = 0; r < 4; ++r) {
+    uint32_t const k = fk.k;
+    uint32_t const bitmask = (1u << k) - 1;
+    uint32_t left  = static_cast<uint32_t>(input_value >> k) & bitmask;
+    uint32_t right = static_cast<uint32_t>(input_value) & bitmask;
+    for (uint32_t r = 0; r < FeistelCipher::ROUNDS; ++r) {
         auto const round_key = fk.round_key.round[r];
         FeistelResultGpu res = feistel_round(fk, left, right, round_key);
         left  = res.left;
         right = res.right;
     }
-    return (left << k) | right;
+    return (uint64_t{left} << k) | right;
 }
 
 } // namespace pos2gpu

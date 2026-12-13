@@ -505,7 +505,7 @@ The helper selects a compatible toolkit for the oldest selected architecture.
 ### Radeon RX 6700 XT on Linux
 
 The RX 6700 XT (`gfx1031`) is outside AMD's [Linux ROCm 7.1.1 Radeon support matrix](https://rocm.docs.amd.com/projects/radeon-ryzen/en/docs-7.1.1/docs/compatibility/compatibilityrad/native_linux/native_linux_compatibility.html).
-At k28, ordinary plotting uses a 64 MiB pinned transfer window per GPU worker
+At k26 and k28, ordinary plotting uses a 32 MiB pinned transfer window per GPU worker
 and keeps the writer's full output in pageable RAM. The streaming tiers use
 the GPU's compute units to transfer intermediate tables for both individual
 plots and plot groups. Grouped raw output also transfers the final table in

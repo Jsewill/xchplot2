@@ -1,4 +1,8 @@
 #include "host/GroupFarmReplotResources.hpp"
+#include "host/GroupFarmReplotWorkloads.hpp"
+#include "host/GroupFarmReplotSources.hpp"
+#include "host/GroupFarmSelection.hpp"
+#include "host/GroupFarmReplotCopies.hpp"
 #include <iostream>
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -12,8 +16,433 @@ Demand service(std::string resource, uint64_t work = 100)
 { Demand d; d.resource = std::move(resource); d.required_units = 1; d.work_us = work; d.period_us = 10000000; d.deadline_us = 1000000; d.bounded = true; return d; }
 Demand memory(uint64_t amount)
 { Demand d; d.resource = "ram"; d.transient_units = amount; d.bounded = true; return d; }
+void replot_predelete_selection()
+{
+    auto const candidate = [](size_t) { return ReplotPredeleteCandidate{32, true}; };
+    auto const paired = [](std::span<size_t const> selected) { return selected.size() == 2; };
+    auto pending = select_replot_predeletions(3, 64, 32, {1}, candidate, paired);
+    require(pending.feasible && pending.sources == std::vector<size_t>{1, 0},
+        "pending predelete debt or a seeded candidate was charged twice");
+    auto bounded = select_replot_predeletions(3, 32, 0, {},
+        [](size_t source) { return ReplotPredeleteCandidate{source == 1 ? 32 : UINT64_MAX, true}; },
+        [](std::span<size_t const> selected) { return !selected.empty(); });
+    require(bounded.feasible && bounded.sources == std::vector<size_t>{1},
+        "shared predelete selection overflowed or hid a later fitting whole file");
+    auto wide = select_replot_predeletions(1025, 1025, 0, {},
+        [](size_t) { return ReplotPredeleteCandidate{1, true}; },
+        [](std::span<size_t const> selected) { return selected.size() == 1025; });
+    require(wide.feasible && wide.sources.size() == 1025 && wide.sources.back() == 1024,
+        "large replacement lost reviewed source credit within its byte debt");
+    auto limited = select_replot_predeletions(1025, 1024, 0, {},
+        [](size_t) { return ReplotPredeleteCandidate{1, true}; },
+        [](std::span<size_t const> selected) { return selected.size() == 1025; });
+    require(!limited.feasible && limited.sources.empty(), "large replacement exceeded its early-retirement debt");
+    bool rejected = false;
+    try { (void)select_replot_predeletions(3, 64, 64, {1, 1}, candidate, paired); }
+    catch (std::runtime_error const&) { rejected = true; }
+    require(rejected, "shared predelete selection accepted duplicate pending offsets");
+    rejected = false;
+    try { (void)select_replot_predeletions(3, 32, 64, {1}, candidate, paired); }
+    catch (std::runtime_error const&) { rejected = true; }
+    require(rejected, "shared predelete selection accepted debt beyond the saved allowance");
+    size_t zero_candidates = 0;
+    auto zero_source = [&](size_t) { ++zero_candidates; return ReplotPredeleteCandidate{0, true}; };
+    auto any_source = [](std::span<size_t const> selected) { return !selected.empty(); };
+    auto replacement_first = select_replot_predeletions(1, 0, 0, {}, zero_source, any_source);
+    require(!replacement_first.feasible && !replacement_first.search_exhausted && replacement_first.sources.empty() && !zero_candidates,
+        "zero-cap resource admission added an optional zero-allocation source");
+    auto pending_zero = select_replot_predeletions(1, 0, 0, {0}, zero_source, any_source);
+    require(pending_zero.feasible && pending_zero.sources == std::vector<size_t>{0} && !zero_candidates,
+        "replacement-first policy dropped an already-durable pending source");
+    auto explicit_release = select_replot_predeletions(1, 1, 0, {}, zero_source, any_source);
+    require(explicit_release.feasible && explicit_release.sources == std::vector<size_t>{0},
+        "explicit positive debt policy excluded a legitimate zero-allocation resource release");
+
+    auto fragmented = select_replot_predeletions(2, 64, 0, {},
+        [](size_t source) { return ReplotPredeleteCandidate{source ? 64u : 32u, true}; },
+        [](std::span<size_t const> selected) { return std::find(selected.begin(), selected.end(), size_t(1)) != selected.end(); });
+    require(fragmented.feasible && fragmented.sources == std::vector<size_t>{1},
+        "a small greedy debt commitment hid a feasible later source");
+    size_t const count = replot_predelete_combination_checks + 8, last = count - 1;
+    auto late = select_replot_predeletions(count, 2, 0, {},
+        [&](size_t source) { return ReplotPredeleteCandidate{source == last ? 2u : 1u, true}; },
+        [&](std::span<size_t const> selected) { return std::find(selected.begin(), selected.end(), last) != selected.end(); });
+    require(late.feasible && late.sources == std::vector<size_t>{last}, "singleton rescue stopped at the combination budget");
+    bool removed_choice = false; std::vector<size_t> previous;
+    auto combination = [&]
+    {
+        return select_replot_predeletions(4, 64, 0, {},
+            [](size_t source) { constexpr uint64_t bytes[]{32, 32, 48, 16}; return ReplotPredeleteCandidate{bytes[source], true}; },
+            [&](std::span<size_t const> selected)
+            {
+                for (auto source : previous) if (std::find(selected.begin(), selected.end(), source) == selected.end()) removed_choice = true;
+                previous.assign(selected.begin(), selected.end());
+                return std::find(selected.begin(), selected.end(), size_t(2)) != selected.end() &&
+                    std::find(selected.begin(), selected.end(), size_t(3)) != selected.end();
+            });
+    };
+    auto combined = combination(), repeated = combination();
+    require(combined.feasible && combined.sources == std::vector<size_t>({2, 3}) && repeated.sources == combined.sources && removed_choice,
+        "bounded combination search lost a legal subset, deterministic order, or replacement trial");
+    auto impossible = select_replot_predeletions(3, 3, 0, {}, [](size_t) { return ReplotPredeleteCandidate{2, true}; },
+        [](std::span<size_t const> selected) { return selected.size() >= 2; });
+    require(!impossible.feasible && !impossible.search_exhausted && impossible.sources.empty(),
+        "exhaustive infeasibility was confused with bounded search exhaustion");
+    size_t calls = 0, visits = 0, descriptors = 0;
+    auto worst = select_replot_predeletions(replot_predelete_greedy_checks, replot_predelete_greedy_checks, 0, {},
+        [&](size_t) { ++descriptors; return ReplotPredeleteCandidate{1, true}; },
+        [&](std::span<size_t const> selected) { ++calls; visits += std::max(size_t(1), selected.size()); return false; });
+    require(!worst.feasible && worst.search_exhausted && descriptors == replot_predelete_greedy_checks &&
+        calls <= 2 * replot_predelete_greedy_checks + 1 + replot_predelete_combination_checks &&
+        visits <= (replot_predelete_greedy_checks + 1) * replot_predelete_greedy_checks + replot_predelete_fallback_source_visits,
+        "worst-case greedy plus fallback exceeded its separate invocation/source-visit bounds");
+    std::vector<size_t> mandatory;
+    for (size_t source = 0; source < 127; ++source) mandatory.push_back(source);
+    auto exhausted = select_replot_predeletions(256, 128, 127, mandatory,
+        [](size_t) { return ReplotPredeleteCandidate{1, true}; },
+        [](std::span<size_t const> selected) { return std::find(selected.begin(), selected.end(), size_t(255)) != selected.end(); });
+    require(!exhausted.feasible && exhausted.search_exhausted && exhausted.sources == mandatory,
+        "pending commitments changed when source-visit budget prevented complete singleton coverage");
+}
+
+void replot_actionable_ranking()
+{
+    using namespace controller;
+    Profile profile; profile.source = profile.producer = "ranking-fixture";
+    Resource cpu; cpu.id = "cpu"; cpu.host = "host"; cpu.capacity = 8; cpu.capacity_known = true;
+    profile.resources = {cpu};
+    Workload large; large.id = "large"; large.plot_count = 1025;
+    large.format = large.decoder = large.decoder_version = large.backend = large.pool_difficulty = large.source = "declared";
+    large.cost = CostKind::serialized; large.bounded = large.scope_complete = true;
+    large.quality_burst = large.proof_burst = large.future_quality_burst = large.future_proof_burst = 1;
+    large.period_us = large.deadline_us = 10000;
+    Use use; use.resource = "cpu"; use.required_units = 1; use.quality_us = use.proof_us = 100; use.blocking_us = 1;
+    large.uses = {use}; auto small = large; small.id = "small"; small.plot_count = 1;
+    small.uses[0].quality_us = small.uses[0].proof_us = 80; profile.workloads = {large, small};
+    FarmInventory inventory; inventory.plots.resize(large.plot_count + small.plot_count); std::vector<uint64_t> candidates;
+    for (size_t index = 0; index < inventory.plots.size(); ++index)
+    {
+        inventory.plots[index].workload_id = index < large.plot_count ? "large" : "small";
+        inventory.plots[index].identity.allocated_bytes = 1; candidates.push_back(index);
+    }
+    Stage stage; stage.name = "ranking-fixture"; stage.scope_complete = true; stage.remaining = replot_inventory_counts(inventory);
+    Victim all_large; all_large.id = all_large.workload = "large"; all_large.count = large.plot_count; all_large.physical_bytes = large.plot_count;
+    Victim all_small; all_small.id = all_small.workload = "small"; all_small.count = all_small.physical_bytes = 1;
+    require(rank_victims(profile, stage, {all_large, all_small}, "cpu").front().victim.workload == "large",
+        "full-workload ranking fixture did not prefer the unachievable larger cohort");
+    auto ranked = rank_replot_sources(profile, inventory, candidates, 16 * mib);
+    require(ranked.size() == candidates.size() && inventory.plots.at(size_t(ranked.front())).workload_id == "large",
+        "ranking lost an actionable complete workload above the old batch size");
+    ranked = rank_replot_sources(profile, inventory, candidates, 16 * mib, 1, 1);
+    require(ranked.size() == candidates.size() && inventory.plots.at(size_t(ranked.front())).workload_id == "small",
+        "source caps changed ranking by whole-workload rather than actionable whole-file release");
+}
+
+void replot_source_mapping()
+{
+    using namespace controller;
+    ReplotInputs input; FarmingDirectory destination; destination.filesystem = "shared";
+    input.review.farm.directories = {destination, destination}; input.review.farm.headroom = 0;
+    input.review.space = {{4096, 0, 0, 0, 8}, {4096, 0, 0, 0, 8}};
+    input.review.batches = {{0, 0, 0, 0, 16, 0, 0, 0}, {1, 0, 0, 0, 16, 0, 0, 0}};
+    farm::InventoryRoot root; root.storage.filesystem = "shared"; input.inventory.roots = {root};
+    input.inventory.plots.resize(1025); std::vector<uint64_t> ranked;
+    for (size_t index = 0; index < input.inventory.plots.size(); ++index)
+    {
+        input.inventory.plots[index].identity.allocated_bytes = 1; input.inventory.plots[index].workload_id = "one-cohort";
+        ranked.push_back(index);
+    }
+    auto repeated = input.review;
+    map_replot_sources(input.review, input.inventory, ranked, 16 * mib);
+    map_replot_sources(repeated, input.inventory, ranked, 16 * mib);
+    {
+        auto farm = input.review;
+        farm.space[0].free_bytes = farm.space[1].free_bytes = 8;
+        farm.reclaim_before_bytes = 80;
+        farm.batches.assign(4, {0, 0, 0, 0, 20, 0, 0, 0});
+        for (size_t i = 0; i < farm.batches.size(); ++i) farm.batches[i].ordinal = i;
+        std::vector<uint64_t> same_workload(ranked.begin(), ranked.begin() + 80);
+        map_replot_sources(farm, input.inventory, same_workload, 16 * mib, {}, nullptr, false);
+        for (auto const& batch : farm.batches)
+            require(batch.sources == 20, "an adaptive farm assigned a whole workload to the first equally sized replacement");
+        require(farm.sources == same_workload, "spreading old plots across replacements changed their selected identities or order");
+        auto inventory = input.inventory;
+        ReplotReclaim reclaim;
+        for (auto source : same_workload)
+        {
+            auto& allocation = inventory.plots.at(size_t(source)).identity.allocated_bytes;
+            if (source % 2) allocation = 0;
+            else reclaim.observe(source, allocation, 0);
+        }
+        farm.space[0].free_bytes = farm.space[1].free_bytes = 4096;
+        map_replot_sources(farm, inventory, same_workload, 16 * mib, {}, nullptr, false, {}, {}, reclaim);
+        for (auto const& batch : farm.batches)
+            require(batch.sources == 20, "shared and sparse old plots accumulated on the last replacement");
+        require(farm.sources == same_workload, "zero reclamation changed the ranked retirement order");
+    }
+    require(input.review.sources == repeated.sources && input.review.batches[0].sources == repeated.batches[0].sources &&
+        input.review.batches[1].sources == repeated.batches[1].sources && input.review.sources.size() == ranked.size(),
+        "source mapping is not deterministic or lost a selected source");
+    auto single = repeated; single.batches.resize(1);
+    map_replot_sources(single, input.inventory, ranked, 16 * mib);
+    require(single.sources == ranked && single.batches.front().sources == ranked.size(),
+        "a single replacement lost reviewed sources above the former batch size");
+    bool rejected = false;
+    try { map_replot_sources(single, input.inventory, ranked, 32 * 1024); } catch (std::runtime_error const&) { rejected = true; }
+    require(rejected, "source mapping exceeded its working memory grant");
+    ReplotInputs unequal; unequal.review.farm.headroom = 0; unequal.review.farm.directories = {destination, destination};
+    unequal.review.space = {{96, 0, 0, 0, 8}, {96, 0, 0, 0, 8}};
+    unequal.review.reclaim_before_bytes = 320;
+    unequal.review.sources = {0, 1, 2}; unequal.review.batches = {{0, 0, 0, 2, 160, 32, 0, 0}, {1, 0, 2, 1, 160, 32, 0, 0}};
+    unequal.inventory.roots = {root}; unequal.inventory.plots.resize(3);
+    unequal.inventory.plots[0].identity.allocated_bytes = unequal.inventory.plots[1].identity.allocated_bytes = 32;
+    unequal.inventory.plots[2].identity.allocated_bytes = 256;
+    unequal.inventory.plots[0].workload_id = unequal.inventory.plots[1].workload_id = "small-cohort";
+    unequal.inventory.plots[2].workload_id = "large-cohort";
+    require(!replot_prefix_capacity(unequal).empty(), "equal-file partition fixture unexpectedly had bootstrap space");
+    map_replot_sources(unequal.review, unequal.inventory, {0, 1, 2}, 16 * mib);
+    require(replot_prefix_capacity(unequal).empty() && unequal.review.batches[0].sources == unequal.inventory.plots.size(),
+        "byte-based mapping left usable bootstrap release behind a later replacement");
+    auto locality = unequal; locality.review.farm.directories[0].filesystem = "other";
+    locality.review.space[0].free_bytes = locality.review.space[1].free_bytes = 4096;
+    map_replot_sources(locality.review, locality.inventory, {0, 1, 2}, 16 * mib);
+    require(!locality.review.batches[0].sources && locality.review.batches[1].sources == locality.inventory.plots.size(),
+        "source mapping ignored available same-filesystem replacement locality");
+
+    auto resources = input; resources.review.farm.directories[0].filesystem = "output-a";
+    resources.review.farm.directories[1].filesystem = "output-b"; resources.review.reclaim_before_bytes = 1;
+    resources.inventory.roots = {root, root}; resources.inventory.roots[0].storage.filesystem = "output-a";
+    resources.inventory.roots[1].storage.filesystem = "output-b";
+    size_t const hot = resources.inventory.plots.size() - 1;
+    for (size_t source = 0; source < resources.inventory.plots.size(); ++source)
+    { auto& plot = resources.inventory.plots[source]; plot.root = source == hot ? 1 : 0; plot.workload_id = source == hot ? "hot" : "local"; }
+    std::vector<uint64_t> global{hot}; for (size_t source = 0; source < hot; ++source) global.push_back(source);
+    auto requires_hot = [&](size_t batch, auto const&, std::span<uint64_t const> early)
+    { return batch || std::find(early.begin(), early.end(), uint64_t(hot)) != early.end(); };
+    auto old_locality = resources;
+    map_replot_sources(old_locality.review, old_locality.inventory, global, 16 * mib);
+    require(!replot_prefix_capacity(old_locality, requires_hot, {"output-a", "output-b"}).empty(),
+        "later-destination hot-cohort fixture unexpectedly fit locality-first mapping");
+    bool search_exhausted = false;
+    auto capacity = [&](size_t batch, std::span<uint64_t const> completed, std::span<uint64_t const> early)
+    {
+        if (batch) require(completed.size() == global.size(),
+            "resource mapping lost its completed full-batch source prefix");
+        return requires_hot(batch, completed, early);
+    };
+    auto deterministic = resources.review;
+    map_replot_sources(resources.review, resources.inventory, global, 16 * mib, capacity, &search_exhausted);
+    map_replot_sources(deterministic, resources.inventory, global, 16 * mib, capacity);
+    require(!search_exhausted && replot_prefix_capacity(resources, requires_hot, {"output-a", "output-b"}).empty() &&
+        resources.review.sources.front() == hot && resources.review.sources == deterministic.sources &&
+        resources.review.batches[0].sources == global.size() && !resources.review.batches[1].sources,
+        "resource-first mapping did not admit the later-filesystem hot source within source/debt slots");
+    auto identities = resources.review.sources; std::sort(identities.begin(), identities.end());
+    auto expected_identities = global; std::sort(expected_identities.begin(), expected_identities.end());
+    require(identities == expected_identities && resources.review.batches[0].lane == 0 && resources.review.batches[1].lane == 1,
+        "resource mapping changed selected source identities/count or immutable output order");
+    auto replacement_first = old_locality.review; replacement_first.reclaim_before_bytes = 0;
+    map_replot_sources(replacement_first, resources.inventory, global, 16 * mib, capacity);
+    require(replacement_first.sources == old_locality.review.sources, "zero-debt policy changed locality before any replacement was ready");
+}
+
+void saved_replot_selection(fs::path const& directory)
+{
+    using namespace controller;
+    Arguments args;
+    ReplotInputs inputs;
+    inputs.job.emplace();
+    inputs.review.reclaim_before_bytes = 32;
+    inputs.review.sources = {0};
+    inputs.inventory.roots.resize(1);
+    inputs.inventory.roots[0].path = file_io::path_text(file_io::resolved_path(directory));
+    inputs.inventory.plots.resize(1);
+    inputs.inventory.plots[0].identity.allocated_bytes = 64;
+    args.replot_delete_ahead_bytes = 32;
+    args.replot_max_source_bytes = 64;
+    args.replot_source_roots = {file_io::resolved_path(directory)};
+    check_saved_replot_request(args, inputs);
+    args.replot_max_source_bytes = 63;
+    rejects([&] { check_saved_replot_request(args, inputs); }, "saved job exceeded the requested source limit");
+    args.replot_max_source_bytes = 0;
+    args.replot_delete_ahead_bytes = 0;
+    rejects([&] { check_saved_replot_request(args, inputs); }, "saved job ignored disabled early deletion");
+    args.replot_delete_ahead_bytes.reset();
+    args.resume_set = true; args.resume = false;
+    rejects([&] { check_saved_replot_request(args, inputs); }, "private job resumed despite --no-resume");
+    args.resume_set = false; args.replot_disabled = true;
+    rejects([&] { check_saved_replot_request(args, inputs); }, "saved job bypassed --no-replot");
+
+    ReplotJournalSet saved; saved.present = true; saved.state.phase = ReplotPhase::handoff;
+    saved.replicas.resize(2); saved.digest = "complete";
+    auto& first = saved.replicas.front(); first.published.emplace(); first.digest = saved.digest;
+    saved.replicas.back().available = false;
+    require(!replot_handoff_complete(saved), "ordinary fill started before handoff completed");
+    saved.state.phase = ReplotPhase::complete;
+    require(replot_handoff_complete(saved), "an unavailable drive stranded a completed migration");
+    first.pending.emplace();
+    require(!replot_handoff_complete(saved), "a pending revision lost migration recovery");
+    first.pending.reset(); first.digest = "older";
+    require(!replot_handoff_complete(saved), "a stale drive entered ordinary fill");
+}
+
+void private_review_copies(fs::path const& directory)
+{
+    using namespace controller;
+    Arguments args; args.max_ram = 32 * mib;
+    auto replica = [&](char const* name)
+    {
+        auto root = directory / name; fs::create_directory(root);
+        ReplotJournalReplica result;
+        result.metadata = std::make_shared<FarmingMetadataDirectory>(root, false);
+        result.metadata->create();
+        return result;
+    };
+    ReplotJournalSet journal;
+    journal.replicas.push_back(replica("destination"));
+    journal.authority = replica("authority");
+    ReplotInputs inputs; inputs.review.farm.directories.resize(1);
+    auto& job = inputs.job.emplace();
+    job.review = inputs.origin_review_body = "review"; job.profile = "{}";
+    inputs.digest = stream_state::digest(job.review);
+    inputs.review.farm.job_id = stream_state::digest("review copies");
+    job.bindings = {inputs.digest, inputs.review.farm.job_id, "host", "user", "chia"};
+    job.seed = journal.state.farm.seed = std::string(64, 'a');
+    job.farmer = journal.state.farm.farmer = std::string(96, 'b');
+    job.pool = journal.state.farm.pool = std::string(64, 'c');
+    auto const path = journal.replicas.front().metadata->path / "grow-replot.review";
+    auto const authority = journal.authority->metadata->path / "grow-replot.review";
+    auto save = [](fs::path const& path, std::string const& body)
+    { stream_state::atomic_save(path, body + stream_state::digest(body) + '\n'); };
+    save(authority, "unrelated");
+    rejects([&] { (void)ReplotReviewCopies::restore(args, inputs, journal); }, "conflicting controller review accepted");
+    require(!fs::exists(path), "copied a private job before verifying the controller review");
+    auto const body = replot_job_text(job);
+    save(authority, body);
+    auto copies = ReplotReviewCopies::restore(args, inputs, journal);
+    require(read_farming_state(path, args.max_ram).body == body, "missing private job was not recovered");
+    copies.check_destination(0); copies.check_authority();
+    save(path, "different");
+    rejects([&] { copies.check_destination(0); }, "a changed destination review passed the publication check");
+    save(authority, "different");
+    rejects([&] { copies.check_authority(); }, "a changed controller review passed the publication check");
+}
+
+void retirement_workloads()
+{
+    FarmInventory inventory; inventory.plots.resize(9);
+    for (size_t index = 0; index < 7; ++index) inventory.plots[index].workload_id = index < 4 ? "a" : "b";
+    inventory.plots[7].alias_of = 0;
+    inventory.plots[8].status = "non-plot"; inventory.plots[8].reason = "reviewed";
+    ReplotReview review;
+    review.sources = {0, 4, 1, 5, 6, 2, 3};
+    review.batches = {{0, 0, 0, 1}, {0, 1, 1, 2}, {0, 2, 3, 2}, {1, 0, 5, 2}};
+    ReplotJournal journal; journal.batch = journal.retired_prefix = 1;
+    journal.farm.directories.resize(2);
+    journal.farm.directories[0].layout.files = 3; journal.farm.directories[1].layout.files = 1;
+    journal.completed_lanes.resize(2);
+    journal.completed_lanes[0].files = journal.completed_lanes[1].files = 1;
+    for (size_t batch = 0; batch <= review.batches.size(); ++batch)
+        require(replot_lane_completed(review, journal, batch) == replot_lane_completed(journal, batch),
+            "review and journal disagree about a completed destination");
+    require(replot_source_completed(review, journal, 0) && !replot_source_completed(review, journal, 1) &&
+        !replot_source_completed(review, journal, 4) && replot_source_completed(review, journal, 5) &&
+        replot_source_completed(review, journal, 6) && !replot_source_completed(review, journal, 7),
+        "completed sources lost their destination boundaries");
+    auto sparse = review;
+    sparse.batches[0].sources = 0;
+    sparse.batches[1].first_source = 0; sparse.batches[1].sources = 3;
+    require(!replot_source_completed(sparse, journal, 0), "an empty completed group claimed the following source");
+    journal.retirements = {{ReplotRetirement::claimed}, {ReplotRetirement::retired}};
+    journal.queued.resize(1); journal.queued.front().batch = 2;
+    journal.queued.front().retirements = {{ReplotRetirement::retired}, {ReplotRetirement::active}};
+
+    std::vector<uint64_t> started;
+    visit_replot_retirements(review, journal, [&](uint64_t index, ReplotRetirement) { started.push_back(index); });
+    require(started == std::vector<uint64_t>{0, 4, 1, 5, 2, 3}, "lost or repeated a started retirement across destinations");
+    ReplotWorkloads counts(inventory, review, journal);
+    auto live = counts.remaining({});
+    require(live.size() == 2 && live[0].count == 1 && live[1].count == 2 && counts.pending_unload({}),
+        "unconfirmed unload or an incomplete claim released live demand");
+    auto confirmed = counts.unload_candidates();
+    require(confirmed == std::set<std::string_view>{"a"} && !counts.pending_unload(confirmed) &&
+        counts.remaining(confirmed)[0].count == 0, "full retirement needs confirmation from every reader");
+    counts.record_retired(4);
+    std::array<size_t, 1> next{1};
+    require(counts.projected(review, review.batches[2], next)[1].count == 0 &&
+        counts.remaining(confirmed)[1].count == 1 && !counts.pending_unload(confirmed),
+        "a forecast changed the admitted reader population");
+    counts.record_retired(6);
+    require(counts.pending_unload(confirmed) && counts.remaining(confirmed)[1].count == 1 &&
+        counts.remaining(counts.unload_candidates())[1].count == 0, "an earlier observation covered a later unload");
+    rejects([&] { (void)counts.projected(review, review.batches[2], next); }, "double-counted forecast retirement");
+
+    journal.completed_lanes.clear();
+    require(ReplotWorkloads(inventory, review, journal).remaining({})[0].count == 2,
+        "legacy journal without lane completions lost outstanding workload");
+}
+
+void pace_admission()
+{
+    using namespace std::chrono_literals;
+    using Kind = FillPace::Kind;
+    std::chrono::steady_clock::time_point start{};
+    FillSchedule duration({Kind::duration, 120}, start);
+    require(!duration.delay(start, 0, 120), "first group was delayed");
+    duration.admit(start, 0, 30, 10);
+    require(duration.delay(start + 10s, 0, 90) == 20 && duration.delay(start + 10s, 0, 30) == 50 &&
+        !duration.delay(start + 30s, 0, 90), "membership or time in construction was ignored");
+    FillSchedule rate({Kind::members, 2}, start);
+    rate.admit(start, 0, 3, 12);
+    require(rate.delay(start + 1s, 0, 2) == 5 && !rate.delay(start + 20s, 0, 2), "member rate used group count");
+    rate.admit(start + 20s, 1, 1, 7);
+    require(rate.delay(start + 20s, 0, 1) == 2, "idle time was banked");
+    FillSchedule bytes({Kind::bytes, 0.5}, start);
+    bytes.admit(start, 0, 3, 12);
+    require(bytes.delay(start + 1s, 0, 2) == 5, "byte pace used member count");
+    bytes.admit(start + 2s, 1, 3, 10);
+    bytes.published(0, 3, 42);
+    require(bytes.delay(start + 3s, 0, 1) == 4, "a late publication changed the newest interval");
+    bytes.published(1, 3, 8);
+    require(bytes.delay(start + 3s, 0, 1) == 3, "actual output bytes did not correct the estimated interval");
+    FillSchedule deadline({Kind::deadline, 1000}, start);
+    deadline.admit(start, 0, 5, 0);
+    require(deadline.delay(start, 800, 15) == 50 && !deadline.delay(start, 1001, 15), "UTC deadline not respected");
+    FillSchedule transition({Kind::transition}, start);
+    transition.admit(start, 0, 5, 0);
+    require(transition.delay(start, 0, 15, 200) == 50 && !transition.delay(start, 0, 15), "stale transition applied");
+    transition.reset();
+    require(!transition.delay(start, 0, 15, 200), "restored node charged work from before the outage");
+
+    ReplotReview review;
+    review.farm.directories.resize(2);
+    for (auto& d : review.farm.directories) { d.layout.total_members = 7; d.layout.files = 3; }
+    ReplotJournal state; state.batch = 1; state.completed_lanes.resize(2);
+    state.completed_lanes[1].files = 1;
+    state.queued.resize(1); state.queued[0].batch = 4;
+    auto all = [](size_t) { return true; };
+    require(replot_unstarted_members(review, state, false, all) == 6 &&
+        replot_unstarted_members(review, state, true, all) == 4 &&
+        replot_unstarted_members(review, state, false, [](size_t i) { return i == 0; }) == 4,
+        "offline, completed or already admitted group affected the remaining work");
+    state.queued[0].batch = 1;
+    require(replot_replacement_owed(state) && replot_unstarted_members(review, state, true, all) == 6,
+        "queued cursor charged twice");
+    state.queued.clear();
+    state.retirements.resize(1);
+    require(!replot_replacement_owed(state), "fresh cursor bypassed the pace");
+    state.retirements[0].state = ReplotRetirement::claim_intent;
+    require(replot_replacement_owed(state), "pacing delayed recovery of a pending claim");
+    state.retirements[0].state = ReplotRetirement::retired;
+    require(replot_replacement_owed(state), "pacing deferred an owed replacement");
+}
 int main() try
 {
+    pace_admission();
+    replot_predelete_selection();
+    replot_actionable_ranking();
+    replot_source_mapping();
+    retirement_workloads();
     {
         std::vector<pos2gpu::GpuDeviceInfo> devices(3);
         for (size_t i = 0; i < devices.size(); ++i)
@@ -42,6 +471,8 @@ int main() try
     auto const directory = fs::temp_directory_path() / ("xchplot2-replot-resources-" + std::to_string(Clock::now().time_since_epoch().count()));
     fs::create_directory(directory);
     struct Remove { fs::path path; ~Remove() { std::error_code error; fs::remove_all(path, error); } } remove{directory};
+    saved_replot_selection(directory);
+    private_review_copies(directory);
     auto const device = storage_device(directory); auto const disk = replot_storage_id(device);
     Profile profile; profile.source = "declared-test-envelopes"; profile.producer = "fixture";
     Resource cpu; cpu.id = "cpu"; cpu.host = host; cpu.kind = ResourceKind::cpu; cpu.capacity = affinity; cpu.capacity_known = true; cpu.conditional_shared = true;
@@ -807,6 +1238,33 @@ int main() try
             "already published and ready current output replayed construction or proof work");
         auto debt_review = review; debt_review.sources = {0, 1}; debt_review.batches[0].sources = 2;
         auto debt_inventory = inventory; debt_inventory.plots.push_back(source);
+        {
+            auto split = completed_review;
+            split.sources = {0, 1};
+            split.batches[1].sources = 1;
+            auto pending = journal;
+            pending.retirements = {{ReplotRetirement::retired, true}};
+            pending.ready = pending.published = sealed;
+            auto& queued = pending.queued.emplace_back();
+            queued.batch = 1;
+            queued.retirements = {{ReplotRetirement::claimed, true}};
+            auto counters = replot_pending(split, debt_inventory, pending);
+            require(counters.early_bytes == 64 && !counters.awaiting_confirmation && counters.ready_for_retirement == 1,
+                "a ready cursor hid another drive's pending removal or counted an unpublished output");
+            queued.published = sealed;
+            counters = replot_pending(split, debt_inventory, pending);
+            require(counters.early_bytes == 64 && counters.awaiting_confirmation == 1,
+                "publication returned the allowance before farming confirmation");
+            queued.ready = sealed;
+            require(!replot_pending(split, debt_inventory, pending).early_bytes, "a confirmed replacement kept its charge");
+            pending.ready.reset();
+            require(replot_pending(split, debt_inventory, pending).early_bytes == 64, "a ready queue hid the cursor charge");
+            queued.batch = 0;
+            queued.ready.reset();
+            counters = replot_pending(split, debt_inventory, pending);
+            require(counters.early_bytes == 64 && counters.awaiting_confirmation == 1,
+                "the queued cursor was charged twice");
+        }
         auto debt_profile = conditional; debt_profile.workloads[0].plot_count = 2;
         auto debt_journal = journal; debt_journal.retirements = {{ReplotRetirement::retired, true}, {ReplotRetirement::active, false}};
         require(!assess_replot_remaining(debt_profile, request, debt_inventory, debt_review, debt_journal, {{"legacy", 1}}, 0).feasible,

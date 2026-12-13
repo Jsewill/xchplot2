@@ -128,46 +128,54 @@ void cub_sort_keys_u64(
         "cudaStreamSynchronize after SortKeys");
 }
 
-void cub_sort_pairs_u32_u64(
-    void* d_temp_storage,
-    size_t& temp_bytes,
-    uint32_t* keys_in, uint32_t* keys_out,
-    uint64_t* vals_in, uint64_t* vals_out,
-    uint64_t count,
-    int begin_bit, int end_bit)
+template<class Key>
+static std::pair<Key*, uint64_t*> sort_pairs_with_metadata(
+    void* d_temp_storage, size_t& temp_bytes,
+    Key* keys_in, Key* keys_out, uint64_t* vals_in, uint64_t* vals_out,
+    uint64_t count, int begin_bit, int end_bit)
 {
-    if (d_temp_storage == nullptr) {
-        cub::DoubleBuffer<uint32_t> d_keys(keys_in, keys_out);
-        cub::DoubleBuffer<uint64_t> d_vals(vals_in, vals_out);
-        cuda_check_or_throw(cub::DeviceRadixSort::SortPairs(
-            nullptr, temp_bytes,
-            d_keys, d_vals,
-            static_cast<int>(count), begin_bit, end_bit, /*stream=*/nullptr),
-            "SortPairs u32_u64 (sizing)");
-        return;
-    }
-
-    cub::DoubleBuffer<uint32_t> d_keys(keys_in, keys_out);
-    cub::DoubleBuffer<uint64_t> d_vals(vals_in, vals_out);
+    cub::DoubleBuffer<Key> keys(keys_in, keys_out);
+    cub::DoubleBuffer<uint64_t> values(vals_in, vals_out);
     cuda_check_or_throw(cub::DeviceRadixSort::SortPairs(
-        d_temp_storage, temp_bytes,
-        d_keys, d_vals,
+        d_temp_storage, temp_bytes, keys, values,
         static_cast<int>(count), begin_bit, end_bit, /*stream=*/nullptr),
-        "SortPairs u32_u64");
+        d_temp_storage ? "SortPairs with metadata" : "SortPairs with metadata (sizing)");
+    return {keys.Current(), values.Current()};
+}
 
-    if (d_keys.Current() != keys_out) {
-        cuda_check_or_throw(cudaMemcpyAsync(keys_out, d_keys.Current(),
+void cub_sort_pairs_u32_u64(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint32_t* keys_in, uint32_t* keys_out, uint64_t* vals_in, uint64_t* vals_out,
+    uint64_t count, int begin_bit, int end_bit)
+{
+    auto const [keys, values] = sort_pairs_with_metadata(d_temp_storage, temp_bytes,
+        keys_in, keys_out, vals_in, vals_out, count, begin_bit, end_bit);
+    if (!d_temp_storage) return;
+
+    if (keys != keys_out) {
+        cuda_check_or_throw(cudaMemcpyAsync(keys_out, keys,
             count * sizeof(uint32_t), cudaMemcpyDeviceToDevice, nullptr),
-            "memcpy keys_out u32_u64");
+            "memcpy sorted match keys");
     }
-    if (d_vals.Current() != vals_out) {
-        cuda_check_or_throw(cudaMemcpyAsync(vals_out, d_vals.Current(),
+    if (values != vals_out) {
+        cuda_check_or_throw(cudaMemcpyAsync(vals_out, values,
             count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, nullptr),
-            "memcpy vals_out u32_u64");
+            "memcpy sorted metadata");
     }
-
     cuda_check_or_throw(cudaStreamSynchronize(nullptr),
-        "cudaStreamSynchronize after SortPairs u32_u64");
+        "cudaStreamSynchronize after SortPairs with metadata");
+}
+
+std::pair<uint64_t*, uint64_t*> cub_sort_pairs_u64_u64(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint64_t* keys_in, uint64_t* keys_out, uint64_t* vals_in, uint64_t* vals_out,
+    uint64_t count, int begin_bit, int end_bit)
+{
+    auto const sorted = sort_pairs_with_metadata(d_temp_storage, temp_bytes,
+        keys_in, keys_out, vals_in, vals_out, count, begin_bit, end_bit);
+    if (d_temp_storage)
+        cuda_check_or_throw(cudaStreamSynchronize(nullptr), "cudaStreamSynchronize after packed SortPairs");
+    return sorted;
 }
 
 // CUB segmented radix sort. Sorts `num_segments` independent

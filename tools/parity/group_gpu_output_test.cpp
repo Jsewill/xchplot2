@@ -439,6 +439,48 @@ void member_output(std::span<uint64_t const> source)
     rejects([&] { empty_output.destination(0); });
 }
 
+void fragment_partitions()
+{
+    pos2gpu::GpuPipelineConfig cfg{};
+    cfg.k = 28;
+    uint64_t const step = uint64_t{1} << 54;
+    std::vector<uint64_t> const keys{3 * step, step, 1, step + 5, 0, 4 * step - 1, 1};
+    std::vector<uint64_t> sorted(keys);
+    std::sort(sorted.begin(), sorted.end());
+    for (auto lanes : {1u, 3u, 8u, 11u, 16u, 24u}) {
+        unsigned active = 0;
+        cfg.host_threads = lanes;
+        cfg.reserve_host_threads = [&](unsigned n) {
+            require(!active && n && n <= lanes, "fragment partition exceeded the host grant");
+            active = n;
+            return std::shared_ptr<void>(nullptr, [&](void*) { active = 0; });
+        };
+        for (auto ranges : {2u, 4u}) {
+            std::vector<uint64_t> ends(ranges + 1);
+            std::vector<uint64_t> out(keys.size());
+            auto const limit = ranges == 2 ? 5u : 3u;
+            auto partition = [&](uint64_t rows) {
+                return pos2gpu::detail::partition_fragments(cfg, keys.data(), keys.size(), out.data(), ends, rows);
+            };
+            require(!partition(limit - 1) && !active && out == std::vector<uint64_t>(keys.size()),
+                    "an oversized range overwrote the fallback workspace");
+            require(partition(limit) && !active && ends[0] == 0 && ends.back() == keys.size(),
+                    "fragment partition lost a row or a host grant");
+            for (unsigned i = 0; i < ranges; ++i) {
+                require(ends[i] <= ends[i + 1] && ends[i + 1] - ends[i] <= limit,
+                        "invalid fragment range");
+                auto first = out.begin() + ends[i], last = out.begin() + ends[i + 1];
+                require(std::all_of(first, last, [&](auto key) { return key / (4 * step / ranges) == i; }),
+                        "fragment assigned to the wrong range");
+                std::sort(first, last);
+            }
+            require(out == sorted, "partitioned sort lost repeated or boundary fragments");
+            require(!pos2gpu::detail::partition_fragments(cfg, out.data(), out.size(), out.data(), ends, limit),
+                    "overlapping partition buffers were accepted");
+        }
+    }
+}
+
 void streaming_host_sorts()
 {
     pos2gpu::GpuPipelineConfig cfg{};
@@ -450,14 +492,34 @@ void streaming_host_sorts()
         grant = lanes;
         return std::shared_ptr<void>(nullptr, [&](void*) { grant = 0; });
     };
-    for (unsigned limit : {1u, 3u, 4u}) {
+    for (unsigned limit : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 16u, 24u}) {
         cfg.host_threads = limit;
+        // The key boundaries split equal-valued runs at exactly the same
+        // point in both halves. Exercise skew, empty runs and a partial tail.
+        auto const max_key = (uint64_t{1} << 56) - 1;
+        for (std::vector<uint64_t> ends : {std::vector<uint64_t>{0, 0, 0}, {0, 6, 6}, {0, 5, 10},
+                                            {0, 3, 6, 9, 10}, {0, 2, 4, 4, 4}, {0, 0, 0, 4, 10},
+                                            {0, 0, 3, 3, 10}, {0, 1, 2, 2, 2}}) {
+            std::vector<uint64_t> fragments{max_key, 0, max_key / 3 + 1, 0, 1, 1, max_key / 3 + 1, max_key, 4, 0};
+            fragments.resize(ends.back());
+            auto expected = fragments;
+            std::sort(expected.begin(), expected.end());
+            for (size_t i = 1; i < ends.size(); ++i)
+                std::sort(fragments.begin() + ends[i - 1], fragments.begin() + ends[i]);
+            std::vector<uint64_t> metadata(fragments.size());
+            auto in_place = fragments;
+            pos2gpu::detail::merge_fragment_runs(cfg, in_place.data(), nullptr, ends);
+            require(in_place == expected && !grant, "in-place fragment merge lost data or retained its CPU grant");
+            pos2gpu::detail::merge_fragment_runs(cfg, fragments.data(), metadata.data(), ends);
+            require(fragments == expected && !grant, "fragment merge lost data or retained its CPU grant");
+        }
         for (std::array<uint64_t, 5> ends : {std::array<uint64_t, 5>{0, 5, 9, 9, 9}, {0, 2, 5, 7, 9}}) {
             std::array<uint32_t, 9> keys{}, values{};
             std::array<pos2gpu::XsCandidateGpu, 9> packed{}, expected{};
             for (size_t t = 1; t < ends.size(); ++t) {
                 for (auto i = ends[t - 1]; i < ends[t]; ++i) {
-                    keys[i] = i + 1 == ends[t] ? 3 * section : section;
+                    keys[i] = i + 1 == ends[t] ? 3 * section :
+                        i == ends[t - 1] ? section : section + section / 2;
                     values[i] = uint32_t(i);
                     expected[i] = {keys[i], values[i]};
                 }
@@ -607,12 +669,12 @@ void batch_output_slots()
             push(limited, 0);
             // Only an explicit refusal can shrink the ring. An unrelated
             // backend error must reach the caller before the same slot retries.
-            rejects([&] { limited.acquire_pinned([](int) -> bool {
+            rejects([&] { limited.acquire([](int) -> bool {
                 throw std::runtime_error("injected device loss");
             }); });
             std::promise<void> declined;
             auto retry = std::async(std::launch::async, [&] {
-                return limited.acquire_pinned([&](int next) {
+                return limited.acquire([&](int next) {
                     require(next == 1, "unexpected optional pin");
                     declined.set_value();
                     return false;
@@ -627,7 +689,7 @@ void batch_output_slots()
 
         BatchOutputSlots fixed(count, false);
         for (int i = 0; i < 2 * count + 1; ++i) {
-            int const slot = fixed.acquire_pinned([](int) -> bool {
+            int const slot = fixed.acquire([](int) -> bool {
                 throw std::runtime_error("fixed ring attempted optional pinning");
             });
             require(slot == i % count, "fixed output ring did not rotate");
@@ -774,6 +836,7 @@ int main()
         overlapped_output(source);
         sorted_device_output();
         member_output(source);
+        fragment_partitions();
         streaming_host_sorts();
         automatic_overlap();
         batch_output_slots();

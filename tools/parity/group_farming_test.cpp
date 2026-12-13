@@ -391,6 +391,26 @@ void test_layout_and_limits()
     check(valid_tail.feasible && valid_tail.destinations[0].total_members == 182 &&
               farming_assess(c, {large}, valid_tail.destinations, extents(valid_tail.destinations)).feasible,
           "fixed layout rejected a legal terminal remainder at the chunk-code boundary");
+    c.group_members_override = 2;
+    for (unsigned k : {18, 28})
+    {
+        c.k = uint8_t(k);
+        uint64_t const prorated = k == 18 ? 1924685 : 2977117364;
+        uint64_t const exact = k == 18 ? 1928909 : 2981311796;
+        for (auto capacity : {prorated - 1, prorated, exact - 1, exact, exact + 1})
+        {
+            auto const target = hdd(capacity);
+            auto const files = farming_detail::fixed_count(c, target, 2);
+            auto const suffix = farming_detail::candidate(c, target, files, 256, 0, 1);
+            auto const fresh = farming_plan(c, {target});
+            check(fresh.feasible && fresh.destinations.front() == suffix && files == (capacity < exact ? 1 : 2) &&
+                suffix.total_members == (capacity < exact ? 2 : 3) && suffix.file_members(files - 1),
+                "a fixed-width suffix charged only part of its last index or lost a fitting member");
+            if (capacity < exact)
+                check(!farming_detail::candidate(c, target, 2, 256, 0, 1).files,
+                    "a fixed-width candidate accepted an empty terminal file");
+        }
+    }
 }
 void test_k28_automatic_members()
 {
@@ -413,6 +433,14 @@ void test_k28_automatic_members()
     auto const mixed_media = farming_plan(config, {drive, nvme});
     check(mixed_media.feasible && extents(mixed_media.destinations) == std::vector<std::vector<uint16_t>>{{72, 72, 46}, {190}},
           "the HDD sizing preference restricted another drive in a mixed farm");
+    auto limited = nvme; limited.capacity_bytes = 16ull << 30; limited.max_file_bytes = UINT32_MAX;
+    limited.max_groups = 1;
+    auto const one = farming_plan(config, {limited});
+    limited.max_groups = 2;
+    auto const two = farming_plan(config, {limited});
+    check(one.feasible && one.group_count_limited && one.destinations.front().total_members == 4 &&
+          two.feasible && two.group_count_limited && two.destinations.front().total_members == 8,
+          "a file-size ceiling concealed unused storage behind a group-count limit");
     auto const mixed_sampled = farming_plan(config, {drive, nvme}, 64ull << 20, {}, {}, FarmingMemberRange{71, 73});
     check(mixed_sampled.feasible && mixed_sampled.destinations.back().group_members == 190,
           "the widths in a harvester calibration capped an unrelated solid-state destination");
@@ -926,7 +954,8 @@ void test_cohort_costs()
     auto cold = forecast_cohorts(shared, drives, plans, configs);
     check(warm.feasible && warm.response_bound_seconds < cold.response_bound_seconds &&
               warm.cpu_work_seconds_per_sp < cold.cpu_work_seconds_per_sp &&
-              warm.cpu_work_seconds_per_sp < envelope.cpu_work_seconds_per_sp,
+              warm.cpu_work_seconds_per_sp < envelope.cpu_work_seconds_per_sp &&
+              warm.reader_memory_bytes + shared.index_cache_bytes == cold.reader_memory_bytes,
           "shared cache did not use the cohorts' actual expanded index sizes");
     // Different metas in one identity schedule remain mutually exclusive
     // when their declared service costs differ at the same plot parameters.
@@ -1341,6 +1370,7 @@ void test_sparse_automatic_search()
         auto selected = farming_plan(config, drives);
         check(selected.feasible && selected.destinations[2].files == 1 &&
                   selected.destinations[2].family(0) > 0 &&
+                  selected.destinations[2].occupied_families(1) == 1 &&
                   selected.max_eligible_families_per_resource == 1,
               "sparse high-rank lane was pruned by its family ordinal");
         auto live = farming_assess(config, drives, selected.destinations, extents(selected.destinations));
@@ -1417,6 +1447,14 @@ void test_joint_cache_assignment()
     check(selected.feasible && selected.all_layout_combinations == true &&
           selected.destinations[0].files == 1 && selected.destinations[1].files == 3 && selected.destinations[2].files == 2,
           "joint layout search missed the cache allocation that an individual-drive move cannot reach");
+    auto limited = config;
+    limited.memory_bytes = config.index_cache_bytes + config.lookup_workers * (selected.index_bytes + (1ull << 20));
+    check(selected.reader_memory_bytes == limited.memory_bytes &&
+          farming_assess(limited, drives, selected.destinations, extents(selected.destinations)).feasible,
+          "a fully cached reader lost the concurrent compressed-index loading peak");
+    --limited.memory_bytes;
+    check(!farming_assess(limited, drives, selected.destinations, extents(selected.destinations)).feasible,
+          "a warm lookup estimate bypassed the cache startup memory bound");
 
     // Each disk has one identity family. File order cannot change this
     // family's largest activation. Enumerate all partitions of its members

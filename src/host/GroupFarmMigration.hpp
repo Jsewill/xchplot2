@@ -4,6 +4,7 @@
 #include "host/GroupFarmState.hpp"
 #include "host/GroupFarmInventory.hpp"
 #include "host/GroupFarmMetadata.hpp"
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <cstdlib>
@@ -677,11 +678,60 @@ inline std::pair<size_t, uint64_t> replot_batch_position(FarmingState const& sta
     }
     throw std::runtime_error("migration batch exceeds its fixed destination assignments");
 }
+inline bool replot_cursor_queued(ReplotJournal const& journal)
+{
+    return !journal.queued.empty() && journal.queued.front().batch == journal.batch;
+}
+
+// A published file still consumes its early-deletion allowance until
+// farming is confirmed. Each queued replacement has its own confirmation,
+// including when the queue temporarily owns the global cursor.
+inline uint64_t replot_pending_bytes(ReplotReview const& review, farm::FarmInventory const& inventory,
+    uint64_t batch, std::vector<ReplotCandidateProgress> const& retirements)
+{
+    auto const& plan = review.batches.at(size_t(batch));
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < retirements.size(); ++i) if (retirements[i].predelete)
+    {
+        auto const index = review.sources.at(size_t(plan.first_source) + i);
+        bytes = grow_add(bytes, inventory.plots.at(size_t(index)).identity.allocated_bytes);
+    }
+    return bytes;
+}
+
+struct ReplotPending
+{
+    uint64_t early_bytes = 0, awaiting_confirmation = 0, ready_for_retirement = 0;
+};
+inline ReplotPending replot_pending(ReplotReview const& review, farm::FarmInventory const& inventory,
+    ReplotJournal const& journal)
+{
+    ReplotPending pending;
+    auto account = [&](auto const& output)
+    {
+        if (output.ready) { ++pending.ready_for_retirement; return; }
+        if (output.published) ++pending.awaiting_confirmation;
+        pending.early_bytes = grow_add(pending.early_bytes,
+            replot_pending_bytes(review, inventory, output.batch, output.retirements));
+    };
+    if (journal.batch < review.batches.size() && !replot_cursor_queued(journal)) account(journal);
+    for (auto const& output : journal.queued) account(output);
+    return pending;
+}
+
 inline bool replot_lane_completed(ReplotJournal const& journal, uint64_t batch)
 {
     if (journal.completed_lanes.empty() || batch >= replot_output_count(journal.farm)) return false;
     auto const [lane, ordinal] = replot_batch_position(journal.farm, batch);
     return ordinal < journal.completed_lanes.at(lane).files;
+}
+// With a validated review the lane and ordinal are already indexed. Journal
+// validation alone still needs the layout walk above, before binding a review.
+inline bool replot_lane_completed(ReplotReview const& review, ReplotJournal const& journal, uint64_t batch)
+{
+    if (journal.completed_lanes.empty() || batch >= review.batches.size()) return false;
+    auto const& plan = review.batches[size_t(batch)];
+    return plan.ordinal < journal.completed_lanes.at(size_t(plan.lane)).files;
 }
 inline uint64_t replot_completed_members(ReplotJournal const& journal)
 {
@@ -698,18 +748,12 @@ inline uint64_t replot_completed_members(ReplotJournal const& journal)
 }
 inline bool replot_source_completed(ReplotReview const& review, ReplotJournal const& journal, uint64_t position)
 {
-    uint64_t prefix = 0;
-    for (size_t lane = 0; lane < journal.completed_lanes.size(); ++lane)
-    {
-        auto const files = journal.completed_lanes[lane].files;
-        if (files)
-        {
-            auto const& first = review.batches.at(size_t(prefix)); auto const& last = review.batches.at(size_t(prefix + files - 1));
-            if (position >= first.first_source && position < last.first_source + last.sources) return true;
-        }
-        prefix += journal.farm.directories[lane].layout.files;
-    }
-    return false;
+    if (journal.completed_lanes.empty() || position >= review.sources.size()) return false;
+    // Source ranges are contiguous. Empty batches can share their start
+    // position with the following batch, so take the last such start.
+    auto const next = std::upper_bound(review.batches.begin(), review.batches.end(), position,
+        [](uint64_t index, ReplotBatch const& batch) { return index < batch.first_source; });
+    return next != review.batches.begin() && replot_lane_completed(review, journal, uint64_t(next - review.batches.begin() - 1));
 }
 inline bool replot_output_matches(stream_state::Stamp const& saved, file_io::DurableIdentity const& saved_identity,
     stream_state::Stamp current, file_io::DurableIdentity const& current_identity, bool rename_allowed = false)
@@ -1818,7 +1862,8 @@ inline bool replot_journals_unchanged(ReplotJournalSet const& saved, bool report
     catch (std::exception const&) { if (report_errors) throw; return false; }
 }
 inline void publish_replot_journals(ReplotJournalSet& saved, ReplotJournal const& state,
-    uint64_t memory_limit, std::function<void()> const& check)
+    uint64_t memory_limit, std::function<void()> const& check,
+    std::function<void(size_t)> const& check_destination = {})
 {
     validate_replot_journal(state);
     auto body = replot_journal_text(state); auto const digest = stream_state::digest(body);
@@ -1855,16 +1900,30 @@ inline void publish_replot_journals(ReplotJournalSet& saved, ReplotJournal const
         }
     }
     grow_failpoint("replot-journal-all-staged");
-    for (auto* entry : replicas) if (entry->pending)
+    // Check the farm as a whole at the staging and commit boundaries. Between
+    // them, pin the controller and the individual destination being advanced.
+    // No source retirement may run until this entire publication returns.
+    // A single pending copy already receives a full check immediately before
+    // publication. There is no intervening replica to validate in that case.
+    bool const incremental_checks = check_destination && std::count_if(replicas.begin(), replicas.end(),
+        [](auto const* replica) { return replica->pending.has_value(); }) > 1;
+    bool publishing = false;
+    for (auto* entry : replicas) if (entry->pending && entry->available)
     {
         auto& replica = *entry;
-        check(); replica.metadata->check(); auto const pending = replica.path(true);
+        if (!publishing || !incremental_checks) check();
+        publishing = true;
+        if (!replica.available) continue;
+        if (incremental_checks && (!saved.authority || entry != &*saved.authority))
+            check_destination(size_t(entry - saved.replicas.data()));
+        replica.metadata->check(); auto const pending = replica.path(true);
         inspect(replica.path(), replica.published); inspect(pending, replica.pending);
         publish_farming_state(pending, replica.path(), replica.published.has_value());
         replica.published = stream_state::stamp(replica.path()); replica.digest = digest;
         replica.pending.reset(); replica.pending_digest.clear();
         grow_failpoint("replot-journal-one-published");
     }
+    if (publishing && incremental_checks) check();
     saved.state = state; saved.digest = digest; saved.present = true;
 }
 } // namespace group_grow

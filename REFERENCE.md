@@ -105,6 +105,41 @@ suffixes such as `M` for MiB, `G` for GiB and `T` for TiB.
 
 [Harvester sizing and calibration](guides/farm-layout.md#size-groups-for-your-harvester) · [Shared storage and quotas](guides/fill.md#account-for-shared-storage-and-quotas)
 
+### Fill pace
+
+`fill --pace VALUE` controls when new groups can start across the job.
+The default is `unlimited`. The last value wins, including when a command-line
+option overrides `pace` in `[fill]`. The saved plan does not store this setting.
+
+| Value | Meaning |
+|---|---|
+| `unlimited` | Start groups as resources allow. |
+| `transition` | Estimate the end of the active PoS1 phase-out from a synced Chia full node. |
+| `120/day`, `120members/day`, `2.5s/member` | Average rate in plot group members or time per member. |
+| `2T/day`, `500G/6h` | Average rate in estimated finished plot bytes. Scratch and network traffic are excluded. |
+| `30d`, `1h30m` | Spread remaining work over this duration from command start. A new invocation restarts the duration. |
+| `2027-06-30`, `2027-06-30T18:00Z` | Target the end of the named UTC day or the specified UTC minute. |
+
+Use positive quantities without spaces. Time units are seconds (`s`),
+minutes (`m`), hours (`h`), days (`d`) and weeks (`w`). You can also use
+`sec`, `min`, `hr` or full words, including plurals. Combine units from
+largest to smallest. For example, `1h30m`, `90min` and `1.5hours` are
+the same duration. Use the same units for rates, such as `1G/second`,
+`120/1h30m`, `2T/week` or `2minutes/member`.
+
+A number before `/` counts members unless it has a size suffix. In a size,
+`K`, `M`, `G` and `T` are binary and case-insensitive, so `G`, `GB` and
+`GiB` all mean GiB. Use `30m` for 30 minutes and `30M/day` for 30 MiB a day.
+
+Time targets adjust as eligible destinations change. A target is an
+estimate. When it passes, the job runs at full speed. Outside the transition
+or without recent synced node data, `transition` imposes no delay. The
+coordinator checks again as work becomes eligible, at most once a minute.
+Use `--chia-root DIR` or `--chia-executable FILE` to select a local node
+installation for `--pace transition`.
+Pacing never postpones recovery, publication or a replacement owed after
+early deletion. [Pace a fill](guides/fill.md#pace-a-fill)
+
 ### Replacing an existing farm
 
 **`fill --replot` can delete old plots before their replacements are ready.**

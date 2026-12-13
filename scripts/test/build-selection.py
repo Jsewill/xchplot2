@@ -171,15 +171,16 @@ with tempfile.TemporaryDirectory() as tmp:
         (toolkit / "bin").mkdir(parents=True)
         (toolkit / "bin/nvcc").write_text("#!/bin/sh\necho 'release 12.9'\n")
         (toolkit / "bin/nvcc").chmod(0o755)
-        def native_install(distro, version, arch, *args):
+        def native_install(distro, version, arch, *args, acpp=False):
             release.write_text(f"ID={distro}\nVERSION_ID={version}\n")
             commands.write_text("")
             process_env = dict(env, PATH=str(native) + os.pathsep + env["PATH"], MOCK_COMMANDS=str(commands),
                                MOCK_ARCH=arch)
             for var in ("CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"):
                 process_env.pop(var, None)
-            result = subprocess.run(["bash", installer, "--gpu", "nvidia", "--no-acpp", *args],
+            result = subprocess.run(["bash", installer, "--gpu", "nvidia", *([] if acpp else ["--no-acpp"]), *args],
                                     env=process_env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            assert "/etc/profile.d" not in commands.read_text()
             return result, commands.read_text()
         for distro, version, arch, repo in (("ubuntu", "24.04", "amd64", "ubuntu2404/x86_64"),
                 ("ubuntu", "24.04", "arm64", "ubuntu2404/sbsa"), ("debian", "13", "arm64", "debian13/sbsa"),
@@ -190,7 +191,14 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "cuda-toolkit" in log
             result, log = native_install(distro, version, arch, "--cuda-root", str(toolkit))
             assert result.returncode == 0 and "cuda-toolkit" not in log and "repos/" not in log, log
-            assert str(toolkit / "bin/nvcc") in result.stdout
+            assert str(toolkit / "bin/nvcc") in result.stdout and "export CUDA_PATH=" in result.stdout
+        prefix = native / "installed"
+        package = prefix / "lib/cmake/AdaptiveCpp/adaptivecpp-config.cmake"
+        package.parent.mkdir(parents=True)
+        package.touch()
+        result, log = native_install("ubuntu", "24.04", "amd64", "--cuda-root", str(toolkit),
+                                     "--acpp-prefix", str(prefix), acpp=True)
+        assert result.returncode == 0 and "AdaptiveCpp already installed" in result.stdout, result.stderr
         result, log = native_install("debian", "13", "arm64", "--cuda-root", str(native / "missing"))
         assert result.returncode != 0 and "bin/nvcc" in result.stderr and not log
         result, log = native_install("fedora", "44", "s390x")

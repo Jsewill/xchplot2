@@ -6,48 +6,16 @@
 namespace pos2gpu {
 namespace {
 
-// Full-table passes each spilled table makes over the temp dir in ONE plot,
-// counted from the call sites in GpuPipeline.cpp. "Write once, read once" is
-// wrong for everything except h_t3: the T1 and T2 sorts read the table as
-// their partition source and then write the SORTED result back over it, which
-// is two extra passes nobody was counting.
+// Full-table transfers per plot in GpuPipeline.cpp. Count both sides
+// of a parked column. host_spill_policy_test checks the model against
+// these access patterns. The capacities include the overflow allowance.
 //
-// h_t1_meta (Tiny only)                                        2 W + 3 R = 5
-//   W  T1 match, append per sub-section pass
-//   R  T1 sort, streaming-partition source tiles
-//   W  T1 sort, per-bucket sorted result, in place
-//   R  T2 match, L section (each section loaded once, cached)
-//   R  T2 match, R bucket (each bucket visited exactly once)
-//
-// h_t2_meta (Tiny only)                                        2 W + 3 R = 5
-//   Same five, one table later: T2 match / T2 sort / T3 match.
-//
-// h_t2_xbits, single-shot gather (Compact)                     1 W + 1 R = 2
-// h_t2_xbits, tiled gather (Minimal)                           2 W + 2 R = 4
-// h_t2_xbits (Tiny)                                            2 W + 3 R = 5
-//   Compact releases it to the device before the per-bucket sort writes
-//   anything back, so it really is write-once-read-once. Minimal adds the
-//   tiled gather's rehydrate and sorted-tile write. Tiny keeps it live across
-//   T3 match, whose L and R slices are the third read.
-//
-// h_t3 (Compact, Minimal, Tiny)                                1 W + 1 R = 2
-//   Compact parks only its first pass. Minimal/Tiny park the whole table.
-//
-// These are the ONLY numbers here that can go stale silently, because they
-// mirror control flow in another translation unit rather than deriving from
-// it. host_spill_policy_test pins them; the SpillEngine's measured counters
-// are the cross-check that says whether they are still true — and that check
-// has already earned its keep. The first version of this table over-counted
-// h_t2_xbits by a write in every tier and by a read in Tiny, purely from
-// reading the call sites; the measured line disagreed within hours. Against
-// the measured k=28 figures (--max-host-ram min) the corrected table is:
-//
-//   compact   formerly  6.09 GiB   measured  6.00 GiB with both T3 passes parked
-//   minimal   modelled  8.13 GiB   measured  8.00 GiB
-//   tiny      modelled 29.45 GiB   measured 29.00 GiB
-//
-// The residual is cap-versus-actual-count slack (cap is ~1.5% above 2^k), and
-// it errs high, which is the safe direction for someone sizing a drive.
+// Tiny and Pinned park each metadata column and the X-bits twice, first
+// after matching and again after sorting. They read each column for the
+// sort, then as the left section and right bucket in the next match.
+// Compact and Minimal load X-bits once for the gather and keep the
+// sorted column on the device. T3 is parked and read once (just the
+// first pass in Compact).
 struct Passes { int writes; int reads; };
 
 // Drain slots given up, floored at zero.
@@ -68,7 +36,6 @@ constexpr uint64_t slots_freed(int baseline, int kept)
 constexpr Passes kT1MetaPasses     {2, 3};
 constexpr Passes kT2MetaPasses     {2, 3};
 constexpr Passes kXbitsPassesTiny  {2, 3};
-constexpr Passes kXbitsPassesTiled {2, 2};
 constexpr Passes kXbitsPassesFlat  {1, 1};
 constexpr Passes kT3Passes         {1, 1};
 
@@ -107,15 +74,19 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp
     struct Route { bool Tables::* table; uint64_t bytes; Passes passes; bool mapped = false; };
     auto const full = in.cap_entries * sizeof(uint64_t), half = full / 2;
     bool const compact = in.tier_streams && !in.tier_tiled_gather && !in.tier_tiny;
-    auto const xbits = in.tier_tiny ? kXbitsPassesTiny : in.tier_tiled_gather ? kXbitsPassesTiled : kXbitsPassesFlat;
+    auto const xbits = in.tier_tiny ? kXbitsPassesTiny : kXbitsPassesFlat;
     std::array const routes{
         Route{&Tables::h_t1_meta, in.tier_tiny ? full : 0, kT1MetaPasses},
-        Route{&Tables::h_t3, !in.tier_streams ? 0 : compact ? compact_t3_park_entries(in.cap_entries) * sizeof(uint64_t) : full, kT3Passes},
+        Route{&Tables::h_t3, !in.tier_streams || in.shared_t3 || in.reuse_fragment_storage ? 0 :
+            compact ? compact_t3_park_entries(in.cap_entries) * sizeof(uint64_t) : full, kT3Passes},
         Route{&Tables::h_t2_meta, in.tier_tiny ? full : 0, kT2MetaPasses},
-        Route{&Tables::h_frags, in.tier_streams && !in.tier_tiny && !compact && can_map ? full : 0, {0, 0}, true},
+        Route{&Tables::h_frags, in.tier_streams && !in.tier_tiny && !compact && can_map &&
+                                 !in.reuse_fragment_storage ? full : 0, {0, 0}, true},
         Route{&Tables::h_t2_xbits, in.tier_streams ? half : 0, xbits}
     };
-    return choose_gpu_drain_layout<HostRamSpillInputs, HostRamSpillPlan>(in, temp_space, routes.size(),
+    // A single writer can borrow the retired T1 table. Charge this as an
+    // alternative to spilling, so the normal writer wins when both fit.
+    return choose_gpu_drain_layout<HostRamSpillInputs, HostRamSpillPlan>(in, temp_space, routes.size() + in.shared_t3,
         [&](unsigned mask, uint64_t space, HostRamSpillPlan& plan) {
             for (size_t i = 0; i < routes.size(); ++i) {
                 if (!(mask & (1u << i))) continue;
@@ -127,6 +98,18 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp
                 plan.traffic_written += r.passes.writes * r.bytes;
                 plan.traffic_read += r.passes.reads * r.bytes;
                 if (r.mapped) plan.reclaimable += r.bytes;
+            }
+            plan.released_bytes = plan.spilled_bytes;
+            if (in.shared_t3) {
+                // Spilling just one metadata table would require a dedicated
+                // workspace of the same size, with extra I/O and no RAM gain.
+                if (plan.tables.h_t1_meta != plan.tables.h_t2_meta) return false;
+                if (plan.tables.h_t1_meta) plan.released_bytes -= full;
+                if (mask & (1u << routes.size())) {
+                    if (plan.pinned_slots != 1 || plan.tables.h_t1_meta) return false;
+                    plan.share_writer_slot = true;
+                    plan.released_bytes += full;
+                }
             }
             return true;
         });

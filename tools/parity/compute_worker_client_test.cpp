@@ -2231,8 +2231,19 @@ void temporary_worker_refusal()
         std::shared_ptr<DiskIoGovernor> io;
         WorkerClientConfig config; config.broker = offer.broker; config.tls = tls; config.task_timeout_ms = 3000;
         config.owner_id = "terminal-grant-fence";
-        config.generation_path = [&](auto const&, auto const&, uint32_t) { return std::string(64, moved ? 'b' : 'a'); };
-        config.selected = [&](auto const&) { if (std::exchange(pressure_at_grant, false)) io->observe_pressure(true); };
+        std::atomic<unsigned> probes{0};
+        bool move_at_grant = false, confirmed = false;
+        config.generation_path = [&](auto const&, auto const&, uint32_t)
+        {
+            ++probes;
+            if (move_at_grant && moved && !service.status().accepted_tasks) confirmed = true;
+            return std::string(64, moved ? 'b' : 'a');
+        };
+        config.selected = [&](auto const&)
+        {
+            if (std::exchange(pressure_at_grant, false)) io->observe_pressure(true);
+            if (move_at_grant) moved = true;
+        };
         WorkerClient client(config); auto const competing = worker_control.open_owner("contending-writer");
         auto const capacity = client.generation_capacity(18, 2);
         require(capacity.roster && capacity.roster->complete && capacity.roster->routes.size() == 1,
@@ -2291,16 +2302,25 @@ void temporary_worker_refusal()
             require(declined && !received && !client.stats().input_bytes && service.status().accepted_tasks == before,
                 "a changed terminal queue, pressure or path failed to return to the incumbent before Work");
         }
+        (void)client.generation_capacity(18, 2);
         reserve();
+        probes = 0; moved = false; move_at_grant = true;
         auto ordinary = std::async(std::launch::async, [&]
         {
-            bool delivered = false; client.generate(18, 2, id, [&](auto const&, uint64_t) { delivered = true; }); return delivered;
+            bool delivered = false;
+            client.generate(18, 2, id, [&](auto const&, uint64_t) { delivered = true; }, {}, {},
+                Clock::now() + std::chrono::seconds(2));
+            return delivered;
         });
         auto until = Clock::now() + std::chrono::seconds(2); bool waited = false;
         while (Clock::now() < until && !(waited = worker_control.status().queued != 0))
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300)); // Multiple acquisition polls of the same roster.
+        auto const queued_probes = probes.load();
         release();
         auto const delivered = ordinary.get();
+        require(queued_probes && queued_probes <= 2 && confirmed,
+            "a queued request repeatedly probed the same roster or missed a route change at the grant");
         require(waited && delivered && client.stats().completed_generation == 1,
             "discarding terminal evidence changed the ordinary lease's queue or completion");
         // The TLS End can reach the owner before the worker's signed release and acceptance guard finish.
@@ -2666,7 +2686,11 @@ void adaptive_resources()
     { worker_detail::CpuAdmission::Lease work(cpu, 2, {}); return true; });
     require(fanout.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout,
         "worker CPU work exceeded current admitted lanes");
+    auto smaller = std::async(std::launch::async, [&]
+    { worker_detail::CpuAdmission::Lease work(cpu, 1, {}); return work.permits(); });
+    bool const progressed = smaller.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
     cpus.store(4); require(fanout.get(), "worker CPU work did not recover with available lanes");
+    require(smaller.get() == 1 && progressed, "fixed-width work blocked a fitting request after a quota drop");
     cpus.store(1);
     { worker_detail::CpuAdmission::Lease available_cpu(cpu, 4, {}, true);
       require(available_cpu.permits() == 1 && cpu.active().first == 1,

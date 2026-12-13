@@ -17,6 +17,16 @@ the published count can stay still while the workers generate them.
 | Is the second machine helping? | **3 Workers** shows who has registered and who has delivered members. |
 | Is a drive or the harvester holding things up? | **5 Farm** shows destinations. Press **o** for **Farm observations**. |
 
+During a replot, a published group may still be waiting for the harvester.
+**Completed** counts replacements that have finished the old-plot retirement
+step. **Awaiting farm** counts published groups waiting for confirmation.
+**Delete ahead** shows how much of the job-wide allowance is in use.
+[Check a replot or pause it](replot.md#monitor-or-pause-a-migration)
+
+With many drives, check the top of **Farm** first. Offline drives and drives
+with missing groups take priority. If the dashboard cannot list every drive,
+use `xchplot2 status DIR --inspect` for a fresh check of the saved job.
+
 Select a row and press **Enter** for details. **Esc** takes you back.
 On a worker, **1 Operations** and **2 Activity** describe that machine's
 work. Check publication on the machine with the drives.

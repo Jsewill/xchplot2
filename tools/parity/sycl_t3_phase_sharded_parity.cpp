@@ -7,6 +7,7 @@
 // post-sort tie order isn't deterministic between the reference and
 // sharded paths, so the comparison sorts both arrays before memcmp.
 
+#include "gpu/FeistelCipherGpu.cuh"
 #include "gpu/SyclBackend.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/MultiGpuPlotPipeline.hpp"
@@ -23,6 +24,42 @@
 #include <vector>
 
 namespace {
+
+// The sharded and single-device matchers share their Feistel rounds.
+// Check the device arithmetic independently against the CPU reference.
+bool check_feistel()
+{
+    auto& q = pos2gpu::sycl_backend::queue();
+    std::array<uint8_t, 32> id{};
+    for (uint32_t i = 0; i < id.size(); ++i) id[i] = static_cast<uint8_t>(31 * i + 7);
+    std::array<uint64_t, 1024> input{}, output{};
+    auto storage = pos2gpu::parity::alloc_dev<uint64_t>(input.size(), q);
+    auto* words = storage.get();
+    if (!words) return false;
+    for (uint32_t k = 18; k <= FeistelCipher::K_BASE; ++k) {
+        FeistelCipher const reference(id.data(), k);
+        auto const key = pos2gpu::make_feistel_key(id.data(), k);
+        auto const mask = (uint64_t{1} << k) - 1;
+        input[0] = 0;
+        input[1] = mask;
+        input[2] = mask << k;
+        input[3] = UINT64_MAX;
+        for (size_t i = 4; i < input.size(); ++i) input[i] = i * 0x9e3779b97f4a7c15ULL;
+        q.memcpy(words, input.data(), sizeof(input)).wait_and_throw();
+        q.parallel_for(sycl::range<1>{input.size()}, [=](sycl::id<1> i) {
+            words[i[0]] = pos2gpu::feistel_encrypt(key, words[i[0]]);
+        }).wait_and_throw();
+        q.memcpy(output.data(), words, sizeof(output)).wait_and_throw();
+        for (size_t i = 0; i < input.size(); ++i) {
+            if (output[i] != reference.encrypt(input[i])) {
+                std::fprintf(stderr, "FAIL  Feistel k=%u at index %zu\n", k, i);
+                return false;
+            }
+        }
+    }
+    std::printf("PASS  Feistel rounds for all supported k\n");
+    return true;
+}
 
 std::vector<std::uint64_t> sharded_t3_phase(pos2gpu::BatchEntry const& entry)
 {
@@ -100,7 +137,7 @@ bool run_one(int k, bool testnet, std::uint8_t plot_id_seed)
 
 int main()
 {
-    bool all_ok = true;
+    bool all_ok = check_feistel();
     for (int k : {18, 20, 22}) {
         for (bool testnet : {false}) {
             for (std::uint8_t seed : {7u, 31u}) {

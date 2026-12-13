@@ -1663,6 +1663,7 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
         external_.fan_in >= 2 && external_.fan_in <= max_runs && (!external_.packing_inputs ||
         (external_.packing_inputs >= external_.fan_in && external_.packing_inputs <= max_runs)),
         "invalid external construction budgets");
+    if (!resume) publication::external_retirement_supported(file_io::native_path(path_), false);
     std::vector<std::string> canonical_roots; std::vector<FileIdentity> root_identities;
     for (auto& grant : external_.scratch)
     {
@@ -1708,6 +1709,9 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
         if (resume)
         {
             require(pending(path_), "external resume requires its checkpoint directory"); load();
+            // Only the checked, recorded directory can be handed off. Never
+            // let changing the requested engine discard an existing owner.
+            publication::external_retirement_supported(file_io::native_path(path_), false);
         }
         else
         {
@@ -4482,7 +4486,9 @@ inline bool ExternalEngine::release_completed()
 #if defined(__linux__) || defined(_WIN32)
         int const renamed = file_io::rename_file(work_, holder, false);
         int const error = renamed ? errno : 0;
-        require(!renamed, "cannot atomically retire external checkpoint without replacing an occupied path: " + std::string(std::strerror(error)));
+        if (renamed) throw std::filesystem::filesystem_error("cannot atomically retire external checkpoint without replacing an occupied path. "
+            "Preserve the checkpoint and restore exclusive directory rename on this filesystem before resuming",
+            file_io::native_path(work_), file_io::native_path(holder), {error, std::generic_category()});
 #else
         throw std::runtime_error("external checkpoint retirement requires native atomic no-replace rename");
 #endif

@@ -1,9 +1,5 @@
-// T3OffsetsSycl.cpp — SYCL implementation of T3's match kernel. Mirrors
-// the CUDA path; FeistelKey (40 B) is captured by value in the parallel_for
-// lambda instead of going through CUDA constant memory. AdaptiveCpp's
-// SSCP backend handles the capture via the kernel-arg mechanism, which is
-// fine at this size — if local-memory spills ever bite, switch to a USM
-// upload analogous to the CUDA cudaMemcpyToSymbolAsync path.
+// T3OffsetsSycl.cpp — SYCL implementation of T3's match kernel.
+// The parallel_for captures the plot's FeistelKey by value.
 
 #include "host/PlotRuntimeOptions.hpp"
 #include "gpu/MatchCandidatesSycl.hpp"
@@ -583,10 +579,9 @@ void launch_t3_match_section_pair_split(
     uint32_t const test_mask = num_test_bits >= 32 ? UINT32_MAX : (1u << num_test_bits) - 1;
     submit_match_buckets(q, bucket_begin, bucket_end, blocks, d_mi_r_slice, section_r_row_start, d_offsets, d_fine_offsets,
                          d_targets, num_match_keys, num_section_bits, num_match_target_bits,
-                         [&](sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
-        constexpr bool exact = std::is_same_v<decltype(index), uint32_t const*>;
-        auto emit = [=](Pair pair, uint32_t const* tables) {
-            auto const hash = pairing_smem<exact>(keys, d_meta_l_slice[pair.left], d_meta_r_slice[pair.right], tables);
+                         [&]<MatchKernel Kernel>(sycl::handler& h, uint32_t first, uint32_t count, auto const* index) {
+        constexpr bool Replicated = Kernel == MatchKernel::Replicated;
+        auto store = [=](Pair pair, Result128 const& hash) {
             if (hash.r[3] & test_mask) return;
             auto const idx = reserve_match_slot(d_out_count, out_capacity);
             if (idx >= out_capacity) return;
@@ -594,6 +589,20 @@ void launch_t3_match_section_pair_split(
             d_out_pairings[idx].proof_fragment = feistel_encrypt(fk, bits);
         };
 
+        if constexpr (Kernel == MatchKernel::Paired) {
+            PairedMatchRange const range{d_offsets, first, num_match_keys, 0, blocks,
+                                         num_match_target_bits, target_mask};
+            auto const lookup = paired_match_lookup(index, d_mi_r_slice, section_r_row_start, num_section_bits, fine_bits);
+            submit_fixsliced_matches<3>(h, count, range, lookup, keys, 0,
+                [=](uint64_t l) { return l - section_l_row_start; },
+                [](uint32_t r) { return r; },
+                [=](uint64_t l) { return d_meta_l_slice[l]; },
+                [=](uint64_t r) { return d_meta_r_slice[r]; }, store);
+            return;
+        }
+        auto emit = [=](Pair pair, uint32_t const* tables) {
+            store(pair, pairing_smem<Replicated>(keys, d_meta_l_slice[pair.left], d_meta_r_slice[pair.right], tables));
+        };
         auto find_candidates = [=](sycl::nd_item<2> it, uint32_t const* tables, auto visit) {
             uint32_t const bucket = first + it.get_group(0);
             uint32_t const section = bucket / num_match_keys;
@@ -602,14 +611,14 @@ void launch_t3_match_section_pair_split(
             if (l >= d_offsets[(section + 1) * num_match_keys]) return;
             auto const left = l - section_l_row_start;
             auto const meta = d_meta_l_slice[left];
-            auto const target = matching_target_smem<exact>(keys, 3u, key, meta, tables) & target_mask;
+            auto const target = matching_target_smem<Replicated>(keys, 3u, key, meta, tables) & target_mask;
             auto const r_bucket = matching_section_r(section, num_section_bits) * num_match_keys + key;
             visit_matching_rows(index, d_mi_r_slice, section_r_row_start, r_bucket,
                                 it.get_group(0), num_match_target_bits, fine_bits, target,
                                 [&](uint64_t r) { visit(Pair{left, r}); });
         };
         sycl::nd_range<2> grid{sycl::range<2>{count, size_t{blocks} * threads}, sycl::range<2>{1, threads}};
-        submit_match_candidates<uint64_t, exact>(h, grid, compact, d_aes_tables, find_candidates, emit);
+        submit_match_candidates<uint64_t, Replicated>(h, grid, compact, d_aes_tables, find_candidates, emit);
     });
 }
 

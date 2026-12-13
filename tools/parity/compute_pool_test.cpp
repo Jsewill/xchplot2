@@ -3694,6 +3694,17 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
     require(admission(session, second).available_slots == 1, "a released worker still appeared occupied");
     require(worker.retire_worker(offered.instance) && owner.status().worker_records.empty(), "idle authority did not retire after reservations finished");
     require(!admission(session, second).registered, "a withdrawn worker remained visible as registered");
+    auto newest = task("z-waiting-for-worker", 4);
+    require(!owner.acquire(session, newest), "workerless pagination fixture unexpectedly ran");
+    auto active = owner.status({StatusSection::Jobs, 0, 1});
+    require(active.queued == 1 && active.next_cursor == 1 && active.job_records.size() == 1 &&
+        active.job_records.front().state == JobState::Queued && active.job_records.front().waiting == WaitReason::NoWorkers,
+        "a bounded broker task page hid active work behind completed tasks");
+    auto history = owner.status({StatusSection::Jobs, active.next_cursor, max_status_page_size});
+    require(!history.next_cursor && history.job_records.size() + 1 == active.jobs &&
+        std::all_of(history.job_records.begin(), history.job_records.end(), [](auto const& job) { return job.state == JobState::Finished; }),
+        "active-first pagination lost terminal history or repeated the active task");
+    owner.cancel(session, newest.task_id, newest.attempt);
     for (unsigned index = 0; index < 40; ++index) owner.open_owner("paged-owner-" + std::to_string(index));
     uint64_t cursor = 0, seen = 0;
     do { auto owners = owner.status({StatusSection::Owners, cursor, 7}); require(owners.owner_records.size() <= 7, "unbounded owner status page");

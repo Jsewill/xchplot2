@@ -164,7 +164,12 @@ uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capaci
     uint64_t baseline;
     if (tier == "pool" || tier == "plain") baseline = pos2gpu::streaming_plain_host_bytes(k);
     else if (tier == "compact") baseline = pos2gpu::streaming_compact_host_bytes(k);
-    else if (tier == "minimal") baseline = pos2gpu::streaming_minimal_host_bytes(k, strength);
+    else if (tier == "minimal")
+    {
+        // The group adapter always supplies the full T3 and metadata
+        // tables. Minimal borrows them for both key columns and the merge.
+        baseline = pos2gpu::streaming_minimal_host_bytes(k, strength) - capacity * 2 * sizeof(uint64_t);
+    }
     else baseline = pos2gpu::streaming_tiny_host_bytes(k, strength);
     // A group producer owns one output at most. Keep the tier's working
     // tables and writer allowance when removing the two batch-only slots.
@@ -175,22 +180,20 @@ bool packed_window_fits(int k, uint64_t capacity, uint64_t window)
     return capacity <= UINT32_MAX && detail::PackedTransferLayout(k, capacity).metadata_words <= window / 2;
 }
 
-// The mandatory floor includes lazy tables and the same margin as preflight.
-// Candidate scratch can also use smaller runtime allocations below its full
-// threshold. apply_device_budget always bounds that allocation exactly.
-enum DeviceMode : unsigned { overlap_output = 1, compact_output = 2, full_match = 4 };
-unsigned device_modes(int k, int strength, uint64_t capacity, bool pool, uint64_t floor, uint64_t room,
-    bool overlap, bool compact, bool preserve)
+// Track the same optional scratch thresholds used by the active matcher.
+enum DeviceMode : unsigned {
+    overlap_output = 1, compact_output = 2, full_match = 4, staged_match = 8
+};
+unsigned device_modes(int k, uint64_t capacity, std::string_view tier, uint64_t match, uint64_t staged,
+    uint64_t floor, uint64_t room, bool overlap, bool compact, bool preserve)
 {
     if (room < floor) return 0;
     auto spare = room - floor;
-    auto const buckets = uint64_t(1) << ((k < 28 ? 2 : k - 26) + strength);
-    auto const match = pos2gpu::twophase_scratch_bytes(capacity, buckets, uint64_t(1) << strength);
     auto fits = [&](uint64_t bytes) {
         return bytes <= spare && (!preserve || detail::preserves_match_scratch(spare, spare - bytes, match));
     };
     unsigned modes = 0;
-    if (pool && overlap && fits(capacity * sizeof(uint64_t)))
+    if (tier == "pool" && overlap && fits(capacity * sizeof(uint64_t)))
     {
         modes |= overlap_output; spare -= capacity * sizeof(uint64_t);
         if (compact)
@@ -202,6 +205,7 @@ unsigned device_modes(int k, int strength, uint64_t capacity, bool pool, uint64_
         }
     }
     if (spare >= match) modes |= full_match;
+    if (staged && spare >= staged) modes |= staged_match;
     return modes;
 }
 } // namespace
@@ -213,6 +217,7 @@ struct GpuProducer::Impl
     uint64_t capacity;
     uint64_t twophase_budget_bytes = 0, base_device_floor = 0;
     unsigned initial_device_modes = 0;
+    pos2gpu::GpuMatchPlan match;
     bool profile = false;
     bool locked_output = false;
     bool prepared_borrowed_output = false;
@@ -271,7 +276,8 @@ struct GpuProducer::Impl
                 auto const overlap_budget = pos2gpu::vram_scratch_budget(
                     memory_before_pool.free_bytes, required + capacity * sizeof(uint64_t), margin);
                 base_device_floor = required + margin;
-                initial_device_modes = device_modes(k, strength, capacity, true, base_device_floor,
+                match = pos2gpu::gpu_match_plan(k, strength, capacity, "pool");
+                initial_device_modes = device_modes(k, capacity, "pool", match.match_bytes, match.staged_bytes, base_device_floor,
                     memory_before_pool.free_bytes, options.member_overlap, options.compact_transfer, options.preserve_match_scratch);
                 if (initial_device_modes & overlap_output)
                 {
@@ -576,6 +582,7 @@ struct GpuProducer::Impl
             result.h_t2_xbits = xbits.get();
             result.h_t3 = t3.get();
             result.h_t2_meta = t2_meta.get();
+            result.reuse_fragment_storage = result.gather_tile_count > 1;
         }
         if (full_output && !output) throw std::runtime_error("GPU growth pinned output allocation failed");
         // All host tables remain in RAM. Device match scratch is bounded by
@@ -645,7 +652,9 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         // A less-preferred mode with the same or a greater floor can never
         // become the automatic choice at any amount of free memory.
         if (!result.empty() && device + margin >= result.back().device_bytes) return;
-        result.push_back({tier, host, host + capacity * sizeof(uint64_t), device + margin, identity});
+        auto const match = pos2gpu::gpu_match_plan(k, strength, capacity, tier);
+        result.push_back({tier, host, host + capacity * sizeof(uint64_t), device + margin, identity,
+                          match.match_bytes, match.staged_bytes});
     };
     if (options.tier == "auto" || options.tier == "pool")
     {
@@ -675,17 +684,19 @@ GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOpti
     throw pos2gpu::InsufficientVramError("GPU growth tier exceeds offered device memory");
 }
 
-unsigned GpuProducer::worker_budget_class(int k, int strength, GpuProducerPreflight const& profile, uint64_t room)
+unsigned GpuProducer::worker_budget_class(int k, int, GpuProducerPreflight const& profile, uint64_t room)
 {
     auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
-    return device_modes(k, strength, capacity, profile.tier == "pool", profile.device_bytes, room, true, true, true);
+    return device_modes(k, capacity, profile.tier, profile.match_bytes, profile.staged_match_bytes,
+                        profile.device_bytes, room, true, true, true);
 }
 
 bool GpuProducer::apply_device_budget(uint64_t room)
 {
     auto& p = *impl_;
     if (room < p.base_device_floor) return false;
-    auto const modes = device_modes(p.k, p.strength, p.capacity, bool(p.pool), p.base_device_floor, room,
+    auto const modes = device_modes(p.k, p.capacity, p.selected, p.match.match_bytes, p.match.staged_bytes,
+        p.base_device_floor, room,
         p.options.member_overlap, p.options.compact_transfer, p.options.preserve_match_scratch);
     if ((modes ^ p.initial_device_modes) & (overlap_output | compact_output)) return false;
     uint64_t fixed = p.base_device_floor;
@@ -997,30 +1008,32 @@ bool GpuProducer::compact_transfer_available() const
 bool GpuProducer::packed_overlap_available() const { return impl_->device_packed != nullptr; }
 std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(
     std::array<uint8_t, 32> const& plot_id,
-    std::function<void(PackedFragmentTile const&, uint64_t)> consume)
+    std::function<void(PackedFragmentTile const&, uint64_t)> consume, std::function<void()> before_wait)
 {
     impl_->check_generation();
     if (!consume) throw std::invalid_argument("GPU producer requires a packed output consumer");
     if (!packed_overlap_available()) throw std::logic_error("GPU producer packed overlap is unavailable");
-    return generate_output_async(plot_id, {}, std::move(consume));
+    return generate_output_async(plot_id, {}, std::move(consume), std::move(before_wait));
 }
 std::shared_future<uint64_t> GpuProducer::generate_output_async(
     std::array<uint8_t, 32> const& plot_id,
     std::function<void(std::span<uint64_t const>, uint64_t)> consume,
-    std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed)
+    std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed, std::function<void()> before_wait)
 {
     impl_->check_generation();
     if (!member_overlap_available())
         throw std::logic_error("GPU producer member overlap is unavailable");
     OutputWallTimings wall(impl_->profile, "generation-device-output", impl_->next_profile_member());
     BorrowedFragments const lease({}, impl_->handoff.borrowed());
+    auto release = [&] { if (before_wait) std::exchange(before_wait, {})(); };
     if (!impl_->transfer)
     {
+        if (impl_->handoff.pending()) release();
         wall.slot_wait_ns += impl_->finish_output(wall.member);
         impl_->prepare_tiled_output();
     }
     pos2gpu::GpuDeviceFragmentOutput output;
-    struct Context { Impl& impl; OutputWallTimings& wall; } context{*impl_, wall};
+    struct Context { Impl& impl; OutputWallTimings& wall; decltype(release)& before_wait; } context{*impl_, wall, release};
     output.context = &context;
     output.acquire = [](void* opaque, uint64_t count)
     {
@@ -1028,6 +1041,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         auto& impl = context.impl;
         if (count > impl.capacity)
             throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
+        context.before_wait();
         context.wall.slot_wait_ns += impl.finish_output(context.wall.member);
         return std::span<uint64_t>{impl.device_output, impl.capacity};
     };
@@ -1090,6 +1104,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         // both queues and that consumer before exposing the failure or reuse.
         // Preserve the original generation/callback error if cleanup also fails.
         try { pos2gpu::sycl_backend::finish_queue(*impl_->queue); } catch (...) {}
+        try { release(); } catch (...) {}
         try { impl_->handoff.finish(); } catch (...) {}
         try { pos2gpu::sycl_backend::finish_queue(*impl_->copy_queue); } catch (...) {}
         throw;

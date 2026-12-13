@@ -43,13 +43,13 @@ public:
         return static_cast<int>(slot - last_push_.begin());
     }
 
-    // A busy automatic ring may need another pinned allocation. If the
-    // backend declines it, every lower slot is already allocated and the
+    // A busy automatic ring may need another allocation. If the
+    // allocator declines it, every lower slot is already allocated and the
     // same member can wait for one of them.
-    template<class TryPin>
-    int acquire_pinned(TryPin try_pin) {
+    template<class TryGrow>
+    int acquire(TryGrow try_grow) {
         int const slot = acquire();
-        if (!reuse_idle_ || !slot || last_push_[slot] || try_pin(slot)) return slot;
+        if (!reuse_idle_ || !slot || last_push_[slot] || try_grow(slot)) return slot;
         last_push_.resize(static_cast<std::size_t>(slot));
         return acquire();
     }

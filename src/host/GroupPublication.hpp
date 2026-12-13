@@ -1130,7 +1130,7 @@ inline bool same_move_files(fs::path const& first, file_io::Stat const& a, fs::p
     return identity.matches_name(AT_FDCWD, second.c_str(), b);
 }
 inline void recover(fs::path const& requested, fs::path const& alternate_public = {}, fs::path const& sealed_stage = {},
-    std::function<void(int)> const& verify_seal = {})
+    std::function<void(int)> const& verify_source = {})
 {
     auto const target = destination_path(requested);
     auto const alternate = alternate_public.empty() ? target : destination_path(alternate_public);
@@ -1187,19 +1187,19 @@ inline void recover(fs::path const& requested, fs::path const& alternate_public 
     auto const publish = hidden ? expected(*hidden, visible) : std::string{};
     if (!sealed_stage.empty())
     {
-        require(hidden && intent == publish && verify_seal, "the interrupted publication differs from the reviewed stage and destination; preserve both files and resume with the original job");
-        verify_seal(file.fd);
+        require(hidden && intent == publish && verify_source, "the interrupted publication differs from the reviewed stage and destination; preserve both files and resume with the original job");
+        verify_source(file.fd);
         check_owner(*hidden, visible, held); finish(*hidden, visible, file, identity, nullptr); return;
     }
     auto const hide = hidden ? expected(visible, *hidden) : std::string{};
-    if (intent != publish && intent != hide)
+    if (verify_source || (intent != publish && intent != hide))
     {
         // A named grow can hide the old public name before choosing the
         // next published member count. Check the original hide pair first.
         Entry original(target);
-        if (hidden && alternate != target && intent == expected(original, *hidden))
+        if (!verify_source && hidden && alternate != target && intent == expected(original, *hidden))
         { check_owner(original, *hidden, held); finish(original, *hidden, file, identity, nullptr); return; }
-        if (!work && published && held.st_nlink == 1)
+        if (!verify_source && !work && published && held.st_nlink == 1)
             if (auto key = pin_work_directory(target, false))
             {
                 for (auto const* name : {literal_partial, "group.partial"})
@@ -1225,6 +1225,25 @@ inline void recover(fs::path const& requested, fs::path const& alternate_public 
             if (value.ec != std::errc{} || value.ptr != text.data() + sep || length > text.size() - sep - 1) return false;
             text.remove_prefix(sep + 1); out = text.substr(0, length); text.remove_prefix(length); return true;
         };
+        if (verify_source)
+        {
+            // A farm owner can resume the installation of its zero-member
+            // marker. Its only possible source is the exact mkstemp sibling
+            // recorded before linking, even if the unlink already succeeded.
+            require(work && hidden && !published && line != intent.npos, "invalid fresh farm marker publication");
+            text.remove_prefix(line + 1);
+            std::string_view directory_id, leaf;
+            std::string_view const prefix = hidden_path.filename().native().starts_with('.') ? "plot.partial." : ".partial.";
+            require(field(directory_id) && field(leaf) && leaf.starts_with(prefix) && leaf.size() == prefix.size() + 6 &&
+                leaf.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", prefix.size()) == leaf.npos,
+                "invalid temporary name for a fresh farm group; preserve both names");
+            Entry temporary(hidden_path.parent_path() / std::string(leaf));
+            require(intent == expected(temporary, *hidden), "the fresh farm marker receipt changed; preserve both names");
+            if (identity.backing && temporary.inspect())
+                other_name = lock_mergerfs_name(temporary.directory.fd, temporary.path.filename().c_str(), identity, false);
+            verify_source(file.fd);
+            check_owner(temporary, *hidden, held); finish(temporary, *hidden, file, identity, nullptr); return;
+        }
         if (!work && published && held.st_nlink == 1 && line != intent.npos)
         {
             text.remove_prefix(line + 1);
@@ -1344,15 +1363,48 @@ inline void rename(std::string const& from, std::string const& to, int* writer =
         file_io::modified_time(before).tv_nsec == file_io::modified_time(after).tv_nsec,
         "group output changed during publication: " + to);
 }
+// A regular file can use the link-based publication protocol on Linux.
+// The checkpoint directory must instead move with exclusive rename.
+inline bool external_retirement_supported(fs::path const& target, bool automatic)
+{
+#ifdef __linux__
+    auto const parent = destination_path(target).parent_path();
+    auto const prefix = std::string(farm_metadata_detail::group_index_staging_prefix);
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        auto source = file_io::path_text(parent / (prefix + "XXXXXX"));
+        if (!::mkdtemp(source.data()))
+            throw fs::filesystem_error("create external checkpoint directory probe", parent, {errno, std::generic_category()});
+        farm::inventory_detail::RootHandle probe(source);
+        auto const held = farm::inventory_detail::stat(probe.handle);
+        auto const destination = parent / (prefix + farm_metadata_detail::state_nonce().substr(0, 6));
+        auto const original = file_io::native_path(source);
+        int const result = file_io::rename_file(original, destination, false);
+        int const error = result ? errno : 0;
+        auto const& current = result ? original : destination;
+        file_io::Stat named{};
+        require(!file_io::inspect_link(current, &named) && file_io::same_file(held, named) &&
+            !file_io::remove_directory(current), "cannot remove external checkpoint directory probe in " + file_io::path_text(parent));
+        if (!result) return true;
+        if (error == EEXIST) continue;
+        if (automatic && (error == ENOSYS || error == ENOTSUP || error == EINVAL)) return false;
+        throw fs::filesystem_error("external construction needs exclusive directory rename. Use --construction auto for a fresh group "
+            "or restore exclusive rename on the original filesystem and resume the saved checkpoint", parent, {error, std::generic_category()});
+    }
+    throw std::runtime_error("cannot find an unoccupied name to check external checkpoint retirement in " + file_io::path_text(parent));
+#else
+    (void)target; (void)automatic; return true;
+#endif
+}
 #ifdef __linux__
 // Check the actual mount before constructing a group. Some network mounts
 // report the server's filesystem type but reject its exclusive rename flags.
 // Both empty probe names are outside the durable checkpoint namespace.
-inline void check_publication_support(fs::path const& target)
+inline void check_publication_support(fs::path const& target, fs::path const& public_directory = {}, bool allow_links = true)
 {
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
         pos2gpu::PlotOutputTemp probe(target, pos2gpu::OutputAccess::destination);
-        auto const source = file_io::native_path(probe.path), destination = file_io::native_path(probe.path + "p");
+        auto const source = file_io::native_path(probe.path);
+        auto const destination = (public_directory.empty() ? source.parent_path() : public_directory) / (source.filename().native() + "p");
         file_io::Stat held{};
         require(!file_io::inspect_fd(::fileno(probe.file), &held), "cannot inspect the group publication probe");
         farm::inventory_detail::Handle writer(::fcntl(::fileno(probe.file), F_DUPFD_CLOEXEC, 0));
@@ -1366,7 +1418,9 @@ inline void check_publication_support(fs::path const& target)
         try {
             probe.sync_and_close();
             require(!file_io::lock_file(writer.fd, file_io::lock_exclusive | file_io::lock_nonblocking), "cannot lock the group publication probe");
-            rename(probe.path, file_io::path_text(destination), &writer.fd);
+            if (allow_links) rename(probe.path, file_io::path_text(destination), &writer.fd);
+            else if (file_io::rename_file(source, destination, false))
+                throw fs::filesystem_error("the saved migration requires exclusive file rename", source, destination, {errno, std::generic_category()});
             writer = {};
         }
         catch (fs::filesystem_error const& error) {

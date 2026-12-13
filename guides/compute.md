@@ -46,8 +46,10 @@ The embedded broker stops when construction exits. The private host
 identity persists so returning workers can recognize the pool. For these
 automatically created pools, an ordinary fill keeps the same plot identities
 as local-only execution with the same seed and keys. Explicitly enrolled
-hosts and explicit `--compute-owner-id` settings use the storage owner's
-namespace. Existing jobs retain their saved owner and seed. A pool created by
+hosts use the storage owner's namespace. An explicit `--compute-owner-id`
+also scopes the seed when running locally, including with `--compute off`.
+Existing jobs retain their saved owner and seed. Omit the owner option to
+resume a job saved with local seed scope. A pool created by
 an ordinary fill supplies workers to ordinary fills by default. To use it for
 `plot`, `batch`, or `grow`, run `xchplot2 compute plotting add-pool ID` on the
 plotting host. A previously local migration review keeps its local execution.
@@ -450,13 +452,16 @@ took effect. Intent survives
 service restarts, automatic-executor replacement and certificate renewal; a
 restarted draining worker is drained until explicitly resumed. Controls on
 unmanaged workers using explicit TLS files last only for that process. Status
-reports this distinction. Use `--worker HOST:PORT` to query or control a worker
-when discovery is unavailable. Explicit endpoints select the services to
-query. By default, status checks selected plotting pools and the saved
+reports this distinction. Status and controls check the enrolled worker's
+saved local address even when the broker is offline and LAN discovery is
+off. Use `--worker HOST:PORT` to select a worker directly. Explicit endpoints
+select the services to query. By default, status checks selected plotting pools and the saved
 broker addresses for the worker's selected pool. Worker controls use that
 pool's routes. Both can discover additional addresses when LAN discovery is on.
 Use `compute status --pool ID` to query an inactive enrollment explicitly.
-`--limit` bounds each broker section (default 128, maximum 4096);
+`--limit` bounds each broker section (default 128, maximum 4096). Task pages
+show active work before finished and expired tasks. Increase the limit to
+include more history.
 `--timeout-ms` bounds network queries, including hostname resolution
 (default 5000). A timed-out operating system lookup can finish in the
 background. Each process allows up to four such lookups at once. JSON

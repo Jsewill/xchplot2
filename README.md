@@ -77,6 +77,9 @@ xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 xchplot2 looks for `chia` on `PATH` and in common install locations. It uses
 `CHIA_ROOT` or `~/.chia/mainnet`. [Change Chia settings](guides/replot.md#chia-settings-and-defaults) · [Replot and recover a farm](guides/replot.md)
 
+To spread the work over Chia’s PoS1 phase-out, add `--pace transition`.
+You can also [set a rate or finish date](guides/fill.md#pace-a-fill).
+
 ### Preview the drives or resume later
 
 **`plan` is optional.** `fill` plans automatically. These previews need

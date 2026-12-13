@@ -18,8 +18,10 @@ function(pos2_worker_prepare upstream_dir output_include)
     xchplot2_patch_headers("${upstream_dir}/src" "${worker_dir}"
         HEADERS plot/Plotter.hpp plot/PlotLayout.hpp plot/TableConstructorGeneric.hpp plot/RadixSort.hpp
                 common/ParallelForRange.hpp common/thread.hpp
+                plot/PlotFile.hpp
         ARM_PATCH "${repo_dir}/contrib/pos2-arm-cuda.patch"
-        PATCHES "${repo_dir}/contrib/pos2-plotter-output-move.patch" "${repo_dir}/contrib/pos2-worker-thread-limit.patch")
+        PATCHES "${repo_dir}/contrib/pos2-plotter-output-move.patch" "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
+                "${repo_dir}/contrib/pos2-inclusive-range.patch")
     configure_file("${repo_dir}/src/host/ComputeThreads.hpp"
         "${worker_dir}/common/grow-worker-threads.hpp" COPYONLY)
     set_property(DIRECTORY PROPERTY XCHPLOT2_WORKER_UPSTREAM "${upstream_dir}")
@@ -41,6 +43,7 @@ function(pos2_worker_identity target upstream_dir)
     set(local_sources
         "${repo_dir}/cmake/ComputeWorker.cmake"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
+        "${repo_dir}/contrib/pos2-inclusive-range.patch"
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-arm-cuda.patch")
     set(identity "ordinary-group-network-compute-producer-v1\n")

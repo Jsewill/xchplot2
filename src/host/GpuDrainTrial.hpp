@@ -49,7 +49,8 @@ struct GpuDrainTrial {
     bool tracking() const { return grant.has_value() && !next_layout; }
 
     void observe(std::string const& out_dir, bool raw, double generate, double publish,
-                 uint64_t bytes, double busy, double stalled, uint64_t published_bytes)
+                 uint64_t bytes, double busy, double stalled, uint64_t published_bytes,
+                 double before_slot = 0, double before_shared_slot = 0)
     {
         std::lock_guard lock(mutex);
         if (out_dir != destination || raw != raw_output) {
@@ -60,7 +61,8 @@ struct GpuDrainTrial {
         }
         if (!(generate > stalled && publish > 0)) return;
         io[timing.next] = {bytes, published_bytes, busy, std::min(busy, stalled)};
-        timing.add(generate - stalled, publish);
+        // The first scratch operation follows the T1 slot request.
+        timing.add(generate - stalled, publish, before_slot - stalled, before_shared_slot);
         ++since_review;
     }
 

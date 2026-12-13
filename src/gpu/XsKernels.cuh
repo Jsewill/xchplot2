@@ -3,8 +3,8 @@
 // lives in XsKernel.cpp and chains these via a sycl::queue.
 //
 // Phase 1: launch_xs_gen — fill (keys_out[x], vals_out[x]) = (g_x(x⊕xor_const), x)
-//          for x in [0, total). Loads AES T-tables into local memory once
-//          per workgroup, mirroring the CUDA gen_kernel pattern.
+//          for x in [0, total). Discrete Level Zero devices use paired k28 hashes.
+//          Other paths load AES tables once per workgroup.
 //
 // Phase 3: launch_xs_pack — pack sorted (keys_in, vals_in) back into AoS
 //          XsCandidateGpu[total]. Pure grid-stride; no AES.

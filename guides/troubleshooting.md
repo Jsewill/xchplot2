@@ -128,13 +128,13 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
   plot with `xchplot2 verify FILE --full` before using that configuration for
   production.
 
-- **Radeon RX 6700 XT on Linux**. Ordinary k=28 plotting uses a 64 MiB
+- **Radeon RX 6700 XT on Linux**. Ordinary k26 and k28 plotting uses a 32 MiB
   pinned transfer window and pageable writer slots on `gfx1031`. The
   installation guide describes the driver workaround for an `amdgpu`
   `SDMA0` page fault. [RX 6700 XT on Linux](../INSTALL.md#radeon-rx-6700-xt-on-linux)
 
 - **Radeon RX 6700 XT on Windows**. At k=28 the Minimal, Pinned and Tiny
-  tiers use a 64 MiB pinned transfer window and keep the writer slots in
+  tiers use a 32 MiB pinned transfer window and keep the writer slots in
   pageable RAM. If HIP reports a host allocation failure (`hipHostMalloc`)
   while Windows still shows free RAM, retry with `--drain-slots 1` to
   reduce the writer's memory use.

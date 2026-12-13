@@ -846,6 +846,18 @@ void compact_received_tiles()
                 require(actual.size() == expected.size() &&
                         std::equal(actual.begin(), actual.end(), expected.begin()) && actual.validated_deltas(k),
                         "compact receiver changed boundaries, fields, or validation");
+                if (!actual.empty())
+                {
+                    std::array<uint64_t, 7> decoded;
+                    for (size_t start = 0; start <= actual.size(); ++start)
+                    {
+                        auto const part = std::span(decoded).first(std::min(decoded.size(), actual.size() - start));
+                        actual.copy_to(start, part);
+                        require(std::equal(part.begin(), part.end(), raw.begin() + boundaries[chunk] + start),
+                                "partial packed read changed a fragment");
+                    }
+                    rejects([&] { actual.copy_to(actual.size(), decoded); });
+                }
                 // The codec removes duplicates before the pinned FSE encoder,
                 // which requires more than two symbols.
                 size_t distinct = 0;

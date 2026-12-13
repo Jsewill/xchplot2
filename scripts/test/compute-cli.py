@@ -269,16 +269,20 @@ def check_first_fill_plot_routes(binary, root, enrollment, pool_id):
 
 
 def check_unselected_seed_scopes(binary, root):
-    def produce(command, name, enrollment, *options):
+    def produce(command, name, enrollment, *options, code=0):
         directory = root / (command + "-" + name)
         directory.mkdir(exist_ok=True)
         target = ["-o", directory] if command == "plot" else [
             directory, "--max-total-members", 1, "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
+        backend = [] if "--devices" in options else ["--backend", "cpu"]
         result = pool.run([binary, command, *target, "--group-members", 1, "-k", 18, "--collection", 0,
-                           "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--backend", "cpu",
+                           "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, *backend,
                            "--compute-directory", enrollment, "--workers", 1, "--max-host-ram", "512M",
-                           "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--verbose", "--config", os.devnull, *options])
+                           "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--verbose", "--config", os.devnull, *options],
+                          code=code)
         assert "Automatic broker on port" not in result.stderr, result
+        if code:
+            return result.stderr
         output, = directory.glob("*.gplot")
         return output
 
@@ -291,11 +295,27 @@ def check_unselected_seed_scopes(binary, root):
         member = json.loads(pool.run([*cmd, "status", "--json", *args]).stdout)
         pool.run([*cmd, "plotting", "remove-pool", member["pool_id"], *args])
         nodes.append((enrollment, member["node_id"]))
-    (first, owner), (second, _) = nodes
+    (first, owner), (second, other) = nodes
+    absent = root / "uninitialized membership"
     for command in ("fill", "plot"):
         scoped = produce(command, "first", first)
-        assert pool.digest(produce(command, "second", second)) != pool.digest(scoped)
+        peer = produce(command, "second", second)
+        assert pool.digest(peer) != pool.digest(scoped)
         assert pool.digest(produce(command, "override", second, "--compute-owner-id", owner)) == pool.digest(scoped)
+        for mode, selection in (("auto", ["--devices", "cpu0"]), ("off", [])):
+            options = ["--compute", mode, *selection, "--compute-owner-id"]
+            output = produce(command, mode, absent, *options, owner)
+            assert pool.digest(output) == pool.digest(scoped)
+            assert pool.digest(produce(command, mode + "-peer", absent, *options, other)) == pool.digest(peer)
+            retry = ["--resume"]
+            if command == "plot":
+                manifest, = output.parent.glob("*.tsv")
+                retry += ["--manifest", manifest]
+            stamp = output.stat().st_mtime_ns
+            assert produce(command, mode, absent, *options, owner, *retry) == output
+            refused = produce(command, mode, absent, *options, other, *retry, code=2)
+            assert ("manifest does not match" if command == "plot" else "--compute-owner-id differs") in refused
+            assert output.stat().st_mtime_ns == stamp and not absent.exists()
         legacy = produce(command, "legacy", first, "--compute", "off")
         assert pool.digest(legacy) != pool.digest(scoped)
         stamp = legacy.stat().st_mtime_ns
@@ -545,6 +565,28 @@ def check(binary, root, service_manager=False):
             run("offline-worker", "join", "--background", env=environment)
             own = status("offline-worker", "--worker", endpoint)
             assert own["worker_lifetime"] == "background" and own["workers"][0]["node_id"] == own["node_id"] and not own["brokers"]
+            instance = own["workers"][0]["instance"]
+            local = status("offline-worker")
+            assert not local["defaults"]["discovery"] and not local["brokers"] and [w["instance"] for w in local["workers"]] == [instance], local
+            for action, state in (("pause", "paused"), ("drain", "drained"), ("resume", "accepting")):
+                change = json.loads(run("offline-worker", action, "--json", "--timeout-ms", 2000).stdout)
+                assert change["changed"] == 1 and change["workers"][0]["instance"] == instance, change
+                if action == "resume":
+                    check_lending_admission(change["workers"][0])
+                else:
+                    assert change["workers"][0]["admission"] == state, change
+            pinned = json.loads(run("offline-worker", "pause", "--worker", f"127.0.0.1:{pool.port()}",
+                                    "--timeout-ms", 1000, "--json", code=1).stdout)
+            assert not pinned["changed"] and not pinned["workers"], pinned
+            receipt = directories["offline-worker"] / "worker-endpoint"
+            saved_listener = receipt.read_bytes()
+            try:
+                receipt.write_bytes(saved_listener.replace(instance.encode(), b"0" * 64))
+                stale = json.loads(run("offline-worker", "pause", "--timeout-ms", 2000, "--json", code=1).stdout)
+                assert not stale["changed"] and not stale["workers"] and any("instance changed" in e["message"] for e in stale["errors"]), stale
+                check_lending_admission(status("offline-worker", "--worker", endpoint)["workers"][0])
+            finally:
+                receipt.write_bytes(saved_listener)
             if sys.platform == "linux":
                 with worker_observer(command("offline-worker", "status", "--tui"), environment) as (master, observer):
                     screen(master, b"Waiting for broker", b"Worker endpoint", b"q Close", whole_frame=True)
@@ -725,7 +767,7 @@ def check(binary, root, service_manager=False):
         run("worker", "configure", "--worker-port", worker_port)
         assert not run("authority", "firewall", "--firewall", "ufw", "--role", "worker", "--from", "127.0.0.1", code=1).stdout
         config = root / "verbose.toml"
-        config.write_text("[defaults]\nverbose=true\nquiet=false\n", encoding="utf-8")
+        config.write_text('[defaults]\nverbose=true\nquiet=false\nk=28\ndevices="cpu"\n[compute]\nlend-when="idle"\n', encoding="utf-8")
         assert "Usage:" in run("authority", "service", "--help", config=config).stdout
         common = run("authority", "status").stdout
         detailed = run("authority", "status", config=config).stdout

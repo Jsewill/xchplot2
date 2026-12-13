@@ -18,8 +18,10 @@
 // and so the CPU reference completes in seconds. --k lets a triage
 // session push the matcher to the largest k that fits on the device.
 
+#include "gpu/MatchCandidatesSycl.hpp"
 #include "gpu/SyclBackend.hpp"
 #include "gpu/XsKernel.cuh"
+#include "gpu/XsKernels.cuh"
 #include "gpu/T1Kernel.cuh"
 #include "host/PoolSizing.hpp"
 
@@ -74,11 +76,73 @@ T* sycl_alloc_device(sycl::queue& q, std::size_t n, char const* what)
     return p;
 }
 
-constexpr std::size_t skewed_pair_count = 600;
+// Exercise the k28 production kernel without constructing a whole k28
+// table. Cover a full tile, a partial tile and an unpaired last x.
+// Guard the entire padded tail against out-of-range stores.
+bool check_xs_range(sycl::queue& q)
+{
+    constexpr uint32_t count = 1031, padded = 2048, first = 73, mask = (1u << 28) - 1;
+    constexpr uint32_t xor_const = 0x05a1234bu;
+    auto const id = derive_plot_id(31u);
+    auto const params = PlotProofParams::create_raw(PlotId(id), 28, 2);
+    ProofCore reference(params);
+    std::array<uint32_t, 2 * padded> actual{};
+    auto* keys = sycl_alloc_device<uint32_t>(q, actual.size(), "Xs range");
+    auto* values = keys + padded;
+    q.memset(keys, 0xff, sizeof(actual)).wait_and_throw();
+    pos2gpu::launch_xs_gen_range(pos2gpu::make_keys(id.data()), keys, values,
+                                first, first + count, 28, xor_const, q);
+    q.memcpy(actual.data(), keys, sizeof(actual)).wait_and_throw();
+    sycl::free(keys, q);
+    for (uint32_t i = 0; i < padded; ++i) {
+        auto const x = i < count ? first + i : UINT32_MAX;
+        auto const expected = i < count ? reference.hashing.g(x ^ xor_const) & mask : UINT32_MAX;
+        if (actual[i] != expected || actual[padded + i] != x) {
+            std::fprintf(stderr, "FAIL  k28 Xs range at offset %u\n", i);
+            return false;
+        }
+    }
+    std::printf("PASS  k28 odd Xs range\n");
+    return true;
+}
+
+constexpr std::size_t skewed_pair_count = 601;
+
+// Force long duplicate runs, empty prefixes and probes on both sides of
+// a prefix boundary. The prefix offsets refer to a whole table while
+// the lookup returns rows relative to a section slice.
+bool check_prefix_lookup()
+{
+    constexpr uint64_t start = 37;
+    constexpr int section_bits = 2, fine_bits = 2, target_bits = 10;
+    constexpr pos2gpu::PairedMatchRange range{nullptr, 0, 4, 0, 1, target_bits, (1u << target_bits) - 1};
+    auto const right = pos2gpu::matching_section_r(0, section_bits) * range.keys;
+    auto const base = right << target_bits;
+    std::vector<uint32_t> rows;
+    for (auto target : {0u, 1u, 511u, 512u, 513u, 767u})
+        rows.insert(rows.end(), skewed_pair_count, base + target);
+    std::array<uint64_t, (4 << (section_bits + fine_bits)) + 1> offsets{};
+    for (uint32_t i = 0; i < offsets.size(); ++i) {
+        auto const key = i << (target_bits - fine_bits);
+        offsets[i] = start + (std::lower_bound(rows.begin(), rows.end(), key) - rows.begin());
+    }
+    auto const lookup = pos2gpu::paired_match_lookup(offsets.data(), rows.data(), start, section_bits, fine_bits);
+    for (uint32_t target = 0; target <= range.target_mask; ++target) {
+        uint32_t first, last;
+        lookup(range, 0, target, first, last);
+        auto const [lo, hi] = std::equal_range(rows.begin(), rows.end(), base + target);
+        if (first != lo - rows.begin() || last != hi - rows.begin()) {
+            std::fprintf(stderr, "FAIL  prefix lookup for target %u\n", target);
+            return false;
+        }
+    }
+    std::printf("PASS  sliced prefix lookup\n");
+    return true;
+}
 
 std::vector<Xs_Candidate> make_skewed_xs(PlotProofParams const& params)
 {
-    // A single left lane fills the 512-pair workgroup buffer. Give it
+    // A single left lane overflows both workgroup buffer sizes. Give it
     // distinct right partners that all pass the CPU pairing test so every
     // staged and overflow entry is observable in the sorted comparison.
     ProofCore reference(params);
@@ -164,6 +228,7 @@ bool run_for_id(sycl::queue& q,
     }
 
     auto t1p = pos2gpu::make_t1_params(k, strength);
+    if (exact) t1p.fine_bits = 0;
     uint64_t const capacity = static_cast<uint64_t>(max_pairs);
 
     auto* d_t1_meta  = sycl_alloc_device<uint64_t>(q, capacity, "d_t1_meta");
@@ -318,9 +383,13 @@ int main(int argc, char** argv)
 
     bool all_ok = run_for_id(q, derive_plot_id(1u), "skewed T1 bucket",
                              /*k=*/18, /*strength=*/2, /*skewed=*/true);
-    if (q.get_device().get_backend() == sycl::backend::cuda) {
+    all_ok &= check_prefix_lookup();
+    all_ok &= check_xs_range(q);
+    if (pos2gpu::supports_match_targets(q.get_device(), 28)) {
         all_ok &= run_for_id(q, derive_plot_id(1u), "skewed T1 bucket, exact index",
                              /*k=*/18, /*strength=*/2, /*skewed=*/true, /*exact=*/true);
+        all_ok &= run_for_id(q, derive_plot_id(7u), "extra T1 rounds, exact index",
+                             /*k=*/18, /*strength=*/3, /*skewed=*/false, /*exact=*/true);
     }
 
     if (k_override > 0) {

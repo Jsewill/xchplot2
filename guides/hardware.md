@@ -96,11 +96,11 @@ try one thread per physical core. This can speed up plotting even when CPU
 usage falls. An explicit `compute join --generation-threads` setting
 preserves the granted thread count.
 
-The plotter also checks the Linux transparent huge page policy. With
-`madvise`, it first requests large pages for private k28 tables and compares
-them with the system default. With `always`, it starts with the default
-and can try small pages. If page advice is unavailable, it uses the system
-default. These requests leave system settings unchanged.
+On Linux, xchplot2 checks the transparent huge page policy. With
+`madvise`, it tries large pages for k28 only when it finds enough
+contiguous memory for the first table. Otherwise it uses the system
+default. With `always`, it starts with the default and can try small
+pages. These trials leave system settings unchanged.
 
 The CPU plotter keeps a new setting after two faster samples. It returns
 to the best confirmed setting after a slower trial and can retry that
@@ -203,8 +203,10 @@ The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
 Plain and Compact sort a whole table on the GPU when their memory allowance
-permits. Minimal, Tiny and Pinned normally sort the final table in pieces and merge
-the pieces in host RAM or on the configured scratch storage. All tiers
+permits. Minimal, Tiny and Pinned sort the final table in pieces. When
+possible, xchplot2 splits the rows into nonoverlapping ranges so it can
+write them in order. Otherwise it merges the sorted pieces in RAM or on
+scratch storage. All tiers
 produce the same plot for the same inputs. To compare tiers on your machine,
 use the same strength, group size and destination and compare seconds per
 published member. [Benchmark a device](verify-and-bench.md#benchmark-a-device)
@@ -221,6 +223,14 @@ GPU backend, sort workspace and plot strength. At k28 strength 2, the
 tested Linux Arc B580 and RX 6700 XT could use it at 7,441 MiB including
 the default margin. Additional free memory can go to matching or overlapping
 work. [GPU measurements](measurements/gpus.md#reusing-gpu-memory-across-stages)
+
+At k28, Pool, Plain and Compact on discrete Intel (Level Zero) and AMD
+(HIP) GPUs can keep an extra 1,040 MiB column in VRAM to sort related
+data together. Compact can also do this on NVIDIA with CUB. With less
+room the same tier can sort row numbers and fetch the data afterward.
+Leave `--tier auto` in place and use `--max-vram` to leave room for
+other applications.
+[Arc B580 timings and memory use](measurements/gpus.md#arc-b580-after-the-matching-and-merge-changes)
 
 OpenCL plotting requires a live free-memory counter from the selected
 adapter. Supported sources are the AMD OpenCL free-memory extension, Intel
@@ -253,16 +263,16 @@ For measured driver usage and host RSS, see [BENCHMARKS.md](measurements/legacy-
 | Tier | Base peak, MiB | Base + default 128 MiB buffer |
 |---|---:|---:|
 | Plain | 7,290 | 7,418 |
-| Compact | 5,200 | 5,328 |
+| Compact | 5,201 | 5,329 |
 | Minimal | 3,900 | 4,028 |
 | Tiny | 1,100 | 1,228 |
 | Pinned (manual) | 1,150 | 1,278 |
 
-The selected backend's sort scratch can raise these base peaks. On roomy
-GPUs, Plain/Compact can receive up to 780 MiB of optional two-phase match
-scratch and Minimal up to 1,170 MiB. The grant uses memory left after the
-base peak, backend adjustment, and buffer; it shrinks on a tighter card.
-A roomy card's measured use is therefore not a required tier floor.
+These values round up to whole MiB. Compact includes a counter and match
+index in addition to the 5,200 MiB of table storage. The selected backend's
+sort workspace can raise the minimum. After reserving that space and the
+buffer, xchplot2 can use spare VRAM for faster matching and sorting. A
+peak measured on a larger card can exceed what the tier needs to start.
 
 For k28 in the Pool tier, xchplot2 times two ways to match rows in tables
 2 and 3 while producing the first member. Each table keeps its faster method
@@ -318,7 +328,9 @@ RAM-limited CPU job.
 
 An output slot holds a member in host RAM until its file is published. On
 the Pool tier, the GPU can generate the next member while the writer still
-holds that slot. At transfer time, an automatic batch reuses a free slot.
+holds that slot. This also works on streaming tiers that use a transfer
+window, including k28 on discrete Intel GPUs on Linux.
+At transfer time, an automatic batch reuses a free slot.
 If the writer is still busy, the batch can use another slot within its RAM
 budget. If that allocation fails for lack of RAM, the member waits for an
 existing slot and finishes. Verbose output reports the slots used. A k28
@@ -346,7 +358,12 @@ the worker's scratch space. On a filesystem that supports positional I/O
 but cannot back a writable mapping, Minimal can still stream T3 and T2
 X-bits and keep the final fragment merge in host RAM. `--max-host-ram min`
 requires scratch that can hold all the tier's eligible tables, including
-the writable mapping on Minimal. Use `--auto-spill` to re-enable
+a writable mapping when Minimal needs a separate merge file.
+On Linux with a discrete GPU using CUDA, HIP or Level Zero, k28 Minimal
+batches reuse the metadata buffer and the output slot for the final sort.
+This saves up to 2.03 GiB and removes the need for that mapping.
+
+Use `--auto-spill` to re-enable
 the fallback after an earlier flag or configuration setting. Replace an exported
 `XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
 or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
@@ -356,6 +373,13 @@ X-bits and all of T3, and use a file for the final fragment merge. Tiny and
 Pinned can spill T1 and T2 metadata, T2 X-bits and T3 output. Two shared 32 MiB
 windows let disk I/O overlap compute.
 
+On the same Linux backends, k28 Tiny and Pinned batches keep T3 in RAM.
+When both metadata tables fit, xchplot2 reuses their space for T3 and
+the final sort. If a second output slot would force tables to disk,
+the worker can reuse one of those buffers for a single output slot,
+saving another 2.03 GiB. With less RAM the worker can spill the X-bits
+or both metadata tables. Spilling just one metadata table would save no RAM.
+
 Notes:
 
 - **Only spilled tables need a temp directory.** Before spilling, xchplot2
@@ -364,6 +388,7 @@ Notes:
   Set `--allow-ram-temp on` to allow it.
 - **Allow scratch space for each GPU worker.** For a full spill at k28,
   allow 2.1 GiB for Compact, 5.1 GiB for Minimal, or 7.2 GiB for Tiny or Pinned.
+  For the Linux batches described above, 5.1 GiB covers Tiny and Pinned.
   The batch checks the available space before plotting.
 - **Repeated sort passes increase temporary I/O.** Inspect the
   `[spill] this plot:` line for your configuration and size the drive's

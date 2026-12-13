@@ -1,18 +1,7 @@
 // Sort.cuh — backend-dispatched radix sort wrappers.
 //
-// Two implementations:
-//   SortCuda.cu — CUB-backed, compiled by nvcc. NVIDIA-only target. The
-//                 wrapper takes sycl::queue& q and bridges by draining q
-//                 with q.wait(), calling CUB on the default stream, then
-//                 cudaStreamSynchronize(nullptr). CUB and the SYCL backend
-//                 share the same primary CUDA context (libcuda underneath
-//                 both), so device pointers interop natively. ~2 host
-//                 fences per sort call (~50µs each, well under 1ms/plot).
-//   SortSycl.cpp — TODO: oneDPL-backed for AMD/Intel targets. Slower than
-//                  CUB on NVIDIA but the only path on non-NVIDIA hardware.
-//
-// CMake selects between them based on the target. For now (NVIDIA-only)
-// SortCuda.cu is always built.
+// SortDispatch.cpp selects CUB on CUDA devices in builds that include it.
+// All other devices use the stable SYCL radix implementation in SortSycl.cpp.
 //
 // API mirrors CUB's two-mode contract: pass d_temp_storage=nullptr to
 // query the required temp_bytes; pass real storage to perform the sort.
@@ -34,8 +23,7 @@ namespace pos2gpu {
 // avoid allocating its own (8 × N bytes) alt buffers. Caller treats
 // keys_in/vals_in as scratch on input — they get clobbered. The result
 // always lands in keys_out/vals_out (the wrapper does a final memcpy
-// internally if the pass count is odd). The CUB backend ignores the
-// non-constness — it still treats keys_in/vals_in as read-only.
+// internally if the pass count is even). CUB uses the same contract.
 void launch_sort_pairs_u32_u32(
     void* d_temp_storage,
     size_t& temp_bytes,
@@ -57,11 +45,7 @@ void launch_sort_keys_u64(
     sycl::queue& q);
 
 // Sort (uint32 key, uint64 value) pairs by key over [begin_bit, end_bit).
-// Used by the StreamingPinned-tier T1 sort: each per-bucket arena holds
-// (match_info_u32, meta_u64) pairs and is sorted in-place after a
-// streaming partition stage carries both fields through together. This
-// avoids a separate random-access meta gather after the sort.
-//
+// Used by the T1 metadata sort, including per-bucket streaming sorts.
 // Same in/out ping-pong contract as launch_sort_pairs_u32_u32: caller
 // treats keys_in/vals_in as clobberable scratch; result lands in
 // keys_out/vals_out.
@@ -73,6 +57,42 @@ void launch_sort_pairs_u32_u64(
     uint64_t count,
     int begin_bit, int end_bit,
     sycl::queue& q);
+
+// Discrete Level Zero and HIP can carry both T2 columns through the same radix
+// passes. Requires distinct, writable inputs and outputs for each column.
+// Other paths sort row indices and gather the two payloads together.
+bool supports_direct_match_sort(sycl::device const& device);
+
+// Stable k28 sort in three 32-bit columns. CUDA can also use this layout
+// even though its normal pair sort uses a different workspace.
+bool supports_indexed_match_sort(sycl::device const& device);
+
+// On success, rows contain (original index << 32) | key. The input
+// column doubles as aligned sort workspace. A false return leaves it
+// intact for the tiled fallback. Use the u32 pair sort's scratch size.
+bool try_sort_indexed_k28_sycl(void* storage, size_t bytes, uint32_t* keys,
+                               uint64_t* rows, uint64_t count, sycl::queue& q);
+
+void launch_sort_match_columns_sycl(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint32_t* keys_in, uint32_t* keys_out,
+    uint64_t* meta_in, uint64_t* meta_out,
+    uint32_t* xbits_in, uint32_t* xbits_out,
+    uint64_t count, int begin_bit, int end_bit, sycl::queue& q);
+
+#ifdef XCHPLOT2_HAVE_CUB
+// Unpack T2 into the idle key buffer. The idle metadata buffer can
+// receive T3 rows. The radix scratch may reuse the Xbits input.
+struct SortedMatchColumns {
+    uint32_t* columns;
+    uint64_t* metadata;
+    uint64_t* spare;
+};
+SortedMatchColumns launch_sort_match_columns_cub(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint32_t const* keys, uint32_t const* xbits, uint64_t* meta, uint64_t* meta_out,
+    uint32_t* columns, uint64_t* alternate, uint64_t stride, uint64_t count, int k, sycl::queue& q);
+#endif
 
 // Segmented radix sort: sorts num_segments contiguous ranges
 // (defined by d_begin_offsets[i] / d_end_offsets[i]) of the (keys,

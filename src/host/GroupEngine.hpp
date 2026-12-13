@@ -46,6 +46,17 @@ struct ConstructionInterrupted : std::runtime_error
     ConstructionInterrupted() : std::runtime_error("interrupted; repeat the command with --resume") {}
 };
 
+[[noreturn]] inline void reservation_failed(std::string const& path, uint64_t bytes, int error)
+{
+    auto message = "Cannot reserve " + std::to_string(bytes) + " bytes for " + path + ": " +
+        std::error_code(error, std::generic_category()).message() + ". Committed plot data is unchanged.";
+#ifdef EDQUOT
+    if (error == EDQUOT) message += " Check the storage quota for this account or directory before retrying.";
+#endif
+    if (error == ENOSPC) message += " Free space on this filesystem before retrying.";
+    throw std::runtime_error(message);
+}
+
 enum class ProgressPhase : size_t { idle, generate, plan, assemble, merge, pack, layout, finalize, publish, count };
 // Runtime observation only. Checkpoint stats retain their existing serialized
 // representation; the reporting thread never reads a working engine's stats.
@@ -358,6 +369,28 @@ inline void write_direct_window(uint64_t length, Write const& write)
 // A second farm writer may be interrupted while the first one checkpoints.
 // Install the complete zero-member identity before exposing its working name.
 inline constexpr uint8_t incremental_bootstrap_version = 0xf0;
+inline bool bootstrap_version(uint8_t version)
+{ return version == incremental_bootstrap_version || version == 0xf2 || version == 0xf4; }
+
+#ifdef __linux__
+inline void verify_group_bootstrap(int fd, Identity const& initial)
+{
+    Header header{};
+    std::array<uint8_t, UINT8_MAX> memo{};
+    file_io::Stat info{};
+    auto expected = initial.header;
+    expected.chunk_index_offset = sizeof(Header) + initial.memo.size();
+    require(!file_io::inspect_publication_fd(fd, &info) && info.st_size == file_io::Offset(expected.chunk_index_offset) &&
+        file_io::read_at(fd, &header, sizeof(header), 0) == file_io::Count(sizeof(header)) && bootstrap_version(header.version),
+        "the interrupted farm marker is not a fresh group identity; preserve both names");
+    expected.version = header.version;
+    require(!expected.group_size && expected.memo_length == initial.memo.size() && !std::memcmp(&header, &expected, sizeof(header)) &&
+        file_io::read_at(fd, memo.data(), expected.memo_length, sizeof(header)) == file_io::Count(expected.memo_length) &&
+        std::equal(initial.memo.begin(), initial.memo.end(), memo.begin()),
+        "the interrupted farm marker differs from the saved assignment; preserve both names");
+}
+#endif
+
 inline int create_group_target(std::string const& path, Config const& config, Identity const& initial, uint8_t version)
 {
     auto const flags = file_io::read_write | file_io::close_on_exec | file_io::no_follow;
@@ -384,13 +417,33 @@ inline int create_group_target(std::string const& path, Config const& config, Id
     require(std::fwrite(marker.data(), 1, bytes, temporary.file) == bytes, "cannot write fresh farm group identity");
 #ifdef __linux__
     auto const writer = farm_metadata_detail::PublicationFile::writer(temporary.file);
+    farm::inventory_detail::Handle lock(::fcntl(::fileno(temporary.file), F_DUPFD_CLOEXEC, 0));
+    require(lock.fd >= 0 && !file_io::lock_file(lock.fd, file_io::lock_exclusive | file_io::lock_nonblocking),
+        "cannot lock the fresh farm group identity");
 #endif
     file_io::Stat expected{};
     temporary.sync_and_close(&expected);
     grow_failpoint("farm-target-prepared");
+#ifdef __linux__
+    // A linked bootstrap must retain the same durable move receipt as a
+    // completed group until its sole surviving name has been synced.
+    temporary.renamed = true;
+    try { publication::rename(temporary.path, file_io::path_text(work), &lock.fd); }
+    catch (...)
+    {
+        // A failed directory sync can leave both links, or leave the old
+        // temporary name free for reuse. Only discard our single-link marker.
+        file_io::Stat named{};
+        if (!file_io::inspect_publication_link(temporary.path, &named) && named.st_nlink == 1 &&
+            writer.matches_name(AT_FDCWD, temporary.path.c_str(), named)) file_io::unlink_file(temporary.path);
+        throw;
+    }
+    lock = {};
+#else
     if (file_io::publish_temporary_file(file_io::native_path(temporary.path), work)) return -1;
     temporary.renamed = true;
     file_io::sync_directory(work.parent_path(), "fresh farm group directory", 0);
+#endif
     auto const fd = file_io::open_file(work, flags, 0600, file_io::FileUse::group_plot);
     if (fd < 0) return fd;
     file_io::Stat opened{};
@@ -1848,8 +1901,7 @@ inline uint64_t Engine::preallocate(uint64_t end, uint64_t minimum)
             do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(end)); }
             while (status && errno == EINTR);
         }
-        require(status == 0, "physical allocation preflight failed without changing original bytes: " +
-            std::string(std::strerror(errno)));
+        if (status) reservation_failed(path_, end, errno);
         sync();
     }
 #else

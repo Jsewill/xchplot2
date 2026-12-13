@@ -70,6 +70,14 @@ struct HostRamSpillInputs {
     // Remaining rows for this worker. A single final row needs no overlap.
     size_t pending = SIZE_MAX;
     GpuDrainTiming const* timing = nullptr;
+
+    // Minimal uses the T3 buffer for both temporary key columns, then
+    // merges in the writer slot. Neither table can be routed to disk.
+    bool reuse_fragment_storage = false;
+
+    // Tiny and Pinned can borrow the two metadata tables for T3 and both
+    // partitions. If both spill, restore a single resident workspace.
+    bool shared_t3 = false;
 };
 
 struct HostRamSpillPlan {
@@ -80,17 +88,13 @@ struct HostRamSpillPlan {
     uint64_t resident      = 0;  // modelled unswappable peak under this plan
     uint64_t reclaimable   = 0;  // of which file-backed mmap (add for RSS)
     uint64_t spilled_bytes = 0;  // total routed to disk, for the I/O estimate
+    uint64_t released_bytes = 0; // RAM saved after accounting for replacement buffers
     uint64_t drain_freed   = 0;  // bytes given up by cutting drain slots
 
-    // Estimated temp-dir traffic for ONE plot, split by direction. A spilled
-    // table is NOT written once and read once — the meta tables are sorted IN
-    // PLACE, so h_t1_meta and h_t2_meta each make FIVE passes rather than two.
-    // h_t2_xbits follows the tier's T2-sort gather: two passes on Compact
-    // (single-shot), four on Minimal (tiled), five on Tiny (held live across
-    // T3 match). Only h_t3 is write-once-read-once in every tier, and Compact's
-    // h_t2_xbits is the one other table that manages it. See the
-    // kT1MetaPasses / kXbitsPasses* / kT3Passes constants in the .cpp for the
-    // per-table derivation.
+    // Estimated temp-dir traffic per plot. Tiny and Pinned sort spilled
+    // metadata and X-bits in place and read them twice for the next
+    // match. Compact and Minimal keep sorted X-bits on the device.
+    // HostRamPolicy.cpp lists the transfers for each column.
     //
     // `traffic_written` is the number that sizes a drive's endurance; the sum
     // of the two is what sizes its throughput. Both EXCLUDE h_frags, which is
@@ -112,6 +116,7 @@ struct HostRamSpillPlan {
     // decides what that means: an explicit --max-host-ram throws, an
     // automatic spill stands down and lets the host-RAM guard speak.
     bool meets_budget = true;
+    bool share_writer_slot = false;  // T1 metadata and the sole writer occupy one buffer
 
     bool fits_temp_space(uint64_t bytes, bool can_map) const
     {

@@ -102,7 +102,10 @@ bool run_case(uint32_t seed, uint64_t count)
 
     // Gather reference (existing kernels).
     pos2gpu::launch_gather_u64(d_src_u64, d_indices, d_dst_u64_g, count, q);
-    pos2gpu::launch_gather_u32(d_src_u32, d_indices, d_dst_u32_g, count, q);
+    // The streaming T2 gather replaces each consumed row index with
+    // the corresponding X-bits. Keep the original indices for permute_t2.
+    q.memcpy(d_dst_u32_g, d_indices, sizeof(uint32_t) * count).wait_and_throw();
+    pos2gpu::launch_gather_u32(d_src_u32, d_dst_u32_g, d_dst_u32_g, count, q);
     pos2gpu::launch_permute_t2(d_src_u64, d_src_u32, d_indices,
                                d_dst_meta_g, d_dst_xbits_g, count, q);
     q.wait();

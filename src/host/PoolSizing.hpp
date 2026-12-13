@@ -76,6 +76,13 @@ inline constexpr std::size_t match_target_bytes(int k)
     return ((std::size_t{1} << (k - 4)) + 1) * sizeof(std::uint32_t);
 }
 
+// Tiny and Pinned process one T3 bucket at a time. Use the same 50% skew
+// allowance as the section stage. Excess rows trigger the full host path.
+inline constexpr std::uint64_t t3_bucket_stage_entries(std::uint64_t capacity, std::uint64_t buckets)
+{
+    return ((capacity + buckets - 1) / buckets) * 3 / 2;
+}
+
 // Compact parks the first of two T3 passes. The other stays on the device.
 inline constexpr std::uint64_t compact_t3_park_entries(std::uint64_t capacity)
 {

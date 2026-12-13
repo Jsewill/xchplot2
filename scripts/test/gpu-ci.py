@@ -271,21 +271,23 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
     # Rounding the pool up to MiB leaves less room than the additional k=18
     # device output. A fresh RAM batch can use one full host output instead.
     manifest = work / "group-pool.tsv"
-    reference = work / "group-cpu.gplot"
-    result = dict(status="passed", cap_mib=cap)
-    for case in ("cpu", "off", "auto"):
-        label = "group-" + case
+
+    def generate(label, strength, device, *options):
         plot = work / (label + ".gplot")
-        manifest.write_text(f"18 2 0 0 gplot-v2-grouped {'ab' * 32} {'00' * 112} . {plot.name} 2\n")
-        command = [binary, "batch", manifest, "--devices", "cpu" if case == "cpu" else "gpu0",
+        manifest.write_text(f"18 {strength} 0 0 gplot-v2-grouped {'ab' * 32} {'00' * 112} . {plot.name} 2\n")
+        run(label, [binary, "batch", manifest, "--devices", device,
                    "--compute", "off", "--batch-members", "2", "--construction", "incremental",
                    "--member-storage", "compact", "--workers", "2", "--max-host-ram", "2G",
-                   "--destination-temp", "off", "--no-auto-spill", "--no-progress", "--config", os.devnull]
-        if case != "cpu":
-            command += ["--tier", "pool", "--generation-overlap", case, "--max-vram", f"{cap}M", "--phase-timing", "on"]
-        run(label, command, env, cwd=work)
-        if case == "cpu":
-            continue
+                   "--destination-temp", "off", "--no-auto-spill", "--no-progress", "--config", os.devnull,
+                   *options], env, cwd=work)
+        return plot
+
+    result = dict(status="passed", cap_mib=cap)
+    reference = generate("group-cpu", 2, "cpu")
+    for case in ("off", "auto"):
+        label = "group-" + case
+        plot = generate(label, 2, "gpu0", "--tier", "pool", "--generation-overlap", case,
+                        "--max-vram", f"{cap}M", "--phase-timing", "on")
         if not filecmp.cmp(reference, plot, shallow=False):
             raise RuntimeError(f"{label}: grouped bytes differ from the CPU reference")
         trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
@@ -303,6 +305,11 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
             if pin_failed:
                 result.update(status="skipped", reason="host slot allocation refused")
             result["full_proofs_validated"] = verify("group-proofs", plot)
+    # A streaming GPU returns tiles synchronously. It can hash the sealed
+    # first member while generating the second without another device slot.
+    plot = generate("group-compact", 2, "gpu0", "--tier", "compact", "--generation-overlap", "on")
+    if not filecmp.cmp(reference, plot, shallow=False):
+        raise RuntimeError("group-compact: grouped bytes differ from the CPU reference")
     return result
 
 

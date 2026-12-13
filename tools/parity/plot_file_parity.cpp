@@ -101,7 +101,15 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
     if (raw || seed == 2) {
         auto const streamed = tmp.parent_path() / ("cpu_" + entry.out_name);
         entry.out_name = streamed.filename().string();
+        // Retry on the failed producer's thread. CPU output is independent
+        // and the failed GPU output must remain fenced after the retry.
+        pos2gpu::ScopedAsyncErrors gpu_errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+        pos2gpu::record_async_error("injected GPU setup failure");
         auto const bytes = pos2gpu::write_cpu_plot_file(streamed.string(), entry, lanes, memory, {});
+        try { pos2gpu::check_gpu_output(); return false; }
+        catch (std::runtime_error const& e) {
+            if (std::string_view(e.what()).find("injected GPU setup failure") == std::string_view::npos) return false;
+        }
         std::ifstream expected(tmp, std::ios::binary), actual(streamed, std::ios::binary);
         bool const equal = expected && actual && bytes == std::filesystem::file_size(tmp) &&
             std::equal(std::istreambuf_iterator<char>(expected), {}, std::istreambuf_iterator<char>(actual),
