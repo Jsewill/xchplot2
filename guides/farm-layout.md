@@ -47,9 +47,9 @@ the final files would fit.
 
 ### Start a collection sequence on each drive
 
-In a new 0.15.1 `plan` or `fill`, `--collection N` starts at N on each drive.
+Since 0.15.1, in a new `plan` or `fill`, `--collection N` starts at N on each drive.
 In 0.15.0, supplying that option fixed every file at N. A saved job keeps its
-recorded assignments when resumed in 0.15.1.
+recorded assignments when resumed.
 
 To request collections `m001` through `m050` on **each physical HDD**, use one
 destination directory per drive. If the drives are mounted under `/mnt/farm`,

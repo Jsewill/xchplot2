@@ -62,6 +62,15 @@ rejects(parse, text, "hip")
 rejects(parse, "backend=cuda\ntotal_bytes=0\n", "cuda")
 rejects(parse, text + "unknown=1\n", "cuda")
 rejects(parse, text.replace("spill_tiers=tiny,pinned,minimal,compact", "spill_tiers=plain"), "cuda")
+native_text = ("backend=cuda\nmemory_kind=dedicated\nspill_tiers=minimal,compact\n"
+               f"total_bytes={8192*MIB}\nfree_bytes={7900*MIB}\nmargin_bytes={256*MIB}\n"
+               f"tiny={1064*MIB}\nminimal={3640*MIB}\ncompact={5200*MIB}\nplain={7290*MIB}\n")
+native = parse(native_text, "cuda", "cuda")
+assert "pinned" not in native and native["spill_tiers"] == ["minimal", "compact"]
+rejects(parse, native_text, "cuda", "sycl")
+rejects(parse, text, "cuda", "cuda")
+rejects(parse, native_text.replace("minimal,compact", "tiny,compact"), "cuda")
+rejects(parse, native_text.replace("backend=cuda", "backend=hip"), "hip")
 assert select(info)["tiny"] == 1228
 assert select(dict(info, tiny=1100 * MIB + 1))["tiny"] == 1229
 assert select(info, 8192) == select(info)
@@ -359,13 +368,14 @@ with tempfile.TemporaryDirectory(prefix="xchplot2 runtime ") as directory:
     assert (root / "ctest.xml").is_file() and not (build / "CMakePresets.json").exists()
 
     boundary = Path(__file__).with_name("vram-tiers.py")
-    for options in ([], ["--archive-runtime"]):
+    for options in ([], ["--archive-runtime"], ["--archive-runtime", "--implementation", "cuda"]):
         def run_boundary(command, *, stdout, stderr, env):
             assert command[0].samefile(binary) and command[1] == "bench"
             assert command[command.index("--config") + 1] == os.devnull
             assert env.get(key) == (value if options else os.environ.get(key)) and os.environ.get(key) != value
             reject = command[command.index("--max-vram") + 1] == "137M"
-            stdout.write(b"including the VRAM buffer\n" if reject else b"[batch:gpu0] vram: peak 100 MiB\n")
+            floor = b"tiny: needs 144703488 bytes of VRAM\n" if "cuda" in options else b"including the VRAM buffer\n"
+            stdout.write(floor if reject else b"[batch:gpu0] vram: peak 100 MiB\n")
             return subprocess.CompletedProcess(command, int(reject))
         with patch.object(sys, "argv", [str(boundary), str(binary), "0", "--logs", str(root), *options, "tiny:10"]), \
              patch.object(subprocess, "run", run_boundary):

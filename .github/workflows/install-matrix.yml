@@ -9,6 +9,7 @@ on:
       - .github/workflows/install-matrix.yml
       - .dockerignore
       - Containerfile
+      - backends/cuda/**
       - compose.yaml
       - scripts/build-container.sh
       - CMakeLists.txt
@@ -69,6 +70,7 @@ jobs:
       full-native: ${{ steps.matrix.outputs.full }}
       native-matrix: ${{ steps.matrix.outputs.native }}
       native: ${{ steps.filter.outputs.native }}
+      standalone: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.build == 'true' || steps.filter.outputs.standalone == 'true' }}
       container: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || steps.filter.outputs.build == 'true' || steps.filter.outputs.container == 'true' }}
     steps:
       - uses: actions/checkout@v7
@@ -90,6 +92,10 @@ jobs:
             installer:
               - 'scripts/install-deps.sh'
               - 'scripts/test/native-install.sh'
+            standalone:
+              - 'backends/cuda/**'
+              - '{.dockerignore,compose.yaml}'
+              - 'scripts/build-container.sh'
             native:
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
               - 'src/**'
@@ -176,6 +182,21 @@ jobs:
           name: native-${{ matrix.os }}-${{ matrix.gpu }}
           path: native-install.log
           retention-days: 14
+
+  standalone:
+    name: build / native CUDA without AdaptiveCpp
+    needs: changes
+    if: needs.changes.outputs.standalone == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the native CUDA image
+        run: scripts/build-container.sh --engine docker --backend cuda --cuda-arch 75
+      - name: Check the installed binary and CPU plot proofs without a GPU
+        run: |
+          docker run --rm xchplot2:native-cuda --version
+          docker run --rm --entrypoint plot_file_parity xchplot2:native-cuda
 
   wsl:
     name: WSL2 / ubuntu-24.04 / ${{ matrix.gpu }}

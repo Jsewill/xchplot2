@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-from release import archive_runtime, extract_archive
+from release import archive_runtime, extract_archive, file_sha256
 
 MIB = 1 << 20
 TIERS = ("tiny", "pinned", "minimal", "compact", "plain")
@@ -138,7 +138,7 @@ def test_environment(source, backend):
     return env
 
 
-def parse_inventory(text, backend):
+def parse_inventory(text, backend, implementation=None):
     info = dict(line.split("=", 1) for line in text.splitlines())
     if info.pop("backend") != backend:
         raise ValueError("GPU backend does not match this CI lane")
@@ -150,6 +150,11 @@ def parse_inventory(text, backend):
     required = {"total_bytes", "free_bytes", "margin_bytes", "tiny", "minimal", "compact", "plain"}
     if not required <= info.keys() or info.keys() - required - {"pinned"}:
         raise ValueError("Incomplete or unexpected GPU inventory")
+    if "pinned" not in info:
+        if implementation == "sycl" or backend != "cuda" or not set(spill_tiers) <= {"minimal", "compact"}:
+            raise ValueError("Unexpected native CUDA tier inventory")
+    elif implementation == "cuda":
+        raise ValueError("Expected the native CUDA inventory, got SYCL")
     if any(v <= 0 for v in info.values()) or info["free_bytes"] > info["total_bytes"]:
         raise ValueError("Invalid GPU memory inventory")
     if info["margin_bytes"] % MIB:
@@ -233,8 +238,7 @@ def mixed_group_batch(binary, baseline, work, ram_flags, run, verify, tier="auto
         case = f"group-mixed-k{k}-s{strength}"
         plot = work / f"mixed-k{k}-s{strength}.gplot"
         if (k, strength, group_id) == first:
-            with plot.open("rb") as source:
-                matches = hashlib.file_digest(source, "sha256").hexdigest() == baseline["reference_sha256"]
+            matches = file_sha256(plot) == baseline["reference_sha256"]
         else:
             reference = work / "mixed-reference.gplot"
             cpu_reference(binary, case + "-reference", dict(baseline, k=k, group_id=group_id, strength=strength),
@@ -249,8 +253,6 @@ def mixed_group_batch(binary, baseline, work, ram_flags, run, verify, tier="auto
 
 
 def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
-    if "pinned" not in info:
-        return dict(status="skipped", reason="grouped construction requires the SYCL build")
     # The ordinary k=18 two-member RAM route fits in 2 GiB. Keep a smaller
     # operator limit and skip this optional route check on a constrained host.
     if args.max_host_ram_gib is not None and args.max_host_ram_gib < 2:
@@ -311,6 +313,14 @@ def grouped_handoff(binary, probe, args, info, env, work, logs, run, verify):
     plot = generate("group-compact", 2, "gpu0", "--tier", "compact", "--generation-overlap", "on")
     if not filecmp.cmp(reference, plot, shallow=False):
         raise RuntimeError("group-compact: grouped bytes differ from the CPU reference")
+    if "pinned" not in info:
+        # The first member exceeds its 60-row Tiny T2 staging estimate.
+        # The producer must retain every match on the bounded retry.
+        reference = generate("group-strength11-cpu", 11, "cpu")
+        plot = generate("group-strength11-tiny", 11, "gpu0", "--tier", "tiny", "--generation-overlap", "off")
+        if not filecmp.cmp(reference, plot, shallow=False):
+            raise RuntimeError("group-strength11-tiny: grouped bytes differ from the CPU reference")
+        result["strength11_tiny_full_proofs_validated"] = verify("group-strength11-tiny-proofs", plot)
     return result
 
 
@@ -394,6 +404,8 @@ def main():
     artifact.add_argument("--binary", type=Path, help="Test an extracted release executable")
     artifact.add_argument("--archive", type=Path, help="Qualify a native .zip or .tar.gz with its matching release build")
     parser.add_argument("--backend", choices=MASKS, required=True)
+    parser.add_argument("--implementation", choices=("sycl", "cuda"),
+                        help="Require this plotter implementation (default: infer from the matching GPU probe)")
     parser.add_argument("--suite", choices=("quick", "correctness", "vram", "physical"), default="quick")
     parser.add_argument("--physical-vram-mib", type=int, default=0)
     parser.add_argument("--logs", type=Path, required=True)
@@ -479,8 +491,7 @@ def main():
                 reference = directory / ("reference.plot2" if vector["raw"] else "reference.gplot")
                 cpu_reference(binary, f"{prefix}cpu-reference", vector, reference, ram_flags, run)
                 summary["stage"] = f"{prefix}cpu-reference-hash"
-                with reference.open("rb") as source:
-                    vector["reference_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
+                vector["reference_sha256"] = file_sha256(reference)
                 if name == "baseline":
                     summary["reference_sha256"] = vector["reference_sha256"]
                 return reference
@@ -508,7 +519,9 @@ def main():
             (logs / "inventory.txt").write_text(result.stdout)
             result.check_returncode()
             summary["stage"] = "inventory-validation"
-            info = parse_inventory(result.stdout, args.backend)
+            info = parse_inventory(result.stdout, args.backend, args.implementation)
+            native = "pinned" not in info
+            summary["implementation"] = "cuda" if native else "sycl"
             summary["inventory"] = info
             summary["stage"] = "capacity-validation"
             if info["memory_kind"] != "dedicated":
@@ -529,6 +542,8 @@ def main():
                 specs = [f"{tier}:{cap - info['margin_bytes'] // MIB}" for tier, cap in caps.items()]
                 command = [sys.executable, Path(__file__).with_name("vram-tiers.py"), binary, "0",
                            "--margin-mib", str(info["margin_bytes"] // MIB), "--logs", logs / "boundaries", *ram_flags]
+                if native:
+                    command.extend(["--implementation", "cuda"])
                 if runtime:
                     command.append("--archive-runtime")
                 run("vram-boundaries", [*command, *specs], host_env)
@@ -563,13 +578,17 @@ def main():
                                 run("tiny-host-budget", [*command, "--max-host-ram", "1M"], env, cwd=work,
                                     expect_error=f"The host RAM budget for this worker is {MIB} bytes (1.00 MiB)")
                                 trace = (logs / "tiny-host-budget.log").read_text(encoding="utf-8", errors="replace")
-                                floor = re.search(rf"\btier tiny at k={vector['k']} needs at least (\d+) bytes "
-                                                  r"\(\d+\.\d{2} MiB\) of host RAM\b", trace)
+                                if native:
+                                    floor = re.search(r"^\s*tiny: needs (\d+) bytes \(\d+\.\d{2} MiB\) of host RAM$",
+                                                      trace, re.MULTILINE)
+                                else:
+                                    floor = re.search(rf"\btier tiny at k={vector['k']} needs at least (\d+) bytes "
+                                                      r"\(\d+\.\d{2} MiB\) of host RAM\b", trace)
                                 if not floor or int(floor[1]) <= MIB or plot.exists():
                                     raise RuntimeError("tiny-host-budget: expected host-RAM rejection before plotting")
                             if spill:
                                 command += ["--max-host-ram", "min", "--temp-dir", work]
-                            elif vector["name"] == "index-collection-max" and tier == "tiny" and tier in info["spill_tiers"]:
+                            elif vector["name"] == "index-collection-max" and tier == ("minimal" if native else "tiny") and tier in info["spill_tiers"]:
                                 # The manifest is a regular file. Only a plan routing tables to disk needs a directory.
                                 command += ["--temp-dir", manifest, "--no-auto-spill"]
                                 run(f"{label}-unusable-spill", [*command, "--max-host-ram", "min"], env, cwd=work,
@@ -584,11 +603,16 @@ def main():
                             trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
                             if f"streaming tier: {tier} (" not in trace:
                                 raise RuntimeError(f"{label}: requested GPU tier did not run")
-                            if spill and "-> disk" not in trace and "-> mmap" not in trace:
-                                raise RuntimeError(f"{label}: no disk spill was exercised")
+                            if spill:
+                                if native:
+                                    spilled = re.search(rf"^\S+ {tier} spill: [1-9]\d* MiB temporary space, "
+                                                        r"\d+ MiB resident host RAM$", trace, re.MULTILINE)
+                                else:
+                                    spilled = "-> disk" in trace or "-> mmap" in trace
+                                if not spilled:
+                                    raise RuntimeError(f"{label}: no disk spill was exercised")
                             if not filecmp.cmp(reference, plot, shallow=False):
-                                with plot.open("rb") as source:
-                                    actual = hashlib.file_digest(source, "sha256").hexdigest()
+                                actual = file_sha256(plot)
                                 raise RuntimeError(
                                     f"{label}: plot bytes differ from the CPU reference; "
                                     f"expected {reference.stat().st_size} bytes, SHA256 {vector['reference_sha256']}; "
@@ -608,21 +632,26 @@ def main():
                     reference.unlink()
                     vector["status"] = "passed"
                 summary.pop("vector")
-                if args.suite == "correctness" and "pinned" in info:
+                if args.suite == "correctness":
                     # k22 fits Tiny but exceeds the default streaming tier at this cap.
                     # A small shape also keeps the one-shot host allocations bounded.
                     base = [binary, "test", 22, vectors[0]["group_id"], 2, 0, 0, "-m", "",
                             "-o", work, "--config", os.devnull]
                     reference, plot = work / "standalone-reference.gplot", work / "standalone-capped.gplot"
                     run("standalone-reference", [*base, "-N", reference.name])
-                    run("standalone-capped", [*base, "--gpu-all", "--max-vram", "190M", "-N", plot.name])
+                    options = ["320M", "--gpu-trace", "on"] if native else ["190M"]
+                    run("standalone-capped", [*base, "--gpu-all", "--max-vram", *options, "-N", plot.name])
+                    if native:
+                        trace = (logs / "standalone-capped.log").read_text(encoding="utf-8", errors="replace")
+                        if not any(f"streaming tier: {tier} (standalone)" in trace for tier in tiers):
+                            raise RuntimeError("capped standalone GPU test did not exercise a native streaming tier")
                     summary["stage"] = "standalone-capped-parity"
                     if not filecmp.cmp(reference, plot, shallow=False):
                         raise RuntimeError("capped standalone GPU output differs from the CPU reference")
                     summary["standalone_full_proofs_validated"] = verify("standalone-capped-proofs", plot)
                     reference.unlink()
                     plot.unlink()
-                if "pinned" in info and args.suite in ("quick", "correctness", "vram"):
+                if args.suite in ("quick", "correctness", "vram"):
                     mixed_tier = mixed_group_tier(probe, args, info, logs, run)
                     summary["mixed_groups"] = mixed_group_batch(binary, summary["vectors"][0], work, ram_flags,
                                                                run, verify, mixed_tier)

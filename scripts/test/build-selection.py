@@ -13,9 +13,44 @@ def run(args, env):
     return subprocess.run(["cmake", *args], env=env, text=True, capture_output=True)
 
 
+def check_build_directories(work, env):
+    for backend, other in (("sycl", "cuda"), ("cuda", "sycl")):
+        command = ["-S", ROOT, "-B", work / ("host " + backend), "-DXCHPLOT2_HOST_TESTS_ONLY=ON"]
+        result = run([*command, f"-DXCHPLOT2_BACKEND={backend}"], env)
+        assert result.returncode == 0, result.stderr
+        result = run([*command, f"-DXCHPLOT2_BACKEND={other}"], env)
+        assert result.returncode != 0 and "separate -B" in result.stderr, result.stderr
+        result = run(command, env)
+        assert result.returncode == 0 and f"xchplot2 backend: {backend}" in result.stdout, result.stderr
+
+
+def check_install(work, env):
+    # Use a tiny stand-in so CI can exercise the actual install rules
+    # without downloading either GPU toolchain.
+    source = work / "local install"
+    source.mkdir()
+    (source / "CMakeLists.txt").write_text(
+        'cmake_minimum_required(VERSION 3.24)\nproject(install_check LANGUAGES C)\n'
+        'add_executable(xchplot2 main.c)\n'
+        'target_compile_definitions(xchplot2 PRIVATE BUILD="${XCHPLOT2_BACKEND}")\n'
+        f'include("{ROOT / "cmake/Install.cmake"}")\n')
+    (source / "main.c").write_text('#include <stdio.h>\nint main(void) { puts(BUILD); }\n')
+    prefix = work / "shared prefix"
+    for backend in ("cuda", "sycl"):
+        build = work / ("build " + backend)
+        for options in (["-S", source, "-B", build, f"-DXCHPLOT2_BACKEND={backend}"],
+                        ["--build", build], ["--install", build, "--prefix", prefix]):
+            result = run(options, env)
+            assert result.returncode == 0, result.stdout + result.stderr
+    for command, expected in (("xchplot2", "sycl"), ("xchplot2-cuda", "cuda")):
+        assert subprocess.check_output([prefix / "bin" / command], text=True).strip() == expected
+
+
 with tempfile.TemporaryDirectory() as tmp:
     work = Path(tmp)
     env = os.environ.copy()
+    check_build_directories(work, env)
+    check_install(work, env)
     policy = ROOT / "cmake/TargetSelection.cmake"
     include = work / "include.cmake"
     include.write_text(f'include("{policy}")\n')
@@ -133,10 +168,13 @@ with tempfile.TemporaryDirectory() as tmp:
             (probes / "cuda-caps").write_text("\n".join(rows) + "\n")
             nvidia = compose_build()
             assert "CUDA_ARCH=61;86" in nvidia and any("12.9.1-devel" in arg for arg in nvidia)
+            native_cuda = compose_build("--backend", "cuda")
+            assert nvidia[-1] == "cuda" and native_cuda == [*nvidia[:-1], "native-cuda"]
         (probes / "cuda-caps").write_text("3.7\n")
         assert compose_build()[-1] == "intel"
         assert "CUDA_ARCH=86" in compose_build("--gpu", "nvidia", "--cuda-arch", "86")
-        for options in (("--jobs", "0"), ("--cuda-arch", "61;bad"), ("--gpu", "cpu", "--amd-target", "gfx1031")):
+        for options in (("--jobs", "0"), ("--cuda-arch", "61;bad"), ("--gpu", "cpu", "--amd-target", "gfx1031"),
+                        ("--backend", "cuda", "--gpu", "amd"), ("--backend", "unknown")):
             result = subprocess.run([ROOT / "scripts/build-container.sh", "--engine", "docker", *options],
                                     env=container_env, capture_output=True)
             assert result.returncode == 2, options
@@ -236,7 +274,27 @@ with tempfile.TemporaryDirectory() as tmp:
                     attempt = subprocess.run([build_script], env=cargo_env, text=True, capture_output=True)
                     assert attempt.returncode != 0 and configure_args.is_file(), attempt.stderr
                     args = configure_args.read_text().splitlines()
+                    assert "-DXCHPLOT2_BACKEND=sycl" in args
                     assert "-DXCHPLOT2_BUILD_CUDA=ON" in args and f"-DCMAKE_CUDA_ARCHITECTURES={expected}" in args
+
+            # Native CUDA shares the architecture policy but must not pick up
+            # SYCL settings (even when inherited from a previous build).
+            subprocess.run(["rustc", "--edition=2021", "--cfg", 'feature="native-cuda"',
+                            ROOT / "build.rs", "-o", build_script], check=True)
+            cargo_env.update(ACPP_TARGETS="hip:gfx1100", XCHPLOT2_BUILD_CUDA="OFF")
+            for devices, override, expected in [("6.1\n8.6\n", "", "86"), ("6.1\n", "", None),
+                                                ("6.1\n", "90", "90")]:
+                (probes / "cuda-caps").write_text(devices)
+                configure_args.unlink(missing_ok=True)
+                attempt = subprocess.run([build_script], env=dict(cargo_env, CUDA_ARCHITECTURES=override),
+                                         text=True, capture_output=True)
+                assert attempt.returncode != 0, attempt.stderr
+                if not expected:
+                    assert "No detected NVIDIA GPU" in attempt.stderr and not configure_args.exists()
+                    continue
+                args = configure_args.read_text().splitlines()
+                assert "-DXCHPLOT2_BACKEND=cuda" in args and f"-DCMAKE_CUDA_ARCHITECTURES={expected}" in args
+                assert not any(arg.startswith(("-DACPP_", "-DXCHPLOT2_BUILD_CUDA=")) for arg in args)
 
     # Exercise the dependency bootstrap without downloading AdaptiveCpp or
     # installing packages. A loader without headers must not select Intel on

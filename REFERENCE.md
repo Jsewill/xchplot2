@@ -9,6 +9,9 @@ separates alternatives and `...` means the argument can repeat. Replace `DIR`
 with a directory, `FILE` with a file path and `ID` with the identifier
 shown by xchplot2.
 
+The examples use the archive command `xchplot2`. With a native CUDA
+[CMake install](INSTALL.md#build-native-cuda), substitute `xchplot2-cuda`.
+
 [Plot or resume a batch](#plotting-and-recovery) · [Plan and fill](#grouped-plotting-and-drive-filling) · [Job controls](#revising-a-running-fill) · [Compute](#shared-compute) · [Device and RAM limits](#devices-and-cpu-workers) · [Verify](#verification) · [Bench](#benchmarking)
 
 | Command | What it does | Required input |
@@ -341,7 +344,12 @@ A CPU worker generates one plot at a time using one or more threads.
 
 ### Per-GPU streaming tier
 
-`--tier auto` selects a tier based on available VRAM. For a per-device
+`--tier auto` selects a tier based on available VRAM and host RAM. Both
+builds support Pool, Plain, Compact, Minimal and Tiny. Pinned is manual
+and SYCL-only. The default VRAM margin is 128 MiB for SYCL and 256 MiB
+for native CUDA. [Compare tier requirements](guides/hardware.md#memory-requirements).
+
+For a per-device
 override, `--devices gpu,2:tiny` includes all eligible GPUs and requires
 Tiny on GPU 2. [Tier precedence](guides/hardware.md#per-gpu-streaming-tier)
 

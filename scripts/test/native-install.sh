@@ -39,6 +39,15 @@ rm -rf build-native-install/cargo-target
 # below; probing their drivers on a hosted runner is not a hardware test.
 export ACPP_VISIBILITY_MASK=omp
 "$cargo_binary" --help
+if [[ "$gpu" == nvidia && "$full_binary" == "$cargo_binary" ]]; then
+    # The primary NVIDIA lane checks the second Cargo feature set once.
+    cargo install --path . --locked --features native-cuda \
+        --root "$PWD/build-native-install/native-cuda" \
+        --target-dir "$PWD/build-native-install/native-cuda-target"
+    rm -rf build-native-install/native-cuda-target
+    build-native-install/native-cuda/bin/xchplot2 --version
+    "$cargo_binary" --version
+fi
 
 test -f "$acpp_prefix/lib/hipSYCL/librt-backend-$backend.so"
 if [[ "$gpu" == intel ]]; then

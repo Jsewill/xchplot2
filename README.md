@@ -4,9 +4,11 @@ Create Chia v2 plots, fill free space across drives or replace a PoS1 farm.
 A `.gplot` file can hold many plots, called **members**. Only k28 is intended
 for farming.
 
-Use the `-sycl` download for CPU plotting or NVIDIA, AMD and Intel GPUs. [Native CUDA build for NVIDIA](https://github.com/Jsewill/xchplot2/tree/cuda-only)
+Choose **SYCL** for AMD, Intel, NVIDIA or a mix of GPUs. **Native CUDA**
+is the NVIDIA-only GPU option. Both include CPU plotting, farm planning,
+replotting and shared compute.
 
-[Install](INSTALL.md#binary-archives) · [Upgrade from 0.15.0](INSTALL.md#upgrade-from-0150) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [CPU and GPU benchmarks](BENCHMARKS.md) · [Troubleshooting](guides/troubleshooting.md)
+[Install](INSTALL.md#binary-archives) · [Upgrade](INSTALL.md#upgrade-an-existing-installation) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [CPU and GPU benchmarks](BENCHMARKS.md) · [Troubleshooting](guides/troubleshooting.md)
 
 ## Quick start
 
@@ -127,7 +129,7 @@ xchplot2 status /mnt/farm/disk1 --inspect
 | NVIDIA | Maxwell or newer via CUDA/CUB. Pre-Turing GPUs require a CUDA 12.x build. |
 | AMD | AdaptiveCpp HIP with a compatible ROCm runtime and driver. RDNA1 needs the [target-selection guidance](INSTALL.md#amd-target-selection). |
 | Intel | AdaptiveCpp Level Zero; see the [required settings and limitations](guides/troubleshooting.md#troubleshoot-a-gpu). Use CPU plotting on integrated Intel GPUs for production. |
-| VRAM | At k28 and the default strength of 2, Tiny requires at least 1,228 MiB free after context creation, including the default 128 MiB buffer. Higher strengths and backend sort scratch can raise this floor. |
+| VRAM | At k28 and the default strength of 2, Tiny needs at least 1,228 MiB free on SYCL or 1,320 MiB on native CUDA after context creation, including the default buffer. Higher strengths and backend sort scratch can raise this floor. |
 | Host RAM | Depends on tier and worker count. Lower VRAM tiers generally use more host RAM; see [memory requirements](guides/hardware.md#memory-requirements). |
 | CPU plotting | `fill` can use CPU workers automatically. For ordinary `plot`, select `--devices cpu`, `--devices all` or `--cpu`. |
 | OS | Linux, including WSL2 with a supported GPU driver. [Native Windows builds](INSTALL.md#windows) are experimental. [Apple Silicon test kits](guides/development/ci.md#apple-silicon) are available separately from release binaries. |
@@ -155,7 +157,10 @@ same storage, [benchmark ten synthetic plots](guides/verify-and-bench.md#benchma
 
 ## Build
 
-For most installations use the [binary archive](INSTALL.md#binary-archives). To build this branch, follow the [source build instructions](INSTALL.md#native-install).
+[Download a binary archive](INSTALL.md#binary-archives) or
+[build either version from the same checkout](INSTALL.md#cmake).
+A local CMake install gives you `xchplot2` for SYCL and `xchplot2-cuda`
+for native CUDA. Each can be installed on its own.
 
 ## Documentation
 

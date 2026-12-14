@@ -64,7 +64,9 @@ jobs:
             host:
               - '.github/workflows/ci.yml'
               - 'CMakeLists.txt'
-              - 'cmake/{BuildVersion,HostTests,RegisterTests}.cmake'
+              - 'cmake/{BuildVersion,HostTests,Pos2CpuInstructions,RegisterTests}.cmake'
+              - 'backends/cuda/src/host/**'
+              - 'backends/cuda/tools/parity/**'
               - 'scripts/test/host-tests.sh'
               - 'src/host/{Batch*,BenchStats,BoundedProofSampling,Cancel,ConfigFile,GpuBufferPool,GpuCleanup,GpuDrainPolicy,GpuDrainTrial,GpuPipeline,GpuPlotter}.hpp'
               - 'src/host/{ComputeIdentity,ComputeNetwork,ComputePool,ComputeSession,ComputeWorker}.hpp'
@@ -81,8 +83,9 @@ jobs:
               - 'tools/parity/pipeline_control_test/**'
             python:
               - '.github/workflows/ci.yml'
-              - '{CMakeLists.txt,build.rs}'
-              - 'cmake/{TargetSelection,CudaArchitectures,AdaptiveCppDependencies}.cmake'
+              - '{CMakeLists.txt,Cargo.toml,build.rs}'
+              - 'cmake/{TargetSelection,CudaArchitectures,AdaptiveCppDependencies,Install}.cmake'
+              - 'backends/cuda/CudaArchitectures.cmake'
               - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
               - 'scripts/build-container.sh'
               - 'scripts/install-deps.sh'
@@ -113,6 +116,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - '.hadolint.yaml'
               - Containerfile
+              - backends/cuda/Containerfile
             compose:
               - '.github/workflows/ci.yml'
               - compose.yaml
@@ -172,7 +176,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [plain, thread, address]
+        mode: [plain, thread, address, cuda]
     steps:
       - uses: actions/checkout@v7
       - name: Install headers for the OpenCL driver fixture
@@ -180,11 +184,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y opencl-c-headers
       - name: Run host tests
         run: |
-          if [ "${{ matrix.mode }}" = "plain" ]; then
-            scripts/test/host-tests.sh
-          else
-            scripts/test/host-tests.sh "${{ matrix.mode }}"
-          fi
+          scripts/test/host-tests.sh "${{ matrix.mode }}"
 
   python:
     name: Python harness checks
@@ -239,16 +239,19 @@ jobs:
           --no-tests=error --timeout 900
 
   hadolint:
-    name: hadolint Containerfile
+    name: hadolint ${{ matrix.file }}
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.container == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      matrix:
+        file: [Containerfile, backends/cuda/Containerfile]
     steps:
       - uses: actions/checkout@v7
       - uses: hadolint/hadolint-action@v3.5.0
         with:
-          dockerfile: Containerfile
+          dockerfile: ${{ matrix.file }}
           # Package versions follow the selected CUDA / ROCm base image.
           failure-threshold: error
 

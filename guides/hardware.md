@@ -31,7 +31,7 @@ the plot writer. The RAM estimate accounts for k, strength and the number of CPU
 threads. Supported plot sizes are even k values from 18 through 28. Strength ranges
 from 2 through the smaller of 17 and k − 3. When all match targets for a key fit in one bucket, threads share a read-only
 index and can skip the temporary query table.
-The SYCL and CUDA-only builds use the same generator. When CPU and GPU workers
+The SYCL and native CUDA builds use the same generator. When CPU and GPU workers
 share a batch, the scheduler starts with estimates for the selected k and
 strength. It uses observed completion times to decide whether another member
 on a slower worker will shorten the job.
@@ -204,7 +204,7 @@ pipeline checks other placements on the selected GPUs.
 ## Memory requirements
 
 At k=28, automatic selection tries the persistent pool, then Plain, Compact,
-Minimal, and Tiny. You can also request Pinned explicitly. It uses the same
+Minimal, and Tiny. On SYCL you can also request Pinned explicitly. It uses the same
 partitioning and matching code as Tiny. At k28 strength 2 its declared VRAM
 requirement is 50 MiB higher. That can leave less memory for optional matching scratch.
 The owning driver supplies free VRAM after context creation. A missing
@@ -263,18 +263,21 @@ See the [integrated Intel limitation](troubleshooting.md#troubleshoot-a-gpu) bef
 or unverified GPU memory supports admission and throughput benchmarking.
 The SYCL CPU test worker uses host RAM for admission and skips peak sampling.
 
-The table gives the modeled device allocations for k28 at the default strength
-of 2. Higher strengths use more memory for the T2 and T3 match indexes. The
-tier selector accounts for the requested strength in [VramBudget.hpp](../src/host/VramBudget.hpp).
-For measured driver usage and host RSS, see [BENCHMARKS.md](measurements/legacy-gpus.md#gpu-results).
+Use **free** GPU memory after context creation. These k28 strength 2
+figures include the default margin in the columns marked *Required*.
+Higher strengths and the GPU sort workspace can raise the requirement.
 
-| Tier | Base peak, MiB | Base + default 128 MiB buffer |
-|---|---:|---:|
-| Plain | 7,290 | 7,418 |
-| Compact | 5,201 | 5,329 |
-| Minimal | 3,900 | 4,028 |
-| Tiny | 1,100 | 1,228 |
-| Pinned (manual) | 1,150 | 1,278 |
+| Tier | SYCL base | Required (+128 MiB) | Native CUDA base | Required (+256 MiB) |
+|---|---:|---:|---:|---:|
+| Plain | 7,290 MiB | 7,418 MiB | 7,290 MiB | 7,546 MiB |
+| Compact | 5,201 MiB | 5,329 MiB | 5,201 MiB | 5,457 MiB |
+| Minimal | 3,900 MiB | 4,028 MiB | 3,641 MiB | 3,897 MiB |
+| Tiny | 1,100 MiB | 1,228 MiB | 1,064 MiB | 1,320 MiB |
+| Pinned (manual) | 1,150 MiB | 1,278 MiB | — | — |
+
+See the [SYCL](../src/host/VramBudget.hpp) and
+[native CUDA](../backends/cuda/src/host/VramBudget.hpp) allocation models
+or [compare measured results](../BENCHMARKS.md).
 
 These values round up to whole MiB. Compact includes a counter and match
 index in addition to the 5,200 MiB of table storage. The selected backend's
@@ -307,6 +310,15 @@ For boundary tests and the limits of software caps, see
 [CONTRIBUTING.md](development/ci.md#gpu-ci).
 
 ## Use host RAM and disk spill
+
+**Native CUDA.** Plain and Tiny can spill output buffers. Tiny needs its
+GPU-visible host tables in RAM. Compact can also spill cold metadata and
+T2 X-bits. Minimal can place those tables in file-backed mappings. If Tiny
+fits in VRAM but runs out of host memory, try Minimal when the card has
+enough free VRAM, or reduce the number of workers.
+
+**SYCL.** Tiny and Pinned can also spill tables. The SYCL examples below
+use this extra flexibility.
 
 Lower VRAM tiers keep more intermediate data in host RAM. A tier can fit
 the GPU and still exceed the host's available memory.

@@ -8,6 +8,7 @@ on:
       - .github/workflows/gpu-run.yml
       - CMakeLists.txt
       - cmake/**
+      - backends/cuda/**
       - keygen-rs/Cargo.*
       - keygen-rs/src/**
       - keygen-rs/include/**
@@ -45,14 +46,14 @@ jobs:
       github.event.schedule != '47 7 * * 0'
     strategy:
       fail-fast: false
-      # Override with the installed fleet; schedules can include cuda-only.
-      matrix: ${{ fromJSON(vars.GPU_CORRECTNESS_MATRIX || '{"include":[{"backend":"cuda","ref":"main","runner":"gpu-cuda"},{"backend":"hip","ref":"main","runner":"gpu-hip"},{"backend":"level_zero","ref":"main","runner":"gpu-level-zero"},{"backend":"cuda","ref":"cuda-only","runner":"gpu-cuda"}]}') }}
+      # Both implementations use the same commit on the CUDA hosts.
+      matrix: ${{ fromJSON(vars.GPU_CORRECTNESS_MATRIX || '{"include":[{"backend":"cuda","runner":"gpu-cuda"},{"backend":"hip","runner":"gpu-hip"},{"backend":"level_zero","runner":"gpu-level-zero"},{"backend":"cuda","build":"cuda","runner":"gpu-cuda"}]}') }}
     uses: ./.github/workflows/gpu-run.yml
     with:
       job-index: ${{ strategy.job-index }}
       backend: ${{ matrix.backend }}
       runner: ${{ matrix.runner }}
-      ref: ${{ matrix.ref == 'main' && github.sha || matrix.ref }}
+      build: ${{ matrix.build || 'sycl' }}
       suite: ${{ github.event_name == 'schedule' && 'vram' || inputs.suite || 'quick' }}
       max-host-ram-gib: ${{ matrix.max_host_ram_gib || 0 }}
 
@@ -64,14 +65,14 @@ jobs:
     strategy:
       fail-fast: false
       # Replace this matrix with the installed fleet via a repository variable.
-      # Each entry needs backend, ref, runner, and vram_mib. AMD/Intel are supported.
-      matrix: ${{ fromJSON(vars.GPU_PHYSICAL_MATRIX || '{"include":[{"backend":"cuda","ref":"main","runner":"gpu-cuda-2gb","vram_mib":2048},{"backend":"cuda","ref":"main","runner":"gpu-cuda-4gb","vram_mib":4096},{"backend":"cuda","ref":"main","runner":"gpu-cuda-6gb","vram_mib":6144},{"backend":"cuda","ref":"main","runner":"gpu-cuda-8gb","vram_mib":8192},{"backend":"hip","ref":"main","runner":"gpu-hip-4gb","vram_mib":4096},{"backend":"level_zero","ref":"main","runner":"gpu-level-zero-8gb","vram_mib":8192},{"backend":"cuda","ref":"cuda-only","runner":"gpu-cuda-2gb","vram_mib":2048},{"backend":"cuda","ref":"cuda-only","runner":"gpu-cuda-4gb","vram_mib":4096},{"backend":"cuda","ref":"cuda-only","runner":"gpu-cuda-6gb","vram_mib":6144},{"backend":"cuda","ref":"cuda-only","runner":"gpu-cuda-8gb","vram_mib":8192}]}') }}
+      # Each entry needs backend, runner and vram_mib. The build defaults to sycl.
+      matrix: ${{ fromJSON(vars.GPU_PHYSICAL_MATRIX || '{"include":[{"backend":"cuda","runner":"gpu-cuda-2gb","vram_mib":2048},{"backend":"cuda","runner":"gpu-cuda-4gb","vram_mib":4096},{"backend":"cuda","runner":"gpu-cuda-6gb","vram_mib":6144},{"backend":"cuda","runner":"gpu-cuda-8gb","vram_mib":8192},{"backend":"hip","runner":"gpu-hip-4gb","vram_mib":4096},{"backend":"level_zero","runner":"gpu-level-zero-8gb","vram_mib":8192},{"backend":"cuda","build":"cuda","runner":"gpu-cuda-2gb","vram_mib":2048},{"backend":"cuda","build":"cuda","runner":"gpu-cuda-4gb","vram_mib":4096},{"backend":"cuda","build":"cuda","runner":"gpu-cuda-6gb","vram_mib":6144},{"backend":"cuda","build":"cuda","runner":"gpu-cuda-8gb","vram_mib":8192}]}') }}
     uses: ./.github/workflows/gpu-run.yml
     with:
       job-index: ${{ strategy.job-index }}
       backend: ${{ matrix.backend }}
       runner: ${{ matrix.runner }}
-      ref: ${{ matrix.ref == 'main' && github.sha || matrix.ref }}
+      build: ${{ matrix.build || 'sycl' }}
       suite: physical
       physical-vram-mib: ${{ matrix.vram_mib }}
       max-host-ram-gib: ${{ matrix.max_host_ram_gib || 0 }}

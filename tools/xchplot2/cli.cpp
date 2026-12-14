@@ -3383,13 +3383,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         if (command_help(argv[0], mode, argv[2])) return 0;
         std::string const shell = argv[2];
+        std::ostringstream completion;
         if (shell == "bash") {
 #ifdef XCHPLOT2_NATIVE_CUDA
             constexpr char sycl_switch[] = "", sycl_option[] = "";
 #else
             constexpr char sycl_switch[] = "|--sycl-cpu-test", sycl_option[] = " --sycl-cpu-test";
 #endif
-            std::cout << R"(# bash completion for xchplot2 — source this from ~/.bashrc:
+            completion << R"(# bash completion for xchplot2 — source this from ~/.bashrc:
 #     source <(xchplot2 completions bash)
 _xchplot2() {
     local cur prev words cword path
@@ -3517,7 +3518,7 @@ _xchplot2() {
 complete -F _xchplot2 xchplot2
 )";
         } else if (shell == "zsh") {
-            std::cout << R"zsh(#compdef xchplot2
+            completion << R"zsh(#compdef xchplot2
 _xchplot2() {
     local -a subcmds
     local state
@@ -3805,7 +3806,7 @@ _xchplot2() {
 _xchplot2 "$@"
 )zsh";
         } else if (shell == "fish") {
-            std::cout << R"(# fish completion for xchplot2 — install at:
+            completion << R"(# fish completion for xchplot2 — install at:
 #     ~/.config/fish/completions/xchplot2.fish
 complete -c xchplot2 -f
 complete -c xchplot2 -n '__fish_use_subcommand' -s V -l version -d 'Print version and source revision'
@@ -4110,6 +4111,16 @@ complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh f
                       << "' (expect bash, zsh, or fish)\n";
             return 1;
         }
+        // Keep both the command and its shell function distinct for side-by-side
+        // installs. Never interpolate an arbitrary executable name into shell code.
+        auto const executable = std::filesystem::path(argv[0]).filename();
+        auto script = std::move(completion).str();
+        if (executable == "xchplot2-cuda" || executable == "xchplot2-cuda.exe") {
+            constexpr std::string_view original = "xchplot2", installed = "xchplot2-cuda";
+            for (size_t pos = 0; (pos = script.find(original, pos)) != std::string::npos; pos += installed.size())
+                script.replace(pos, original.size(), installed);
+        }
+        std::cout << script;
         return 0;
     }
 

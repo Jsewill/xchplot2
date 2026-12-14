@@ -30,13 +30,22 @@ services:
     # podman but Docker silently ignored it as an unknown device path,
     # leaving the container without libcuda.so.1 and producing a
     # confusing "No matching device" failure mid-plot.
-    deploy:
+    deploy: &nvidia-deploy
       resources:
         reservations:
           devices:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+    volumes: *plot-volumes
+
+  native-cuda:
+    hostname: *plot-hostname
+    build:
+      context: .
+      dockerfile: backends/cuda/Containerfile
+    image: xchplot2:native-cuda
+    deploy: *nvidia-deploy
     volumes: *plot-volumes
 
   rocm:

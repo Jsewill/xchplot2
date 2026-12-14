@@ -17,9 +17,9 @@ Keep each workflow focused on its own checks:
 
 Repository lint checks every PR and `main` push, including deletions and
 renames that could break local links. Dependabot groups its spelling,
-Markdown, and workflow linter updates in one weekly PR per target branch
+Markdown, and workflow linter updates in one weekly PR
 when updates are available. Dependabot also checks the release Rust version
-on both branches. A change to that pin runs all four archive checks.
+for both builds. A change to that pin runs all eight archive checks.
 Build workflows select jobs by their inputs.
 Release PRs select Linux and Windows builds separately. Manual dispatch runs
 all checks for the selected workflow, subject to its platform, architecture
@@ -41,7 +41,10 @@ by `cargo install --path . --locked`, a complete CMake CLI build, and the
 existing CPU-safe plot/proof tests. It checks that the requested AdaptiveCpp
 backend exists and that Intel's SPIR-V translator runs. No installed
 toolchains are restored from cache in these jobs. Runtime checks select the
-OpenMP backend because hosted runners have no GPU drivers or devices.
+OpenMP backend for SYCL because hosted runners have no GPU drivers or devices.
+The primary NVIDIA install also checks Cargo's `native-cuda` feature in a
+separate prefix. The native CUDA image builds without AdaptiveCpp and runs
+CPU proof checks.
 
 | Platform | NVIDIA | AMD | Intel |
 | --- | --- | --- | --- |
@@ -71,10 +74,11 @@ updates, run one clean Ubuntu 24.04 NVIDIA install. A keygen dependency PR
 also runs Rust tests and checks the Linux and Windows release archives on
 x86-64 and Arm64. Installer changes exercise every native and WSL install in
 the table, including the three Cargo toolchain bootstrap cases. Changes to
-the build system or its toolchains also rebuild the five production containers.
-GPU source changes exercise those containers alongside the representative
-install. Changes to the Containerfile, Compose services or build helper run
-the container matrix. The CPU lane uses the Compose entrypoint to generate a
+the build system or its toolchains also rebuild all six production containers.
+Changes limited to `backends/cuda/` exercise the standalone image. SYCL GPU
+source changes exercise the five SYCL containers alongside the representative
+install. Compose and build helper changes exercise both sets.
+The CPU lane uses the Compose entrypoint to generate a
 plot, verify full proofs and reopen saved compute settings in a fresh container.
 Weekly and manual runs cover all installs and containers. The
 [binary release job](releases.md) checks native Windows separately.
@@ -190,14 +194,12 @@ OMP_NUM_THREADS=4 build/tools/parity/sycl_sort_bench 131073 2 --scan parallel --
 ## GPU CI
 
 Hosted PR jobs lint and build without GPU hardware. `GPU hardware` runs only
-on trusted `main` / `cuda-only` pushes, schedules, and manual dispatches:
+on trusted `main` pushes, schedules and manual dispatches.
 
 Register runners and set `GPU_CORRECTNESS_MATRIX` to the installed fleet before
 setting the Actions repository variable `GPU_RUNNERS_READY` to `true`.
-That enables automatic push and daily runs. Pushes test the changed branch
-only; schedules and manual dispatch can also test other configured refs.
-Without a correctness matrix,
-the original NVIDIA, AMD, Intel, and `cuda-only` lanes remain the default.
+All jobs check out the exact triggering commit. The default matrix tests
+SYCL on NVIDIA, AMD and Intel, plus native CUDA on NVIDIA.
 Automatic weekly physical runs additionally require `GPU_PHYSICAL_MATRIX`;
 manual physical dispatch retains the default matrix below. Until readiness
 is enabled, automatic GPU jobs are skipped. Manual dispatch requires matching
@@ -248,13 +250,12 @@ and requires enough free memory to test every tier it can support.
 CUDA lanes run native CUDA and portable parity tests. HIP, Level Zero, and
 OpenCL lanes run the portable tests and select their backend explicitly.
 
-By default, the default branch schedules both `main` and `cuda-only`, because
-[GitHub schedules run only on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
-Pushes to `cuda-only` also run that branch's quick suite directly.
-A configured fleet matrix can narrow this coverage. Both branches must contain
-the GPU CI changes before enabling a schedule that tests both.
+In a custom matrix, `backend` selects the GPU runtime. Set `"build":"cuda"`
+with `"backend":"cuda"` to test native CUDA. Omit `build` for SYCL.
+Remove old `ref` fields and replace any `"ref":"cuda-only"` with
+`"build":"cuda"` before enabling the runners.
 
-The SYCL branch tests five tiers and four disk variants. Native CUDA tests
+The SYCL build tests five tiers and four disk variants. Native CUDA tests
 four tiers, Compact's spill engine, and Minimal's file mappings; native Tiny
 cannot spill its GPU-visible host tables.
 
@@ -269,12 +270,12 @@ Provide Linux x64 self-hosted runners with these additional labels:
 | `gpu-hip-4gb`, `gpu-level-zero-8gb` | Physical 4 GiB AMD and 8 GiB Intel cards with the same vendor toolchains as above |
 
 The default physical matrix covers these four NVIDIA capacities plus AMD 4 GiB
-and Intel 8 GiB on `main`, and all four NVIDIA capacities on `cuda-only`.
+and Intel 8 GiB for SYCL, and all four NVIDIA capacities for native CUDA.
 Set `GPU_PHYSICAL_MATRIX` to the installed fleet to enable weekly physical
 runs, including AMD and Intel:
 
 ```json
-{"include":[{"backend":"cuda","ref":"main","runner":"my-2gb-nvidia","vram_mib":2048},{"backend":"hip","ref":"main","runner":"my-4gb-amd","vram_mib":4096},{"backend":"level_zero","ref":"main","runner":"my-8gb-intel","vram_mib":8192},{"backend":"cuda","ref":"cuda-only","runner":"my-2gb-nvidia","vram_mib":2048}]}
+{"include":[{"backend":"cuda","runner":"my-2gb-nvidia","vram_mib":2048},{"backend":"hip","runner":"my-4gb-amd","vram_mib":4096},{"backend":"level_zero","runner":"my-8gb-intel","vram_mib":8192},{"backend":"cuda","build":"cuda","runner":"my-2gb-nvidia","vram_mib":2048}]}
 ```
 
 Keep entries for the capacities and vendors you intend to certify. Missing
@@ -307,10 +308,10 @@ For a fleet containing only an NVIDIA 24 GiB card with about 32 GiB host RAM,
 start with this `GPU_CORRECTNESS_MATRIX` value:
 
 ```json
-{"include":[{"backend":"cuda","ref":"main","runner":"gpu-cuda","max_host_ram_gib":18}]}
+{"include":[{"backend":"cuda","runner":"gpu-cuda","max_host_ram_gib":18}]}
 ```
 
-This enables NVIDIA `main` coverage only. Add other branches and vendors after
+This enables SYCL on NVIDIA only. Add other builds and vendors after
 their runner toolchains and hardware pass; leave `GPU_PHYSICAL_MATRIX` unset
 until real small cards are installed. Each matrix entry can specify
 `max_host_ram_gib`; zero or omission uses the plotter's default host budget.

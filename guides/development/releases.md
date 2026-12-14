@@ -1,6 +1,7 @@
 # Build and qualify a release
 
-Use the same version on the SYCL and native CUDA branches. Check the exact archives users will download before publishing the combined release.
+Build SYCL and native CUDA from the same commit. Check the exact archives
+users will download before publishing the combined release.
 
 Public release notes describe user-visible changes, breaking changes, required
 user actions, and material limitations. Link to installation and compatibility
@@ -13,7 +14,7 @@ publishing, review the final notes and asset list for relevance to users.
 
 The release workflow builds Linux archives and experimental Windows ZIPs
 for x86-64 and ARM64 through the standalone CMake executable and CPack.
-The x86-64 Linux image pins Ubuntu 24.04, AdaptiveCpp
+The SYCL x86-64 Linux image pins Ubuntu 24.04, AdaptiveCpp
 25.10, CUDA 12.9.1, ROCm 7.1.1, and LLVM 20, with Level Zero.
 Linux and Windows use the same [release Rust version](../../ci/release/rust-toolchain).
 ROCm 7.1.1 provides the LLVM 20 runtime compiler needed by the shared generic
@@ -22,7 +23,15 @@ Keep `INSTALL.md` and the archive README in sync with these pins.
 
 ## Build the Linux archive
 
-Build the Linux archive locally:
+For native CUDA, use the standalone CUDA image. Its build context is
+`ci/release` so both images use the same Rust version.
+
+```bash
+podman build -t xchplot2-release-cuda -f ci/release/cuda/Containerfile ci/release
+podman run --rm -v "$PWD:/src" xchplot2-release-cuda bash scripts/build-release-cuda.sh
+```
+
+For SYCL, use the multi-vendor image.
 
 ```bash
 podman build -t xchplot2-release -f ci/release/Containerfile ci/release
@@ -65,39 +74,32 @@ makes library paths relative.
 
 ## Select a release build
 
-PR and manual builds retain workflow artifacts. PRs select platforms by
-their changed inputs. Manual builds can select one platform and host
-architecture. New tag runs build both architectures on each platform.
-Only tag pushes attach archives to a draft release; manual checks against a
-tag retain their archives as workflow artifacts.
+Manual runs of `Binary release` let you select a backend, platform and
+host architecture. Each defaults to `all`. PR checks select jobs from
+changed paths. Only a tag push attaches files to a draft.
 
-Start hardware checks as soon as the archive, checksum and matching
-qualification tools appear in the workflow artifacts. Use the same run,
-platform and architecture for all three. The extracted-package tests may
-still be running. Wait for both workflows to pass before publishing.
-
-Keep the version in `Cargo.toml`, `Cargo.lock`, and `CMakeLists.txt` identical
-on `main` and `cuda-only`. Tag `main` as `vVERSION` and native CUDA as
-`vVERSION-cuda-only`, and push both tags together. The CUDA tag identifies
-its source revision; both workflows attach their archives to the same
-`vVERSION` draft release. Publish after both backends' Linux and Windows
-archives and checksums are present and the extracted archives have been
-qualified on the supported GPUs. Do not rebuild between qualification and
-publication.
+1. Keep `Cargo.toml`, `Cargo.lock` and `CMakeLists.txt` at the same version.
+   Tag the reviewed commit once as `vVERSION`. The tag triggers both builds.
+2. Start hardware checks as soon as each archive, checksum and matching
+   qualification kit appear. Use the same run, backend, platform and
+   architecture for all three.
+3. Check the draft for eight archives and eight matching checksums.
+   Review the release notes and confirm all jobs and supported hardware
+   checks have passed before publishing. Keep the tested files unchanged.
 
 ## Reissue a published version
 
 To reissue a published version, run the full `Binary release` workflow
-manually at each candidate commit and qualify the retained archives before
-moving either tag. This also applies when the release has
+manually at the candidate commit and qualify the retained archives before
+moving the tag. This also applies when the release has
 been converted back to a draft. On an existing tag update, the workflow
 requires one successful manual run at the tagged commit with the Linux and
-Windows packages and qualification tools for both host architectures. It
+Windows packages and qualification tools for both backends and architectures. It
 skips rebuilding and attaching files when that check passes. Replace the
 release archives and checksums with the exact qualified files. A draft that
 has never been published follows the normal tag build and attachment flow.
 
-The Linux job checks extraction, bundled libraries, offline AMD and Intel
+The Linux SYCL job checks extraction, bundled libraries, offline AMD and Intel
 kernel compilation, the packaged SYCL JIT through `hellosycl`, CPU/SYCL plot
 byte parity, and full proofs in an image without development toolchains.
 
@@ -111,7 +113,12 @@ python3 scripts/test/group-cli.py /path/to/xchplot2 --suite replot --scratch /pa
 
 ## Build Windows archives
 
-The Windows x86-64 job uses VS 2022, LLVM/Clang 20.1.8, CUDA 12.9.1, and HIP
+For native CUDA, use `scripts/build-release-cuda.ps1` in the matching
+Visual Studio developer environment. It writes
+`build/release-windows-cuda/dist/*-windows-ARCH-cuda.zip`. Its static
+OpenSSL and Rust libraries use the static MSVC runtime.
+
+The Windows SYCL x86-64 job uses VS 2022, LLVM/Clang 20.1.8, CUDA 12.9.1, and HIP
 SDK 6.4.2. ARM64 uses Visual Studio's 14.44 tools and CUDA 13.4.2, with CUDA,
 Level Zero, and OpenCL backends; AMD's Windows HIP SDK has no ARM64 runtime.
 Both build AdaptiveCpp into LLVM using
@@ -160,11 +167,11 @@ extracted archive on Windows hardware.
 ## Verify an extracted package
 
 Run `scripts/test/release.py ARCHIVE.tar.gz` (or `ARCHIVE.zip` on Windows)
-from a writable directory on disk for the archive and CPU checks. Use
+from a writable directory on disk. Add `--backend cuda` for native CUDA. Use
 `--scratch DIR` to choose another existing directory for extraction, plots
 and spill. On Windows, use an uncompressed, unencrypted scratch directory
 with persistent ACLs for the test pool credentials and spill files.
-The archive check also compares the SYCL plotting pipeline
+For SYCL, the archive check also compares the plotting pipeline
 on OpenMP against the CPU reference, covering CUDA-enabled builds without
 an NVIDIA driver.
 Add `--sycl-probe build/release-linux/tools/sanity/hellosycl` to test kernel execution
@@ -191,7 +198,9 @@ qualification tools also provide `candidate.sha256`, which identifies both the
 archive and its private `BUILDINFO.txt` inventory. GPU qualification also
 compares the packaged CLI's version and source revision with the inventory.
 Use the inventory and parity tools from the build that produced the archive.
-Full binary-release jobs retain a separate `qualification-PLATFORM-ARCH`
+For GPU checks, `--backend` selects the device driver. Add `--implementation cuda`
+for native CUDA or `--implementation sycl` for SYCL to check the probe matches.
+Full binary-release jobs retain a separate `qualification-PLATFORM-ARCH-BACKEND`
 Actions artifact. Extract its tarball to a directory on disk and pass that
 directory as the build argument. It contains
 the same build's test executables, CTest inventory, GPU probe, and candidate

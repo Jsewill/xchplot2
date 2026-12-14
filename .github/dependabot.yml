@@ -1,7 +1,7 @@
 version: 2
 
-# Version updates cover both maintained branches. Cargo registry dependencies
-# live in keygen-rs, which CMake builds separately from the root crate.
+# Both builds share these dependencies. CMake builds keygen-rs separately
+# from the root crate.
 updates:
   - package-ecosystem: cargo
     directory: /keygen-rs
@@ -21,36 +21,6 @@ updates:
 
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
-    groups:
-      linters:
-        patterns:
-          - crate-ci/typos
-          - DavidAnson/markdownlint-cli2-action
-          - reviewdog/action-actionlint
-
-  - package-ecosystem: cargo
-    directory: /keygen-rs
-    target-branch: cuda-only
-    schedule:
-      interval: weekly
-    # The protocol test API uses chia-bls public-key types.
-    groups:
-      chia:
-        patterns:
-          - chia-bls
-          - chia-protocol
-
-  - package-ecosystem: rust-toolchain
-    directory: /ci/release
-    target-branch: cuda-only
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: github-actions
-    directory: /
-    target-branch: cuda-only
     schedule:
       interval: weekly
     groups:

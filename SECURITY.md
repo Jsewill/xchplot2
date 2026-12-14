@@ -38,4 +38,4 @@ A worker receives a task identity and bounded fragment or codec data. The plotti
 
 ## Response
 
-We acknowledge security reports within a week. Fixes land on `main` and on `cuda-only` where applicable. We credit reporters in the commit unless they ask otherwise.
+We acknowledge security reports within a week. Fixes for both builds land on `main`. We credit reporters in the commit unless they ask otherwise.

@@ -1,0 +1,72 @@
+# Build from the repository root with scripts/build-container.sh --backend cuda.
+# Keep the native executable and device parity tools independent of AdaptiveCpp.
+ARG BASE_DEVEL=docker.io/nvidia/cuda:13.0.0-devel-ubuntu24.04
+ARG BASE_RUNTIME=docker.io/nvidia/cuda:13.0.0-devel-ubuntu24.04
+ARG CUDA_ARCH=89
+
+# ─── builder ────────────────────────────────────────────────────────────────
+FROM ${BASE_DEVEL} AS builder
+
+ARG CUDA_ARCH
+ARG CMAKE_BUILD_PARALLEL_LEVEL=2
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake git ninja-build build-essential python3 pkg-config libssl-dev \
+        curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Rust toolchain (for keygen-rs and the cargo install entry point).
+RUN curl --proto '=https' --tlsv1.2 -sSfL \
+        --retry 5 --retry-delay 10 --retry-all-errors \
+        https://sh.rustup.rs -o /tmp/rustup-init.sh \
+ && sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal \
+ && rm /tmp/rustup-init.sh
+ENV PATH=/root/.cargo/bin:${PATH}
+
+WORKDIR /xchplot2
+COPY . .
+
+RUN cmake -S . -B build-tests -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BACKEND=cuda \
+        "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH}" \
+ && cmake --build build-tests --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" --target xchplot2 \
+        aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench \
+        xs_parity xs_bench t1_parity t2_parity t3_parity t1_debug \
+        plot_file_parity \
+ && install -m 0755 build-tests/tools/xchplot2/xchplot2      /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/aes_parity        /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/aes_bs_parity     /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/aes_bs_bench      /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/aes_tezcan_bench  /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/xs_parity         /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/xs_bench          /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/t1_parity         /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/t1_debug          /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/t2_parity         /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/t3_parity         /usr/local/bin/ \
+ && install -m 0755 build-tests/tools/parity/plot_file_parity  /usr/local/bin/ \
+ && rm -rf build-tests target
+
+# ─── runtime ────────────────────────────────────────────────────────────────
+FROM ${BASE_RUNTIME} AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/bin/xchplot2           /usr/local/bin/xchplot2
+COPY --from=builder /usr/local/bin/aes_parity         /usr/local/bin/aes_parity
+COPY --from=builder /usr/local/bin/aes_bs_parity      /usr/local/bin/aes_bs_parity
+COPY --from=builder /usr/local/bin/aes_bs_bench       /usr/local/bin/aes_bs_bench
+COPY --from=builder /usr/local/bin/aes_tezcan_bench   /usr/local/bin/aes_tezcan_bench
+COPY --from=builder /usr/local/bin/xs_parity          /usr/local/bin/xs_parity
+COPY --from=builder /usr/local/bin/xs_bench           /usr/local/bin/xs_bench
+COPY --from=builder /usr/local/bin/t1_parity          /usr/local/bin/t1_parity
+COPY --from=builder /usr/local/bin/t1_debug           /usr/local/bin/t1_debug
+COPY --from=builder /usr/local/bin/t2_parity          /usr/local/bin/t2_parity
+COPY --from=builder /usr/local/bin/t3_parity          /usr/local/bin/t3_parity
+COPY --from=builder /usr/local/bin/plot_file_parity   /usr/local/bin/plot_file_parity
+
+ENTRYPOINT ["/usr/local/bin/xchplot2"]
+CMD ["--help"]

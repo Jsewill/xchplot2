@@ -3,6 +3,9 @@
 *
 !CMakeLists.txt
 !cmake/
+!backends/
+backends/*
+!backends/cuda/
 !contrib/
 !src/
 !tools/

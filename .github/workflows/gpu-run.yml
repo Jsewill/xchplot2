@@ -12,7 +12,7 @@ on:
       runner:
         required: true
         type: string
-      ref:
+      build:
         required: true
         type: string
       suite:
@@ -34,12 +34,11 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' || vars.GPU_RUNNERS_READY == 'true') &&
       (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/cuda-only') &&
-      (github.event_name != 'push' || inputs.ref == github.sha ||
-       inputs.ref == github.ref || inputs.ref == github.ref_name)
+      github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, '${{ inputs.runner }}']
     timeout-minutes: 360
     env:
+      PLOTTER_BUILD: ${{ inputs.build }}
       GPU_BACKEND: ${{ inputs.backend }}
       GPU_SUITE: ${{ inputs.suite }}
       PHYSICAL_VRAM_MIB: ${{ inputs.physical-vram-mib }}
@@ -57,12 +56,12 @@ jobs:
           } >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Record tested revision
         shell: bash
         env:
-          TEST_REF: ${{ inputs.ref }}
+          TEST_REF: ${{ github.ref }}
           TEST_RUNNER: ${{ inputs.runner }}
         run: |
           printf 'ref=%s\nrunner=%s\ncommit=%s\n' \
@@ -73,10 +72,11 @@ jobs:
           set -euo pipefail
           mkdir -p "$LOG_DIR"
           args=(-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON)
-          case "$GPU_BACKEND" in
-            cuda) args+=(-DXCHPLOT2_BUILD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native) ;;
-            hip|level_zero|opencl) args+=(-DXCHPLOT2_BUILD_CUDA=OFF -DACPP_TARGETS=generic) ;;
-            *) echo "Unsupported GPU backend: $GPU_BACKEND" >&2; exit 1 ;;
+          case "$PLOTTER_BUILD/$GPU_BACKEND" in
+            cuda/cuda) args+=(-DXCHPLOT2_BACKEND=cuda -DCMAKE_CUDA_ARCHITECTURES=native) ;;
+            sycl/cuda) args+=(-DXCHPLOT2_BUILD_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native) ;;
+            sycl/hip|sycl/level_zero|sycl/opencl) args+=(-DXCHPLOT2_BUILD_CUDA=OFF -DACPP_TARGETS=generic) ;;
+            *) echo "Unsupported build and device: $PLOTTER_BUILD/$GPU_BACKEND" >&2; exit 1 ;;
           esac
           cmake -S . -B "$BUILD_DIR" "${args[@]}" 2>&1 | tee "$LOG_DIR/configure.log"
           cmake --build "$BUILD_DIR" --parallel 4 2>&1 | tee "$LOG_DIR/build.log"
@@ -90,7 +90,7 @@ jobs:
             args+=(--max-host-ram-gib "$MAX_HOST_RAM_GIB")
           fi
           python3 scripts/test/gpu-ci.py "$BUILD_DIR" \
-            --backend "$GPU_BACKEND" --suite "$GPU_SUITE" \
+            --implementation "$PLOTTER_BUILD" --backend "$GPU_BACKEND" --suite "$GPU_SUITE" \
             --physical-vram-mib "$PHYSICAL_VRAM_MIB" --logs "$LOG_DIR" \
             --scratch "$WORK_DIR" "${args[@]}" \
             2>&1 | tee "$LOG_DIR/suite.log"
@@ -98,7 +98,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: gpu-${{ inputs.suite }}-${{ inputs.job-index }}-${{ inputs.backend }}-${{ inputs.physical-vram-mib }}-${{ github.run_attempt }}
+          name: gpu-${{ inputs.suite }}-${{ inputs.job-index }}-${{ inputs.build }}-${{ inputs.backend }}-${{ inputs.physical-vram-mib }}-${{ github.run_attempt }}
           path: ${{ env.LOG_DIR }}
           retention-days: 14
           if-no-files-found: error

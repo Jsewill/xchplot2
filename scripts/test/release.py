@@ -48,13 +48,18 @@ def archive_workspace(scratch):
     return tempfile.TemporaryDirectory(prefix="xchplot2 release é-", dir=directory)
 
 
-def extract_archive(archive_path, work):
+def file_sha256(path):
     digest = hashlib.sha256()
-    with archive_path.open("rb") as archive:
-        for block in iter(lambda: archive.read(1024 * 1024), b""):
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
+    return digest.hexdigest()
+
+
+def extract_archive(archive_path, work):
+    digest = file_sha256(archive_path)
     checksum = pathlib.Path(str(archive_path) + ".sha256").read_text().split()
-    if checksum != [digest.hexdigest(), archive_path.name]:
+    if checksum != [digest, archive_path.name]:
         raise ValueError("Archive checksum mismatch")
     if archive_path.suffix == ".zip":
         with zipfile.ZipFile(archive_path) as archive:
@@ -65,7 +70,7 @@ def extract_archive(archive_path, work):
     packages = list(work.iterdir())
     if len(packages) != 1 or not packages[0].is_dir():
         raise ValueError("Expected one package directory")
-    return packages[0], digest.hexdigest()
+    return packages[0], digest
 
 
 def check_cli_suites(binary, work):

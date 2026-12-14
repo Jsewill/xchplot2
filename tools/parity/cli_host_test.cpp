@@ -112,9 +112,9 @@ public:
 };
 int keygen_calls = 0;
 int interrupt_keygen_call = 0;
-int cli(std::vector<std::string> args)
+int cli(std::vector<std::string> args, char const* program = "xchplot2")
 {
-    args.insert(args.begin(), "xchplot2");
+    args.insert(args.begin(), program);
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     return xchplot2_main(static_cast<int>(argv.size()), argv.data());
@@ -301,11 +301,12 @@ int main(int argc, char** argv)
             << std::quoted(dir.string()) << ' ' << std::quoted(name) << '\n';
         return row.str();
     };
-    auto capture = [&](std::vector<std::string> const& command, std::string* errors = nullptr) {
+    auto capture = [&](std::vector<std::string> const& command, std::string* errors = nullptr,
+                       char const* program = "xchplot2") {
         std::ostringstream output, error;
         auto* previous = std::cout.rdbuf(output.rdbuf());
         auto* previous_error = errors ? std::cerr.rdbuf(error.rdbuf()) : nullptr;
-        int const code = cli(command);
+        int const code = cli(command, program);
         std::cout.rdbuf(previous);
         if (errors) { std::cerr.rdbuf(previous_error); *errors = error.str(); }
         return std::pair{code, output.str()};
@@ -698,6 +699,13 @@ int main(int argc, char** argv)
     for (auto const* shell : {"bash", "zsh", "fish"}) {
         auto const [code, script] = capture({"completions", shell, "--config", config.string()});
         assert(code == 0 && script.find("verify") != std::string::npos);
+        for (auto const* installed : {"bin/xchplot2-cuda", "xchplot2-cuda.exe"}) {
+            auto const [result, side] = capture({"completions", shell, "--config", config.string()}, nullptr, installed);
+            assert(result == 0 && side.find("xchplot2-cuda") != std::string::npos);
+            assert(side.find("_xchplot2()") == std::string::npos);
+            assert(side.find("complete -c xchplot2 ") == std::string::npos);
+            assert(side.find("#compdef xchplot2\n") == std::string::npos);
+        }
         assert(script.find(group_grow::streaming_tier_names) != std::string::npos);
         for (auto const* option : {"save-plan", "from-plan", "save-profile", "harvester", "help-all",
                 "version", "replot-delete-ahead",

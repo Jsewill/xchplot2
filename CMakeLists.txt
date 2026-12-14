@@ -5,11 +5,14 @@ include(cmake/BuildVersion.cmake)
 
 set(XCHPLOT2_BACKEND "sycl" CACHE STRING "Plotter backend (sycl or cuda)")
 set_property(CACHE XCHPLOT2_BACKEND PROPERTY STRINGS sycl cuda)
+if(DEFINED XCHPLOT2_CONFIGURED_BACKEND AND NOT XCHPLOT2_CONFIGURED_BACKEND STREQUAL XCHPLOT2_BACKEND)
+    # CMake saves -D values even on a failed configure. Leave the existing
+    # directory usable if the other backend was selected here by mistake.
+    set(XCHPLOT2_BACKEND "${XCHPLOT2_CONFIGURED_BACKEND}" CACHE STRING "Plotter backend (sycl or cuda)" FORCE)
+    message(FATAL_ERROR "This build directory uses ${XCHPLOT2_BACKEND}. Use a separate -B directory for the other backend.")
+endif()
 if(NOT XCHPLOT2_BACKEND MATCHES "^(sycl|cuda)$")
     message(FATAL_ERROR "Choose -DXCHPLOT2_BACKEND=sycl or -DXCHPLOT2_BACKEND=cuda.")
-endif()
-if(DEFINED XCHPLOT2_CONFIGURED_BACKEND AND NOT XCHPLOT2_CONFIGURED_BACKEND STREQUAL XCHPLOT2_BACKEND)
-    message(FATAL_ERROR "This build directory uses ${XCHPLOT2_CONFIGURED_BACKEND}. Use a separate -B directory for ${XCHPLOT2_BACKEND}.")
 endif()
 set(XCHPLOT2_CONFIGURED_BACKEND "${XCHPLOT2_BACKEND}" CACHE INTERNAL "Configured backend")
 message(STATUS "xchplot2 backend: ${XCHPLOT2_BACKEND}")

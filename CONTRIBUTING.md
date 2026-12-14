@@ -2,19 +2,20 @@
 
 <a name="contributing-to-xchplot2"></a>
 
-Use the target branch’s build and tests to check a change before submitting it. `main` carries the SYCL implementation. `cuda-only` carries native CUDA. Check both branches when changing shared plot formats, CLI behavior, saved jobs or documentation.
+Both builds use the same checkout. Check SYCL and native CUDA when changing
+the CLI, farm policy, saved jobs or plot formats.
 
 | Change | Start with |
 |---|---|
 | CLI parsing, defaults or host policy | [Host tests](#building-and-running-tests) and actual `--help` output |
 | GPU kernels, encoding or output format | [Reference parity and full proofs](#check-proofs-and-publication) on the target backend |
 | Group construction, storage or compute | [Construction and recovery tests](#building-and-running-tests) and the saved-state compatibility rules |
-| Documentation | [Link, example and branch checks](#documentation-checks) |
+| Documentation | [Link and example checks](#documentation-checks) |
 | Release packaging | [Build and qualify a release](guides/development/releases.md) |
 
 ## Building and running tests
 
-Install the branch's [build dependencies](INSTALL.md), then configure and
+Install the [build dependencies](INSTALL.md#cmake) for the selected backend, then configure and
 build all CMake targets:
 
 ```bash
@@ -23,6 +24,8 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
+This uses SYCL. For native CUDA, use a second build directory and pass
+`-DXCHPLOT2_BACKEND=cuda -DCMAKE_CUDA_ARCHITECTURES=native` when configuring.
 The full test set requires the matching GPU backend. For host checks with
 no GPU or GPU toolchain, configure the host-only CMake targets:
 
@@ -115,8 +118,7 @@ output with the pinned CPU reference.
 
 ### Preserve compute membership and recovery
 
-Check [ComputeCompatibility.cpp](src/host/ComputeCompatibility.cpp) on
-both branches. Change `pool::protocol_version` when the wire format changes.
+Check [ComputeCompatibility.cpp](src/host/ComputeCompatibility.cpp) for both builds. Change `pool::protocol_version` when the wire format changes.
 The task identity covers task semantics, the generation identity covers
 canonical output and the representation identity covers packed fields.
 Change the codec identity when encoding or joining chunks changes.
@@ -169,7 +171,7 @@ python3 scripts/test/docs.py --self-test
 python3 scripts/test/docs.py
 ```
 
-The second command checks tracked Markdown files and their local links. Stage new guides before running it. Verify the commands in changed examples against the target branch’s CLI.
+The second command checks tracked Markdown files and their local links. Stage new guides before running it. Verify the commands in changed examples against the relevant installed commands.
 
 ## Scope of changes
 
@@ -219,11 +221,11 @@ credentials and plot memos from commands and logs.
 
 ## Architecture
 
-The [SYCL build](https://github.com/Jsewill/xchplot2/tree/main) and
-[native CUDA build](https://github.com/Jsewill/xchplot2/tree/cuda-only)
-currently use separate source branches. The CLI, farm policy, CPU plotting,
-storage and recovery code can use the same contracts. GPU discovery,
-allocation, kernels and transfer lifetimes depend on the backend.
+[CMake](CMakeLists.txt) selects the SYCL implementation by default.
+[Native CUDA](backends/cuda/Build.cmake) has a separate toolchain and
+device sources under `backends/cuda`. Both use the same CLI, farm policy,
+CPU plotting, storage and recovery code. [Group targets](cmake/GroupTargets.cmake)
+wire each implementation to the same controller and compute protocols.
 Keep SYCL headers and runtime dependencies out of the native CUDA build.
 
 | Follow this operation | Start here | What to check |

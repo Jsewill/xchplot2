@@ -3321,12 +3321,14 @@ def check(binary, root, reference=None, suite="all"):
         assert all(prefix + name in completions for name in ("directory-only", "no-directory-only", "no-incremental",
             "idle-only", "no-idle-only", "scratch-write-limit", "replot-objective", "web", "web-dir", "compare"))
         if shell == "bash" and os.name != "nt" and shutil.which("bash"):
+            program = "xchplot2-cuda" if Path(binary).name == "xchplot2-cuda" else "xchplot2"
+            assert f"complete -F _{program} {program}\n" in completions
             complete = completions + r'''
 COMP_WORDS=(xchplot2 "$@")
 COMP_CWORD=$#
 _xchplot2
 printf '%s\n' "${COMPREPLY[@]}"
-'''
+'''.replace("xchplot2", program)
             for words, expected in ((["doctor", "--no-liv"], ["--no-live"]),
                                     (["doctor", "--inspe"], ["--inspect"]),
                                     (["doctor", "--compute-di"], ["--compute-directory"]),

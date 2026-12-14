@@ -7,6 +7,16 @@ description = "GPU plotter for Chia v2 proofs of space (CHIP-48)"
 repository  = "https://github.com/Jsewill/xchplot2"
 readme      = "README.md"
 build       = "build.rs"
+# Keep local CMake trees, downloaded toolchains and saved plot jobs out of
+# Cargo's source scan even in a checkout without usable Git metadata.
+exclude     = [
+    "/build/", "/build-*/", "/third_party/", "/tmp/", "__pycache__/",
+    "/docs/", "/FEATURES.md", "*.log", "xchplot2-diag-*.txt",
+    "*.gplot", "*.plot2", "xchplot2-job-*.tsv*",
+]
+
+[features]
+native-cuda = []
 
 [[bin]]
 name = "xchplot2"

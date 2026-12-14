@@ -2,7 +2,7 @@
 
 <a name="benchmarks"></a>
 
-**December 13, 2026 · k28 · strength 2 · Linux · RAM output**
+**December 13, 2026** · k28 · strength 2 · Linux · RAM output
 
 These are steady-state **seconds per completed plot**. Lower is faster.
 Each single-worker run measured ten plots after one warmup. For a farm

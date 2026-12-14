@@ -2,18 +2,31 @@
 
 <a name="installing-xchplot2-main"></a>
 
-Use the **SYCL** archive to start plotting on Linux or experimental native Windows. Install the GPU driver on each machine that will use a GPU. A binary installation includes the application runtime and needs no development toolkit.
+[Download a release](https://github.com/Jsewill/xchplot2/releases) to start
+without a compiler. To build from source, jump to
+[Linux builds](#cmake) or [Windows builds](#windows).
 
 ## Binary archives
 
-Download the `-sycl` archive for your operating system and CPU architecture, together with its matching `.sha256` file. Keep them in the same directory. [Download a release](https://github.com/Jsewill/xchplot2/releases)
+Choose one archive for your operating system and CPU architecture. Download
+its matching `.sha256` file into the same directory.
 
-| System | Filename ending | CPU and operating system |
+- **`-sycl`** supports AMD, Intel and NVIDIA GPUs, including mixed systems.
+- **`-cuda`** uses native CUDA for NVIDIA GPUs and has no AdaptiveCpp dependency.
+
+Both include CPU plotting and the same farm commands. GPU plotting requires
+a compatible driver. Windows support is experimental.
+
+| System | SYCL file ending | Native CUDA file ending |
 |---|---|---|
-| Linux x86-64 | `linux-x86_64-sycl.tar.gz` | glibc 2.39+ and AES, SSSE3, SSE4.1 |
-| Linux ARM64 | `linux-aarch64-sycl.tar.gz` | glibc 2.43+ and ARMv8-A crypto extensions |
-| Windows x86-64 | `windows-x86_64-sycl.zip` | Windows 10 22H2, Windows 11 or Server 2022/2025 and AES, SSSE3, SSE4.1 |
-| Windows ARM64 | `windows-aarch64-sycl.zip` | Windows 11 ARM64 with crypto extensions |
+| Linux x86-64 | `linux-x86_64-sycl.tar.gz` | `linux-x86_64-cuda.tar.gz` |
+| Linux ARM64 | `linux-aarch64-sycl.tar.gz` | `linux-aarch64-cuda.tar.gz` |
+| Windows x86-64 | `windows-x86_64-sycl.zip` | `windows-x86_64-cuda.zip` |
+| Windows ARM64 | `windows-aarch64-sycl.zip` | `windows-aarch64-cuda.zip` |
+
+Both archives contain `bin/xchplot2` (`bin\xchplot2.exe` on Windows).
+To keep both, extract them into separate directories and use the full path to
+the one you want. [CMake installs](#cmake) use distinct command names.
 
 **Apple Silicon Macs.** Native CPU plotting is in hardware testing. The
 test kit runs on macOS 15 and later. Experimental GPU plotting uses Metal
@@ -72,7 +85,9 @@ its full path.
 
 [Practice without keys on Linux](guides/first-plot.md) · [Fill with a remote worker](README.md#fill-drives-with-one-remote-worker) · [Select devices and memory limits](guides/hardware.md)
 
-### Upgrade from 0.15.0
+<a name="upgrade-from-0150"></a>
+
+### Upgrade an existing installation
 
 1. Stop a running fill with Ctrl-C and wait for it to exit. Keep the old
    installation and [back up the job records](guides/fill.md#locate-and-back-up-job-records).
@@ -83,7 +98,7 @@ its full path.
    if compatible. If a checkpoint requires its original build, use the old
    installation to finish it.
 
-**Check scripts that set `--collection`.** For new `plan` and `fill` jobs,
+**Coming from 0.15.0?** Check scripts that set `--collection`. Since 0.15.1, for new `plan` and `fill` jobs,
 `--collection 7` starts each drive at `m007`, then advances to `m008` for
 the next file. [Folders on the same drive share the sequence](guides/farm-layout.md#start-a-collection-sequence-on-each-drive).
 Saved jobs keep their assignments. The `plot` command still uses `m007`
@@ -91,7 +106,18 @@ for every file in this example.
 
 ### GPU drivers and platform details
 
-On Ubuntu,
+Both builds require AES, SSSE3 and SSE4.1 on x86-64, or ARMv8-A crypto
+extensions on ARM64. Windows x86-64 supports Windows 10 22H2, Windows 11
+and Server 2022/2025. Windows ARM64 requires Windows 11.
+
+**Native CUDA.** The Linux packages need glibc 2.35 or later and
+`GLIBCXX_3.4.30`. ARM64 GPU plotting requires Linux SBSA. For CUDA 12.9.1
+we recommend NVIDIA driver 575.57.08 or later on Linux and 576.57 or
+later on Windows x86-64. Windows ARM64 uses CUDA 13.4.2 and requires
+a compatible ARM64 driver and a Turing or newer GPU.
+
+**SYCL.** Linux requires glibc 2.39 or later on x86-64 and 2.43 or later
+on ARM64. On Ubuntu,
 install `libstdc++6`, `libnuma1`, and `libelf1t64`; AMD also needs `libdrm2`
 and `libdrm-amdgpu1`. The archive includes AdaptiveCpp, LLVM, CUDA and HIP
 runtimes, the Level Zero loader, and its SPIR-V translator. NVIDIA, AMD,
@@ -133,7 +159,11 @@ atomic and live free-memory requirements described above. AMD's Windows HIP SDK 
 an ARM64 runtime, so this archive does not include HIP. GPU plotting remains
 experimental.
 
-Dependency notices are in `licenses/`. To compile locally or use a container, clone this branch first.
+Dependency notices are in `licenses/`.
+
+## Build from source
+
+Clone the repository once. Run the build commands from the checkout.
 
 ```bash
 git clone https://github.com/Jsewill/xchplot2
@@ -142,14 +172,27 @@ cd xchplot2
 
 | Installation path | Use it when |
 |---|---|
+| [CMake](#cmake) | Build either command, or install both in the same directory. |
+| [Cargo](#cargo-install) | Install one Linux executable with Cargo. |
 | [Container](#container) | You want the toolchain inside an image and GPU drivers on the host. |
 | [Native install](#native-install) | You want the installer to set up a Linux build environment. |
 | [Manual dependencies](#manual-dependencies) | You maintain your own compiler and GPU toolkit. |
 | [Windows](#windows) | You want to build the native Windows CLI or package it. |
 
-For the NVIDIA-only implementation, use the [native CUDA installation guide](https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md).
-
 ## Container
+
+For **native CUDA**, run the following on the NVIDIA host. The first command
+selects the local GPU architectures. The second lists the devices visible
+inside the container.
+
+```bash
+scripts/build-container.sh --engine docker --backend cuda
+docker compose run --rm native-cuda devices -v
+```
+
+The `cuda` service in the examples below is the **SYCL** image for NVIDIA.
+Use `native-cuda` in its place to run the native image. Both mount the same
+plot directory and keep the same settings.
 
 Before using a plotting example, replace [the public plotting values](README.md#quick-start).
 Use the [Plot NFT’s pool contract address](guides/plot.md#choose-the-right-plot-nft) for `POOL_ADDRESS`.
@@ -420,6 +463,19 @@ same binary keep their native code.
 
 ## Cargo install
 
+On Linux, choose **one** command from the checkout. The default builds
+SYCL. For native CUDA, use the [CUDA prerequisites](#cmake) and the
+`native-cuda` feature.
+
+```bash
+cargo install --path . --locked
+# Or install native CUDA
+cargo install --path . --locked --features native-cuda
+```
+
+Cargo names either executable `xchplot2`. Use different `--root` directories
+to keep both, or use [CMake](#cmake) for distinct names in the same directory.
+
 Toolchain prerequisites for the NVIDIA build:
 
 - **CUDA Toolkit 12.0+** — 12.0 is the floor (the `_v2` runtime ABI we
@@ -495,18 +551,52 @@ Common values: `61` GTX 10-series, `70` Volta, `75` Turing, `80` A100,
 
 ## CMake
 
+On Linux, run either recipe from [one checkout](#build-from-source).
+Use a separate build directory for each. The install steps can share a
+prefix, and neither one builds the other executable. Change `--prefix`
+to install somewhere else.
+
+### Build SYCL
+
+Install the [SYCL dependencies](#manual-dependencies). With the default
+backend, CMake selects GPU targets for this machine.
+
 ```bash
-cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
+cmake -S . -B build-sycl -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BACKEND=sycl
+cmake --build build-sycl --target xchplot2 --parallel 2
+cmake --install build-sycl --prefix "$HOME/.local"
+"$HOME/.local/bin/xchplot2" devices -v
 ```
 
-`pos2-chip` is auto-fetched via `FetchContent`; override with
-`-DPOS2_CHIP_DIR=/abs/path/to/pos2-chip` to point at a local checkout.
+Keep the installed AdaptiveCpp runtime available. For an installation you
+can move to another machine, use a [binary archive](#binary-archives).
 
-Outputs:
+### Build native CUDA
 
-- `build/tools/xchplot2/xchplot2`
-- `build/tools/parity/{aes,xs,t1,t2,t3}_parity` — bit-exact CPU/GPU tests
+Install a CUDA-compatible C++20 compiler, CUDA Toolkit 12 or newer,
+CMake 3.26 or newer, Git, stable Rust and the OpenSSL 3 development
+package (`libssl-dev` on Debian or Ubuntu, `openssl-devel` on Fedora).
+This build needs no SYCL compiler or runtime.
+
+```bash
+cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BACKEND=cuda -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build build-cuda --target xchplot2 --parallel 2
+cmake --install build-cuda --prefix "$HOME/.local"
+"$HOME/.local/bin/xchplot2-cuda" devices -v
+```
+
+`native` targets the local NVIDIA GPUs. To build for another host, replace
+`native` with its architecture, for example `86` for an RTX 3070 or
+`"86;89"` for both an RTX 3070 and an RTX 4090. CUDA 13 requires Turing
+or newer. Use CUDA 12.9 for Maxwell, Pascal or Volta.
+
+Both CMake builds fetch the pinned `pos2-chip` and mdns sources.
+To use local copies, add `-DPOS2_CHIP_DIR=/path/to/pos2-chip` and
+`-DXCHPLOT2_MDNS_DIR=/path/to/mdns` when configuring. To run without
+installing, use `build-sycl/tools/xchplot2/xchplot2` or
+`build-cuda/tools/xchplot2/xchplot2`. The
+[development guide](CONTRIBUTING.md#building-and-running-tests) covers
+the additional test targets.
 
 ## AMD target selection
 
@@ -606,8 +696,28 @@ The first Ctrl-C or Ctrl-Break asks active work to stop safely; a second aborts.
 Single-member plotting drains the current plot; grouped construction can stop
 at a recovery checkpoint before the file is complete.
 The default config is `%APPDATA%\xchplot2\config.toml`.
-For the original CUDA implementation, see the
-[`cuda-only` Windows recipe](https://github.com/Jsewill/xchplot2/blob/cuda-only/INSTALL.md#windows).
+
+### Native CUDA on Windows
+
+Use PowerShell 7.3 or later in a Visual Studio 2022 x64 developer
+environment. Install the C++ desktop workload and Windows SDK, CUDA
+12.9.1, stable Rust for MSVC, CMake 3.26 or later, Ninja, Git and native
+Windows Perl. The first command builds static OpenSSL for this executable.
+
+```powershell
+./ci/release/build-openssl-windows.ps1 -StaticRuntime -BuildDir build-cuda/openssl
+$openssl = (Resolve-Path build-cuda/openssl/install).Path
+cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BACKEND=cuda `
+    -DCMAKE_CUDA_ARCHITECTURES=native "-DOPENSSL_ROOT_DIR:PATH=$openssl" `
+    -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_MSVC_STATIC_RT=ON
+cmake --build build-cuda --target xchplot2 --parallel 2
+cmake --install build-cuda --prefix "$HOME\xchplot2"
+& "$HOME\xchplot2\bin\xchplot2-cuda.exe" devices -v
+```
+
+For ARM64, use the ARM64 developer prompt and C++ tools, CUDA 13.4.2,
+and Rust's `stable-aarch64-pc-windows-msvc` toolchain. The Windows
+release builds use CMake 4.4. Cargo installation is Linux-only.
 
 ### Windows release packaging
 

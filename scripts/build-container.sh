@@ -9,6 +9,7 @@
 # Usage:
 #   ./scripts/build-container.sh                 # auto-detect
 #   ./scripts/build-container.sh --gpu nvidia    # force NVIDIA
+#   ./scripts/build-container.sh --backend cuda  # native NVIDIA build without AdaptiveCpp
 #   ./scripts/build-container.sh --gpu amd       # force AMD
 #   ./scripts/build-container.sh --gpu intel     # force Intel
 #   ./scripts/build-container.sh --gpu cpu       # CPU-only (AdaptiveCpp OpenMP)
@@ -22,6 +23,7 @@
 set -euo pipefail
 
 ENGINE=podman
+backend=sycl
 GPU=""
 cuda_arch=""
 amd_target=""
@@ -31,12 +33,13 @@ declare -a EXTRA_BUILD_ARGS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --gpu|--engine|--cuda-arch|--amd-target|--base-devel|--base-runtime|--jobs)
+        --gpu|--backend|--engine|--cuda-arch|--amd-target|--base-devel|--base-runtime|--jobs)
             if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
                 echo "$1 needs a value" >&2; exit 2
             fi
             case "$1" in
                 --gpu) GPU="$2" ;;
+                --backend) backend="$2" ;;
                 --engine) ENGINE="$2" ;;
                 --cuda-arch) cuda_arch="$2" ;;
                 --amd-target) amd_target="$2" ;;
@@ -55,6 +58,17 @@ while [[ $# -gt 0 ]]; do
         *) echo "unknown arg: $1" >&2; exit 1 ;;
     esac
 done
+
+case "$backend" in
+    sycl) ;;
+    cuda)
+        if [[ -n "$GPU" && "$GPU" != nvidia ]]; then
+            echo "--backend cuda requires --gpu nvidia or no --gpu option." >&2
+            exit 2
+        fi
+        GPU=nvidia ;;
+    *) echo "--backend requires sycl or cuda." >&2; exit 2 ;;
+esac
 
 # ── Detect vendor ───────────────────────────────────────────────────────────
 # Capture output first so `set -o pipefail` doesn't bite us — rocminfo and
@@ -118,6 +132,7 @@ fi
 case "$GPU" in
     nvidia)
         SERVICE=cuda
+        if [[ "$backend" == cuda ]]; then SERVICE=native-cuda; fi
         cuda_arch=${cuda_arch:-${detected_cuda_arch:-89}}
         if ! [[ "$cuda_arch" =~ ^[1-9][0-9]*(\;[1-9][0-9]*)*$ ]]; then
             echo "--cuda-arch requires a semicolon-separated list such as 61;86" >&2; exit 2

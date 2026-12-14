@@ -300,8 +300,10 @@ fn main() {
     // resolves automatic targets against the selected nvcc, including PTX.
     let cuda_arch = env::var("CUDA_ARCHITECTURES").ok().filter(|v| !v.is_empty())
         .or_else(|| env::var("CUDAARCHS").ok().filter(|v| !v.is_empty()));
-    let amd_gpu = amd_gpu_present();
-    let intel_gpu = detect_intel_gpu();
+    let native = cfg!(feature = "native-cuda");
+    let amd_gpu = !native && amd_gpu_present();
+    let intel_gpu = !native && detect_intel_gpu();
+    let capabilities = cuda_capabilities();
     let selection = cmake_build.join("target-selection.txt");
     if !command_runs("cmake") {
         let missing = preflight(false).join("\n  - ");
@@ -311,19 +313,23 @@ fn main() {
     }
     let mut select = Command::new("cmake");
     select.arg(format!("-DX2_HAVE_NVIDIA={}", nvidia_gpu_present()))
-        .arg(format!("-DX2_CUDA_CAPABILITIES={}", cuda_capabilities()))
+        .arg(format!("-DX2_CUDA_CAPABILITIES={capabilities}"))
         .arg(format!("-DX2_NVCC_MAJOR={}", detect_nvcc_major().unwrap_or(0)))
         .arg(format!("-DX2_HAVE_AMD={amd_gpu}"))
         .arg(format!("-DX2_HAVE_INTEL={intel_gpu}"))
         .arg(format!("-DX2_HAVE_NVCC={}", detect_nvcc()))
-        .arg(format!("-DX2_AMD_GFX={}", detect_amd_gfx().unwrap_or_default()))
+        .arg(format!("-DX2_AMD_GFX={}", if native { String::new() } else { detect_amd_gfx().unwrap_or_default() }))
         .arg(format!("-DX2_SELECTION_OUTPUT={}", selection.display()));
     if let Some(arch) = &cuda_arch {
         select.arg(format!("-DCMAKE_CUDA_ARCHITECTURES={arch}"));
     }
-    for var in ["ACPP_TARGETS", "XCHPLOT2_BUILD_CUDA"] {
-        if let Ok(value) = env::var(var) {
-            select.arg(format!("-D{var}={value}"));
+    if native {
+        select.arg("-DXCHPLOT2_BUILD_CUDA=ON");
+    } else {
+        for var in ["ACPP_TARGETS", "XCHPLOT2_BUILD_CUDA"] {
+            if let Ok(value) = env::var(var) {
+                select.arg(format!("-D{var}={value}"));
+            }
         }
     }
     let status = select.arg("-P").arg(manifest_dir.join("cmake/TargetSelection.cmake"))
@@ -335,9 +341,20 @@ fn main() {
     let build_cuda = values.next().expect("CUDA build selection").to_string();
     let nvidia_gpu = matches!(values.next(), Some("ON" | "true"));
     let detected_arch = values.next().filter(|value| !value.is_empty());
-    let cuda_arch = cuda_arch.as_deref().or(detected_arch);
-    println!("cargo:warning=xchplot2: ACPP_TARGETS={acpp_targets}");
-    println!("cargo:warning=xchplot2: XCHPLOT2_BUILD_CUDA={build_cuda}");
+    let mut cuda_arch = cuda_arch.as_deref().or(detected_arch);
+    if native {
+        println!("cargo:warning=xchplot2: native CUDA");
+        if cuda_arch.is_none() {
+            if capabilities.lines().any(|line| line.trim().parse::<f64>().is_ok()) {
+                panic!("No detected NVIDIA GPU is supported by this toolkit. Use a compatible CUDA version or set CUDA_ARCHITECTURES for a cross-build.");
+            }
+            cuda_arch = Some(if cfg!(target_arch = "aarch64") { "87" } else { "89" });
+            println!("cargo:warning=No NVIDIA GPU detected. Set CUDA_ARCHITECTURES to override the fallback target.");
+        }
+    } else {
+        println!("cargo:warning=xchplot2: ACPP_TARGETS={acpp_targets}");
+        println!("cargo:warning=xchplot2: XCHPLOT2_BUILD_CUDA={build_cuda}");
+    }
     if build_cuda == "ON" {
         if let Some(arches) = cuda_arch {
             println!("cargo:warning=xchplot2: CUDA target architectures: {arches}");
@@ -440,18 +457,23 @@ fn main() {
             "-S", manifest_dir.to_str().unwrap(),
             "-B", cmake_build.to_str().unwrap(),
             "-DCMAKE_BUILD_TYPE=Release",
-        ])
-        .arg(format!("-DACPP_TARGETS={acpp_targets}"))
-        .arg(format!("-DXCHPLOT2_BUILD_CUDA={build_cuda}"));
+        ]);
+    if native {
+        configure.arg("-DXCHPLOT2_BACKEND=cuda");
+    } else {
+        configure.arg("-DXCHPLOT2_BACKEND=sycl")
+            .arg(format!("-DACPP_TARGETS={acpp_targets}"))
+            .arg(format!("-DXCHPLOT2_BUILD_CUDA={build_cuda}"));
+        if let Ok(value) = env::var("WITH_LEVEL_ZERO_BACKEND") {
+            configure.arg(format!("-DWITH_LEVEL_ZERO_BACKEND={value}"));
+        } else {
+            configure.arg("-UWITH_LEVEL_ZERO_BACKEND");
+        }
+    }
     if let Some(arch) = cuda_arch {
         configure.arg(format!("-DCMAKE_CUDA_ARCHITECTURES={arch}"));
     } else {
         configure.arg("-UCMAKE_CUDA_ARCHITECTURES");
-    }
-    if let Ok(value) = env::var("WITH_LEVEL_ZERO_BACKEND") {
-        configure.arg(format!("-DWITH_LEVEL_ZERO_BACKEND={value}"));
-    } else {
-        configure.arg("-UWITH_LEVEL_ZERO_BACKEND");
     }
 
     // Hand CMake the exact nvcc preflight just validated. enable_language(CUDA)
@@ -520,7 +542,9 @@ fn main() {
         println!("cargo:rustc-link-lib=static=xchplot2_compute_network");
     }
     println!("cargo:rustc-link-lib=static=pos2_gpu_host");
-    println!("cargo:rustc-link-lib=static=pos2_gpu");
+    if !native {
+        println!("cargo:rustc-link-lib=static=pos2_gpu");
+    }
     println!("cargo:rustc-link-lib=static=pos2_keygen");
     println!("cargo:rustc-link-lib=static=fse");
     println!("cargo:rustc-link-lib=static=pos2_sha256");
@@ -536,59 +560,8 @@ fn main() {
         }
     }
 
-    // ---- AdaptiveCpp runtime ----
-    // The static archives produced by CMake reference hipsycl::rt::* symbols
-    // that live in libacpp-rt + libacpp-common (shared). CMake writes the
-    // exact lib directory to $cmake_build/acpp-prefix.txt during configure;
-    // honour that, then $ACPP_PREFIX / standard locations as fallbacks.
-    let acpp_lib_dir = std::fs::read_to_string(cmake_build.join("acpp-prefix.txt"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("ACPP_PREFIX").ok().map(|p| format!("{p}/lib")))
-        .or_else(|| env::var("AdaptiveCpp_ROOT").ok().map(|p| format!("{p}/lib")))
-        .unwrap_or_else(|| {
-            for guess in ["/opt/adaptivecpp/lib", "/usr/local/lib",
-                          "/usr/lib/x86_64-linux-gnu", "/usr/lib"] {
-                if std::path::Path::new(&format!("{guess}/libacpp-rt.so")).exists() {
-                    return guess.to_string();
-                }
-            }
-            "/opt/adaptivecpp/lib".to_string()
-        });
-    println!("cargo:rustc-link-search=native={acpp_lib_dir}");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{acpp_lib_dir}");
-    println!("cargo:rustc-link-lib=acpp-rt");
-    println!("cargo:rustc-link-lib=acpp-common");
-
-    // ---- LLVM OpenMP runtime (SYCL→OMP backend) ----
-    // AdaptiveCpp's OMP backend lowers SYCL nd_range kernels to OpenMP
-    // parallel loops. The compiled .o files reference libomp's runtime
-    // symbols (__kmpc_fork_call, __kmpc_global_thread_num, __kmpc_barrier,
-    // __kmpc_for_static_init_8u / _fini). cc / rust-lld don't auto-link
-    // libomp — pos2_gpu's SYCL TUs would then fail to link with
-    //
-    //   rust-lld: error: undefined symbol: __kmpc_fork_call
-    //
-    // Only fire on builds where ACPP_TARGETS includes "omp"; HIP and
-    // SSCP-with-CUDA backends translate to their own runtimes and don't
-    // need libomp at link time.
-    //
-    // Locations:
-    //   Ubuntu/Debian (apt libomp-18-dev): /usr/lib/llvm-18/lib/libomp.so
-    //   Arch (pacman openmp):              /usr/lib/libomp.so
-    //   AdaptiveCpp install (bundled):     $ACPP_PREFIX/lib/libomp.so
-    if acpp_targets.split(';').any(|t| t.trim() == "omp") {
-        for guess in ["/usr/lib/llvm-18/lib", "/usr/lib/llvm-19/lib",
-                      "/usr/lib/llvm-20/lib", "/usr/lib"] {
-            if std::path::Path::new(&format!("{guess}/libomp.so")).exists()
-                || std::path::Path::new(&format!("{guess}/libomp.so.5")).exists() {
-                println!("cargo:rustc-link-search=native={guess}");
-                println!("cargo:rustc-link-arg=-Wl,-rpath,{guess}");
-                break;
-            }
-        }
-        println!("cargo:rustc-link-lib=omp");
+    if !native {
+        link_adaptivecpp(&cmake_build, &acpp_targets);
     }
 
     // ---- CUDA runtime ----
@@ -688,6 +661,138 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
     }
 
+    if !native {
+        link_hip(&acpp_targets);
+    }
+
+    // C++ stdlib + POSIX bits the static libs (Rust std + pthread inside
+    // pos2_keygen, std::async + std::thread in pos2_gpu_host) reach for.
+    println!("cargo:rustc-link-lib=stdc++");
+    println!("cargo:rustc-link-lib=pthread");
+    println!("cargo:rustc-link-lib=dl");
+    println!("cargo:rustc-link-lib=m");
+    println!("cargo:rustc-link-lib=rt");
+
+    // ---- rebuild triggers ----
+    if native {
+        println!("cargo:rerun-if-changed=backends/cuda");
+    }
+    for p in &[
+        "src", "tools", "keygen-rs/src", "keygen-rs/include", "keygen-rs/Cargo.toml",
+        "keygen-rs/Cargo.lock", "CMakeLists.txt", "cmake", "contrib", "build.rs",
+        "ci/release/adaptivecpp-level-zero-events.patch",
+        "ci/release/adaptivecpp-level-zero-event-lifetime.patch",
+    ] {
+        println!("cargo:rerun-if-changed={p}");
+    }
+    // CMake refreshes the embedded revision on every build. Run it again when
+    // a checkout advances even if no compiler input changed in that commit.
+    if manifest_dir.join(".git").exists() {
+        for name in ["HEAD", "index", "packed-refs", "refs"] {
+            if let Ok(output) = Command::new("git").current_dir(&manifest_dir)
+                .args(["rev-parse", "--git-path", name]).output() {
+                if output.status.success() {
+                    let path = String::from_utf8_lossy(&output.stdout);
+                    let path = manifest_dir.join(path.trim());
+                    if path.exists() {
+                        println!("cargo:rerun-if-changed={}", path.display());
+                    }
+                }
+            }
+        }
+    }
+    // Every env var read anywhere in this script must appear here, or a
+    // user flipping it (e.g. XCHPLOT2_BUILD_CUDA=OFF after a failed
+    // build) silently keeps the stale configuration.
+    for var in &[
+        "CMAKE_BUILD_PARALLEL_LEVEL",
+        "CUDA_ARCHITECTURES",
+        "CUDAARCHS",
+        "CUDAToolkit_ROOT",
+        "PATH",
+        "CUDA_PATH",
+        "CUDA_HOME",
+        "ACPP_TARGETS",
+        "ACPP_PREFIX",
+        "AdaptiveCpp_ROOT",
+        "ROCM_PATH",
+        "XCHPLOT2_BUILD_CUDA",
+        "WITH_LEVEL_ZERO_BACKEND",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+}
+
+/// The canonical (symlink-resolved) toolkit root of the nvcc find_nvcc()
+/// resolved — i.e. the parent of its bin/ dir. That root's lib subdirs hold
+/// the libcudart_static.a matching what nvcc compiled the .o against.
+///
+/// Returns None if no nvcc is reachable — caller falls back to the
+/// legacy /opt/cuda / /usr/local/cuda probe.
+fn nvcc_canonical_toolkit_root() -> Option<String> {
+    let real = std::fs::canonicalize(find_nvcc()?).ok()?;
+    let toolkit = real.parent().and_then(|bin| bin.parent())?;
+    toolkit.to_str().map(String::from)
+}
+
+fn link_adaptivecpp(cmake_build: &Path, acpp_targets: &str) {
+    // ---- AdaptiveCpp runtime ----
+    // The static archives produced by CMake reference hipsycl::rt::* symbols
+    // that live in libacpp-rt + libacpp-common (shared). CMake writes the
+    // exact lib directory to $cmake_build/acpp-prefix.txt during configure;
+    // honour that, then $ACPP_PREFIX / standard locations as fallbacks.
+    let acpp_lib_dir = std::fs::read_to_string(cmake_build.join("acpp-prefix.txt"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("ACPP_PREFIX").ok().map(|p| format!("{p}/lib")))
+        .or_else(|| env::var("AdaptiveCpp_ROOT").ok().map(|p| format!("{p}/lib")))
+        .unwrap_or_else(|| {
+            for guess in ["/opt/adaptivecpp/lib", "/usr/local/lib",
+                          "/usr/lib/x86_64-linux-gnu", "/usr/lib"] {
+                if std::path::Path::new(&format!("{guess}/libacpp-rt.so")).exists() {
+                    return guess.to_string();
+                }
+            }
+            "/opt/adaptivecpp/lib".to_string()
+        });
+    println!("cargo:rustc-link-search=native={acpp_lib_dir}");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{acpp_lib_dir}");
+    println!("cargo:rustc-link-lib=acpp-rt");
+    println!("cargo:rustc-link-lib=acpp-common");
+
+    // ---- LLVM OpenMP runtime (SYCL→OMP backend) ----
+    // AdaptiveCpp's OMP backend lowers SYCL nd_range kernels to OpenMP
+    // parallel loops. The compiled .o files reference libomp's runtime
+    // symbols (__kmpc_fork_call, __kmpc_global_thread_num, __kmpc_barrier,
+    // __kmpc_for_static_init_8u / _fini). cc / rust-lld don't auto-link
+    // libomp — pos2_gpu's SYCL TUs would then fail to link with
+    //
+    //   rust-lld: error: undefined symbol: __kmpc_fork_call
+    //
+    // Only fire on builds where ACPP_TARGETS includes "omp"; HIP and
+    // SSCP-with-CUDA backends translate to their own runtimes and don't
+    // need libomp at link time.
+    //
+    // Locations:
+    //   Ubuntu/Debian (apt libomp-18-dev): /usr/lib/llvm-18/lib/libomp.so
+    //   Arch (pacman openmp):              /usr/lib/libomp.so
+    //   AdaptiveCpp install (bundled):     $ACPP_PREFIX/lib/libomp.so
+    if acpp_targets.split(';').any(|t| t.trim() == "omp") {
+        for guess in ["/usr/lib/llvm-18/lib", "/usr/lib/llvm-19/lib",
+                      "/usr/lib/llvm-20/lib", "/usr/lib"] {
+            if std::path::Path::new(&format!("{guess}/libomp.so")).exists()
+                || std::path::Path::new(&format!("{guess}/libomp.so.5")).exists() {
+                println!("cargo:rustc-link-search=native={guess}");
+                println!("cargo:rustc-link-arg=-Wl,-rpath,{guess}");
+                break;
+            }
+        }
+        println!("cargo:rustc-link-lib=omp");
+    }
+}
+
+fn link_hip(acpp_targets: &str) {
     // ---- HIP runtime ----
     // When ACPP_TARGETS is "hip:gfxXXXX", AdaptiveCpp's HIP backend
     // compiles SYCL kernels into HIP fat binaries whose host-side
@@ -758,70 +863,4 @@ fn main() {
             println!("cargo:rustc-link-lib=amdhip64");
         }
     }
-
-    // C++ stdlib + POSIX bits the static libs (Rust std + pthread inside
-    // pos2_keygen, std::async + std::thread in pos2_gpu_host) reach for.
-    println!("cargo:rustc-link-lib=stdc++");
-    println!("cargo:rustc-link-lib=pthread");
-    println!("cargo:rustc-link-lib=dl");
-    println!("cargo:rustc-link-lib=m");
-    println!("cargo:rustc-link-lib=rt");
-
-    // ---- rebuild triggers ----
-    for p in &[
-        "src", "tools", "keygen-rs/src", "keygen-rs/include", "keygen-rs/Cargo.toml",
-        "keygen-rs/Cargo.lock", "CMakeLists.txt", "cmake", "contrib", "build.rs",
-        "ci/release/adaptivecpp-level-zero-events.patch",
-        "ci/release/adaptivecpp-level-zero-event-lifetime.patch",
-    ] {
-        println!("cargo:rerun-if-changed={p}");
-    }
-    // CMake refreshes the embedded revision on every build. Run it again when
-    // a checkout advances even if no compiler input changed in that commit.
-    if manifest_dir.join(".git").exists() {
-        for name in ["HEAD", "index", "packed-refs", "refs"] {
-            if let Ok(output) = Command::new("git").current_dir(&manifest_dir)
-                .args(["rev-parse", "--git-path", name]).output() {
-                if output.status.success() {
-                    let path = String::from_utf8_lossy(&output.stdout);
-                    let path = manifest_dir.join(path.trim());
-                    if path.exists() {
-                        println!("cargo:rerun-if-changed={}", path.display());
-                    }
-                }
-            }
-        }
-    }
-    // Every env var read anywhere in this script must appear here, or a
-    // user flipping it (e.g. XCHPLOT2_BUILD_CUDA=OFF after a failed
-    // build) silently keeps the stale configuration.
-    for var in &[
-        "CMAKE_BUILD_PARALLEL_LEVEL",
-        "CUDA_ARCHITECTURES",
-        "CUDAARCHS",
-        "CUDAToolkit_ROOT",
-        "PATH",
-        "CUDA_PATH",
-        "CUDA_HOME",
-        "ACPP_TARGETS",
-        "ACPP_PREFIX",
-        "AdaptiveCpp_ROOT",
-        "ROCM_PATH",
-        "XCHPLOT2_BUILD_CUDA",
-        "WITH_LEVEL_ZERO_BACKEND",
-    ] {
-        println!("cargo:rerun-if-env-changed={var}");
-    }
-}
-
-/// The canonical (symlink-resolved) toolkit root of the nvcc find_nvcc()
-/// resolved — i.e. the parent of its bin/ dir. That root's lib subdirs hold
-/// the libcudart_static.a matching what nvcc compiled the .o against.
-///
-/// Returns None if no nvcc is reachable — caller falls back to the
-/// legacy /opt/cuda / /usr/local/cuda probe.
-fn nvcc_canonical_toolkit_root() -> Option<String> {
-    let real = std::fs::canonicalize(find_nvcc()?).ok()?;
-    let toolkit = real.parent().and_then(|bin| bin.parent())?;
-    toolkit.to_str().map(String::from)
 }
