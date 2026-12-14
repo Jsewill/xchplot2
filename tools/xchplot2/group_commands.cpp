@@ -66,7 +66,8 @@ void command_usage(std::string_view command)
     if (command == "pause" || command == "drain" || command == "resume" || command == "retire")
     {
         std::cout << "Usage: xchplot2 " << command << " [DIR | --manifest FILE] [--destination DIR]...\n";
-        if (command == "resume") std::cout << pos2gpu::plot_format_warning << pos2gpu::replot_warning;
+        if (command == "resume" || command == "retire") std::cout << pos2gpu::plot_format_warning;
+        if (command == "resume") std::cout << pos2gpu::replot_warning;
         return;
     }
     if (command == "fill")
@@ -449,12 +450,12 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
         auto args = command_arguments(command, tokens, configured_delete_ahead);
         // A saved replot can be selected by a destination or plan alone.
         // Warn before starting the dashboard or opening the job for writing.
-        if ((command == "plan" || command == "fill" || command == "grow" || command == "resume") &&
+        if ((command == "plan" || command == "fill" || command == "grow" || args.control_starts_work()) &&
             !args.replot_status && !args.inventory && !args.metadata_only && !args.assess_jobs && !args.calibrate &&
             !(args.plan_only && args.quiet))
         {
             std::cerr << '[' << command << "] " << plot_format_warning;
-            if (command != "grow") std::cerr << replot_warning;
+            if (command == "plan" || command == "fill" || command == "resume") std::cerr << replot_warning;
         }
         args.program = program;
         args.command_started = started;

@@ -206,10 +206,16 @@ the exact destination path for drive B before running this command.
 xchplot2 retire /disk-a/plots --destination /disk-b/plots
 ```
 
-Available started files finish before detachment. A missing destination can
-be detached, but its outstanding storage and farming grants remain reserved until it returns and acknowledges retirement under its
-native writer lock. Remaining members can spend their existing grants; they
-cannot enlarge or reshape shared allocations while that obligation is unfenced.
+On an idle job, `retire` can restart plotting to finish a partial file
+before detaching the drive. Those plots work on testnet11 and will not be
+valid on mainnet. Add `--policy-only` to record the request without
+starting an idle job.
+
+A missing destination can be detached, but its outstanding storage and
+farming grants remain reserved until it returns and acknowledges
+retirement under its native writer lock. Remaining members can spend
+their existing grants. They cannot enlarge or reshape shared allocations
+while that obligation is unfenced.
 Status distinguishes requested retirement, detachment, acknowledgement and
 reclamation. After reclamation, the retired metadata remains a fixed historical
 record. `resume` never rejoins a detached destination. A fully retired job cannot

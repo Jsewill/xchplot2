@@ -1788,6 +1788,9 @@ int main(int argc, char** argv)
         auto const [action_help_code, action_help] = capture({action, "--config", config.string(), "--help"});
         assert(action_help_code == 0 && action_help.find("--destination") != std::string::npos && action_help.find("--construction") == std::string::npos);
         assert(action_help.find("--policy-only") != std::string::npos && action_help.find("Without --destination") != std::string::npos);
+        bool const starts_work = std::string_view(action) == "resume" || std::string_view(action) == "retire";
+        assert((action_help.find("will not be valid on Chia mainnet") != std::string::npos) == starts_work);
+        assert((action_help.find("permanently delete old plots") != std::string::npos) == (std::string_view(action) == "resume"));
         assert(cli({action, "--config", config.string(), other.string(), "--destination", other.string(), "--destination", third.string()}) == 0);
         assert(last_group_options.farm_action == action && last_group_options.target == other &&
             last_group_options.directory_farm && last_group_options.resume && !last_group_options.resume_set &&

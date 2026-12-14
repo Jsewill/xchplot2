@@ -31120,7 +31120,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
     discovery_scopes.insert(discovery_scopes.end(), args.positional_mount_roots.begin(), args.positional_mount_roots.end());
     for (auto& root : discovery_scopes) root = file_io::resolved_path(root);
     bool const control_command = !args.farm_action.empty();
-    bool const start_control = (args.farm_action == "resume" || args.farm_action == "retire") && !args.policy_only;
+    bool const start_control = args.control_starts_work();
     bool const automatic = args.command == "fill" && !args.resume_set && args.from_plan.empty() &&
         args.farm_action.empty() && !args.cancel_update;
     bool const independent_requested = args.allow_missing;

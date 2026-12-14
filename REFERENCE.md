@@ -199,7 +199,7 @@ job** unless you select destinations with `--destination DIR`.
 | `pause DIR` | Stop at a safe checkpoint. |
 | `drain DIR` | Finish started files and avoid starting more. |
 | `resume DIR` | Allow paused or drained work to continue. Starts the job if idle. |
-| `retire DIR --destination PATH` | Detach a destination while keeping its files. `resume` cannot undo retirement. |
+| `retire DIR --destination PATH` | Finish started files and detach a destination, keeping its plots. Use `--policy-only` to leave an idle job stopped. `resume` cannot undo retirement. |
 
 [Change a saved plan](guides/manage-a-fill.md#change-a-saved-plan) · [Control a single drive](guides/manage-a-fill.md#pause-drain-or-resume-work) · [Recovery options](guides/troubleshooting.md)
 

@@ -116,6 +116,11 @@ struct GroupOptions : GroupComputeOptions
     std::string farming_alternative;
     std::vector<std::string> farming_resource_settings;
     bool policy_only = false, upgrade_job = false;
+    bool control_starts_work() const
+    {
+        // Retirement may need to finish partially constructed files.
+        return !policy_only && (farm_action == "resume" || farm_action == "retire");
+    }
     std::vector<std::filesystem::path> action_destinations;
     std::optional<std::string> replot_verification;
     std::optional<std::string> replot_confirmation;

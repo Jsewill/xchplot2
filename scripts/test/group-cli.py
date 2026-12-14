@@ -34,9 +34,9 @@ replot_rpc_fixture = fixtures["replot_rpc_fixture"]
 
 def check_quiet_plot_warning(result, command):
     # Quiet previews stay silent. Plotting keeps only the compatibility warning
-    # and, for fills that can resume a saved replot, the deletion warning.
+    # and, for commands that can resume a saved replot, the deletion warning.
     expected = [f"[{command}] WARNING: This format works on testnet11. These plots will not be valid on Chia mainnet."]
-    if command == "fill":
+    if command in ("fill", "resume"):
         expected.append("Replotting can permanently delete old plots. Keep mainnet plots out of replot jobs.")
     assert result.stderr.splitlines() == expected, result.stderr
 
@@ -666,7 +666,8 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
         unavailable = run("fill", job, "--resume", *external, code=2)
         assert "scratch directory is unavailable" in unavailable.stderr
         for action, intent in (("pause", "paused"), ("drain", "draining"), ("resume", "active"), ("retire", "retired")):
-            run(action, job, "--policy-only", "--quiet")
+            saved = run(action, job, "--policy-only", "--quiet")
+            assert not saved.stderr
             assert json.loads(run("status", job, "--json").stdout)["control"] == intent
             assert not policy.exists() and not list(moved.iterdir()) and not list(job.glob("*.gplot*"))
     finally:
@@ -1426,11 +1427,25 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     run("pause", controlled, "--quiet")
     # Resume starts the default construction workspace; the earlier fill's
     # small window/checkpoint overrides are not saved execution settings.
-    run("resume", controlled, "-M", "2G", "--quiet")
+    resumed = run("resume", controlled, "-M", "2G", "--quiet")
+    check_quiet_plot_warning(resumed, "resume")
     paths = sorted(controlled.glob("*.gplot"))
     assert sum(header(path)[3] for path in paths) == 2 and digest(existing) == existing_hash
     for path in paths:
         verify(path)
+
+    # Retiring an idle drive can finish a partially constructed group.
+    partial = root / "retire unfinished group"
+    partial.mkdir()
+    run("fill", partial, *runtime, "-k", 18,
+        "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
+        "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet", point="published", code=86)
+    assert not list(partial.glob("*.gplot")) and list(partial.glob("*.gplot.partial"))
+    retired = run("retire", partial, "-M", "2G", "--quiet")
+    check_quiet_plot_warning(retired, "retire")
+    completed, = partial.glob("*.gplot")
+    assert header(completed)[3] == 3
+    verify(completed)
 
     terminal_added = root / "terminal add candidate"
     terminal_added.mkdir()
