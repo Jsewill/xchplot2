@@ -85,7 +85,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - '{CMakeLists.txt,Cargo.toml,Cargo.lock,build.rs,src/main.rs}'
               - 'cmake/{TargetSelection,CudaArchitectures,AdaptiveCppDependencies,Install}.cmake'
-              - 'backends/cuda/{Cargo.toml,CudaArchitectures.cmake}'
+              - 'backends/cuda/{Cargo.toml,CudaArchitectures.cmake,build.rs,src/main.rs}'
               - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
               - 'scripts/build-container.sh'
               - 'scripts/install-deps.sh'

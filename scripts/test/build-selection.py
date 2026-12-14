@@ -264,9 +264,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert metadata["workspace_default_members"] == [packages["xchplot2"]["id"]]
                 for name, package in packages.items():
                     assert package["version"] == packages["xchplot2"]["version"]
+                    directory = Path(package["manifest_path"]).parent
                     binary, = (t for t in package["targets"] if t["kind"] == ["bin"])
                     assert binary["name"] == name
-                    assert Path(binary["src_path"]).resolve() == ROOT / "src/main.rs"
+                    assert Path(binary["src_path"]).resolve() == directory / "src/main.rs"
+                    builder, = (t for t in package["targets"] if t["kind"] == ["custom-build"])
+                    assert Path(builder["src_path"]).resolve() == directory / "build.rs"
             build_script = work / "cargo-build-script"
             subprocess.run(["rustc", "--edition=2021", ROOT / "build.rs", "-o", build_script], check=True)
             configure_args = probes / "configure-args"
@@ -293,6 +296,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
             # Native CUDA shares the architecture policy but must not pick up
             # SYCL settings (even when inherited from a previous build).
+            subprocess.run(["rustc", "--edition=2021", ROOT / "backends/cuda/build.rs", "-o", build_script], check=True)
             cargo_env.update(CARGO_PKG_NAME="xchplot2-cuda", CARGO_MANIFEST_DIR=str(ROOT / "backends/cuda"),
                              ACPP_TARGETS="hip:gfx1100", XCHPLOT2_BUILD_CUDA="OFF")
             for devices, override, expected in [("6.1\n8.6\n", "", "86"), ("6.1\n", "", None),

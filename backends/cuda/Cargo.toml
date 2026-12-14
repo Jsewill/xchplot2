@@ -6,8 +6,3 @@ license.workspace = true
 repository.workspace = true
 description = "Native NVIDIA CUDA build of xchplot2"
 publish = false
-build = "../../build.rs"
-
-[[bin]]
-name = "xchplot2-cuda"
-path = "../../src/main.rs"

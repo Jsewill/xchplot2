@@ -6,6 +6,8 @@ on:
       - .github/workflows/release.yml
       - CMakeLists.txt
       - backends/cuda/**
+      - '!backends/cuda/Cargo.toml'
+      - '!backends/cuda/**/*.rs'
       - scripts/build-release-cuda.sh
       - scripts/build-release-cuda.ps1
       - LICENSE
@@ -145,6 +147,8 @@ jobs:
               - '!ci/release/rust-toolchain'
             cuda:
               - 'backends/cuda/**'
+              - '!backends/cuda/Cargo.toml'
+              - '!backends/cuda/**/*.rs'
               - 'ci/release/cuda/**'
               - 'scripts/build-release-cuda.*'
             shared:
