@@ -31,6 +31,10 @@ header = fixtures["header"]
 private_record = fixtures["private_record"]
 replot_rpc_fixture = fixtures["replot_rpc_fixture"]
 
+# Controls that start idle jobs select devices afresh and have no --devices
+# option. Use the same CPU-only host for their output checks as for previews.
+CPU_ENVIRONMENT = {"ACPP_VISIBILITY_MASK": "omp", "CUDA_VISIBLE_DEVICES": ""}
+
 
 def check_quiet_plot_warning(result, command):
     # Quiet previews stay silent. Plotting keeps only the compatibility warning
@@ -847,21 +851,20 @@ def check_farm_guided_plans(run, command, verify, root):
     assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
     # A fresh automatic fill on a CPU-only host must price the same local
     # producer, even if the single NUMA node needs no private worker service.
-    cpu_environment = {"ACPP_VISIBILITY_MASK": "omp", "CUDA_VISIBLE_DEVICES": ""}
     pool = root / "CPU-only preview pool"
     automatic = [directory, "--compute-directory", pool, "--max-total-members", 1, "--workers", 1,
                  "--member-storage", "raw", "-k", 18, "--capacity-bytes", "64M", "-M", "16M"]
     for compute in ([], ["--compute", "off"]):
         for action in (["plan"], ["fill", "--plan-only"]):
-            plan = json.loads(run(*action, *automatic, *compute, "--json", code=2, environment=cpu_environment).stdout)
+            plan = json.loads(run(*action, *automatic, *compute, "--json", code=2, environment=CPU_ENVIRONMENT).stdout)
             assert plan["farming_feasible"] and not plan["feasible"] and plan["construction_ram"] == "insufficient", plan
         refused = run("fill", *automatic, *compute, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
-                      code=2, environment=cpu_environment)
+                      code=2, environment=CPU_ENVIRONMENT)
         assert "--max-host-ram" in refused.stderr and not list(directory.iterdir()) and not pool.exists()
     remote = json.loads(run("plan", *automatic, "-k", 28, "-M", "256M", "--capacity-bytes", "4G",
-                            "--json", environment=cpu_environment).stdout)
+                            "--json", environment=CPU_ENVIRONMENT).stdout)
     assert remote["feasible"] and remote["construction_ram"] == "local-insufficient" and not pool.exists(), remote
-    guidance = run("plan", *automatic, "-k", 28, "-M", "256M", "--capacity-bytes", "4G", environment=cpu_environment).stdout
+    guidance = run("plan", *automatic, "-k", 28, "-M", "256M", "--capacity-bytes", "4G", environment=CPU_ENVIRONMENT).stdout
     assert "needs a pool worker or more local RAM" in guidance and "compute join" in guidance and not pool.exists()
     if sys.platform.startswith("linux"):
         import resource
@@ -1427,7 +1430,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     run("pause", controlled, "--quiet")
     # Resume starts the default construction workspace; the earlier fill's
     # small window/checkpoint overrides are not saved execution settings.
-    resumed = run("resume", controlled, "-M", "2G", "--quiet")
+    resumed = run("resume", controlled, "-M", "2G", "--quiet", environment=CPU_ENVIRONMENT)
     check_quiet_plot_warning(resumed, "resume")
     paths = sorted(controlled.glob("*.gplot"))
     assert sum(header(path)[3] for path in paths) == 2 and digest(existing) == existing_hash
@@ -1441,7 +1444,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
         "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet", point="published", code=86)
     assert not list(partial.glob("*.gplot")) and list(partial.glob("*.gplot.partial"))
-    retired = run("retire", partial, "-M", "2G", "--quiet")
+    retired = run("retire", partial, "-M", "2G", "--quiet", environment=CPU_ENVIRONMENT)
     check_quiet_plot_warning(retired, "retire")
     completed, = partial.glob("*.gplot")
     assert header(completed)[3] == 3
