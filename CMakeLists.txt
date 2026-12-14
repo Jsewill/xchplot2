@@ -24,6 +24,11 @@ include(cmake/Pos2CpuInstructions.cmake)
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
 endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    # Both the controller and worker tests can exceed the COFF section limit,
+    # especially on ARM64. Apply this only to cl.exe, never to nvcc or Clang.
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/bigobj>")
+endif()
 
 if(WIN32 AND NOT MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
    CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
