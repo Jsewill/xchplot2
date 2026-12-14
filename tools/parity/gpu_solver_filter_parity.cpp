@@ -62,6 +62,23 @@ void check(pos2gpu::GpuSolverFilter& gpu, uint8_t k)
         }
     };
     check_dense(direct, begin, end);
+    if (k == 28) {
+        // Leave holes before the gather boundary. The next group may not
+        // fit even though a few output slots in the first batch are free.
+        ProofCore reference(direct);
+        auto const skipped = reference.hashing.g(begin);
+        mask[skipped >> 5] &= ~(1u << (skipped & 31));
+        gpu.filter(direct.get_plot_id().span(), k, 0, mask, begin, end, xs, hashes);
+        size_t at = 0;
+        for (uint32_t x = begin; x < end; ++x) {
+            auto const hash = reference.hashing.g(x);
+            if (hash == skipped) continue;
+            if (xs.at(at) != x || hashes.at(at) != hash)
+                throw std::runtime_error("GPU candidate list shifted at a partial gather boundary");
+            ++at;
+        }
+        if (at != xs.size() || at != hashes.size()) throw std::runtime_error("unexpected partial gather length");
+    }
     pos2gpu::request_cancel();
     try {
         gpu.filter(direct.get_plot_id().span(), k, 0, mask, begin, end, xs, hashes);

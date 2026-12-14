@@ -78,6 +78,7 @@ struct BatchResult {
     // warmup exclusion and the drain tail are invisible once merged. See
     // BenchStats.hpp.
     std::vector<WorkerTimeline> workers;
+    std::vector<PlotStageTimes> stages;  // Per-slice benchmark samples before forming the worker timeline.
     // Which pipeline this slice ran — "pool", a streaming tier name, or "cpu".
     // Set by run_batch_slice and copied into the WorkerTimeline above; see the
     // field there for why a caller needs it.
@@ -96,7 +97,7 @@ struct BatchResult {
 //                       counts how many skipped this way
 //   device_ids        — explicit list of GPU device ids to use. When empty
 //                       and use_all_devices is false, run on a single
-//                       device picked by the default SYCL gpu_selector_v
+//                       device picked by the backend
 //                       (zero-configuration, pre-multi-GPU behavior).
 //                       With multiple ids, the batch is spread across
 //                       workers — one thread per device, each with its
@@ -162,6 +163,7 @@ inline constexpr int kCpuWorkersMax  = -2;  // as many as fit in RAM, capped at 
 
 struct BatchOptions {
     bool verbose           = false;
+    bool measure_stages    = false;
     group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;
     // A command which presents published paths uses the same terminal as its progress renderer.
@@ -270,7 +272,7 @@ struct BatchOptions {
     int pipeline_depth = 2;
     // When true and shard_plot is on, the distributed sorts route data
     // via direct device-to-device memcpy (Peer transport). On NVLink
-    // hosts this stays on the fabric; on PCIe-only hosts the SYCL/CUDA
+    // hosts this stays on the fabric; on PCIe-only hosts the selected
     // backend resolves D2D as an implicit single host bounce, which is
     // still ~one fewer copy than the explicit two-bounce HostBounce
     // path. Equivalent on a single-GPU dev box (peer-on-same-context =
@@ -354,7 +356,7 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        std::string*        gate_note = nullptr,
                                        std::vector<std::string>* rejected = nullptr);
 
-// Check each GPU on a separate thread because its SYCL queue is thread-local.
+// Check each GPU on a separate thread because the device binding is thread-local.
 // The lookup returns current usable bytes and the required backend-specific
 // tier peak. CPU workers pass through, and each rejected GPU gets a reason.
 std::vector<int> usable_batch_devices(BatchOptions const& opts, std::vector<int> const& device_ids,

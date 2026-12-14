@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace group_grow
 {
@@ -17,6 +20,10 @@ class CodecScheduler;
 struct WorkerStatus;
 struct WorkerTaskAdmission;
 namespace worker_detail { struct RetryHandle; class TaskRegistry; }
+
+// Uses the same quiet interval and sensors as an idle-only worker, without
+// opening a pool or offering resources. A missing reading is not idle.
+std::function<std::optional<bool>()> local_idle_probe(std::vector<std::string> const& adapters);
 
 class WorkerTaskTimeout : public std::runtime_error
 {
@@ -236,6 +243,8 @@ struct WorkerGenerationPrior
     std::chrono::seconds remaining{};
     unsigned samples = 0;
     uint64_t oldest_utc = 0;
+    static std::string profile(std::string const& owner, WorkerTaskObservation const& task,
+        pool::GenerationRoute const& route, uint64_t ingress_bytes_per_second);
 };
 using WorkerGenerationCalibration = std::function<WorkerGenerationPrior(WorkerTaskObservation const&,
     pool::GenerationRoute const&, uint64_t compute_ns_per_member, uint64_t wire_ns_per_member)>;

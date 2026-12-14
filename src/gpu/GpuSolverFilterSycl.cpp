@@ -55,9 +55,9 @@ struct GpuSolverFilter::Impl {
         check_gpu_output("GPU solver filter");
     }
     void generate(std::span<uint8_t const, 32> id, unsigned k, uint64_t begin, uint64_t end,
-                  uint32_t* hashes, uint32_t* xs)
+                  uint32_t* hashes)
     {
-        launch_xs_gen_range(make_keys(id.data()), hashes, xs, begin, end, int(k), 0, *queue);
+        launch_xs_hash_range(make_keys(id.data()), hashes, begin, end, int(k), *queue);
     }
     void mark(uint32_t const* hashes, size_t n, uint32_t const* mask, unsigned shift,
               uint32_t* flags, uint32_t* counts, size_t groups)

@@ -26,7 +26,7 @@
 #include "host/MultiGpuShardBufferPool.hpp"  // batch-amortised buffer reuse
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/TempFile.hpp"  // resolve_dir / dir_is_ram_backed — spill temp-dir guard
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #include "gpu/DeviceIds.hpp"  // kCpuDeviceId for the --cpu device-list mixin
 #include "host/NumaTopology.hpp"  // CPU-node enumeration + per-worker pinning
 #include "gpu/SyclBackend.hpp"  // sycl_backend::queue, set_current_device_id
@@ -175,6 +175,7 @@ struct WorkItem {
     GpuPipelineResult result;
     GpuWriterWindow::Transfer transfer;
     double generate_seconds = 0;
+    double slot_wait_seconds = 0;
     double before_slot_seconds = 0;
     double before_shared_slot_seconds = 0;
     size_t            index = 0;
@@ -1081,10 +1082,12 @@ std::size_t record_plot_completion(BatchResult& res,
                                    BatchProgress& live,
                                    int slot,
                                    BatchEntry const& entry,
-                                   BatchOptions const& opts)
+                                   BatchOptions const& opts,
+                                   PlotStageTimes const* stages = nullptr)
 {
     res.bytes_written += plot_bytes;
     res.completion_seconds.push_back(completion_offset_s);
+    if (stages) res.stages.push_back(*stages);
 
     LiveWorker& w = live.workers[static_cast<std::size_t>(slot)];
     std::size_t const n = w.written.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1565,13 +1568,14 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             live_claim(live, worker_id, t_start);
             try {
                 if (skip_existing(i, res, t_start)) continue;
-                std::uint64_t const plot_bytes =
-                    run_one_plot_cpu(entries[i], opts, lanes);
+                PlotStageTimes sample;
+                auto* stages = opts.measure_stages ? &sample : nullptr;
+                std::uint64_t const plot_bytes = run_one_plot_cpu(entries[i], opts, lanes, stages);
                 ++res.plots_written;
                 double const completion_offset = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_start).count();
                 std::size_t const done_now = record_plot_completion(
-                    res, plot_bytes, completion_offset, live, worker_id, entries[i], opts);
+                    res, plot_bytes, completion_offset, live, worker_id, entries[i], opts, stages);
                 if (opts.verbose) {
                     std::fprintf(stderr,
                         "%s plot %zu done: %s\n",
@@ -2251,6 +2255,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
 
     // A one-slot ring still needs a queue that can accept the completed plot.
     bool const observe_layout = trial.tracking();
+    bool const time_producer = observe_layout || opts.measure_stages;
     double const setup_seconds = std::chrono::duration<double>(Clock::now() - setup_start).count();
     Channel chan(static_cast<std::size_t>(
         std::max(1, num_pinned_slots - 1)));
@@ -2292,8 +2297,15 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 auto const full_path = output_filename(item.entry);
                 bool transferring = item.transfer.valid();
                 try {
+                    PlotStageTimes sample;
+                    auto* stages = opts.measure_stages ? &sample : nullptr;
+                    auto const waiting = stages && transferring ? Clock::now() : Clock::time_point{};
                     auto const fragments = transferring ? item.transfer.get() : item.result.fragments();
+                    if (stages && transferring)
+                        sample.transfer_wait = std::chrono::duration<double>(Clock::now() - waiting).count();
                     transferring = false;
+                    sample.generation = item.generate_seconds;
+                    sample.slot_wait = item.slot_wait_seconds;
                     auto const writing = observe_layout ? Clock::now() : Clock::time_point{};
                     std::filesystem::create_directories(private_storage_path(io::native_path(item.entry.out_dir), true));
 
@@ -2302,13 +2314,13 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     std::uint64_t const plot_bytes = write_plot_file_parallel(
                         full_path,
                         fragments,
-                        item.entry, 0, {}, opts.on_plot_visible);
+                        item.entry, 0, {}, opts.on_plot_visible, stages);
 
                     ++plots_done;
                     double const completion_offset = std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - t_start).count();
                     std::size_t const done_now = record_plot_completion(
-                        res, plot_bytes, completion_offset, live, worker_id, item.entry, opts);
+                        res, plot_bytes, completion_offset, live, worker_id, item.entry, opts, stages);
                     if (observe_layout)
                         trial.observe(item.entry.out_dir, item.entry.raw, item.generate_seconds,
                             std::chrono::duration<double>(Clock::now() - writing).count(),
@@ -2452,10 +2464,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
 
                 item.entry  = entries[i];
                 item.index  = index;
-                auto const generating = observe_layout ? Clock::now() : Clock::time_point{};
+                auto const generating = time_producer ? Clock::now() : Clock::time_point{};
                 Clock::duration output_wait{};
                 auto acquire_slot = [&] {
-                    auto const waiting = observe_layout ? Clock::now() : Clock::time_point{};
+                    auto const waiting = time_producer ? Clock::now() : Clock::time_point{};
                     slot = slot_gate.acquire([&](int next) {
                         try {
                             if (pinned_pool) return pool_ptr->ensure_pinned(next, true) != nullptr;
@@ -2465,17 +2477,18 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                         catch (InsufficientHostMemoryError const&) { return false; }
                         catch (std::bad_alloc const&) { return false; }
                     });
-                    if (observe_layout) {
+                    if (time_producer) {
                         item.before_slot_seconds = std::chrono::duration<double>(waiting - generating).count();
                         output_wait = Clock::now() - waiting;
+                        item.slot_wait_seconds = std::chrono::duration<double>(output_wait).count();
                     }
                     return slot;
                 };
                 if (copying) {
                     item.result = writer_window->generate_pooled(cfg, *pool_ptr, acquire_slot, pageable_slots, item.transfer);
                 } else if (pinned_pool) {
-                    // Device tables are independent of the previous writer's
-                    // host slot until this member submits its final D2H.
+                    // The previous writer owns the slot until the final
+                    // scatter or copy needs it.
                     item.result = run_gpu_pipeline(cfg, *pool_ptr, acquire_slot);
                 } else if (writer_window) {
                     item.result = writer_window->generate(cfg, pool_ptr.get(), stream_scratch, [&]() -> auto& {
@@ -2490,7 +2503,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                             ? stream_scratch.h_meta : stream_pinned[next], stream_pinned_cap);
                     });
                 }
-                if (observe_layout) {
+                if (time_producer) {
                     item.generate_seconds = std::chrono::duration<double>(Clock::now() - generating - output_wait).count();
                     auto const alternate = item.result.alternate_slot_request;
                     if (alternate != Clock::time_point{}) {
@@ -2669,6 +2682,7 @@ BatchResult run_batch_slice(PendingPlots entries,
         result.total_wall_seconds = rest.total_wall_seconds;
         if (!rest.completion_seconds.empty() && result.pipeline != rest.pipeline) result.pipeline.clear();
         result.completion_seconds.insert(result.completion_seconds.end(), rest.completion_seconds.begin(), rest.completion_seconds.end());
+        result.stages.insert(result.stages.end(), rest.stages.begin(), rest.stages.end());
         result.lost_gpu_devices.merge(rest.lost_gpu_devices);
         result.gpu_admission_failed |= rest.gpu_admission_failed;
     }
@@ -3910,6 +3924,7 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
                     if (timeline.pipeline != worker.pipeline) timeline.pipeline.clear();
                     timeline.completion_seconds.insert(timeline.completion_seconds.end(),
                         worker.completion_seconds.begin(), worker.completion_seconds.end());
+                    timeline.stages.insert(timeline.stages.end(), worker.stages.begin(), worker.stages.end());
                 }
             }
         }
@@ -4036,6 +4051,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
         w.device_id            = dev;
         w.work_start_seconds   = r.work_start_seconds;
         w.completion_seconds   = r.completion_seconds;
+        w.stages               = std::move(r.stages);
         w.pipeline             = r.pipeline;
         r.workers.assign(1, std::move(w));
     };
@@ -4265,6 +4281,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
         w.device_id          = device_ids[i];
         w.work_start_seconds = r.work_start_seconds;
         w.completion_seconds = r.completion_seconds;  // already ascending
+        w.stages             = r.stages;
         w.pipeline           = r.pipeline;
         agg.workers.push_back(std::move(w));
     }

@@ -58,6 +58,42 @@ int main() try
     task.task.kind = pool::Kind::GenerateCpu; task.task.k = 18; task.task.strength = 2; task.task.work_units = 1; task.task.resources = {1, 1, 128, 0};
     auto admit = [&](auto const& value) { require_compute_task(p, value, 512, 256, "cpu"); };
     admit(task);
+    {
+        auto automatic = p;
+        auto& local = automatic.native;
+        local.compute_broker_identity = local.compute_owner_identity;
+        local.compute_workers.front().tls_identity = local.compute_owner_identity;
+        local.compute_workers.front().host = local.host;
+        local.compute_workers.front().reservation = {service("cpu", 1), memory("ram", 128, 384)};
+        local.adaptive_remote_workers = true;
+        rejects([&] { resource_detail::validate(automatic); });
+        automatic.adaptive = true;
+        resource_detail::validate(automatic);
+        std::ostringstream saved; write_profile_json(saved, automatic);
+        auto restored = parse_profile(profile_detail::JsonReader(saved.str()).read());
+        check(restored.native.adaptive_remote_workers && !roundtrip.native.adaptive_remote_workers,
+            "the saved migration lost its worker admission policy");
+        auto remote = task; remote.broker_identity = local.compute_broker_identity;
+        auto& h = remote.worker.hardware;
+        h.logical_cpus = 2; h.total_host_bytes = 1024; h.standing_host_bytes = 128; h.observed_at_unix_ms = 1;
+        auto accept = [&] { require_compute_task(restored, remote, 512, 256, "auto"); };
+        rejects(accept); // A different TLS identity still shares a reviewed physical host.
+        h.host = "additional-host";
+        accept();
+        remote.task.kind = pool::Kind::GenerateGpu;
+        remote.task.resources.gpu_bytes = 128;
+        rejects(accept);
+        h.gpu_identity = "gpu-1"; h.total_gpu_bytes = 1024;
+        remote.worker.capacity.gpu_bytes = h.partition.gpu_bytes = 512;
+        accept();
+        rejects([&] { require_compute_task(restored, remote, 512, 256, "cpu"); });
+        remote.local_fallback = true; rejects(accept); remote.local_fallback = false;
+        h.total_host_bytes = 511; rejects(accept); h.total_host_bytes = 1024;
+        h.total_gpu_bytes = 511; rejects(accept); h.total_gpu_bytes = 1024;
+        h.observed_at_unix_ms = 0; rejects(accept); h.observed_at_unix_ms = 1;
+        restored.native.service_hosts["solver"] = h.host; rejects(accept); restored.native.service_hosts.clear();
+        remote.broker_identity = n.compute_broker_identity; rejects(accept);
+    }
     for (auto capacity : {pool::Resources{1, 2, 64, 0}, pool::Resources{0, 2, 384, 0}})
     {
         auto pressure = task; pressure.worker.capacity = capacity;

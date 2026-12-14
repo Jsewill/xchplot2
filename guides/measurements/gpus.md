@@ -126,6 +126,38 @@ sorted X-bits there. Scratch traffic fell from 4 to 2 GiB per plot.
 Compared with the earlier 11.628-second repeat, each plot took **27% less
 time**.
 
+### December 14 fragment sort
+
+On the Arc B580, sorting the 56-bit fragments of a k28 plot takes eight
+passes with seven bits per pass. The six-bit path takes ten. The wider
+path reuses the idle output buffer for temporary counts. It needs 1,024
+work-items and 116 KiB of local memory per group, with no increase in the
+plotter’s VRAM reservation.
+
+Sorting **2²⁸ synthetic fragments** on the B580 took **16.4% less time**
+with both changes. Reading the result from either buffer skips a final
+2 GiB copy. Two fewer passes saved another 26.8 ms.
+
+| Sort | Result buffer | Median time |
+|---|---|---:|
+| Six bits per pass | Fixed | 228.548 ms |
+| Six bits per pass | Either | 217.802 ms |
+| Seven bits per pass | Either | **191.029 ms** |
+
+Each of nine rounds ran all three configurations on the same input
+in rotating order after one excluded warmup. The seven-bit sort won
+every round. Each output value was checked against its expected rank
+and payload on the CPU. Timings cover the sort on data already on the
+GPU. They exclude transfers, the rest of plot generation and publication.
+
+Some workers already reserve a separate buffer so they can start the next
+member while sending the last one. The final pass can write directly to
+that buffer. In a separate B580 test with **2²⁷ synthetic fragments**,
+this took **95.563 ms** versus **101.004 ms** for sorting and then
+copying the result to the requested buffer. Accepting either sort buffer
+took 95.600 ms. All three used seven bits per pass. Direct output beat
+the copy in all nine rounds using the same timing and validation method.
+
 ### December 13, 2026
 
 Each row covers ten k28 strength-2 plots written to RAM after one
@@ -275,6 +307,13 @@ columns and ten on the 56-bit fragments, down from seven and fourteen.
 Counting histogram reads, scatter reads and writes, and the final fragment
 copy gives `5 × (20 + 28 + 36) + 10 × 24 + 16 = 676` bytes per input.
 Caching and nonsequential access affect the actual memory traffic.
+
+For the [December 14 fragment sort](#december-14-fragment-sort), the
+same calculation gives `5 × (20 + 28 + 36) + 8 × 24 = 612` bytes per
+input when the next step can read either buffer or the last pass can
+write to a separate output slot. At 456 GB/s that puts the lower bound
+for sorting 2²⁸ inputs at 0.36 s. With just two buffers and a required
+output location, an extra copy can still add 16 bytes per input.
 
 ## December 12 SYCL tier comparison
 

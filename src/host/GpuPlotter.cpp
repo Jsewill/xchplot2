@@ -14,6 +14,10 @@
 #include <vector>
 
 namespace pos2gpu {
+#ifdef XCHPLOT2_NATIVE_CUDA
+
+void initialize_aes_tables();
+#endif
 
 std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_dir)
 {
@@ -60,6 +64,9 @@ std::string plot_to_file(GpuPlotOptions const& opts, std::string const& output_d
         cfg.strength = opts.strength;
         cfg.testnet  = opts.testnet;
         cfg.profile  = opts.profile;
+#ifdef XCHPLOT2_NATIVE_CUDA
+        initialize_aes_tables();
+#endif
         pr = run_gpu_pipeline(cfg);
         fragments = pr.fragments();
         if (opts.verbose) {

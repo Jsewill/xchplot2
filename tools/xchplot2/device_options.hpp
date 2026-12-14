@@ -7,9 +7,17 @@
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace pos2gpu {
+inline std::string gpu_tier_help(std::string_view names = group_grow::gpu_tier_names)
+{
+    std::string result(names);
+    std::replace(result.begin(), result.end(), ' ', '|');
+    return result;
+}
+
 inline std::vector<PipelineStageTier> parse_pipeline_tiers(std::string_view spec)
 {
     std::vector<PipelineStageTier> tiers;
@@ -48,7 +56,7 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
     // which uses tiny. `gpu:tiny,2:plain` = all GPUs tiny except GPU 2
     // which uses plain. `cpu:<tier>` is rejected — CPU worker has no
     // streaming tier.
-    auto bad = [&](char const* why) {
+    auto bad = [&](std::string_view why) {
         std::cerr << "Error: --devices: " << why
                   << " (token list: \"" << s << "\")\n";
         return false;
@@ -87,7 +95,7 @@ inline bool parse_devices_arg(std::string const& s, pos2gpu::BatchOptions& opts)
             tier_suffix = tok.substr(colon + 1);
             if (tier_suffix.empty())  return bad("empty tier after `:`");
             if (tier_suffix == "pool" || !group_grow::valid_gpu_tier(tier_suffix)) {
-                return bad("invalid tier (expect plain|compact|minimal|tiny|pinned|auto)");
+                return bad("invalid tier (expect " + gpu_tier_help(group_grow::streaming_tier_names) + ")");
             }
         }
 

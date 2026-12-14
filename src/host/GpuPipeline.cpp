@@ -20,6 +20,7 @@
 #include "host/SpillCoverage.hpp"  // spill read guard — see header
 #include "host/SpillEngine.hpp"   // SpillEngine / SpillBuffer — see header
 #include "host/StreamingHostSort.hpp"
+#include "host/HostMatchOffsets.hpp"
 #include "host/GpuCleanup.hpp"
 #include "host/HostGuard.hpp"      // pinned-host redzones — see header
 
@@ -475,12 +476,30 @@ void sort_streaming_match_indices(StreamingStats& stats, sycl::queue& q,
     s_free(stats, indices);
 }
 
+bool host_accessible(sycl::queue& q, void const* ptr)
+{
+    if (!ptr) return false;
+    auto const kind = sycl::get_pointer_type(ptr, q.get_context());
+    return kind == sycl::usm::alloc::host || kind == sycl::usm::alloc::shared;
+}
+
+bool unified_writer(sycl::queue& q)
+{
+    auto const device = q.get_device();
+    return device.get_info<sycl::info::device::host_unified_memory>() &&
+           device.has(sycl::aspect::usm_host_allocations);
+}
+
 void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
                          bool source_on_host, GpuFragmentSink const& sink)
 {
     sycl_backend::finish_queue(q);
     check_gpu_output("fragment writer transfer");
-    if (source_on_host)
+    // Metal allocates the sort columns in shared USM. Once the queue is
+    // complete a synchronous consumer can read them in place. A unified
+    // device alone does not guarantee that a particular buffer is mapped.
+    if (source_on_host || (q.get_device().get_info<sycl::info::device::host_unified_memory>() &&
+                           host_accessible(q, source)))
     {
         sink.drain_host({source, static_cast<size_t>(count)});
         return;
@@ -552,6 +571,45 @@ void copy_pinned_fragments(sycl::queue& q, uint64_t* dest, uint64_t const* sourc
         offset += n;
     }
 }
+
+// Pooled and streaming phases use the same wall clock. Guard scans and
+// timings both need completed GPU writes, so drain only once at phase end.
+struct PipelinePhases {
+    using Clock = std::chrono::steady_clock;
+    sycl::queue& queue;
+    bool timing;
+    char const* guard_phase = "(pipeline start)";
+    std::vector<std::pair<char const*, Clock::time_point>> starts;
+    std::vector<std::pair<char const*, double>> records;
+
+    int begin(char const* label) {
+        if (host_guard_on()) guard_phase = label;
+        if (!timing) return -1;
+        queue.wait();
+        starts.emplace_back(label, Clock::now());
+        return static_cast<int>(starts.size() - 1);
+    }
+
+    void end(int index) {
+        bool const guard = host_guard_on();
+        if (index < 0 && !guard) return;
+        queue.wait();
+        if (guard) host_guard_check(guard_phase);
+        if (index < 0) return;
+        auto const& [name, start] = starts[index];
+        records.emplace_back(name, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    }
+
+    void report() const {
+        if (records.empty()) return;
+        double total = 0.0;
+        for (auto const& [_, ms] : records) total += ms;
+        std::fprintf(stderr, "[phase-timing]");
+        for (auto const& [name, ms] : records)
+            std::fprintf(stderr, " %s=%.1fms(%.0f%%)", name, ms, total > 0.0 ? 100.0 * ms / total : 0.0);
+        std::fprintf(stderr, " total=%.1fms\n", total);
+    }
+};
 
 struct MatchWorkspace {
     uint32_t* targets = nullptr;
@@ -637,55 +695,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         return pooled_match_index_bits(params.num_match_target_bits, buckets, pool.sort_scratch_bytes, wider_index);
     };
 
-    // ---- per-phase wall-time profiling ----
-    // Enabled when either cfg.profile is set (xchplot2 -P / --profile) or
-    // --phase-timing on was requested. Each phase's wall is measured
-    // around q.wait()s so launches actually drain to the device before the
-    // next start sample — adds a sync point but gives an honest breakdown.
-    // When disabled, begin/end/report are early-out and add ~zero cost.
-    bool const phase_timing = cfg.profile || pos2gpu::plot_runtime_options().phase_timing;
-    using phase_clock = std::chrono::steady_clock;
-    std::vector<std::pair<char const*, phase_clock::time_point>> phase_starts;
-    std::vector<std::pair<char const*, double>>                  phase_records;
-    // --host-guard: track the current phase label whether or not
-    // phase timing is on, so a redzone report names the phase that broke
-    // the buffer and not just the buffer. See HostGuard.hpp.
-    char const* guard_phase = "(pipeline start)";
-    auto begin_phase = [&](char const* label) -> int {
-        if (pos2gpu::host_guard_on()) guard_phase = label;
-        if (!phase_timing) return -1;
-        q.wait();
-        phase_starts.emplace_back(label, phase_clock::now());
-        return static_cast<int>(phase_starts.size() - 1);
-    };
-    auto end_phase = [&](int idx) {
-        // Drain before checking: a kernel still in flight has not done its
-        // damage yet, and a guard that samples too early reads clean.
-        if (pos2gpu::host_guard_on()) {
-            q.wait();
-            pos2gpu::host_guard_check(guard_phase);
-        }
-        if (idx < 0) return;
-        q.wait();
-        auto const t1 = phase_clock::now();
-        auto const& [name, t0] = phase_starts[idx];
-        double const ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        phase_records.emplace_back(name, ms);
-    };
-    auto report_phases = [&]() {
-        if (!phase_timing || phase_records.empty()) return;
-        double total = 0.0;
-        for (auto const& [_n, ms] : phase_records) total += ms;
-        std::fprintf(stderr, "[phase-timing]");
-        for (auto const& [name, ms] : phase_records) {
-            std::fprintf(stderr, " %s=%.1fms(%.0f%%)",
-                name, ms, total > 0.0 ? 100.0 * ms / total : 0.0);
-        }
-        std::fprintf(stderr, " total=%.1fms\n", total);
-    };
+    PipelinePhases phases{q, cfg.profile || pos2gpu::plot_runtime_options().phase_timing};
 
     // ---------- Phase Xs ----------
-    int p_xs = begin_phase("Xs gen+sort");
+    int p_xs = phases.begin("Xs gen+sort");
     // A prior batch copy can still be reading B. Xs can use either
     // pair for its alternate columns. T1 is the first phase needing both.
     bool const draining = previous && previous->valid();
@@ -696,7 +709,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     if (draining) previous->wait(); // The writer observes errors for the affected member.
     auto* d_meta = static_cast<uint64_t*>(pool.ensure_pair_a());
     auto* d_t3 = reinterpret_cast<T3PairingGpu*>(d_meta);
-    end_phase(p_xs);
+    phases.end(p_xs);
 
     // ---------- Phase T1 ----------
     auto t1p = make_t1_params(cfg.k, cfg.strength);
@@ -717,11 +730,11 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // full prefix index in the radix workspace on every table.
     if (d_targets) t1p.fine_bits = t2p.fine_bits = 0;
     bool const adaptive = cfg.k == 28 && !d_targets;
-    int p_t1 = begin_phase("T1 match");
+    int p_t1 = phases.begin("T1 match");
     launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
                           d_meta, d_t1_mi, d_count, cap,
                           d_sort_scratch, &match_bytes, q, d_targets);
-    end_phase(p_t1);
+    phases.end(p_t1);
 
     uint64_t const t1_count = read_match_count(q, d_count, "T1 match count");
     if (t1_count > cap) throw std::runtime_error("T1 overflow");
@@ -730,7 +743,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
     // Packed Xs are now dead. Use their space for the sorted keys or
     // for the row permutation when metadata has to be gathered separately.
-    int p_t1_sort = begin_phase("T1 sort");
+    int p_t1_sort = phases.begin("T1 sort");
     if (direct_sort) {
         size_t sort_bytes = cub ? cap * sizeof(uint32_t) : pool.sort_scratch_bytes;
         launch_sort_pairs_u32_u64(cub ? storage + cap : d_sort_scratch, sort_bytes, d_t1_mi, d_t1_mi_sorted,
@@ -742,21 +755,21 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
                                   storage, storage + cap, t1_count, 0, cfg.k, q);
         launch_gather_u64(d_meta, storage + cap, d_t1_meta_sorted, t1_count, q);
     }
-    end_phase(p_t1_sort);
+    phases.end(p_t1_sort);
 
     // ---------- Phase T2 ----------
     bool const comparing_routes = adaptive && (pool.t2_route == MatchRoute::unmeasured ||
                                                 pool.t3_route == MatchRoute::unmeasured);
-    int p_t2 = begin_phase("T2 match");
+    int p_t2 = phases.begin("T2 match");
     launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count,
                     d_meta, d_t2_mi, d_t2_xbits, d_count, cap,
                     d_sort_scratch, &match_bytes, q, adaptive ? &pool.t2_route : nullptr, d_targets);
-    end_phase(p_t2);
+    phases.end(p_t2);
 
     uint64_t const t2_count = read_match_count(q, d_count, "T2 match count");
     if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
-    int p_t2_sort = begin_phase("T2 sort");
+    int p_t2_sort = phases.begin("T2 sort");
     if (staged_keys) {
         size_t sort_bytes = pool.sort_scratch_bytes;
         launch_sort_match_columns_sycl(d_sort_scratch, sort_bytes, d_t2_mi, d_t2_mi_sorted,
@@ -784,16 +797,16 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         launch_permute_t2(d_meta, d_t2_xbits, d_t2_indices,
                           d_t2_meta_sorted, d_t2_xbits_sorted, t2_count, q);
     }
-    end_phase(p_t2_sort);
+    phases.end(p_t2_sort);
 
     // ---------- Phase T3 ----------
     auto t3p = make_t3_params(cfg.k, cfg.strength);
     t3p.fine_bits = d_targets ? 0 : index_bits(t3p);
-    int p_t3 = begin_phase("T3 match + Feistel");
+    int p_t3 = phases.begin("T3 match + Feistel");
     launch_t3_match(cfg.plot_id.data(), t3p, d_t2_meta_sorted, d_t2_xbits_sorted,
                     d_t2_mi_sorted, t2_count, d_t3, d_count, cap,
                     d_sort_scratch, &match_bytes, q, adaptive ? &pool.t3_route : nullptr, d_targets);
-    end_phase(p_t3);
+    phases.end(p_t3);
 
     uint64_t const t3_count = read_match_count(q, d_count, "T3 match count");
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
@@ -802,13 +815,13 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     if (comparing_routes && pool.t2_route == MatchRoute::fused && pool.t3_route == MatchRoute::fused) {
         pool.match_trial_bytes = sycl_backend::twophase_bytes_held(q);
         sycl_backend::set_twophase_budget(q, 0);
-        if (phase_timing)
+        if (phases.timing)
             std::fprintf(stderr, "[pooled-match] released %.0f MiB of trial scratch\n",
                          pool.match_trial_bytes / double(1ULL << 20));
     }
-    if (phase_timing && d_targets) {
+    if (phases.timing && d_targets) {
         std::fprintf(stderr, "[pooled-match] direct lookup using optional match scratch\n");
-    } else if (phase_timing && adaptive) {
+    } else if (phases.timing && adaptive) {
         std::fprintf(stderr, "[pooled-match] preferred T2=%s T3=%s\n",
                      match_route_name(pool.t2_route), match_route_name(pool.t3_route));
     }
@@ -816,27 +829,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // Sort T3 by proof_fragment (low 2k bits). T3PairingGpu is just a
     // uint64_t, so reinterpret the retired metadata slot directly.
     uint64_t* d_frags_in = reinterpret_cast<uint64_t*>(d_t3);
-    // This gate runs after the next member's match work, so its generation can
-    // overlap the prior member's CPU drain. The independent destination cannot
-    // alias pool tables: the next Xs phase immediately reuses d_pair_b.
-    if (device_output) d_frags_out = device_output->destination(t3_count).data();
-    int p_t3_sort = begin_phase("T3 sort");
-    {
-        size_t sort_bytes = pool.sort_scratch_bytes;
-        launch_sort_keys_u64(
-            d_sort_scratch, sort_bytes,
-            d_frags_in, d_frags_out,
-            t3_count, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, q);
-    }
-    end_phase(p_t3_sort);
-
-    // ---------- D2H ----------
-    // Only the D2H writes this host slot. Its prior consumer can keep
-    // reading while the next member generates and sorts on the device.
-    uint64_t* h_pinned_t3 = nullptr;
     bool const keep_device_output = device_output || previous;
-    if (!sink && !keep_device_output) {
-        int const wait = begin_phase("pinned output wait");
+    uint64_t* h_pinned_t3 = nullptr;
+    auto acquire_writer = [&] {
+        int const wait = phases.begin("pinned output wait");
         try {
             h_pinned_t3 = pool.ensure_pinned(acquire_pinned ? acquire_pinned() : pinned_index);
         } catch (...) {
@@ -845,11 +841,35 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
             sycl_backend::finish_queue(q);
             throw;
         }
-        end_phase(wait);
+        phases.end(wait);
+    };
+    // The prior consumer can run through all three matching tables. Acquire
+    // its independent slot before the sort only when the GPU can write it.
+    auto* direct = device_output ? device_output->destination(t3_count).data() : nullptr;
+    if (!sink && !keep_device_output && unified_writer(q)) {
+        acquire_writer();
+        if (host_accessible(q, h_pinned_t3)) direct = h_pinned_t3;
     }
+    int p_t3_sort = phases.begin("T3 sort");
+    {
+        size_t sort_bytes = pool.sort_scratch_bytes;
+        // The independent slot needs only the last scatter. The asynchronous
+        // writer still owns pair B, while a synchronous sink can use either.
+        if (direct)
+            launch_sort_keys_u64(d_sort_scratch, sort_bytes, d_frags_in, direct, t3_count, 0, 2 * cfg.k, q, d_frags_out);
+        else if (previous)
+            launch_sort_keys_u64(d_sort_scratch, sort_bytes, d_frags_in, d_frags_out, t3_count, 0, 2 * cfg.k, q);
+        else
+            launch_sort_fragment_buffers(d_sort_scratch, sort_bytes, d_frags_in, d_frags_out, t3_count, 2 * cfg.k, q);
+    }
+    phases.end(p_t3_sort);
+
+    // ---------- D2H ----------
+    if (!sink && !keep_device_output && !h_pinned_t3) acquire_writer();
     auto const output_phase = sink ? (sink->consume_device ? "T3 device fragment sink" : "T3 host fragment sink")
-                                   : keep_device_output ? "T3 device output" : "D2H copy T3 fragments (pinned)";
-    int const p_output = begin_phase(output_phase);
+                                   : keep_device_output ? "T3 device output"
+                                   : direct ? "host fragment handoff" : "D2H copy T3 fragments (pinned)";
+    int const p_output = phases.begin(output_phase);
     GpuPipelineResult result;
     result.t1_count = t1_count;
     result.t2_count = t2_count;
@@ -861,14 +881,14 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     } else if (sink) {
         drain_fragment_sink(q, d_frags_out, t3_count, false, *sink);
     } else {
-        if (!keep_device_output && t3_count)
+        if (!keep_device_output && !direct && t3_count)
             copy_pinned_fragments(q, h_pinned_t3, d_frags_out, t3_count, cfg.k, StreamingTier::Plain);
         // The async handler records errors instead of throwing. A failed
         // copy can leave a perfectly plausible previous plot in a reused slot.
         sycl_backend::finish_queue(q);
         check_gpu_output("final fragment transfer to the writer");
     }
-    end_phase(p_output);
+    phases.end(p_output);
 
     if (!sink && !keep_device_output && t3_count > 0) {
         // Borrow: caller (batch producer) promises to finish consuming this
@@ -880,7 +900,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     // The final sort and handoff have finished using the match columns.
     pool.release_pair_a();
 
-    report_phases();
+    phases.report();
     return result;
 }
 
@@ -962,11 +982,21 @@ GpuWriterWindow::GpuWriterWindow(size_t bytes)
 }
 
 namespace {
+size_t standalone_writer_window(int k, StreamingTier tier)
+{
+    if (auto const bytes = GpuWriterWindow::bytes_for(k, tier)) return bytes;
+    if (!sycl_backend::queue().get_device().get_info<sycl::info::device::host_unified_memory>()) return 0;
+    // A one-shot result must outlive the sort buffers. Append each shared
+    // tile directly to its final vector instead of staging a full pinned
+    // copy too. Keep a bounded transfer window for unmapped allocations.
+    auto const cap = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    return std::min<size_t>(GpuFragmentSink::window_bytes, cap * sizeof(uint64_t));
+}
+
 uint64_t standalone_device_budget(GpuPipelineConfig const& cfg, DeviceMemInfo const& memory, StreamingTier tier)
 {
     if (!memory.shared_bytes) return memory.free_bytes;
-    // A one-shot result owns its pageable copy after the pinned output retires.
-    auto const host = streaming_tier_host_bytes(cfg.k, cfg.strength, tier) + GpuWriterWindow::bytes_for(cfg.k, tier);
+    auto const host = streaming_tier_host_bytes(cfg.k, cfg.strength, tier) + standalone_writer_window(cfg.k, tier);
     return memory.device_budget(UINT64_MAX, host);
 }
 
@@ -1009,16 +1039,14 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg)
         }
 #endif
         GpuBufferPool pool(cfg.k, cfg.strength, cfg.testnet, device_budget);
-        if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, StreamingTier::Plain))
+        if (auto const bytes = standalone_writer_window(cfg.k, StreamingTier::Plain))
             return generate_pageable_once(admitted, &pool, {}, bytes);
         GpuPipelineResult r = run_gpu_pipeline(admitted, pool, /*pinned_index=*/0);
         // Pool (and its pinned buffer) is about to be destroyed, so
         // materialise a self-contained copy before returning.
         if (r.external_fragments_ptr && r.external_fragments_count > 0) {
-            r.t3_fragments_storage.resize(r.external_fragments_count);
-            std::memcpy(r.t3_fragments_storage.data(),
-                        r.external_fragments_ptr,
-                        sizeof(uint64_t) * r.external_fragments_count);
+            r.t3_fragments_storage.assign(r.external_fragments_ptr,
+                                          r.external_fragments_ptr + r.external_fragments_count);
         }
         r.external_fragments_ptr   = nullptr;
         r.external_fragments_count = 0;
@@ -1097,33 +1125,20 @@ void partition_match_table(GpuPipelineConfig const& cfg, StreamingStats& stats, 
     s_free(stats, scratch);
 }
 
-// Tiny keeps the sorted keys on the host. The section copies only need
-// coarse offsets. Build the full prefix index in one scan when requested.
+// The section copies only need the coarse subset of the match index.
 static std::vector<uint64_t> prepare_host_match_offsets(uint32_t const* keys, uint64_t count,
     uint32_t buckets, int target_bits, int fine_bits, void* device_storage, uint64_t* counter, sycl::queue& q)
 {
-    uint32_t const fine_count = buckets << fine_bits;
-    std::vector<uint64_t> fine(fine_count + 1);
-    int const shift = target_bits - fine_bits;
-    if (fine_bits == 0) {
-        // Exact device lookups only need the start of each bucket. At
-        // strength two that is 16 boundaries in a billion-byte key column.
-        for (uint32_t bin = 1; bin < buckets; ++bin)
-            fine[bin] = std::lower_bound(keys + fine[bin - 1], keys + count, bin << shift) - keys;
-    } else {
-        uint64_t row = 0;
-        for (uint32_t bin = 0; bin < fine_count; ++bin) {
-            while (row < count && (keys[row] >> shift) < bin) ++row;
-            fine[bin] = row;
-        }
-    }
-    fine.back() = count;
+    auto const fine = host_match_offsets(keys, count, buckets << fine_bits, target_bits - fine_bits);
     std::vector<uint64_t> coarse(buckets + 1);
     for (uint32_t bucket = 0; bucket <= buckets; ++bucket) coarse[bucket] = fine[uint64_t(bucket) << fine_bits];
     auto* device = static_cast<uint64_t*>(device_storage);
-    q.memcpy(device, coarse.data(), coarse.size() * sizeof(uint64_t)).wait();
-    q.memcpy(device + coarse.size(), fine.data(), fine.size() * sizeof(uint64_t)).wait();
-    q.memset(counter, 0, sizeof(uint64_t)).wait();
+    TileTransfers transfers{q, true};
+    q.memcpy(device, coarse.data(), coarse.size() * sizeof(uint64_t));
+    q.memcpy(device + coarse.size(), fine.data(), fine.size() * sizeof(uint64_t));
+    q.memset(counter, 0, sizeof(uint64_t));
+    transfers.finish();
+    check_gpu_output("Tiny match index upload");
     return coarse;
 }
 
@@ -1184,7 +1199,7 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
     }
     scratch.set_tier(tier);
     scratch.twophase_budget_bytes = cfg.twophase_budget_bytes;
-    if (auto const bytes = GpuWriterWindow::bytes_for(cfg.k, tier))
+    if (auto const bytes = standalone_writer_window(cfg.k, tier))
         return generate_pageable_once(cfg, nullptr, scratch, bytes);
     return run_gpu_pipeline_streaming_impl(cfg, /*pinned_dst=*/nullptr,
                                                 /*pinned_capacity=*/0,
@@ -1422,13 +1437,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // A staged caller can put T2 metadata and xbits in the consumer's
     // device memory. Check each live column after spill routing. The GPU
     // partition can read those device pointers; a CPU scatter cannot.
-    auto mapped_host = [&](void const* ptr) {
-        if (!ptr) return false;
-        auto const kind = sycl::get_pointer_type(ptr, q.get_context());
-        return kind == sycl::usm::alloc::host || kind == sycl::usm::alloc::shared;
-    };
     auto can_partition_on_host = [&](void const* meta, void const* xbits = nullptr) {
-        return use_host_keys && (!meta || mapped_host(meta)) && (!xbits || mapped_host(xbits));
+        return use_host_keys && (!meta || host_accessible(q, meta)) && (!xbits || host_accessible(q, xbits));
     };
     if ((scratch.tiny_mode || scratch.gather_tile_count > 1) && !scratch.t3_sort_full_cap &&
         device.get_backend() == sycl::backend::level_zero &&
@@ -1469,7 +1479,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         return ok;
     };
     auto park_match_keys = [&](uint32_t*& keys, uint32_t*& indices, uint32_t*& parked, uint64_t count) {
-        if (!indexed || !count || !mapped_host(scratch.h_keys_merged)) return false;
+        if (!indexed || !count || !host_accessible(q, scratch.h_keys_merged)) return false;
         uint64_t* rows = nullptr;
         s_malloc(stats, rows, count * sizeof(uint64_t), "d_indexed_rows");
         bool const ok = sort_indexed(keys, rows, count);
@@ -1489,7 +1499,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     };
     auto gather_to_host = [&](uint64_t* host, uint64_t const* metadata, uint32_t const* indices,
                               uint64_t count, int tiles) {
-        if (indexed && mapped_host(host)) {
+        if (indexed && host_accessible(q, host)) {
             launch_gather_u64(metadata, indices, host, count, q);
             return;
         }
@@ -1504,53 +1514,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, tile);
     };
 
-    // ---- per-phase wall-time profiling ----
-    // Identical shape to the pool path (run_gpu_pipeline above); the
-    // [phase-timing] output format matches so --phase-timing on now
-    // produces the same breakdown whether the pipeline runs pool or
-    // falls back to streaming. On 12 GiB cards at k=28 (where pool
-    // overflows and we always streams) this is the only way to see
-    // which phase is eating the wall.
-    bool const phase_timing = cfg.profile || pos2gpu::plot_runtime_options().phase_timing;
-    using phase_clock = std::chrono::steady_clock;
-    std::vector<std::pair<char const*, phase_clock::time_point>> phase_starts;
-    std::vector<std::pair<char const*, double>>                  phase_records;
-    // --host-guard: track the current phase label whether or not
-    // phase timing is on, so a redzone report names the phase that broke
-    // the buffer and not just the buffer. See HostGuard.hpp.
-    char const* guard_phase = "(pipeline start)";
-    auto begin_phase = [&](char const* label) -> int {
-        if (pos2gpu::host_guard_on()) guard_phase = label;
-        if (!phase_timing) return -1;
-        q.wait();
-        phase_starts.emplace_back(label, phase_clock::now());
-        return static_cast<int>(phase_starts.size() - 1);
-    };
-    auto end_phase = [&](int idx) {
-        // Drain before checking: a kernel still in flight has not done its
-        // damage yet, and a guard that samples too early reads clean.
-        if (pos2gpu::host_guard_on()) {
-            q.wait();
-            pos2gpu::host_guard_check(guard_phase);
-        }
-        if (idx < 0) return;
-        q.wait();
-        auto const t1 = phase_clock::now();
-        auto const& [name, t0] = phase_starts[idx];
-        double const ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        phase_records.emplace_back(name, ms);
-    };
-    auto report_phases = [&]() {
-        if (!phase_timing || phase_records.empty()) return;
-        double total = 0.0;
-        for (auto const& [_n, ms] : phase_records) total += ms;
-        std::fprintf(stderr, "[phase-timing]");
-        for (auto const& [name, ms] : phase_records) {
-            std::fprintf(stderr, " %s=%.1fms(%.0f%%)",
-                name, ms, total > 0.0 ? 100.0 * ms / total : 0.0);
-        }
-        std::fprintf(stderr, " total=%.1fms\n", total);
-    };
+    PipelinePhases phases{q, cfg.profile || pos2gpu::plot_runtime_options().phase_timing};
 
     // --- pipeline-wide tiny allocations ---
     // d_counter: per-phase uint64 count output (reused).
@@ -1626,7 +1590,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // spill_engine_test pins it instead.
     SyclSpillHostOps             spill_ops{stats, q};
     std::unique_ptr<SpillEngine> spill_engine;
-    phase_clock::time_point alternate_slot_request{};
+    std::chrono::steady_clock::time_point alternate_slot_request{};
     std::unique_ptr<SpillBuffer> t1_meta_spill;   // h_t1_meta (~2 GiB, tiny)
     std::unique_ptr<SpillBuffer> t3_spill;        // h_t3 (~2 GiB, compact/minimal/tiny)
     std::unique_ptr<SpillBuffer> t2_xbits_spill;  // h_t2_xbits (~1 GiB, compact/minimal/tiny)
@@ -1793,7 +1757,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // Reuse the sort input for the complete T1 key column. The
         // initial identity values can use the as-yet unwritten output.
         static_assert(sizeof(XsCandidateGpu) == sizeof(uint64_t));
-        int p_xs = begin_phase("Xs gen+sort");
+        int p_xs = phases.begin("Xs gen+sort");
         s_malloc(stats, d_t1_mi, cap * sizeof(uint32_t), "d_t1_mi");
         s_malloc(stats, d_xs, total_xs * sizeof(XsCandidateGpu), "d_xs");
         launch_xs_gen(xs_keys, d_t1_mi, reinterpret_cast<uint32_t*>(d_xs),
@@ -1802,7 +1766,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             s_free(stats, d_t1_mi);
             s_free(stats, d_xs);
         }
-        end_phase(p_xs);
+        phases.end(p_xs);
     }
     if (!xs_sliced) {
         // Compact / plain — full-cap gen+sort+pack (4128 MB sort peak).
@@ -1875,7 +1839,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             }
         }
 
-        int p_xs = begin_phase("Xs gen+sort");
+        int p_xs = phases.begin("Xs gen+sort");
         launch_xs_gen(xs_keys, d_xs_keys_a, d_xs_vals_a, total_xs,
                       cfg.k, xs_xor_const, q);
 
@@ -1913,7 +1877,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             d_xs_keys_a, d_xs_keys_b,
             d_xs_vals_a, d_xs_vals_b,
             total_xs, /*begin_bit=*/0, /*end_bit=*/cfg.k, q);
-        end_phase(p_xs);
+        phases.end(p_xs);
 
         s_free(stats, d_xs_cub_scratch);
         s_free(stats, d_xs_keys_a);
@@ -1947,9 +1911,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             }
         }
 
-        int p_xs_pack = begin_phase("Xs pack");
+        int p_xs_pack = phases.begin("Xs pack");
         launch_xs_pack(d_xs_keys_b, d_xs_vals_b, d_xs, total_xs, q);
-        end_phase(p_xs_pack);
+        phases.end(p_xs_pack);
 
         s_free(stats, d_xs_keys_b);
         s_free(stats, d_xs_vals_b);
@@ -1996,7 +1960,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             ? pooled_keys(2)
             : s_malloc_host<uint32_t>(stats, total_xs * sizeof(uint32_t), "h_xs_vals", q);
 
-        int p_xs = begin_phase("Xs gen+sort");
+        int p_xs = phases.begin("Xs gen+sort");
         auto run_tile = [&](uint64_t pos_begin, uint64_t pos_end, uint64_t out_offset) {
             uint64_t tile_n = pos_end - pos_begin;
             if (tile_n == 0) return;
@@ -2015,7 +1979,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             run_tile(xs_tile_offsets[t], xs_tile_offsets[t + 1],
                      xs_tile_offsets[t]);
         }
-        end_phase(p_xs);
+        phases.end(p_xs);
 
         s_free(stats, d_xs_cub_scratch);
         s_free(stats, d_xs_vals_b_tile);
@@ -2034,9 +1998,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
         // Tiny also consumes the section offsets during tiled T1 match.
         h_xs_section_starts.resize((1u << num_section_bits) + 1);
-        int p_xs_pack = begin_phase("Xs pack");
+        int p_xs_pack = phases.begin("Xs pack");
         detail::merge_xs_tiles(cfg, xs_tile_offsets, h_xs_keys, h_xs_vals, h_xs, h_xs_section_starts);
-        end_phase(p_xs_pack);
+        phases.end(p_xs_pack);
 
         if (!scratch.pool) {
             s_free_host(stats, h_xs_keys, q);
@@ -2064,7 +2028,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         pinned_dst = slot.data();
         pinned_capacity = slot.size();
     } else if (use_host_keys && (acquire_output || pageable_output)) {
-        alternate_slot_request = phase_clock::now();
+        alternate_slot_request = std::chrono::steady_clock::now();
     }
 
     // ---------- Phase T1 match ----------
@@ -2112,12 +2076,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             }
         }
 
-        int p_t1 = begin_phase("T1 match");
+        int p_t1 = phases.begin("T1 match");
         q.memset(d_counter, 0, sizeof(uint64_t)).wait();
         launch_t1_match(cfg.plot_id.data(), t1p, d_xs, total_xs,
                               d_t1_meta, d_t1_mi, d_counter, cap,
                               d_t1_match_temp, &t1_temp_bytes, q, d_targets);
-        end_phase(p_t1);
+        phases.end(p_t1);
 
         t1_count = read_match_count(q, d_counter, "T1 match count");
         if (t1_count > cap) throw std::runtime_error("T1 overflow");
@@ -2270,7 +2234,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                      max_pair * sizeof(XsCandidateGpu), "d_xs_tile_pinned");
         }
 
-        int p_t1 = begin_phase("T1 match");
+        int p_t1 = phases.begin("T1 match");
         uint64_t host_offset = 0;
         // --gpu-trace on: one line per tiny sub-section pass with
         // both the INPUT slice (l_n / r_buck_n, computed on the host by
@@ -2415,7 +2379,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 q.memset(d_counter, 0, sizeof(uint64_t)).wait();
             }
         }
-        end_phase(p_t1);
+        phases.end(p_t1);
 
         if (scratch.tiny_mode && d_xs_tile) {
             s_free(stats, d_xs_tile);
@@ -2477,7 +2441,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // ---------- Phase T1 sort ----------
     stats.phase = "T1 sort";
-    int p_t1_sort = begin_phase("T1 sort");
+    int p_t1_sort = phases.begin("T1 sort");
 
     if (direct_t1) {
         // Keep the sorted keys owned by the streaming allocator on both
@@ -2499,7 +2463,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_sort_scratch);
         s_free(stats, d_t1_mi);
         s_free(stats, d_t1_meta);
-        end_phase(p_t1_sort);
+        phases.end(p_t1_sort);
         goto t1_sort_done;
     }
 
@@ -2634,7 +2598,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (!early_workspace) s_free_host(stats, h_part_vals, q);
         s_free_host(stats, h_bucket_starts, q);
 
-        end_phase(p_t1_sort);
+        phases.end(p_t1_sort);
         // h_t1_keys_merged and h_t1_meta are both sorted on host-pinned.
         // d_t1_keys_merged stays nullptr (parked on host) — same shape
         // tiny mode reaches after the 2-way merge + D2H park.
@@ -2776,7 +2740,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     if (t1_gather_N <= 1) {
         s_malloc(stats, d_t1_meta_sorted, cap * sizeof(uint64_t), "d_t1_meta_sorted");
         launch_gather_u64(d_t1_meta, d_t1_merged_vals, d_t1_meta_sorted, t1_count, q);
-        end_phase(p_t1_sort);
+        phases.end(p_t1_sort);
         s_free(stats, d_t1_meta);
         s_free(stats, d_t1_merged_vals);
     } else {
@@ -2785,7 +2749,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (d_t1_merged_vals) s_free(stats, d_t1_merged_vals);
         s_malloc(stats, d_t1_meta_sorted, cap * sizeof(uint64_t), "d_t1_meta_sorted");
         copy_table(d_t1_meta_sorted, h_t1_meta, t1_count).wait();
-        end_phase(p_t1_sort);
+        phases.end(p_t1_sort);
         // stop_after_t1_sort (Phase 2.2): keep h_t1_meta alive so the
         // caller can read sorted T1 metadata. h_meta_owned is already
         // false for the stop_after_t1_sort path (caller provides the
@@ -2909,13 +2873,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_malloc(stats, d_t2_match_temp, t2_temp_bytes,          "d_t2_match_temp");
 
         q.memset(d_counter, 0, sizeof(uint64_t)).wait();
-        int p_t2 = begin_phase("T2 match");
+        int p_t2 = phases.begin("T2 match");
         launch_t2_match(cfg.plot_id.data(), t2p,
                         d_t1_meta_sorted, d_t1_keys_merged, t1_count,
                         d_t2_meta, d_t2_mi, d_t2_xbits,
                         d_counter, cap,
                         d_t2_match_temp, &t2_temp_bytes, q, nullptr, d_targets);
-        end_phase(p_t2);
+        phases.end(p_t2);
 
         t2_count = read_match_count(q, d_counter, "T2 match count");
         if (t2_count > cap) throw std::runtime_error("T2 overflow");
@@ -3209,7 +3173,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             return pass_count;
         };
 
-        int p_t2 = begin_phase("T2 match");
+        int p_t2 = phases.begin("T2 match");
         t2_count = 0;
         if (scratch.tiny_mode) {
             // Per-bucket-pair sub-section attack. For each bucket_id,
@@ -3282,7 +3246,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                                                /*host_offset=*/t2_count);
             }
         }
-        end_phase(p_t2);
+        phases.end(p_t2);
 
         if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
@@ -3317,7 +3281,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
 
     // ---------- Phase T2 sort ----------
     stats.phase = "T2 sort";
-    int p_t2_sort = begin_phase("T2 sort");
+    int p_t2_sort = phases.begin("T2 sort");
 
     if (direct_t2) {
         s_malloc(stats, d_t2_keys_merged, cap * sizeof(uint32_t), "d_t2_keys_merged");
@@ -3329,7 +3293,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_t2_meta);
         s_free(stats, d_t2_xbits);
         d_t2_mi = nullptr; // Borrowed from the match grant.
-        end_phase(p_t2_sort);
+        phases.end(p_t2_sort);
         goto t2_sort_done;
     }
 
@@ -3474,7 +3438,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (!reuse_keys) s_free_host(stats, h_part_xbits, q);
         s_free_host(stats, h_bucket_starts, q);
 
-        end_phase(p_t2_sort);
+        phases.end(p_t2_sort);
         goto t2_sort_done;
     }
 
@@ -3660,7 +3624,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         copy_table(h_t2_xbits, d_t2_xbits_sorted, t2_count).wait();
         s_free(stats, d_t2_xbits_sorted);
     }
-    end_phase(p_t2_sort);
+    phases.end(p_t2_sort);
     }  // close non-pinned T2 sort scope-wrapper.
 
     t2_sort_done:;
@@ -3717,7 +3681,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         sycl_backend::finish_queue(q);
         check_gpu_output(stats.phase);
 
-        report_phases();
+        phases.report();
         if (stats.verbose) {
             std::fprintf(stderr,
                 "[streaming first-half] k=%d strength=%d  peak device VRAM = %.2f MB\n",
@@ -3782,13 +3746,13 @@ t3_match_entry:
         s_malloc(stats, d_t3_match_temp, t3_temp_bytes,              "d_t3_match_temp");
 
         q.memset(d_counter, 0, sizeof(uint64_t)).wait();
-        int p_t3 = begin_phase("T3 match + Feistel");
+        int p_t3 = phases.begin("T3 match + Feistel");
         launch_t3_match(cfg.plot_id.data(), t3p,
                         d_t2_meta_sorted, d_t2_xbits_sorted,
                         d_t2_keys_merged, t2_count,
                         d_t3, d_counter, cap,
                         d_t3_match_temp, &t3_temp_bytes, q, nullptr, d_targets);
-        end_phase(p_t3);
+        phases.end(p_t3);
 
         t3_count = read_match_count(q, d_counter, "T3 match count");
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
@@ -3879,7 +3843,7 @@ t3_match_entry:
             !std::is_sorted(h_t3_offsets.begin(), h_t3_offsets.end()))
             throw std::runtime_error("Invalid T3 bucket offsets");
 
-        int p_t3 = begin_phase("T3 match + Feistel");
+        int p_t3 = phases.begin("T3 match + Feistel");
         uint64_t host_offset = 0;
 
         // Phase 1.6c — Tiny T3 sub-section attack: iterate one
@@ -4106,7 +4070,7 @@ t3_match_entry:
             }
             s_free(stats, slices);
         }
-        end_phase(p_t3);
+        phases.end(p_t3);
 
         t3_count = host_offset;
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
@@ -4205,13 +4169,13 @@ t3_match_entry:
             return pass_count;
         };
 
-        int p_t3 = begin_phase("T3 match + Feistel");
+        int p_t3 = phases.begin("T3 match + Feistel");
         uint64_t const prefix = run_t3_pass(0, t3_bucket_mid);
         if (t3_spill) t3_spill->write_from_device(d_t3_stage, 0, prefix);
         else if (prefix) copy_table(h_t3, d_t3_stage, prefix).wait();
         q.memset(d_counter, 0, sizeof(uint64_t)).wait();
         uint64_t const tail = run_t3_pass(t3_bucket_mid, t3_num_buckets);
-        end_phase(p_t3);
+        phases.end(p_t3);
 
         if (tail > cap - prefix) throw std::runtime_error("T3 overflow (staged accumulation)");
         t3_count = prefix + tail;
@@ -4255,7 +4219,7 @@ t3_match_entry:
     bool merged_in_pageable_output = false;
 
     if (scratch.share_writer_slot) {
-        alternate_slot_request = phase_clock::now();
+        alternate_slot_request = std::chrono::steady_clock::now();
     } else if (acquire_output) {
         auto const slot = acquire_output();
         if (slot.empty()) throw std::runtime_error("empty streaming output slot");
@@ -4267,6 +4231,8 @@ t3_match_entry:
             std::to_string(pinned_capacity) + " < t3_count " + std::to_string(t3_count));
     }
 
+    bool const direct_writer = t3_use_full_cap && !sink && pinned_dst &&
+                               unified_writer(q) && host_accessible(q, pinned_dst);
     if (t3_use_full_cap) {
         size_t t3_sort_bytes = 0;
         launch_sort_keys_u64(
@@ -4277,14 +4243,18 @@ t3_match_entry:
         s_malloc(stats, d_frags_out,    cap * sizeof(uint64_t), "d_frags_out");
         s_malloc(stats, d_sort_scratch, t3_sort_bytes,          "d_sort_scratch(t3)");
 
-        int p_t3_sort = begin_phase("T3 sort");
-        launch_sort_keys_u64(
-            d_sort_scratch, t3_sort_bytes,
-            d_frags_in, d_frags_out,
-            t3_count, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, q);
-        end_phase(p_t3_sort);
+        int p_t3_sort = phases.begin("T3 sort");
+        if (direct_writer)
+            launch_sort_keys_u64(d_sort_scratch, t3_sort_bytes, d_frags_in, pinned_dst,
+                                 t3_count, 0, 2 * cfg.k, q, d_frags_out);
+        else
+            launch_sort_fragment_buffers(d_sort_scratch, t3_sort_bytes,
+                                         d_frags_in, d_frags_out, t3_count, 2 * cfg.k, q);
+        phases.end(p_t3_sort);
 
-        if (!sink || !sink->consume_device) s_free(stats, d_t3);
+        // The original T3 allocation can now be the result. Release
+        // the spare buffer by its current role, not its original name.
+        if (!sink || !sink->consume_device) s_free(stats, d_frags_in);
         s_free(stats, d_sort_scratch);
     } else {
         // Prefer independent key ranges. Keep fixed-size runs for skew or spill.
@@ -4311,9 +4281,9 @@ t3_match_entry:
         auto const runs = std::span(t3_offsets).first(tiles + 1);
         bool partitioned = false;
         if (bands && !t3_spill) {
-            int p_partition = begin_phase("T3 partition");
+            int p_partition = phases.begin("T3 partition");
             partitioned = detail::partition_fragments(cfg, host_t3_input, t3_count, bands, runs, tile_max);
-            end_phase(p_partition);
+            phases.end(p_partition);
         }
         int const sort_bits = 2 * cfg.k - (partitioned ? (tiles == 4 ? 2 : 1) : 0);
         if (!partitioned) {
@@ -4362,7 +4332,9 @@ t3_match_entry:
         }
 
         TileTransfers const transfers{q, overlap_tiles && !t3_spill && !merged_in_pageable_output && !frags_spill_file};
-        int p_t3_sort = begin_phase("T3 sort");
+        bool const direct_tiles = !transfers.overlap && !merged_in_pageable_output && !frags_spill_file &&
+                                  unified_writer(q) && host_accessible(q, h_frags);
+        int p_t3_sort = phases.begin("T3 sort");
         for (int t = 0; t < tiles; ++t) {
             uint64_t const tile_off = t3_offsets[t];
             uint64_t const tile_n   = t3_offsets[t + 1] - tile_off;
@@ -4375,10 +4347,19 @@ t3_match_entry:
                 if (transfers.overlap) transfers.finish();
                 else upload.wait();
             }
-            launch_sort_keys_u64(
+            if (direct_tiles) {
+                // This run has finished uploading. The final pass can now
+                // replace it in shared memory without touching the next run.
+                launch_sort_keys_u64(d_sort_scratch_tile, t3_tile_sort_bytes, d_frags_in_tile,
+                                     h_frags + tile_off, tile_n, 0, sort_bits, q, d_frags_out_tile);
+                continue;
+            }
+            // The next upload always targets the spare buffer, even when
+            // the sort finished in its original input and swapped the roles.
+            launch_sort_fragment_buffers(
                 d_sort_scratch_tile, t3_tile_sort_bytes,
                 d_frags_in_tile, d_frags_out_tile,
-                tile_n, /*begin_bit=*/0, /*end_bit=*/sort_bits, q);
+                tile_n, sort_bits, q);
             if (transfers.overlap) {
                 transfers.finish();
                 q.memcpy(h_frags + tile_off, d_frags_out_tile, tile_n * sizeof(uint64_t));
@@ -4393,8 +4374,11 @@ t3_match_entry:
             else
                 copy_table(h_frags + tile_off, d_frags_out_tile, tile_n).wait();
         }
-        transfers.finish();
-        end_phase(p_t3_sort);
+        if (direct_tiles) {
+            sycl_backend::finish_queue(q);
+            check_gpu_output("shared fragment runs");
+        } else transfers.finish();
+        phases.end(p_t3_sort);
 
         if (merged_in_pageable_output) {
             auto& output = pageable_output->get();
@@ -4412,27 +4396,29 @@ t3_match_entry:
         }
 
         if (!partitioned) {
-            int p_t3_merge = begin_phase("T3 merge");
+            int p_t3_merge = phases.begin("T3 merge");
             auto* workspace = bands ? bands : tiny_workspace;
             detail::merge_fragment_runs(cfg, h_frags, workspace, runs);
-            end_phase(p_t3_merge);
+            phases.end(p_t3_merge);
         }
     }
 
     // Tiled callers may have merged directly in the writer's slot or in a
-    // file-backed mapping. Only the full-device sort still needs a D2H copy.
-    stats.phase = t3_use_full_cap ? "D2H" : "host fragment handoff";
+    // file-backed mapping. A unified writer already has the final scatter.
+    stats.phase = !t3_use_full_cap || direct_writer ? "host fragment handoff" :
+                  !sink ? "D2H copy T3 fragments (pinned)" :
+                  sink->consume_device ? "T3 device fragment sink" : "T3 host fragment sink";
     GpuPipelineResult result;
     result.alternate_slot_request = alternate_slot_request;
     result.t1_count = t1_count;
     result.t2_count = t2_count;
     result.t3_count = t3_count;
 
-    int p_d2h = begin_phase(t3_use_full_cap ? "D2H copy T3 fragments (pinned)" : "host fragment handoff");
+    int p_d2h = phases.begin(stats.phase);
     if (sink && sink->consume_device && t3_use_full_cap) {
         sycl_backend::finish_queue(q);
         sink->drain_device({d_frags_out, cap}, t3_count, {d_frags_in, cap});
-        s_free(stats, d_t3);
+        s_free(stats, d_frags_in);
     } else if (sink) {
         if (!merged_in_pageable_output) {
             auto* source = t3_use_full_cap ? d_frags_out : h_frags;
@@ -4440,9 +4426,9 @@ t3_match_entry:
         }
     } else if (t3_count > 0) {
         if (pinned_dst) {
-            if (t3_use_full_cap)
+            if (t3_use_full_cap && !direct_writer)
                 copy_pinned_fragments(q, pinned_dst, d_frags_out, t3_count, cfg.k, tier);
-            else if (h_frags != pinned_dst)
+            else if (!t3_use_full_cap && h_frags != pinned_dst)
                 std::copy_n(h_frags, t3_count, pinned_dst);
             result.external_fragments_ptr = pinned_dst;
             result.external_fragments_count = t3_count;
@@ -4453,9 +4439,7 @@ t3_match_entry:
                 stats, sizeof(uint64_t) * t3_count, "h_pinned(d2h)", q);
             copy_pinned_fragments(q, h_pinned, d_frags_out, t3_count, cfg.k, tier);
             q.wait();
-            result.t3_fragments_storage.resize(t3_count);
-            std::memcpy(result.t3_fragments_storage.data(), h_pinned,
-                        sizeof(uint64_t) * t3_count);
+            result.t3_fragments_storage.assign(h_pinned, h_pinned + t3_count);
             s_free_host(stats, h_pinned, q);
         }
     }
@@ -4463,7 +4447,7 @@ t3_match_entry:
         sycl_backend::finish_queue(q);
         check_gpu_output("final fragment transfer to the writer");
     }
-    end_phase(p_d2h);
+    phases.end(p_d2h);
 
     if (owned_frags) s_free_host(stats, owned_frags, q);
     s_free(stats, d_frags_out);
@@ -4474,7 +4458,7 @@ t3_match_entry:
             "[streaming] k=%d strength=%d  peak device VRAM = %.2f MB\n",
             cfg.k, cfg.strength, stats.peak / 1048576.0);
     }
-    report_phases();
+    phases.report();
     if (spill_engine) {
         spill_engine->drain();
         result.spill_bytes = spill_engine->bytes_written.load() + spill_engine->bytes_read.load();

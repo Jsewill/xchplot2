@@ -5,6 +5,78 @@
 
 namespace group_grow::controller
 {
+// Order the destinations before creating any durable lane identities.
+// An opening estimate never grants space or authorizes a retirement.
+struct ReplotOpening
+{
+    uint64_t room, need;
+    bool local_sources;
+    long double storage_rate;
+    unsigned write_samples = 0;
+    uint64_t early_credit = 0;
+    size_t lane = 0;
+    unsigned priority() const
+    {
+        if (room >= need) return 0;
+        // Prefer a drive that can start with its own eligible old plots
+        // over one that needs a confirmed replacement on another drive.
+        return early_credit >= need - room ? 1 : 2;
+    }
+    std::string explain(std::string_view objective) const
+    {
+        if (priority() == 1)
+            return "No drive had enough free space. Selected old plots here can cover the estimated shortfall within the early-deletion limit.";
+        if (room < need)
+            return "No drive met the initial space estimate. Check the projected deletion timing before starting.";
+        if (objective == "fastest")
+            return "Highest estimated write rate among drives with room, " +
+                farming_size(uint64_t(std::min<long double>(storage_rate, UINT64_MAX))) + "/s from " +
+                (write_samples ? std::to_string(write_samples) + " recent publications." : "the drive type.");
+        if (objective == "continuity") return "Most space left after the initial reservation. Old plots stay until replacements are ready.";
+        if (objective == "efficient") return local_sources ?
+            "Room for a replacement and old plots on the same filesystem." :
+            "Most space left among drives with room. None of them has selected old plots.";
+        return "First destination with room for the initial reservation.";
+    }
+};
+
+template<class Exchange>
+bool order_replot_drives(std::span<ReplotOpening> drives, std::string_view objective, Exchange exchange)
+{
+    require(!drives.empty(), "replot needs a destination");
+    for (size_t i = 0; i < drives.size(); ++i) drives[i].lane = i;
+    std::sort(drives.begin(), drives.end(), [&](auto const& a, auto const& b)
+    {
+        if (a.priority() != b.priority()) return a.priority() < b.priority();
+        if (objective == "fastest" && a.storage_rate != b.storage_rate)
+            return a.storage_rate > b.storage_rate;
+        if (objective == "efficient" && a.local_sources != b.local_sources) return a.local_sources;
+        if (a.room < a.need && a.need - a.room != b.need - b.room)
+            return a.need - a.room < b.need - b.room;
+        if (a.room >= a.need && (objective == "continuity" || objective == "efficient") &&
+            a.room - a.need != b.room - b.need) return a.room - a.need > b.room - b.need;
+        return a.lane < b.lane;
+    });
+
+    // Apply each cycle to all per-lane records in lockstep. Repeated
+    // rotations would copy long drive lists quadratically.
+    bool changed = false;
+    for (size_t start = 0; start < drives.size(); ++start)
+    {
+        size_t at = start;
+        while (drives[at].lane != start)
+        {
+            auto const from = drives[at].lane;
+            exchange(at, from);
+            drives[at].lane = at;
+            at = from;
+            changed = true;
+        }
+        drives[at].lane = at;
+    }
+    return changed;
+}
+
 inline bool replot_source_candidate(farm::InventoryPlot const& plot)
 {
     return plot.algorithm == farm::PlotAlgorithm::pos1 &&
@@ -324,23 +396,46 @@ inline void map_replot_sources(ReplotReview& review, farm::FarmInventory const& 
             while (selected.size() < required) take(local);
         }
         finish_cohort(local);
-        if (!suffix_extent.empty() && suffix_extent[batch.lane] && index + 1 < review.batches.size() &&
-            review.batches[index + 1].lane == batch.lane)
+        if (index + 1 < review.batches.size())
         {
-            // Release additional local files after this replacement is ready
-            // only when they fund the reviewed next group. Early debt still
-            // comes solely from select_replot_predeletions at each prefix.
             auto const& next = review.batches[index + 1];
+            auto const& next_fs = review.farm.directories.at(size_t(next.lane)).filesystem;
             auto const next_bytes = sum(sum(next.final_bound_bytes, next.workspace_bound_bytes),
                 sum(next.receipt_allowance_bytes, next.receipt_staging_bytes));
-            auto const needed_after_ready = sum(sum(review.farm.headroom, next_bytes), sum(batch.final_bound_bytes, batch.receipt_allowance_bytes));
-            while (local.count && selected.size() < batch_limit)
+            auto const opening = sum(review.farm.headroom, next_bytes);
+            if (next_fs != filesystem && available.at(next_fs) < opening)
             {
-                auto const& next_source = inventory.plots.at(size_t(ranked[local.ranks[local.next]]));
-                auto const bytes = next_source.identity.allocated_bytes;
-                auto const credit = bytes <= review.reclaim_before_bytes ? reclaim.bytes(ranked[local.ranks[local.next]], bytes) : 0;
-                if (sum(sum(available[filesystem], local_released), credit) >= needed_after_ready) break;
-                take(local);
+                // A replacement on the spare can open the next drive. Charge
+                // only space independently recoverable there, once this group
+                // is ready. Never lend that space to the current group.
+                auto& target = pools.at(next_fs);
+                uint64_t projected = available.at(next_fs);
+                for (auto source : selected)
+                {
+                    auto const& plot = inventory.plots.at(size_t(source));
+                    if (inventory.roots.at(plot.root).storage.filesystem == next_fs)
+                        projected = sum(projected, reclaim.bytes(source, plot.identity.allocated_bytes));
+                }
+                size_t cursor = target.next;
+                while (projected < opening && cursor < target.ranks.size() && cursor - target.next < batch_limit - selected.size())
+                {
+                    auto const source = ranked.at(target.ranks[cursor++]);
+                    projected = sum(projected, reclaim.bytes(source, inventory.plots.at(size_t(source)).identity.allocated_bytes));
+                }
+                if (projected >= opening) while (target.next < cursor) take(target);
+            }
+            else if (next_fs == filesystem && (!review.reclaim_before_bytes ||
+                (!suffix_extent.empty() && suffix_extent[batch.lane] && next.lane == batch.lane)))
+            {
+                auto const needed_after_ready = sum(opening, sum(batch.final_bound_bytes, batch.receipt_allowance_bytes));
+                while (local.count && selected.size() < batch_limit)
+                {
+                    auto const source = ranked.at(local.ranks[local.next]);
+                    auto const bytes = inventory.plots.at(size_t(source)).identity.allocated_bytes;
+                    auto const credit = bytes <= review.reclaim_before_bytes ? reclaim.bytes(source, bytes) : 0;
+                    if (sum(sum(available[filesystem], local_released), credit) >= needed_after_ready) break;
+                    take(local);
+                }
             }
         }
         auto const future = review.batches.size() - index - 1;

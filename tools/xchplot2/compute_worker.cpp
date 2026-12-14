@@ -1,9 +1,10 @@
 #include "runtime_options.hpp"
 #include "gpu/GpuPci.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #endif
 #include "host/ComputeWorker.hpp"
+#include "host/GroupGpu.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeDiscovery.hpp"
 #include "compute_worker_dashboard.hpp"
@@ -91,7 +92,8 @@ void help(std::string_view command, bool all)
         "  --offer-vram SIZE        GPU memory offered to the pool\n"
         "  --offer-slots N          concurrent pool tasks (0 uses the saved limit or 1)\n"
         "  --offer-backend auto|cpu|gpu  offered generation backend\n"
-        "  --device ID --tier NAME  GPU index or pci:DOMAIN:BUS:DEVICE.FUNCTION and memory tier\n"
+        "  --device ID             GPU index or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
+        "  --tier NAME             GPU memory tier (" << group_grow::gpu_tier_names << "), default auto\n"
         "  --harvester local        pause new tasks during slow lookups on this worker\n";
     if (all) std::cout <<
         "  --listen HOST:PORT        override the saved worker listener address\n"
@@ -184,7 +186,12 @@ struct WorkerOptions
             config.fixed_generation_threads = config.generation_threads != 0;
         }
         else if (option == "--offer-backend") config.backend = value;
-        else if (option == "--tier") config.tier = value;
+        else if (option == "--tier")
+        {
+            if (!group_grow::valid_gpu_tier(argument))
+                throw std::runtime_error("--tier expects one of " + std::string(group_grow::gpu_tier_names));
+            config.tier = argument;
+        }
         else if (option == "--device")
         {
             device_pci.clear();

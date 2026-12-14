@@ -5,7 +5,7 @@
 #include "host/GroupGpuPacked.hpp"
 
 #include "gpu/SyclBackend.hpp"
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/HostGuard.hpp"

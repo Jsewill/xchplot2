@@ -2,7 +2,7 @@
 
 <a name="xchplot2-reference-main"></a>
 
-This is a lookup guide to common **xchplot2 0.15.1** commands and defaults.
+This is a lookup guide to common **xchplot2 0.16.0** commands and defaults.
 Run `xchplot2 COMMAND --help` for syntax. Where offered, `--help-all` lists
 the full option set. In usage lines, `[ ]` marks optional arguments, `|`
 separates alternatives and `...` means the argument can repeat. Replace `DIR`
@@ -23,7 +23,8 @@ shown by xchplot2.
 | [`compute`](guides/compute.md) | Join, use or manage a compute pool | A [compute subcommand](#shared-compute). A worker needs no plotting keys. |
 | [`devices`](guides/hardware.md) | List device selectors | No keys or paths. |
 | [`bench`](#benchmarking) | Time synthetic plots | Writable output directory, default current directory. |
-| [`verify`](#verification) | Check a file | One existing plot file. |
+| [`verify`](#verification) | Check a file or scan a directory | A plot file, or a directory with `--recursive`. |
+| [`doctor`](#diagnostics) | Check this machine and its connections | No keys required. Directories are optional. |
 
 [Dashboard](guides/dashboard.md) · [Troubleshooting](guides/troubleshooting.md) · [Installation](INSTALL.md)
 
@@ -90,6 +91,10 @@ A saved job keeps its selection. [Drive discovery and path lists](guides/fill.md
 
 ### Farming layout
 
+For an ordinary preview, [`plan DIR --compare`](guides/fill.md#compare-hardware)
+adds measured construction history and modeled hardware comparisons when
+available. It is off by default.
+
 These limits apply to ordinary `plan` and `fill`. Sizes use bytes or binary
 suffixes such as `M` for MiB, `G` for GiB and `T` for TiB.
 
@@ -150,7 +155,9 @@ A fresh scan includes configured plot directories and any additional paths.
 |---|---|---|
 | `--replot-source-root ROOT` | All eligible roots | Restrict source files to exact inventoried roots. Repeat to select several. |
 | `--replot-max-source-files N` | All eligible files | Cap old files selected for replacement. `--max-groups` limits new output files. |
+| `--replot-verification structural\|sampled\|strict` | `strict` for a new [automatic replot pool](guides/replot.md#start-a-replot), otherwise `structural` | Check headers and the chunk index. `sampled` adds full-proof samples for selected groups. `strict` adds them for every group. |
 | `--replot-delete-ahead auto\|off\|SIZE` | `auto` | Allow early deletion as needed, forbid it, or cap allocated bytes awaiting ready replacements across the job. |
+| `--replot-objective balanced\|continuity\|fastest\|efficient` | `balanced` | [Order drives](guides/replot.md#start-with-a-spare-drive) in a new review. Drives with room come first. `continuity` forbids early deletion. `fastest` favors higher write rates and `efficient` favors local sources. |
 | `--chia-root DIR` | `CHIA_ROOT` then `~/.chia/mainnet` | Select Chia's data directory. |
 | `--chia-executable FILE` | `PATH` then common install locations | Select the Chia executable for a new local replot. |
 
@@ -158,10 +165,17 @@ A fresh scan includes configured plot directories and any additional paths.
 
 ### Revising a running fill
 
-`xchplot2 status [DIR | PLAN | --manifest FILE] [--tui] [--watch] [--inspect] [--live]`
+Use `status DIR` for a read-only snapshot or `--watch` for repeated output.
+For a live view, choose `--tui` or [`--web`](guides/dashboard.md#watch-in-a-browser).
+The browser view creates a temporary HTML file. Use `--web-dir DIR` to put
+it in an existing private directory instead of the system temporary folder.
+Choose only one of `--web`, `--tui` and `--json`. All three are off by default.
+
+`xchplot2 status [DIR | PLAN | --manifest FILE] [--tui | --web | --web-dir DIR] [--watch] [--inspect] [--live]`
 reads progress. Without a selector it uses the current directory.
-`--inspect` checks outputs and checkpoints. `--live` also queries services
-and compute. `--watch` refreshes the report.
+`--inspect` checks outputs and checkpoints. For saved jobs it also shows
+[controller recovery](guides/manage-a-fill.md#use-another-machine) guidance.
+`--live` also queries services and compute. `--watch` refreshes the report.
 
 For an existing job, `DIR` can be any available destination. The
 `pause`, `drain`, `resume` and `retire` commands apply to the **whole
@@ -171,6 +185,8 @@ job** unless you select destinations with `--destination DIR`.
 |---|---|
 | `fill DIR` | Continue the saved job. Explicit options can revise future work. |
 | `fill --resume DIR` | Continue with the saved policy. |
+| `fill DIR --repair-only` | Rebuild missing groups from a saved ordinary fill, then stop. Preview with `plan DIR --repair-only`. |
+| `fill DIR --repair-damaged FILE` | [Preserve one identified file](guides/manage-a-fill.md#rebuild-a-damaged-group) and rebuild it along with missing groups. Preview with `plan DIR --repair-damaged FILE`. |
 | `fill --no-resume DIR` | Start a new job with plotting keys. Stop if the directory already belongs to a job. |
 | `pause DIR` | Stop at a safe checkpoint. |
 | `drain DIR` | Finish started files and avoid starting more. |
@@ -186,6 +202,14 @@ job** unless you select destinations with `--destination DIR`.
 [Grow a group](guides/plot.md#growing-an-existing-group)
 
 ### Construction and recovery
+
+`--scratch-write-limit SIZE` caps logical external scratch writes across
+all writers. New jobs default to `unlimited`. Use `2TiB` per run,
+`2TiB/day` for a rolling 24 hours or `0` to forbid these writes.
+Saved fills and replots remember the daily limit and usage on the same
+controller and account. A plain size or `unlimited` overrides it for
+one run. Other commands start fresh on each run.
+[What's counted](guides/fill.md#group-construction-on-your-filesystem)
 
 `--construction auto` selects a method that fits the available RAM and
 storage. `-t` / `--temp-dir DIR` is repeatable. Destination scratch defaults
@@ -360,13 +384,38 @@ For a plot you already have, [check a finished file](guides/check-a-plot.md). To
 
 Use `test` to generate a raw plot from a known group ID and memo. [Generate a single test plot](guides/verify-and-bench.md#single-test-plot)
 
+### Diagnostics
+
+`xchplot2 doctor [OPTIONS] [DIR...]` reports on this host and the drives
+`fill` would select from the supplied paths. It reports skipped drives and
+access warnings. It returns 2 for a failed check. Warnings alone return 0.
+[Check this machine](guides/troubleshooting.md#check-this-machine)
+
+| Option | Default | Effect |
+|---|---|---|
+| `--replot` | Off | Require a readable Chia configuration and executable. |
+| `--live` | Off | Query the local Chia harvester and selected compute pools. With directories, compare loaded paths to `.plot` and `.gplot` files recursively. On Linux, also check [NVMe wear](guides/troubleshooting.md#check-this-machine) when available. |
+| `--compute-directory DIR` | Default compute directory | Check a different compute configuration and, with `--live`, its selected brokers and workers. |
+| `--inspect` | Off | With `--live` and a directory, read the public headers of listed plots and compare their identities and group details with Chia. |
+| `-v`, `--verbose` | Off | Show all unmatched paths and scan errors. The default shows up to three examples of each. |
+| `--chia-root DIR`, `--chia-executable FILE` | [Automatic lookup](guides/replot.md#chia-settings-and-defaults) | Select a Chia installation. |
+| `-c ADDRESS`, `--pool-contract-address ADDRESS` | Omitted | Check the address format. With `--live`, ask the farmer for the matching Plot NFT, its version if reported and its pooling mode. |
+| `--json` | Off | Print checks with a status and details. |
+| `-q`, `--quiet` | Off | In text mode, show warnings and errors only. |
+
 ### Verification
 
-Use `xchplot2 verify [OPTIONS] [--] FILE` to check one plot. The file path is required. The command reads the plot and needs no farming keys.
+Use `xchplot2 verify [OPTIONS] [--] FILE` to check one plot or
+[`xchplot2 verify DIR --recursive`](guides/check-a-plot.md#check-a-directory)
+to scan a directory. Neither requires farming keys.
 
 | Option | Default | Effect |
 |---|---|---|
 | `-n N`, `--trials N` | `100` | Sample this many random challenges. N must be a positive integer. |
+| `--recursive` | Off | Check the `.gplot` files under the supplied directory. Report overlapping members and continue after individual failures. |
+| `--incremental DIR` | Off | With `--recursive`, store successful checks and the last complete inventory in an existing private directory. Report missing members on later scans of the same root. `--no-incremental` skips the cache and inventory. |
+| `--idle-only` | Off | With `--recursive`, [wait for idle hardware](guides/check-a-plot.md#check-plots-while-the-machine-is-idle) before checking each file. Uses the CPU unless you select GPUs. `--no-idle-only` removes the wait. |
+| `--json` | Off | Print results as JSON. Diagnostics still go to standard error. |
 | `--full` | Off | Reconstruct and validate a proof for every quality chain found. With the default, only quality chains are sampled. |
 | `-d SPEC`, `--devices SPEC` | Eligible GPUs with CPU fallback for `--full` | Choose devices for the proof candidate search. `cpu` runs the entire check on the CPU. `gpu` or a specific GPU requires GPU search. `all` or a list including `cpu` permits CPU fallback. GPU selectors require `--full`. |
 | `-v`, `--verbose` | Off | Report the devices that actually searched for candidates when a chain was found. |
@@ -379,8 +428,8 @@ For a specific GPU, use its xchplot2 index (for example `gpu0`) or PCI address (
 |---:|---|
 | 0 | The requested sample passed and at least one quality chain was found. |
 | 1 | An option is invalid, or the specified config file could not be read or parsed. |
-| 2 | Verification could not complete, for example because the file was unreadable, a sampled proof failed, or a required GPU was unavailable. Read the diagnostic. |
-| 4 | The sample found no chains, or verification was interrupted. The final message distinguishes the two. |
+| 2 | A check failed, a required GPU was unavailable, or a scan detected duplicate or missing members. |
+| 4 | A sample was inconclusive, there were no plots to check, the requested history or idle readings were unavailable, or verification was interrupted. |
 
 [Check a finished plot and interpret the result](guides/check-a-plot.md)
 

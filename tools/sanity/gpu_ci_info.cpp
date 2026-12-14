@@ -1,7 +1,7 @@
 // Machine-readable CI inventory and k=28 budgets from the production backend.
 #include "host/GpuBufferPool.hpp"
 #include "host/PoolSizing.hpp"
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 
 #include <cstdio>

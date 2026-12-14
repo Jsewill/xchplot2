@@ -22,6 +22,7 @@ inline unsigned group_option_values(std::string_view option)
 {
     if (option == "--relocate" || option == "--harvester-log") return 2;
     if (option == "--" || !option.starts_with('-') || option == "--resume" || option == "-r" ||
+        option == "--compare" || option == "--no-compare" ||
         option == "--no-resume" || option == "--plan-only" || option == "--no-plan-only" ||
         option == "--directory-only" || option == "--no-directory-only" ||
         option == "--metadata-only" || option == "--no-metadata-only" ||
@@ -30,6 +31,7 @@ inline unsigned group_option_values(std::string_view option)
         option == "--replot" || option == "--no-replot" || option == "--discover-farm" || option == "--no-discover-farm" ||
         option == "--status" || option == "--no-status" || option == "--revalidate" || option == "--no-revalidate" ||
         option == "--watch" || option == "--no-watch" || option == "--inspect" || option == "--no-inspect" ||
+        option == "--web" || option == "--no-web" ||
         option == "--live" || option == "--no-live" ||
         option == "--calibrate" || option == "--no-calibrate" || option == "--calibration-worker" || option == "--replot-proof-worker" || option == "--replot-structure-worker" || option == "--replot-content-digest" ||
         option == "--json" || option == "--no-json" || option == "--quiet" || option == "--no-quiet" ||
@@ -38,7 +40,7 @@ inline unsigned group_option_values(std::string_view option)
         option == "--extend" || option == "--no-extend" || option == "--update" || option == "--no-update" ||
         option == "--cancel-update" || option == "--no-cancel-update" ||
         option == "--policy-only" || option == "--no-policy-only" || option == "--upgrade-job" || option == "--no-upgrade-job" ||
-        option == "--allow-missing" || option == "--no-allow-missing") return 0;
+        option == "--allow-missing" || option == "--no-allow-missing" || option == "--repair-only") return 0;
     return 1;
 }
 inline bool group_path_list_option(std::string_view option)
@@ -63,11 +65,12 @@ struct FarmOptionScope
     explicit FarmOptionScope(std::string_view command) : status_command(command == "status"),
         action(command == "pause" || command == "drain" || command == "resume" || command == "retire"),
         status(status_command) {}
-    bool status_command, action, status, live = false;
+    bool status_command, action, status, live = false, replot = false;
     bool metadata_only = false, assess_jobs = false, calibrate = false, calibration_worker = false, inventory = false;
 
     void select(std::string_view key)
     {
+        if (key == "--replot" || key == "--replot-inventory" || key == "--no-replot") replot = key != "--no-replot";
         if (key == "--status" || key == "--no-status") status = status_command || key == "--status";
         else if (key == "--live" || key == "--no-live") live = key == "--live";
         else if (key == "--metadata-only" || key == "--no-metadata-only") metadata_only = key == "--metadata-only";
@@ -98,6 +101,7 @@ struct FarmOptionScope
         {
             if (key == "--timeout-ms" && status && !live) return "--timeout-ms requires status --live";
             bool const status_input = status && (key == "--status" || key == "--no-status" || key == "--watch" ||
+                key == "--web" || key == "--no-web" || key == "--web-dir" ||
                 key == "--no-watch" || key == "--tui" || key == "--no-tui" || group_grow::DashboardAppearanceOptions::accepts(key) || key == "--inspect" || key == "--no-inspect" ||
                 key == "--live" || key == "--no-live" || key == "--timeout-ms" || (live && (key == "--compute" ||
                 key == "--compute-directory" || key == "--compute-broker" || key == "--harvester" || key == "--farm-adapter" ||

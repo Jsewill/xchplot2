@@ -5,6 +5,7 @@
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/GroupCodec.hpp"
 #include "host/GroupCheckpointPolicy.hpp"
+#include "host/GroupScratchBudget.hpp"
 #include "host/GroupFile.hpp"
 #include "host/FileReservation.hpp"
 #include "host/GroupPublication.hpp"
@@ -121,6 +122,7 @@ struct Config
     // only before bounded work or after a recoverable transaction, and join
     // borrowed windows before allowing the exception to leave their owner.
     std::function<bool()> cancelled;
+    std::shared_ptr<ScratchWriteBudget> scratch_writes;
     void check_running() const
     { if (cancelled && cancelled()) throw ConstructionInterrupted{}; }
 };

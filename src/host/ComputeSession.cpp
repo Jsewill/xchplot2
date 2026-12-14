@@ -8,7 +8,7 @@
 #include "host/NumaTopology.hpp"
 #include "gpu/DeviceIds.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #include "host/GroupGpu.hpp"
 #endif
 #include <algorithm>
@@ -1055,8 +1055,9 @@ bool selected_plotting_worker_available(GroupOptions const& args, std::set<std::
         config.tls.read_only_membership = true; config.tls.deadline = pool::route_deadline(deadline, routes.size() - i);
         config.tls.timeout_ms = 1000; config.tls.max_frame_bytes = 65536;
         config.owner_id = pool::random_token(); config.ephemeral_owner = true;
-        config.generation_kind = args.backend == "gpu" ? pool::Kind::GenerateGpu :
-            args.backend == "cpu" ? pool::Kind::GenerateCpu : pool::Kind::GenerateAny;
+        auto const& backend = args.compute_backend();
+        config.generation_kind = backend == "gpu" ? pool::Kind::GenerateGpu :
+            backend == "cpu" ? pool::Kind::GenerateCpu : pool::Kind::GenerateAny;
         config.max_task_bytes = args.window + args.pool_frame_bytes;
         group_grow::WorkerClient client(std::move(config));
         std::erase_if(shapes, [&](auto const& shape) {
@@ -1120,6 +1121,7 @@ struct ComputeSession::Impl
             bool const host_pool = args.protected_resources || (identity.can_invite && !identity.defaults.fill_only) ||
                 identity.defaults.used_for_plotting(include_fill_source);
             pool::BrokerOptions options; options.listen = {host_pool ? "::" : "127.0.0.1", 0}; options.tls = identity.tls;
+            options.admit_worker = args.compute_admit_remote;
             pairing_listener = options.tls.pairing_listener = host_pool && identity.defaults.discovery;
             options.tls.timeout_ms = 1000; options.tls.max_frame_bytes = 65536;
             if (host_pool) options.tls.share_on(identity.defaults.interfaces);

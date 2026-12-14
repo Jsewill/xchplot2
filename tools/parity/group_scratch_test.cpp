@@ -1491,16 +1491,43 @@ void storage_paths()
         5000000000ULL * 4 / 8 && !storage_detail::link_rate("Unknown", "GT/s", 1000000000, 4),
         "loopback or unavailable negotiated transport speed established independent service");
 #endif
-    auto forecast = [&](std::vector<ExecutionLane> lanes, std::span<StorageDevice const> paths)
+    auto forecast = [&](std::vector<ExecutionLane> lanes, std::span<StorageDevice const> paths,
+                        uint64_t (*rate)(uint32_t) = nullptr, bool expect_unknown = false)
     {
-        auto const [links, missing] = execution_links(lanes, paths);
-        require(!missing, "negotiated fixture link unexpectedly unmeasured");
+        auto const [links, missing] = execution_links(lanes, paths, rate);
+        require(missing == expect_unknown, "link measurement status disagrees with the negotiated rate");
         return pipeline_execution_estimate(lanes, lanes.size(), 4, 1, paths.size(), true, 0, SIZE_MAX, 0, links);
     };
     ExecutionWork work; work.batches = 1; work.known = work.io_overlap = true;
     work.destination = 1; work.destination_write_bytes = work.destination_bytes = 100;
     std::vector<ExecutionLane> lanes{{work, 0}, {work, 1}};
     StorageDevice one{"one", {"one"}}, two{"two", {"two"}}, hidden{"hidden", {}};
+    auto deliveries = lanes;
+    for (auto& lane : deliveries)
+    {
+        lane.work.generation = 1; lane.work.ingress.add(7, 100);
+    }
+    auto const physical = std::array{one, two};
+    auto const speed = [](uint32_t index) -> uint64_t { return index == 7 || index == 8 ? 1000000000 : 0; };
+    auto const shared_ingress = forecast(deliveries, physical, speed);
+    deliveries.back().work.ingress.adapter = 8;
+    auto const separate_ingress = forecast(deliveries, physical, speed);
+    auto const fast_ingress = forecast(deliveries, physical, [](uint32_t) -> uint64_t { return 1250000000; });
+    auto cohorts = deliveries;
+    cohorts.front().work.add_files(deliveries.back().work, 2);
+    cohorts.front().work.add_files(work, 1);
+    require(forecast(cohorts, physical, speed).lower_bound == 300,
+        "a local group or a second adapter erased the earlier receipt or serialized independent links");
+    deliveries.front().work.ingress.adapter = deliveries.back().work.ingress.adapter = 9;
+    auto const unknown_ingress = forecast(deliveries, physical, speed, true);
+    require(shared_ingress.limit == ExecutionLimit::worker_link && shared_ingress.lower_bound == 200 &&
+        shared_ingress.service_ns[size_t(ExecutionLimit::shared_storage) - 1] == 200 &&
+        separate_ingress.lower_bound == 100 && unknown_ingress.lower_bound == 2,
+        "worker traffic on local destinations lost its shared adapter or priced an unknown one");
+    require(shared_ingress.upgraded_link_ns == 160 && separate_ingress.upgraded_link_ns == 80 &&
+        shared_ingress.worker_wire_saved_ns == 40 && separate_ingress.worker_wire_saved_ns == 40 &&
+        !fast_ingress.worker_wire_saved_ns && !unknown_ingress.worker_wire_saved_ns,
+        "10 GbE comparison changed an unknown or fast route or combined independent receivers");
     auto mixed_paths = std::array{one, two, hidden};
     auto tested = forecast({{work, 0}, {work, 2}, {work, 1}}, mixed_paths);
     require(tested.known && tested.completion == 2 * work.destination,
@@ -1519,20 +1546,27 @@ void storage_paths()
     disks = {nas, b};
     lanes.front().work.destination_write_bytes = 0;
     lanes.back().work.destination_bytes = lanes.back().work.destination_write_bytes = 0;
-    lanes.back().work.generation = 1; lanes.back().work.ingress_interface = 7; lanes.back().work.ingress_bytes = 100;
-    auto const inbound = forecast(lanes, disks);
+    lanes.back().work.generation = 1; lanes.back().work.ingress.add(7, 100);
+    auto const inbound = forecast(lanes, disks, speed);
+    disks.front().links.front().bytes_per_second = 0;
+    require(forecast(lanes, disks, speed).lower_bound == inbound.lower_bound,
+        "missing NAS speed hid worker ingress on a measured adapter");
+    disks.front() = nas;
     lanes.front().work.destination_write_bytes = work.destination_bytes;
-    auto const duplex = forecast(lanes, disks);
-    lanes.front().work.destination_write_bytes = 0; lanes.back().work.ingress_interface = 9;
+    auto const duplex = forecast(lanes, disks, speed);
+    require(inbound.upgraded_link_ns == 180 && duplex.upgraded_link_ns == 100 &&
+        inbound.worker_wire_saved_ns == 20 && duplex.worker_wire_saved_ns == 20,
+        "worker link comparison accelerated NAS traffic or lost full-duplex service");
+    lanes.front().work.destination_write_bytes = 0; lanes.back().work.ingress.adapter = 9;
     auto const unrelated = forecast(lanes, disks);
-    require(inbound.lower_bound == lanes.back().work.ingress_bytes + work.destination_bytes &&
+    require(inbound.lower_bound == lanes.back().work.ingress.bytes + work.destination_bytes &&
         duplex.lower_bound == work.destination_bytes && unrelated.lower_bound == work.destination_bytes,
         "worker ingress was charged to an independent link or the opposite side of full-duplex NAS traffic");
     alias.links.front().id = "net:9"; alias.links.front().bytes_per_second /= 2;
     disks = {nas, alias}; groups = writer_groups(disks); ceilings = storage_read_ceilings(disks, groups);
     require(groups[0] == groups[1] && ceilings[0] == nas.links.front().bytes_per_second &&
         ceilings[1] == alias.links.front().bytes_per_second, "two NAS interfaces shared one negotiated budget");
-    lanes.back().work.ingress_interface = 7; lanes.back().work.destination_bytes = work.destination_bytes;
+    lanes.back().work.ingress.adapter = 7; lanes.back().work.destination_bytes = work.destination_bytes;
     auto const [paths, missing] = execution_links(lanes, disks);
     require(paths == 4 && !missing && lanes[0].links.size() == 1 && lanes[1].links.size() == 2 &&
         std::any_of(lanes[1].links.begin(), lanes[1].links.end(), [&](auto const& link)

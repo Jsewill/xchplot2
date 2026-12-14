@@ -106,105 +106,84 @@ def check_cli_suites(binary, work):
         raise SystemExit("\n".join(failures))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", type=pathlib.Path)
-    parser.add_argument("--sycl-probe", type=pathlib.Path,
-                        help="Matching build/tools/sanity/hellosycl executable")
-    parser.add_argument("--scratch", type=pathlib.Path, default=pathlib.Path.cwd(),
-                        help="Existing disk-backed directory for extraction, plots and spill (default: current directory)")
-    args = parser.parse_args()
-    try:
-        workspace = archive_workspace(args.scratch)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        parser.error(f"choose a writable disk-backed directory with --scratch: {error}")
-    with workspace as temporary:
-        work = pathlib.Path(temporary)
-        # Recovery, JIT and child CLI processes also create temporary files.
-        os.environ["TMPDIR"] = temporary
-        if os.name == "nt":
-            os.environ["TMP"] = os.environ["TEMP"] = temporary
-        package, _ = extract_archive(args.archive, work)
-        arm64 = platform.machine().lower() in ("aarch64", "arm64")
-        for internal in ("BUILDINFO.txt", "candidate.sha256"):
-            assert not (package / internal).exists(), f"Public archive includes qualification file {internal}"
-        for name in ("README.txt", "licenses/LICENSE", "licenses/rust.txt",
-                     "licenses/pos2-chip.txt", "licenses/fse.txt", "licenses/aes.txt",
-                     "licenses/adaptivecpp.txt", "licenses/adaptivecpp-third-party.txt",
-                     "licenses/adaptivecpp-cuda-llvm20.txt",
-                     "licenses/adaptivecpp-level-zero-events.txt",
-                     "licenses/adaptivecpp-level-zero-event-lifetime.txt",
-                     "licenses/llvm.txt", "licenses/llvm-third-party.txt",
-                     "licenses/rust-standard-library/COPYRIGHT-library.html"):
-            assert (package / name).stat().st_size > 0, f"Missing or empty {name}"
-        notices = (package / "licenses/adaptivecpp-third-party.txt").read_text(encoding="utf-8")
-        revision = (package / "licenses/adaptivecpp-revision.txt").read_text().strip()
-        assert revision and revision in notices, "AdaptiveCpp notices do not match the packaged revision"
-        for author in ("Mike Loomis", "Martin Leitner-Ankerl", "Facebook Inc.",
-                       "Georgia Institute of Technology", "Google LLC", "Mike Pall",
-                       "Universidad Rey Juan Carlos", "Pekka Jääskeläinen"):
-            assert author in notices, f"Missing AdaptiveCpp third-party notice: {author}"
-        llvm_notices = (package / "licenses/llvm-third-party.txt").read_text(encoding="utf-8")
-        for author in ("Yann Collet", "Henry Spencer", "Todd C. Miller", "Unicode, Inc.",
-                       "2019 Intel Corporation"):
-            assert author in llvm_notices, f"Missing LLVM third-party notice: {author}"
-        runtime = package / ("bin" if os.name == "nt" else "lib")
-        executable_suffix = ".exe" if os.name == "nt" else ""
-        if os.name == "nt":
-            gpu_libraries = (("cudart64_13.dll", "OpenCL.dll", "hipSYCL/rt-backend-ocl.dll") if arm64 else
-                             ("cudart64_12.dll", "hiprtc0604.dll", "hiprtc-builtins0604.dll",
-                              "amd_comgr0604.dll", "hipSYCL/rt-backend-hip.dll",
-                              "hipSYCL/ext/bitcode/amdgcn/oclc_isa_version_1031.bc"))
-            crt_libraries = ("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll")
-            if not arm64:
-                crt_libraries += ("vcruntime140_1.dll",)
-            for name in ("acpp-rt.dll", "acpp-common.dll", "libomp.dll", "ze_loader.dll",
-                         *crt_libraries, *gpu_libraries,
-                         "hipSYCL/rt-backend-omp.dll", "hipSYCL/rt-backend-cuda.dll",
-                         "hipSYCL/rt-backend-ze.dll",
-                         "hipSYCL/bitcode/libkernel-sscp-spirv-full.bc",
-                         "hipSYCL/ext/llvm-spirv/bin/llvm-spirv.exe"):
-                assert (package / "bin" / name).stat().st_size > 0, f"Missing {name}"
-            gpu_notices = (("opencl-loader-license.txt", "opencl-headers-license.txt",
-                            "opencl-backend-headers-license.txt", "opencl-cxx-headers-license.txt") if arm64 else
-                           ("amd-runtime.txt", "hip-headers.txt", "hiprtc.txt", "rocm-comgr.txt", "rocm-device-libs.txt"))
-            for name in (*gpu_notices, "level-zero-license.txt", "llvm-spirv-license.txt",
-                         "spirv-headers-license.txt", "cuda.txt", "cuda-cccl.txt"):
-                assert (package / "licenses" / name).stat().st_size > 0, f"Missing {name}"
-            for directory in (package / "bin", package / "bin/hipSYCL/ext/llvm/bin",
-                              package / "bin/hipSYCL/ext/llvm-spirv/bin"):
-                for name in crt_libraries:
-                    assert (directory / name).is_file(), f"Missing app-local runtime: {directory / name}"
-            assert not list(package.rglob("*.lib")), "Import/static libraries are not runtime dependencies"
-            assert not list((package / "bin").glob("amdhip64*.dll")), "Use the HIP runtime supplied by the AMD driver"
-        else:
-            for name in ("libacpp-rt.so", "libacpp-common.so", "libcudart.so.12",
-                         "libamdhip64.so.7", "libhiprtc.so.7", "libamd_comgr.so.3",
-                         "libhsa-runtime64.so.1", "libze_loader.so.1",
-                         "hipSYCL/librt-backend-omp.so", "hipSYCL/librt-backend-cuda.so",
-                         "hipSYCL/librt-backend-hip.so", "hipSYCL/librt-backend-ze.so",
-                         "hipSYCL/ext/bitcode/amdgcn/ocml.bc",
-                         "hipSYCL/bitcode/libkernel-sscp-spirv-full.bc",
-                         "hipSYCL/ext/llvm-spirv/bin/llvm-spirv"):
+def check_sycl_runtime(package, work, arm64):
+    for name in ("README.txt", "licenses/LICENSE", "licenses/rust.txt",
+                 "licenses/pos2-chip.txt", "licenses/fse.txt", "licenses/aes.txt",
+                 "licenses/adaptivecpp.txt", "licenses/adaptivecpp-third-party.txt",
+                 "licenses/adaptivecpp-cuda-llvm20.txt",
+                 "licenses/adaptivecpp-level-zero-events.txt",
+                 "licenses/adaptivecpp-level-zero-event-lifetime.txt",
+                 "licenses/llvm.txt", "licenses/llvm-third-party.txt",
+                 "licenses/rust-standard-library/COPYRIGHT-library.html"):
+        assert (package / name).stat().st_size > 0, f"Missing or empty {name}"
+    notices = (package / "licenses/adaptivecpp-third-party.txt").read_text(encoding="utf-8")
+    revision = (package / "licenses/adaptivecpp-revision.txt").read_text().strip()
+    assert revision and revision in notices, "AdaptiveCpp notices do not match the packaged revision"
+    for author in ("Mike Loomis", "Martin Leitner-Ankerl", "Facebook Inc.",
+                   "Georgia Institute of Technology", "Google LLC", "Mike Pall",
+                   "Universidad Rey Juan Carlos", "Pekka Jääskeläinen"):
+        assert author in notices, f"Missing AdaptiveCpp third-party notice: {author}"
+    llvm_notices = (package / "licenses/llvm-third-party.txt").read_text(encoding="utf-8")
+    for author in ("Yann Collet", "Henry Spencer", "Todd C. Miller", "Unicode, Inc.",
+                   "2019 Intel Corporation"):
+        assert author in llvm_notices, f"Missing LLVM third-party notice: {author}"
+    runtime = package / ("bin" if os.name == "nt" else "lib")
+    executable_suffix = ".exe" if os.name == "nt" else ""
+    if os.name == "nt":
+        gpu_libraries = (("cudart64_13.dll", "OpenCL.dll", "hipSYCL/rt-backend-ocl.dll") if arm64 else
+                         ("cudart64_12.dll", "hiprtc0604.dll", "hiprtc-builtins0604.dll",
+                          "amd_comgr0604.dll", "hipSYCL/rt-backend-hip.dll",
+                          "hipSYCL/ext/bitcode/amdgcn/oclc_isa_version_1031.bc"))
+        crt_libraries = ("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll")
+        if not arm64:
+            crt_libraries += ("vcruntime140_1.dll",)
+        for name in ("acpp-rt.dll", "acpp-common.dll", "libomp.dll", "ze_loader.dll",
+                     *crt_libraries, *gpu_libraries,
+                     "hipSYCL/rt-backend-omp.dll", "hipSYCL/rt-backend-cuda.dll",
+                     "hipSYCL/rt-backend-ze.dll",
+                     "hipSYCL/bitcode/libkernel-sscp-spirv-full.bc",
+                     "hipSYCL/ext/llvm-spirv/bin/llvm-spirv.exe"):
+            assert (package / "bin" / name).stat().st_size > 0, f"Missing {name}"
+        gpu_notices = (("opencl-loader-license.txt", "opencl-headers-license.txt",
+                        "opencl-backend-headers-license.txt", "opencl-cxx-headers-license.txt") if arm64 else
+                       ("amd-runtime.txt", "hip-headers.txt", "hiprtc.txt", "rocm-comgr.txt", "rocm-device-libs.txt"))
+        for name in (*gpu_notices, "level-zero-license.txt", "llvm-spirv-license.txt",
+                     "spirv-headers-license.txt", "cuda.txt", "cuda-cccl.txt"):
+            assert (package / "licenses" / name).stat().st_size > 0, f"Missing {name}"
+        for directory in (package / "bin", package / "bin/hipSYCL/ext/llvm/bin",
+                          package / "bin/hipSYCL/ext/llvm-spirv/bin"):
+            for name in crt_libraries:
+                assert (directory / name).is_file(), f"Missing app-local runtime: {directory / name}"
+        assert not list(package.rglob("*.lib")), "Import/static libraries are not runtime dependencies"
+        assert not list((package / "bin").glob("amdhip64*.dll")), "Use the HIP runtime supplied by the AMD driver"
+    else:
+        for name in ("libacpp-rt.so", "libacpp-common.so", "libcudart.so.12",
+                     "libamdhip64.so.7", "libhiprtc.so.7", "libamd_comgr.so.3",
+                     "libhsa-runtime64.so.1", "libze_loader.so.1",
+                     "hipSYCL/librt-backend-omp.so", "hipSYCL/librt-backend-cuda.so",
+                     "hipSYCL/librt-backend-hip.so", "hipSYCL/librt-backend-ze.so",
+                     "hipSYCL/ext/bitcode/amdgcn/ocml.bc",
+                     "hipSYCL/bitcode/libkernel-sscp-spirv-full.bc",
+                     "hipSYCL/ext/llvm-spirv/bin/llvm-spirv"):
+            assert (runtime / name).stat().st_size > 0, f"Missing {name}"
+        rocm_notices = (tuple(f"rocm/{name}.txt" for name in
+                             ("libamdhip64-7", "libhiprtc7", "libhsa-runtime64-1",
+                              "libhsakmt1", "libamd-comgr3", "rocm-device-libs-21"))
+                        if arm64 else ("rocm/hip/LICENSE.md", "rocm/amd_comgr/LICENSE.txt",
+                                       "rocm/hsakmt/LICENSE.md", "rocm/ROCm-Device-Libs/LICENSE.TXT",
+                                       "rocm/rocm-llvm/LICENSE.TXT"))
+        for name in ("cuda.txt", "cuda-cccl.txt", "level-zero.txt", "llvm-spirv.txt", *rocm_notices):
+            assert (package / "licenses" / name).stat().st_size > 0, f"Missing {name}"
+        if arm64:
+            for name in ("libLLVM.so.21.1", "libhiprtc-builtins.so.7", "libOpenCL.so.1",
+                         "libhsakmt.so.1", "hipSYCL/librt-backend-ocl.so"):
                 assert (runtime / name).stat().st_size > 0, f"Missing {name}"
-            rocm_notices = (tuple(f"rocm/{name}.txt" for name in
-                                 ("libamdhip64-7", "libhiprtc7", "libhsa-runtime64-1",
-                                  "libhsakmt1", "libamd-comgr3", "rocm-device-libs-21"))
-                            if arm64 else ("rocm/hip/LICENSE.md", "rocm/amd_comgr/LICENSE.txt",
-                                           "rocm/hsakmt/LICENSE.md", "rocm/ROCm-Device-Libs/LICENSE.TXT",
-                                           "rocm/rocm-llvm/LICENSE.TXT"))
-            for name in ("cuda.txt", "cuda-cccl.txt", "level-zero.txt", "llvm-spirv.txt", *rocm_notices):
+            for name in ("libllvm21.txt", "libhiprtc-builtins7.txt", "ocl-icd-libopencl1.txt",
+                         "opencl-backend-headers-license.txt", "opencl-cxx-headers-license.txt"):
                 assert (package / "licenses" / name).stat().st_size > 0, f"Missing {name}"
-            if arm64:
-                for name in ("libLLVM.so.21.1", "libhiprtc-builtins.so.7", "libOpenCL.so.1",
-                             "libhsakmt.so.1", "hipSYCL/librt-backend-ocl.so"):
-                    assert (runtime / name).stat().st_size > 0, f"Missing {name}"
-                for name in ("libllvm21.txt", "libhiprtc-builtins7.txt", "ocl-icd-libopencl1.txt",
-                             "opencl-backend-headers-license.txt", "opencl-cxx-headers-license.txt"):
-                    assert (package / "licenses" / name).stat().st_size > 0, f"Missing {name}"
-            assert not list(runtime.glob("libcuda.so*")), "Use the NVIDIA driver supplied by the system"
-        # ctypes keeps libraries loaded; let a child exit before removing the archive.
-        subprocess.run([sys.executable, "-c", """
+        assert not list(runtime.glob("libcuda.so*")), "Use the NVIDIA driver supplied by the system"
+    # ctypes keeps libraries loaded; let a child exit before removing the archive.
+    subprocess.run([sys.executable, "-c", """
 import contextlib, ctypes, os, pathlib, sys
 directory = pathlib.Path(sys.argv[1])
 load = ctypes.WinDLL if os.name == "nt" else ctypes.CDLL
@@ -249,19 +228,54 @@ with os.add_dll_directory(str(directory)) if os.name == "nt" else contextlib.nul
             check(rtc.hiprtcDestroyProgram(ctypes.byref(program)))
         print("Packaged HIP RTC compiled gfx1031 kernel without an SDK")
 """, str(runtime), str(not (os.name == "nt" and arm64))], check=True, timeout=60)
-        for tool in ("opt", "llc", "lld-link" if os.name == "nt" else "ld.lld"):
-            subprocess.run([runtime / "hipSYCL/ext/llvm/bin" / (tool + executable_suffix), "--version"],
-                           check=True, timeout=30)
-        # Exercise Intel's translator with actual kernel IR, not only --version.
-        spirv_ir = work / "probe.ll"
-        spirv_ir.write_text('target triple = "spir64-unknown-unknown"\n'
-                            'define spir_kernel void @probe() { ret void }\n')
-        spirv_bc, spirv_out = work / "probe.bc", work / "probe.spv"
-        subprocess.run([runtime / "hipSYCL/ext/llvm/bin" / ("opt" + executable_suffix), spirv_ir, "-o", spirv_bc],
+    for tool in ("opt", "llc", "lld-link" if os.name == "nt" else "ld.lld"):
+        subprocess.run([runtime / "hipSYCL/ext/llvm/bin" / (tool + executable_suffix), "--version"],
                        check=True, timeout=30)
-        subprocess.run([runtime / "hipSYCL/ext/llvm-spirv/bin" / ("llvm-spirv" + executable_suffix), spirv_bc, "-o", spirv_out],
-                       check=True, timeout=30)
-        assert spirv_out.read_bytes()[:4] == b"\x03\x02\x23\x07", "Invalid SPIR-V output"
+    # Exercise Intel's translator with actual kernel IR, not only --version.
+    spirv_ir = work / "probe.ll"
+    spirv_ir.write_text('target triple = "spir64-unknown-unknown"\n'
+                        'define spir_kernel void @probe() { ret void }\n')
+    spirv_bc, spirv_out = work / "probe.bc", work / "probe.spv"
+    subprocess.run([runtime / "hipSYCL/ext/llvm/bin" / ("opt" + executable_suffix), spirv_ir, "-o", spirv_bc],
+                   check=True, timeout=30)
+    subprocess.run([runtime / "hipSYCL/ext/llvm-spirv/bin" / ("llvm-spirv" + executable_suffix), spirv_bc, "-o", spirv_out],
+                   check=True, timeout=30)
+    assert spirv_out.read_bytes()[:4] == b"\x03\x02\x23\x07", "Invalid SPIR-V output"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=pathlib.Path)
+    parser.add_argument("--backend", choices=("sycl", "cuda"), default="sycl")
+    parser.add_argument("--sycl-probe", type=pathlib.Path,
+                        help="Matching build/tools/sanity/hellosycl executable")
+    parser.add_argument("--scratch", type=pathlib.Path, default=pathlib.Path.cwd(),
+                        help="Existing disk-backed directory for extraction, plots and spill (default: current directory)")
+    args = parser.parse_args()
+    if args.sycl_probe and args.backend != "sycl":
+        parser.error("--sycl-probe requires a SYCL archive")
+    try:
+        workspace = archive_workspace(args.scratch)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(f"choose a writable disk-backed directory with --scratch: {error}")
+    with workspace as temporary:
+        work = pathlib.Path(temporary)
+        # Recovery, JIT and child CLI processes also create temporary files.
+        os.environ["TMPDIR"] = temporary
+        if os.name == "nt":
+            os.environ["TMP"] = os.environ["TEMP"] = temporary
+        package, _ = extract_archive(args.archive, work)
+        arm64 = platform.machine().lower() in ("aarch64", "arm64")
+        for internal in ("BUILDINFO.txt", "candidate.sha256"):
+            assert not (package / internal).exists(), f"Public archive includes qualification file {internal}"
+        if args.backend == "sycl":
+            check_sycl_runtime(package, work, arm64)
+        else:
+            for name in ("README.txt", "licenses/LICENSE", "licenses/NOTICE", "licenses/rust.txt",
+                         "licenses/pos2-chip.txt", "licenses/fse.txt", "licenses/aes.txt", "licenses/cuda.txt",
+                         "licenses/cuda-cccl.txt", "licenses/rust-standard-library/COPYRIGHT-library.html"):
+                assert (package / name).stat().st_size > 0, f"Missing or empty {name}"
+            assert not list(package.rglob("*acpp*")), "Native CUDA package contains AdaptiveCpp"
         binary = package / ("bin/xchplot2.exe" if os.name == "nt" else "bin/xchplot2")
         if os.name == "nt":
             with binary.open("rb") as executable:
@@ -310,26 +324,28 @@ with os.add_dll_directory(str(directory)) if os.name == "nt" else contextlib.nul
                        check=True, timeout=180)
         reference = (work / "reference.gplot").read_bytes()
         assert (work / "cpu.gplot").read_bytes() == reference, "CPU batch differs from single plot"
-        manifest.write_text(f"18 2 0 0 gplot-v2 {group_id} {memo} . sycl.gplot\n")
-        sycl_batch = [binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
-                      "--no-progress", "--verbose", "--sycl-cpu-test", "on", "--config", os.devnull]
-        env = dict(os.environ, ACPP_VISIBILITY_MASK="omp")
-        strict = subprocess.run([*sycl_batch, "--check-vram", "on"], cwd=work, env=env,
-                                capture_output=True, timeout=180)
-        assert strict.returncode and b"The SYCL CPU worker uses host RAM" in strict.stderr, strict.stderr
-        assert not (work / "sycl.gplot").exists()
-        result = subprocess.run(sycl_batch, cwd=work, env=env, stderr=subprocess.PIPE, timeout=180)
-        sys.stderr.buffer.write(result.stderr)
-        result.check_returncode()
-        assert b"ram: peak" not in result.stderr, "SYCL CPU host RAM was reported as a device-memory peak"
-        assert (work / "sycl.gplot").read_bytes() == reference, "SYCL plot differs from CPU reference"
+        if args.backend == "sycl":
+            manifest.write_text(f"18 2 0 0 gplot-v2 {group_id} {memo} . sycl.gplot\n")
+            sycl_batch = [binary, "batch", manifest, "--devices", "cpu", "--cpu-workers", "1",
+                          "--no-progress", "--verbose", "--sycl-cpu-test", "on", "--config", os.devnull]
+            env = dict(os.environ, ACPP_VISIBILITY_MASK="omp")
+            strict = subprocess.run([*sycl_batch, "--check-vram", "on"], cwd=work, env=env,
+                                    capture_output=True, timeout=180)
+            assert strict.returncode and b"The SYCL CPU worker uses host RAM" in strict.stderr, strict.stderr
+            assert not (work / "sycl.gplot").exists()
+            result = subprocess.run(sycl_batch, cwd=work, env=env, stderr=subprocess.PIPE, timeout=180)
+            sys.stderr.buffer.write(result.stderr)
+            result.check_returncode()
+            assert b"ram: peak" not in result.stderr, "SYCL CPU host RAM was reported as a device-memory peak"
+            assert (work / "sycl.gplot").read_bytes() == reference, "SYCL plot differs from CPU reference"
         if os.name == "nt":
             assert (package / "licenses/microsoft-runtime.txt").stat().st_size > 0
-            assert (package / "licenses/adaptivecpp-windows.txt").stat().st_size > 0
+            if args.backend == "sycl":
+                assert (package / "licenses/adaptivecpp-windows.txt").stat().st_size > 0
         assert (package / "licenses/mdns.txt").stat().st_size > 0
         assert (package / ("licenses/openssl.txt" if os.name == "nt" else "licenses/libssl-dev.txt")).stat().st_size > 0
         check_cli_suites(binary, work)
-        print("Release archive: extraction, CLI, CPU/SYCL plotting parity, and full proofs passed")
+        print(f"Release archive ({args.backend}): extraction, CLI, plotting parity and full proofs passed")
 
 
 if __name__ == "__main__":

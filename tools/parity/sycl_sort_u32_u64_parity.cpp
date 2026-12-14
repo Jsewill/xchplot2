@@ -146,8 +146,14 @@ bool check_column_scratch(sycl::queue& q)
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--cpu") == 0)
+        pos2gpu::sycl_backend::set_current_device_id(pos2gpu::kCpuDeviceId);
+    else if (argc != 1) {
+        std::fprintf(stderr, "usage: sycl_sort_u32_u64_parity [--cpu]\n");
+        return 2;
+    }
     auto& q = pos2gpu::sycl_backend::queue();
     std::printf("device: %s\n",
                 q.get_device().get_info<sycl::info::device::name>().c_str());

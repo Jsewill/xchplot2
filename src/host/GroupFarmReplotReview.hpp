@@ -72,6 +72,9 @@ struct ReplotInputs
     std::optional<ReplotMetadataFile> preparation_binding;
     uint64_t memory_bytes = 0;
     bool mapping_search_exhausted = false;
+    // Advisory for the fresh preview only. The reviewed batches determine
+    // the actual order on disk and after a restart.
+    std::string opening_reason;
     mutable ReplotContentCache verified_content;
 };
 

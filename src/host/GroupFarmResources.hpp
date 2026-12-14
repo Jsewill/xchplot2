@@ -121,6 +121,9 @@ struct NativeEnvelope
     // quantitative authorization for external-pool arrivals.
     uint64_t min_pool_difficulty = 0, pool_protocol_version = 0;
     std::string compute_owner_identity, compute_broker_identity, compute_broker_host;
+    // A new adaptive job can admit independent hosts through its own broker.
+    // Absence keeps the original fixed set of reviewed executor identities.
+    bool adaptive_remote_workers = false;
     std::vector<ComputeWorkerEnvelope> compute_workers;
     std::vector<Demand> compute_services;
     std::vector<std::string> output_resources, scratch_resources, source_resources;
@@ -149,6 +152,8 @@ struct NativeRequest
     bool compute_offer_owned = false;
     std::shared_ptr<group_grow::WorkerIdentityReservation> compute_worker_reservation;
     std::vector<std::string> output_resources, scratch_resources, source_resources;
+
+    uint64_t generation_kind() const { return backend == "cpu" ? compute_generate_cpu : compute_generate_gpu; }
 };
 struct Profile
 {
@@ -384,6 +389,12 @@ inline void validate(Profile const& profile)
     demands(n.construction); demands(n.verification); demands(n.supervision);
     demands(n.compute_services);
     text(n.compute_owner_identity); text(n.compute_broker_identity); text(n.compute_broker_host);
+    if (n.adaptive_remote_workers)
+        require(profile.adaptive && !n.compute_owner_identity.empty() && n.compute_broker_identity == n.compute_owner_identity &&
+            n.compute_broker_host == n.host && n.compute_workers.size() == 1 &&
+            n.compute_workers.front().tls_identity == n.compute_owner_identity && n.compute_workers.front().host == n.host &&
+            (n.compute_workers.front().allowed_kinds & compute_generate_cpu),
+            "adaptive remote compute requires a local broker and a reserved local CPU producer");
     std::set<std::string> compute_ids;
     for (auto const& worker : n.compute_workers)
     {
@@ -666,7 +677,7 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
     {
         require(!n.compute_workers.empty() && !n.compute_owner_identity.empty() && !n.compute_broker_identity.empty() && !n.compute_broker_host.empty(),
             "selected compute requires reviewed owner, broker and physical worker scopes");
-        uint64_t const generation = request.backend == "cpu" ? compute_generate_cpu : compute_generate_gpu;
+        auto const generation = request.generation_kind();
         require(std::any_of(n.compute_workers.begin(), n.compute_workers.end(), [&](auto const& worker) { return bool(worker.allowed_kinds & generation); }),
             "reviewed compute workers cannot generate the selected construction backend");
         require(!request.compute_codec_ram_bytes || std::any_of(n.compute_workers.begin(), n.compute_workers.end(),
@@ -1398,6 +1409,7 @@ inline NativeEnvelope parse_native(profile_detail::Json const& object)
     if (auto const* values = field(object, "supervision")) n.supervision = parse_demands(*values);
     n.compute_owner_identity = string("compute_owner_identity"); n.compute_broker_identity = string("compute_broker_identity");
     n.compute_broker_host = string("compute_broker_host");
+    if (auto const* value = field(object, "adaptive_remote_workers")) n.adaptive_remote_workers = boolean(*value);
     if (auto const* values = field(object, "compute_services")) n.compute_services = parse_demands(*values);
     if (auto const* workers = field(object, "compute_workers"))
     {
@@ -1474,6 +1486,7 @@ inline void write_native(std::ostream& out, NativeEnvelope const& n)
         out << ",\"compute_owner_identity\":"; quote(n.compute_owner_identity);
         out << ",\"compute_broker_identity\":"; quote(n.compute_broker_identity);
         out << ",\"compute_broker_host\":"; quote(n.compute_broker_host);
+        if (n.adaptive_remote_workers) out << ",\"adaptive_remote_workers\":true";
         out << ",\"compute_services\":"; write_demands(out, n.compute_services);
         out << ",\"compute_workers\":["; bool comma = false;
         for (auto const& worker : n.compute_workers)
@@ -2088,6 +2101,9 @@ struct Admission
 {
     Assessment assessment;
     bool allowed = false, paused = false;
+    // Live host RAM at the first refusal. The static margin includes
+    // resident pages and cannot tell the operator how much more to free.
+    uint64_t required_free_ram = 0, available_ram = 0;
 };
 class AdmissionGate
 {
@@ -2204,7 +2220,14 @@ public:
             if (!reading.available_known && !reading.cpu_busy_known && !reading.queue_tail_known && !reading.missed_deadline)
                 fail(result.assessment, "unavailable-telemetry:" + resource.id);
             if (reading.available_known && incremental[i] > reading.available_units)
+            {
+                if (result.assessment.reasons.empty() && resource.kind == ResourceKind::host_memory)
+                {
+                    result.required_free_ram = incremental[i];
+                    result.available_ram = reading.available_units;
+                }
                 fail(result.assessment, "observed-headroom-exceeded:" + resource.id);
+            }
             if (reading.cpu_busy_known && reading.cpu_busy_permille >= profile_.gate.max_cpu_busy_permille)
                 fail(result.assessment, "observed-cpu-pressure:" + resource.id);
             if (reading.missed_deadline) fail(result.assessment, "observed-farming-deadline-miss:" + resource.id);

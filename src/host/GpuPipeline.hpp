@@ -284,12 +284,11 @@ struct GpuDeviceFragmentOutput {
     }
 };
 
-// One-shot path: allocates a transient pool, runs the pipeline, then copies
-// the pinned T3 fragments into t3_fragments_storage so the result is
-// self-contained after the pool is destroyed.
+// One-shot path: a transient pool with an owned result. Only the output
+// vector needs to survive after the pool and any transfer window retire.
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg);
 
-// Batch path: runs the pipeline writing D2H into pool.h_pinned_t3[pinned_index]
+// Batch path: runs the pipeline writing into pool.h_pinned_t3[pinned_index]
 // and returns a borrowing result. The consumer must process the fragments
 // before the producer reuses the same pinned_index for a future plot.
 //
@@ -299,7 +298,8 @@ GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,
                                    GpuBufferPool& pool,
                                    int pinned_index,
                                    std::function<void()> const& acquire_pinned = {});
-// Choose a reusable pool slot at the final D2H, after submitting the device sort.
+// Acquire a pool slot just before the final sort on unified devices or
+// before the subsequent transfer when the device needs a separate copy.
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
                                    std::function<int()> const& acquire_pinned);
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg,

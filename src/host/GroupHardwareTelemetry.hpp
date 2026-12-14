@@ -2,6 +2,7 @@
 #include "host/GroupDashboard.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupStorage.hpp"
+#include "gpu/GpuPci.hpp"
 #include <cmath>
 #include <ctime>
 #include <fstream>
@@ -20,6 +21,206 @@ namespace group_grow
 {
 namespace hardware_telemetry_detail
 {
+#ifdef __linux__
+// The clock rate and current core in /proc/cpuinfo change with load.
+// Keep the model and revision, excluding serial numbers and transient fields.
+inline std::string processor_scope(std::istream& info)
+{
+    std::ostringstream out;
+    bool identified = false;
+    std::string line;
+    for (unsigned n = 0; n < 64 && std::getline(info, line) && !line.empty(); ++n)
+    {
+        auto const split = line.find(':');
+        if (split == line.npos) continue;
+        auto key = std::string_view(line).substr(0, split);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+        auto const value = profile_detail::trim(std::string_view(line).substr(split + 1));
+        if (value.empty()) continue;
+        if (key == "model name" || key == "CPU part") identified = true;
+        else if (key != "vendor_id" && key != "cpu family" && key != "model" && key != "stepping" &&
+            key != "microcode" && key != "CPU implementer" && key != "CPU revision") continue;
+        out << ' ' << std::quoted(key) << ' ' << std::quoted(value);
+    }
+    return identified && !info.bad() ? out.str() : std::string{};
+}
+
+// No GPU context is needed to fingerprint a plan. A device can retain its
+// PCI address through a replacement or a driver reload. Key timings on the
+// adapter and driver, excluding variable clocks, free memory and power state.
+inline void accelerator_scope(std::ostream& out, std::filesystem::path const& devices)
+{
+    using storage_detail::attribute;
+    std::error_code error;
+    std::map<std::string, std::string> adapters;
+    for (std::filesystem::directory_iterator it(devices, error), end; !error && it != end; it.increment(error))
+    {
+        auto const path = it->path();
+        auto const type = attribute(path / "class");
+        if (!type.starts_with("0x03") && !type.starts_with("0x12")) continue;
+        std::error_code missing;
+        auto const driver = std::filesystem::read_symlink(path / "driver", missing).filename().string();
+        auto version = attribute(path / "driver/module/version");
+        if (auto build = attribute(path / "driver/module/srcversion"); !build.empty()) version += " build " + build;
+        adapters.emplace(path.filename().string(), attribute(path / "modalias") + ' ' + driver + ' ' + version);
+    }
+    if (error) { out << " gpu inventory unavailable"; return; }
+    for (auto const& [slot, device] : adapters)
+        out << " gpu " << std::quoted(slot) << ' ' << std::quoted(device);
+}
+
+// A GPU can expose separate edge, hotspot and memory sensors. Only an
+// explicit high-temperature alarm establishes a need to cool down.
+inline std::string temperature_alarm(std::filesystem::path const& chip)
+{
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(chip, error), end; !error && it != end; it.increment(error))
+    {
+        auto const name = it->path().filename().string();
+        if (!name.starts_with("temp") || name.size() <= 4 || name[4] < '1' || name[4] > '9') continue;
+        auto const number_end = name.find_first_not_of("0123456789", 4);
+        if (number_end == name.npos) continue;
+        auto const field = std::string_view(name).substr(number_end);
+        if (field != "_crit_alarm" && field != "_emergency_alarm") continue;
+        if (storage_detail::attribute(it->path()) == "1") return name.substr(0, number_end);
+    }
+    return {};
+}
+#endif
+
+// NVML's event bits are part of the driver ABI. The thermal and power
+// flags can coexist. Neither idle clocks nor a generic slowdown tell us
+// that the device is overheating.
+inline bool thermal_limit(uint64_t reasons)
+{
+    constexpr uint64_t software_heat = 0x20, hardware_heat = 0x40;
+    return reasons & (software_heat | hardware_heat);
+}
+inline std::string clock_limits(uint64_t reasons)
+{
+    constexpr uint64_t power_cap = 0x04, power_brake = 0x80;
+    std::string result;
+    if (thermal_limit(reasons)) result += "   Thermal throttling. Check cooling or reduce load.";
+    if (reasons & power_brake) result += "   Hardware power brake active.";
+    if (reasons & power_cap) result += "   Power limit active.";
+    return result;
+}
+// Withdraw only the affected accelerator between leases. Require a short
+// cooldown after an alarm and keep sampling so it can rejoin automatically.
+struct ThermalHold
+{
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point next{}, until{};
+    template<class Probe>
+    bool active(Clock::time_point now, Probe alarm)
+    {
+        if (now >= next)
+        {
+            next = now + std::chrono::seconds(1);
+            if (alarm()) until = now + std::chrono::seconds(5);
+        }
+        return now < until;
+    }
+};
+
+// Integrate device-wide power only over contiguous samples. Normalize at
+// publication boundaries so an unfinished group cannot inflate Wh/member.
+struct Energy
+{
+    double watts = 0, seconds = 0, wh = 0, published_wh = 0;
+    uint64_t start = 0, observed = 0;
+    std::optional<uint64_t> start_bytes, published_bytes;
+    std::optional<double> per_member() const
+    {
+        if (!observed || !published_wh) return {};
+        return published_wh / double(observed);
+    }
+    std::optional<double> per_tib() const
+    {
+        if (!published_bytes || !*published_bytes || !published_wh) return {};
+        return published_wh * double(1ull << 40) / (1000 * double(*published_bytes));
+    }
+    void sample(double power, double elapsed, DashboardJob::Progress const& p)
+    {
+        if (!std::isfinite(power) || power <= 0) { *this = {}; return; }
+        account((watts + power) * elapsed / 7200, elapsed, p, !watts);
+        watts = power;
+    }
+    void account(double watt_hours, double elapsed, DashboardJob::Progress const& p, bool first)
+    {
+        if (first || !(elapsed > 0 && elapsed <= 5) || p.fresh < start + observed)
+        {
+            *this = {};
+            start = p.fresh;
+            start_bytes = p.fresh_bytes;
+            // Attaching mid-group should not credit the work done while
+            // detached. Wait for the first publication to start a window.
+            seconds = p.elapsed_seconds > 5 ? -1 : 0;
+        }
+        else if (seconds < 0)
+        {
+            if (p.fresh > start) { start = p.fresh; start_bytes = p.fresh_bytes; seconds = 0; }
+        }
+        else
+        {
+            wh += watt_hours;
+            seconds += elapsed;
+            if (p.fresh > start + observed)
+            {
+                observed = p.fresh - start;
+                published_wh = wh;
+                if (start_bytes && p.fresh_bytes && *p.fresh_bytes >= *start_bytes)
+                    published_bytes = *p.fresh_bytes - *start_bytes;
+                else published_bytes.reset();
+            }
+        }
+    }
+};
+
+#ifdef __linux__
+struct PackageEnergy
+{
+    std::filesystem::path counter;
+    std::optional<uint64_t> previous;
+    Energy energy;
+    std::optional<double> sample(std::optional<uint64_t> microjoules, double elapsed, DashboardJob::Progress const& p)
+    {
+        // Powercap reports accumulated energy. Integrating successive mean
+        // powers again would move energy across publication boundaries.
+        auto const last = previous;
+        previous = microjoules;
+        if (!last || !microjoules || *microjoules < *last || !(elapsed > 0 && elapsed <= 5))
+        {
+            // A reset and a counter wrap can look the same. Start a new window.
+            energy.account(0, elapsed, p, true);
+            return {};
+        }
+        auto const joules = double(*microjoules - *last) / 1e6;
+        energy.account(joules / 3600, elapsed, p, false);
+        return joules / elapsed;
+    }
+};
+
+inline std::map<std::string, PackageEnergy> package_counters(std::filesystem::path const& root)
+{
+    std::map<std::string, PackageEnergy> packages;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error))
+    {
+        auto const name = storage_detail::attribute(it->path() / "name");
+        if (!name.starts_with("package-") || name.size() == 8 || name.find_first_not_of("0123456789", 8) != std::string::npos) continue;
+        // The kernel can expose the same package through MSR and MMIO.
+        // Ignore subzones (cores, DRAM) and never require elevated access.
+        auto const counter = it->path() / "energy_uj";
+        uint64_t value;
+        if (!(std::ifstream(counter) >> value)) continue;
+        auto& package = packages[name.substr(8)];
+        if (package.counter.empty() || counter < package.counter) package.counter = counter;
+    }
+    return packages;
+}
+#endif
+
 class History
 {
     using Frame = DashboardFrame;
@@ -74,6 +275,7 @@ class HardwareTelemetry
     Clock::time_point previous_{};
     std::optional<Clock::time_point> first_;
     hardware_telemetry_detail::History history_;
+    std::map<std::string, hardware_telemetry_detail::Energy> energy_;
     double cpu_ = 0;
     bool cpu_known_ = false;
     std::map<std::string, Io> last_;
@@ -86,6 +288,7 @@ class HardwareTelemetry
         return {};
     }
 #ifdef __linux__
+    std::map<std::string, hardware_telemetry_detail::PackageEnergy> packages_;
     // A PCI mass-storage function is the parent of its local block paths.
     // Attribute the selected paths once, including alternate SAS paths.
     // Device-mapper and filesystem counters are already excluded by leaves_.
@@ -129,6 +332,9 @@ class HardwareTelemetry
         using GetUtil = int (*)(Device, Util*);
         using GetMemory = int (*)(Device, Memory*);
         using GetSensor = int (*)(Device, unsigned, unsigned*);
+        using GetPower = int (*)(Device, unsigned*);
+        using GetEvents = int (*)(Device, unsigned long long*);
+        using GetName = int (*)(Device, char*, unsigned);
         using Control = int (*)();
         template <class T> T symbol(char const* name)
         {
@@ -141,10 +347,14 @@ class HardwareTelemetry
         GetMemory memory = symbol<GetMemory>("nvmlDeviceGetMemoryInfo");
         GetSensor clock = symbol<GetSensor>("nvmlDeviceGetClockInfo");
         GetSensor temperature = symbol<GetSensor>("nvmlDeviceGetTemperature");
+        GetPower power = symbol<GetPower>("nvmlDeviceGetPowerUsage");
+        GetName name = symbol<GetName>("nvmlDeviceGetName");
+        GetEvents events = symbol<GetEvents>("nvmlDeviceGetCurrentClocksEventReasons");
         Control shutdown = symbol<Control>("nvmlShutdown");
         bool ready = false;
         Nvml()
         {
+            if (!events) events = symbol<GetEvents>("nvmlDeviceGetCurrentClocksThrottleReasons");
             auto init = symbol<Control>("nvmlInit_v2");
             ready = init && shutdown && count && device && !init();
         }
@@ -177,16 +387,38 @@ class HardwareTelemetry
     };
     std::optional<GpuCounters> gpu_counters_;
 #endif
+#ifdef __linux__
+    static std::string pci_address(std::string const& adapter)
+    {
+        if (!adapter.starts_with("pci:")) return {};
+        auto const id = pos2gpu::pci_identity(std::string_view(adapter).substr(4));
+        return id.empty() ? id : id.substr(4);
+    }
+#endif
   public:
+    bool thermal_alarm(std::string const& adapter) const
+    {
+#ifdef __linux__
+        auto const address = pci_address(adapter);
+        if (address.empty()) return false;
+        Nvml::Device device{};
+        unsigned long long reasons = 0;
+        if (nvml_.ready && nvml_.pci_device && nvml_.events && !nvml_.pci_device(address.c_str(), &device) &&
+            !nvml_.events(device, &reasons)) return hardware_telemetry_detail::thermal_limit(reasons);
+        std::error_code error;
+        auto const hwmon = std::filesystem::path("/sys/bus/pci/devices") / address / "hwmon";
+        for (std::filesystem::directory_iterator it(hwmon, error), end; !error && it != end; it.increment(error))
+            if (!hardware_telemetry_detail::temperature_alarm(it->path()).empty()) return true;
+#endif
+        return false;
+    }
     // An unavailable sensor cannot establish an idle interval.
     std::optional<unsigned> gpu_busy_percent(std::string const& adapter)
     {
         if (adapter.empty()) return {};
 #ifdef __linux__
-        if (!adapter.starts_with("pci:")) return {};
-        auto const address = adapter.substr(4);
-        if (address.size() != 12 || address[4] != ':' || address[7] != ':' || address[10] != '.' ||
-            address.find_first_not_of("0123456789abcdefABCDEF:.") != address.npos) return {};
+        auto const address = pci_address(adapter);
+        if (address.empty()) return {};
         Nvml::Device device{};
         Nvml::Util usage{};
         if (nvml_.ready && nvml_.pci_device && nvml_.utilization &&
@@ -226,6 +458,25 @@ class HardwareTelemetry
 #endif
         return {};
     }
+#ifdef __linux__
+    // Storage admission groups NVMe namespaces by subsystem NQN. The
+    // kernel publishes statistics for visible whole namespaces.
+    template<class Visit>
+    static void nvme_namespaces(std::string const& leaf, Visit visit)
+    {
+        std::error_code ec;
+        for (auto const& block : std::filesystem::directory_iterator("/sys/class/block", ec))
+        {
+            auto const name = block.path().filename().string();
+            if (!name.starts_with("nvme")) continue;
+            auto path = std::filesystem::canonical(block.path(), ec);
+            if (ec || std::filesystem::exists(path / "partition", ec) || number(path / "hidden").value_or(0)) continue;
+            std::ifstream subsystem(path.parent_path() / "subsysnqn"), dev(path / "dev");
+            std::string nqn, id;
+            if (subsystem >> nqn && "nvme:" + nqn == leaf && dev >> id) visit(name, id);
+        }
+    }
+#endif
     void add(StorageDevice const& device)
     {
 #ifdef __linux__
@@ -233,25 +484,15 @@ class HardwareTelemetry
         for (auto const& leaf : device.drives)
         {
             if (!leaf.starts_with("nvme:")) { admit(leaf); continue; }
-            // Storage admission groups NVMe namespaces by subsystem NQN. The
-            // kernel publishes statistics for visible whole namespaces.
             if (!nvme_subsystems_.insert(leaf).second) continue;
-            std::error_code ec;
-            for (auto const& block : std::filesystem::directory_iterator("/sys/class/block", ec))
-            {
-                if (!block.path().filename().string().starts_with("nvme")) continue;
-                auto path = std::filesystem::canonical(block.path(), ec);
-                if (ec || std::filesystem::exists(path / "partition", ec) || number(path / "hidden").value_or(0)) continue;
-                std::ifstream subsystem(path.parent_path() / "subsysnqn"), dev(path / "dev");
-                std::string nqn, id;
-                if (subsystem >> nqn && "nvme:" + nqn == leaf && dev >> id) admit(id);
-            }
+            nvme_namespaces(leaf, [&](auto const&, auto const& id) { admit(id); });
         }
 #else
         leaves_.insert(device.drives.begin(), device.drives.end());
 #endif
     }
-    void sample(DashboardFrame& frame, uint64_t ram, unsigned cpus, DiskIoGovernor const* bandwidth = nullptr)
+    void sample(DashboardFrame& frame, uint64_t ram, unsigned cpus, DiskIoGovernor const* bandwidth = nullptr,
+                DashboardJob const* job = nullptr)
     {
         using Kind = DashboardFrame::ResourceKind;
         auto const now = Clock::now();
@@ -425,6 +666,7 @@ class HardwareTelemetry
         last_.swap(next);
         unsigned count = 0;
         bool measured_gpu = false;
+        std::map<std::string, double> power;
         if (nvml_.ready && !nvml_.count(&count))
             for (unsigned i = 0; i < std::min(32u, count); ++i)
             {
@@ -433,7 +675,9 @@ class HardwareTelemetry
                 Nvml::Memory m{};
                 if (nvml_.device(i, &d)) continue;
                 std::string reading;
-                auto const name = "NVIDIA GPU " + std::to_string(i);
+                auto name = "NVML " + std::to_string(i);
+                char model[128]{};
+                if (nvml_.name && !nvml_.name(d, model, sizeof(model) - 1) && *model) name += " " + std::string(model);
                 if (nvml_.utilization && !nvml_.utilization(d, &u) && u.gpu <= 100)
                 {
                     history_.record(Kind::gpu_activity, name, u.gpu, 100);
@@ -448,6 +692,10 @@ class HardwareTelemetry
                     reading += "   SM clock " + std::to_string(value) + " MHz";
                 if (nvml_.temperature && !nvml_.temperature(d, 0, &value))
                     reading += "   " + std::to_string(value) + " C";
+                if (nvml_.power && !nvml_.power(d, &value) && value) power[name] = double(value) / 1000;
+                unsigned long long reasons = 0;
+                if (nvml_.events && !nvml_.events(d, &reasons))
+                    reading += hardware_telemetry_detail::clock_limits(reasons);
                 add(name, "Device-wide   " + reading);
             }
         std::error_code ec;
@@ -456,16 +704,68 @@ class HardwareTelemetry
             auto name = card.path().filename().string();
             if (!name.starts_with("card") || name.size() <= 4 || name.find_first_not_of("0123456789", 4) != name.npos)
                 continue;
-            auto busy = number(card.path() / "device" / "gpu_busy_percent");
-            if (!busy || *busy > 100) continue;
-            history_.record(Kind::gpu_activity, name, double(*busy), 100);
-            std::string s = std::to_string(*busy) + "% GPU busy";
+            auto const device = card.path() / "device";
+            auto busy = number(device / "gpu_busy_percent");
+            std::string s;
+            if (busy && *busy <= 100)
+            {
+                history_.record(Kind::gpu_activity, name, double(*busy), 100);
+                s = std::to_string(*busy) + "% GPU busy";
+                measured_gpu = true;
+            }
+            std::error_code error;
+            std::optional<uint64_t> temperature;
+            std::string alarm;
+            for (std::filesystem::directory_iterator chip(device / "hwmon", error), end;
+                 !error && chip != end; chip.increment(error))
+            {
+                std::string driver;
+                auto const& path = chip->path();
+                std::ifstream(path / "name") >> driver;
+                if (driver != "amdgpu" && driver != "xe" && driver != "i915") continue;
+                if (!power.contains(name))
+                {
+                    auto microwatts = number(path / "power1_average");
+                    if (!microwatts) microwatts = number(path / "power1_input");
+                    if (microwatts && *microwatts) power[name] = double(*microwatts) / 1e6;
+                }
+                if (!alarm.empty()) continue;
+                alarm = hardware_telemetry_detail::temperature_alarm(path);
+                // Never pair a warning from one sensor with another sensor's temperature.
+                if (!alarm.empty()) temperature = number(path / (alarm + "_input"));
+                else if (!temperature) temperature = number(path / "temp1_input");
+            }
+            if (temperature && *temperature < 200000) s += "   " + dashboard_number(double(*temperature) / 1000, 1) + " C";
+            if (!alarm.empty()) s += "   High temperature alarm on " + alarm + ". Check cooling or reduce load.";
+            if (s.empty()) continue;
             if (auto used = number(card.path() / "device" / "mem_info_vram_used"))
                 s += "   VRAM " + mib(*used) + " used";
             add(name, "Device-wide   " + s + "   DRM driver sample");
-            measured_gpu = true;
         }
         if (!measured_gpu) add("GPU activity", "Unavailable from local drivers");
+        if (previous_ == Clock::time_point{}) packages_ = hardware_telemetry_detail::package_counters("/sys/class/powercap");
+        auto const progress = job ? job->progress() : DashboardJob::Progress{};
+        auto show_power = [&](std::string const& device, double watts, hardware_telemetry_detail::Energy const& meter) {
+            std::string reading = dashboard_number(watts, 1) + " W";
+            if (auto average = meter.per_member(); job && average)
+            {
+                reading += "   " + dashboard_number(*average, 3) + " Wh/new member";
+                if (auto cost = meter.per_tib()) reading += "   " + dashboard_number(*cost, 3) + " kWh/TiB";
+                if (auto eta = job->fill_prediction(); eta && !eta->conditional_pool && !eta->members.waiting && eta->members.expected)
+                    reading += "   ~" + dashboard_number(*average * double(eta->members.expected) / 1000, 2) + " kWh left at this rate";
+            }
+            add(device + " power", reading + "   Device-wide, including other applications");
+        };
+        std::erase_if(energy_, [&](auto const& entry) { return !power.contains(entry.first); });
+        for (auto const& [gpu, watts] : power)
+        {
+            auto& meter = energy_[gpu];
+            meter.sample(watts, dt, progress);
+            show_power(gpu, watts, meter);
+        }
+        for (auto& [id, package] : packages_)
+            if (auto watts = package.sample(number(package.counter), dt, progress))
+                show_power("CPU package " + id, *watts, package.energy);
 #else
         add("Disk, network and GPU rates", "Unavailable on this platform");
 #endif

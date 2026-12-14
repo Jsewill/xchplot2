@@ -6,6 +6,7 @@
 #include "host/GroupPlotterLimits.hpp"
 #include <cmath>
 #include <iostream>
+#include <thread>
 
 namespace group_grow::controller
 {
@@ -19,6 +20,7 @@ class FarmAdmission
     long double window_ = 0;
     std::string notice_;
     uint64_t countdown_ = 0;
+    bool paced_ = false;
 
     static void print_notice(Arguments const& args, std::string const& message)
     {
@@ -60,6 +62,7 @@ class FarmAdmission
     }
 public:
     explicit FarmAdmission(Arguments const& args) : schedule_(args.pace, args.command_started) {}
+    bool paced() const { return paced_; }
 
     // A missing target restores normal speculative execution as well.
     bool active(Arguments const& args) const
@@ -85,7 +88,9 @@ public:
     }
     void admitted(Arguments const& args, uint64_t group, uint64_t members, long double bytes)
     {
-        if (active(args)) schedule_.admit(Clock::now(), group, members, bytes);
+        if (!active(args)) return;
+        paced_ = true;
+        schedule_.admit(Clock::now(), group, members, bytes);
     }
     void published(uint64_t group, uint64_t members, uint64_t bytes)
     {
@@ -97,6 +102,39 @@ public:
         return std::chrono::milliseconds(int(std::clamp(std::ceil(delay * 1000), 1.L, 500.L)));
     }
     bool waiting() const { return countdown_ != 0; }
+    // Call only after draining construction. Do not sleep in a disk permit,
+    // GPU operation or worker lease. Polling keeps normal job controls live.
+    template<class Poll>
+    bool wait_for_scratch(Arguments const& args, ScratchWriteLimit const& error, Poll poll)
+    {
+        auto const& budget = args.scratch_writes;
+        if (!budget || !budget->daily() || !error.retry_bytes || error.retry_bytes > budget->limit) return false;
+        if (error.interrupted_write && !budget->retry_interrupted_write())
+            throw ScratchWriteLimit("Recovery spent another daily scratch allowance without advancing the checkpoint. "
+                "Keep the checkpoint and increase --scratch-write-limit if the drive allows it.");
+        paced_ = true;
+        countdown_ = 0;
+        bool announced = false;
+        std::chrono::seconds last{};
+        for (;;)
+        {
+            auto const delay = budget->retry_delay(error.retry_bytes);
+            if (!delay.count()) break;
+            if (delay != last)
+            {
+                auto const seconds = uint64_t(delay.count());
+                auto const message = std::string("Daily scratch limit   Retrying in ") + dashboard_clock(seconds);
+                if (args.dashboard_job) args.dashboard_job->pacing(message, true);
+                if (!announced) print_notice(args, message + ". Ctrl-C stops safely. Resume on this account to keep the daily limit.");
+                announced = true;
+                last = delay;
+            }
+            if (!poll()) break;
+            std::this_thread::sleep_for(poll_interval(delay.count()));
+        }
+        if (args.dashboard_job) args.dashboard_job->pacing({});
+        return true;
+    }
     void report(Arguments const& args, long double delay)
     {
         auto const seconds = uint64_t(std::min<long double>(std::ceil(delay), INT64_MAX));

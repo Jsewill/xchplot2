@@ -359,6 +359,36 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     require(pool.try_reserve_output(0, root, directory.available_bytes),
         "ordinary handoff could not restore the original capacity after scratch cleanup");
     pool.cancel(0);
+
+    // With few open readers a run can be written several times. The
+    // working set still fits on disk, even when the write budget does not.
+    auto const id = identity_from(initial);
+    uint64_t const full = 128 * external_run_bound(id, 1);
+    directory.device.drives.clear();
+    directory.device.nonrotating = false;
+    directory.available_bytes = 4 * full;
+    ScratchPool limited{std::vector{directory}, 0};
+    require(limited.try_reserve_output(0, directory, full), "limited output reservation failed");
+    limited.seal_recovery();
+    config = configuration(args, full, mib);
+    config.scratch_writes = std::make_shared<ScratchWriteBudget>(2 * full);
+    ScratchRefusal refusal{};
+    auto choose = [&](bool automatic, uint16_t batch, bool preview = false)
+    {
+        return temporary_grant(limited, 0, root, id, 128, batch, config, automatic,
+            &refusal, false, false, SIZE_MAX, false, false, preview);
+    };
+    require(choose(false, 1, true).has_value(), "explicit scratch could not start within its allowance");
+    require(!choose(true, 1, true) && refusal == ScratchRefusal::write_limit &&
+        !choose(true, 1) && refusal == ScratchRefusal::write_limit && config.capacity_bytes == full,
+        "automatic scratch ignored repeated merge writes or shrank the destination to bypass the allowance");
+    require(choose(true, 32) && refusal == ScratchRefusal::none && config.scratch_writes->remaining() == 2 * full,
+        "four runs that pack directly were refused or a preview charged the write allowance");
+    limited.release_scratch_after_cleanup(0);
+    config.scratch_writes = std::make_shared<ScratchWriteBudget>(full, true);
+    require(!choose(true, 1) && refusal == ScratchRefusal::write_limit && config.capacity_bytes == full,
+        "a daily write allowance shrank the target to fit a smaller workspace");
+    limited.cancel(0);
 }
 
 void replot_external_projection(fs::path const& directory, group_grow::Identity const& initial)
@@ -369,8 +399,12 @@ void replot_external_projection(fs::path const& directory, group_grow::Identity 
     auto const requested = identity_from(initial); auto target = group_grow::ScratchRoot::inspect(directory);
     target.available_bytes = 2 * 1024 * mib;
     auto const capacity = sum(canonical_bound(requested, 4), args.max_ram);
-    require(replot_external_capacity(args, requested, 4, capacity, directory / "projection.gplot", {target}, target, 0),
+    ReplotWorkingSet preview;
+    require(replot_external_capacity(args, requested, 4, capacity, directory / "projection.gplot", {target}, target, 0,
+        false, {}, {}, 0, {}, &preview),
         "ordinary scratch policy could not admit a projected external migration");
+    require(preview.member_ram && preview.member_ram < args.max_ram && preview.scratch && preview.scratch < target.available_bytes,
+        "admitted external construction lost its RAM or scratch reservation");
     auto const fresh_root = directory / "fresh-private-external-projection"; fs::create_directory(fresh_root);
     ReplotReview destinations;
     for (auto const& path : {directory, fresh_root})
@@ -453,16 +487,106 @@ void replot_preview_models(fs::path const& directory, group_grow::Identity const
             "read-only migration preview changed drive-specific prefetch admission");
     }
 }
+void scratch_history_recovery(fs::path const& root)
+{
+    using namespace std::chrono;
+    using Budget = ScratchWriteBudget;
+    static Budget::Clock::time_point now{};
+    auto const wall = system_clock::time_point(hours(240));
+    Budget expired(200, true, [] { return now; });
+    expired.bind("test", {{Budget::Minute(hours(216)), 101}, {Budget::Minute(hours(239)), 19}}, {}, wall);
+    require(expired.remaining() == 80, "history credited an incomplete minute on resume");
+    now += minutes(1);
+    require(expired.remaining() == 181, "previous process's writes did not expire");
+
+    auto const state = root / "account";
+    auto const child = ::fork();
+    require(child >= 0, "failed to fork daily scratch test");
+    if (!child) try
+    {
+        require(::setenv("XDG_STATE_HOME", state.c_str(), 1) == 0, "cannot isolate scratch test");
+        uint64_t const limit = uint64_t(1) << 30;
+        auto open = [&](std::string const& id, bool preview, uint64_t amount) {
+            auto budget = std::make_shared<Budget>(amount, true);
+            scratch_history::attach(budget, id, preview);
+            return budget;
+        };
+        auto restore = [&](std::string const& id, bool preview) {
+            std::shared_ptr<Budget> budget;
+            scratch_history::attach(budget, id, preview);
+            return budget;
+        };
+        require(!restore("job", false) && !fs::exists(state), "unrestricted job created scratch state");
+        require(open("job", true, limit)->remaining() == limit && !fs::exists(state), "preview created a usage record");
+        {
+            auto live = open("job", false, limit);
+            require(restore("job", true)->remaining() == limit, "daily limit was not saved before the first write");
+            bool blocked = false;
+            try { open("job", false, limit); } catch (ScratchWriteLimit const&) { blocked = true; }
+            require(blocked, "second writable daily allowance for the same job");
+            auto const at = live->claim(4096);
+            live->refund(1024, at);
+            require(restore("job", true)->remaining() == limit - (256u << 20), "advance was not durable");
+            require(!restore("other", true), "usage followed an unrelated job");
+        }
+        require(restore("job", false)->remaining() == limit - 3072, "clean shutdown lost the returned allowance");
+        require(!open("job", true, 2048)->remaining() && restore("job", true)->limit == limit, "preview changed the daily limit");
+        require(!open("job", false, 2048)->remaining(), "lowering a daily limit underflowed");
+        require(restore("job", true)->limit == 2048, "a writer with no credit forgot the lowered limit");
+        auto const legacy_key = stream_state::digest("legacy");
+        auto const legacy = farm_metadata_detail::account_state_directory(fs::path("scratch-writes") / legacy_key, true) / "daily";
+        auto const minute = floor<minutes>(system_clock::now().time_since_epoch()).count();
+        auto const body = "xchplot2-scratch-1 " + legacy_key + '\n' + std::to_string(minute) + " 512\n";
+        stream_state::atomic_save(legacy, stream_state::digest(body) + '\n' + body);
+        bool missing_limit = false;
+        try { restore("legacy", false); } catch (ScratchWriteLimit const&) { missing_limit = true; }
+        require(missing_limit, "unknown daily limit resumed as unrestricted");
+        require(open("legacy", false, limit)->remaining() == limit - 512, "old usage was lost on upgrade");
+        require(restore("legacy", true)->remaining() == limit - 512, "upgrade lost the limit");
+        auto live = open("job", false, limit);
+        live->claim(512);
+        std::_Exit(0); // No destructors. The next process must still honor this reservation.
+    }
+    catch (std::exception const& error) { std::cerr << error.what() << '\n'; std::_Exit(1); }
+    int status = 0;
+    require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status), "daily allowance child failed");
+    auto const key = stream_state::digest("job");
+    auto const path = state / "xchplot2" / "scratch-writes" / key / "daily";
+    auto const saved = scratch_history::read(path, key);
+    require(saved.limit == (1u << 30), "abrupt exit reset the daily limit");
+    uint64_t bytes = 0;
+    for (auto const& entry : saved.history) bytes += entry.second;
+    require(bytes == (256u << 20) + 3072, "abrupt exit reset the daily allowance");
+    stream_state::atomic_save(path, "damaged");
+    bool refused = false;
+    try { scratch_history::read(path, key); } catch (std::runtime_error const&) { refused = true; }
+    require(refused, "damaged scratch record granted fresh credit");
+}
 void replot_diagnostics()
 {
     using namespace grow_controller_test; using namespace farm;
     Admission paused; paused.assessment.reasons = {"capacity-exceeded:cpu"};
     Margin margin; margin.resource = "cpu"; margin.capacity = 2; margin.occupied_units = 3; paused.assessment.margins = {margin};
-    auto const reason = replot_pause_reason(paused);
+    auto const reason = replot_pause_reason(paused, true);
     require(reason.find("capacity-exceeded:cpu") != reason.npos && reason.find("declared capacity=2") != reason.npos &&
         reason.find("occupied=3") != reason.npos, "resource pause lost its existing cause or declared margin");
+    paused.assessment.reasons = {"observed-headroom-exceeded:memory:owner"};
+    auto const notice = replot_pause_reason(paused);
+    require(notice.find("RAM") != notice.npos && notice.find("automatic") != notice.npos &&
+        notice.find("headroom-exceeded") == notice.npos, "ordinary memory pause needs an actionable explanation");
+    paused.required_free_ram = 1536ull << 20;
+    paused.available_ram = 1ull << 30;
+    auto const shortage = replot_pause_reason(paused);
+    require(shortage.find("512.00 MiB more RAM") != shortage.npos && shortage.find("1.00 GiB") != shortage.npos &&
+        shortage.find("1.50 GiB") != shortage.npos && shortage.find("automatic") != shortage.npos,
+        "a memory pause did not explain the live shortfall and what to do");
+    paused.assessment.reasons = {"degraded-farming-response"};
+    require(replot_pause_reason(paused).find("lookups") != std::string::npos &&
+        replot_pause_reason(paused).find("degraded-farming-response") == std::string::npos &&
+        replot_pause_reason(paused, true).find("degraded-farming-response") != std::string::npos,
+        "slow lookup pause needs a clear default and a verbose reason code");
     paused.assessment.reasons = {std::string(4096, '\n')};
-    require(replot_pause_reason(paused).size() < 1024 && replot_pause_reason(paused).find('\n') == std::string::npos,
+    require(replot_pause_reason(paused, true).size() < 1024 && replot_pause_reason(paused, true).find('\n') == std::string::npos,
         "resource diagnostics escaped their bounded single-line form");
     require(replot_diagnostic_label(std::string(95, 'x') + "\xc3\xa9-tail") == json_string(std::string(95, 'x') + "..."),
         "bounded diagnostic label split a Unicode character");
@@ -749,6 +873,34 @@ Config configuration()
     result.workers = 2; result.io_overlap = false;
     result.memory_limit_bytes = std::max(Engine::memory_bytes(18, result, 16), MergeEngine::memory_bytes(18, result, 16));
     return result;
+}
+void native_cpu_fragment_order()
+{
+    // Exercise the production bucket geometry without allocating a full
+    // k28 member. Most bins are empty, one has a single fragment, and the
+    // last spans several linked blocks on both lanes.
+    for (auto k : {18u, 22u, 24u, 28u}) for (bool large : {false, true})
+    {
+        pos2gpu::cpu::Layout layout(k, 2, large);
+        auto const bits = 2 * k - layout.bucket_bits;
+        auto const mask = (uint64_t{1} << bits) - 1;
+        auto const base = uint64_t(layout.buckets - 1) << bits;
+        std::vector<uint64_t> expected{mask};
+        for (uint64_t i = 0; i < 4096; ++i)
+            expected.push_back(base | (i % 17 ? (i * 0x9e3779b97f4a7c15ULL) & mask : mask));
+        auto input = [&] {
+            auto rows = std::make_unique<pos2gpu::cpu::detail::Table<uint64_t>>(layout, uint32_t(expected.size()), layout.buckets);
+            for (size_t i = 0; i < expected.size(); ++i)
+                rows->append(unsigned(i % layout.lanes), unsigned(expected[i] >> bits), expected[i]);
+            return pos2gpu::cpu::FragmentBuckets(layout, std::move(rows));
+        };
+        auto collected = input(), streamed = input();
+        std::sort(expected.begin(), expected.end());
+        require(collected.collect({}) == expected, "CPU fragment collection changed order or multiplicity");
+        std::vector<uint64_t> actual;
+        streamed.visit(streamed.window_bins(), {}, [&](auto block) { actual.insert(actual.end(), block.begin(), block.end()); });
+        require(actual == expected, "CPU fragment windows differ from a full sort");
+    }
 }
 void native_cpu_budget()
 {
@@ -5563,7 +5715,20 @@ void replot_status_protocol(fs::path const& root)
         value.verified_stage = stream_state::stamp(stage); value.verified_stage_identity = stage_owner;
         if (file_io::has_durable_identity(stage_owner)) value.verified_stage->device ^= UINT64_C(0x40000000);
     });
-    fs::rename(stage, final);
+    int inspections = 0;
+    observe_replot_publication(stage, final, [&](bool staged, bool published)
+    {
+        ++inspections;
+        if (inspections == 1)
+        {
+            require(staged && !published, "status skipped the verified stage");
+            fs::rename(stage, final);
+        }
+        auto const inspected = stream_state::stamp(staged ? stage : final);
+        require(!staged && published && inspected == stream_state::stamp(final),
+            "status did not inspect the renamed file");
+    });
+    require(inspections == 2, "status missed a rename between lookup and open");
     auto renamed = status(); require(!renamed.first && renamed.second.find("verified-object-renamed-publication-pending") != renamed.second.npos &&
         renamed.second.find("\"active_full_proof_validated\":true") != renamed.second.npos &&
         renamed.second.find("saved_verified_stage_stamp") != renamed.second.npos, "status lost verified publication rename evidence");
@@ -9758,6 +9923,7 @@ int main(int argc, char** argv) try
     bool const prefetch_only = argc == 2 && std::string(argv[1]) == "--prefetch-only";
     bool const farming_audit_only = argc == 2 && std::string(argv[1]) == "--farming-audit-only";
     test_producer_options();
+    native_cpu_fragment_order();
     native_cpu_budget();
     controller_wakeups();
     test_destination_temporary();
@@ -9772,6 +9938,7 @@ int main(int argc, char** argv) try
     auto name = (fs::temp_directory_path() / "xchplot2-merge-XXXXXX").string();
     require(::mkdtemp(name.data()), "cannot create merge test directory");
     fs::path root(name); struct Cleanup { fs::path root; ~Cleanup() { fs::remove_all(root); } } cleanup{root};
+    scratch_history_recovery(root);
     auto input = members(); auto cfg = configuration();
     if (argc == 2 && std::string(argv[1]) == "--farming-controls-only")
     {

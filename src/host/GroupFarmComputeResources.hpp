@@ -5,7 +5,7 @@
 #include "host/ComputeSession.hpp"
 #include "host/ComputeWorker.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #endif
 
 namespace group_grow::farm
@@ -121,15 +121,50 @@ inline ComputeWorkerEnvelope const& reviewed_compute_worker(Profile const& profi
     if (at == profile.native.compute_workers.end()) throw WorkerAdmissionRejected("selected compute worker has no reviewed physical service reservation");
     return *at;
 }
+// Only an independent executor can join mid-job. A worker on a service or
+// storage host would need to share that host's existing physical reservations.
+// Check the offer before placement and the live status again at grant time.
+inline ComputeWorkerEnvelope independent_compute_worker(Profile const& profile, std::string const& identity,
+    pool::WorkerHardware const& hardware)
+{
+    auto const& n = profile.native;
+    auto const& part = hardware.partition;
+    if (!profile.adaptive || !n.adaptive_remote_workers || identity.empty() || identity == n.compute_owner_identity ||
+        hardware.host.empty() || hardware.host == n.host ||
+        std::any_of(n.service_hosts.begin(), n.service_hosts.end(), [&](auto const& item) { return item.second == hardware.host; }) ||
+        std::any_of(profile.resources.begin(), profile.resources.end(), [&](auto const& r) { return r.host == hardware.host; }))
+        throw WorkerAdmissionRejected("this migration can add workers only on hosts outside its existing farming and storage reservations");
+    if (!hardware.observed_at_unix_ms || !part.cpu_threads || part.cpu_threads > hardware.logical_cpus || !part.slots ||
+        !hardware.standing_host_bytes || part.host_bytes <= hardware.standing_host_bytes || part.host_bytes > hardware.total_host_bytes ||
+        (part.gpu_bytes && (hardware.gpu_identity.empty() || part.gpu_bytes > hardware.total_gpu_bytes)))
+        throw WorkerAdmissionRejected("worker has no usable physical resource limits for this migration. Check compute status --verbose and the worker offer");
+    ComputeWorkerEnvelope worker;
+    worker.tls_identity = identity; worker.host = hardware.host;
+    worker.cpu_threads = part.cpu_threads; worker.slots = part.slots; worker.host_bytes = part.host_bytes;
+    worker.standing_host_bytes = hardware.standing_host_bytes;
+    worker.allowed_kinds = compute_generate_cpu | compute_encode;
+    if (part.gpu_bytes)
+    {
+        worker.gpu_identity = "host:" + hardware.host + '/' + hardware.gpu_identity;
+        worker.gpu_bytes = part.gpu_bytes; worker.allowed_kinds |= compute_generate_gpu;
+    }
+    return worker;
+}
 inline void require_compute_task(Profile const& profile, WorkerTaskAdmission const& admitted,
     uint64_t codec_task_bytes, uint64_t codec_output_bytes, std::string const& backend)
 {
     auto reject = [](bool condition, char const* message) { if (!condition) throw WorkerAdmissionRejected(message); };
     auto const& status = admitted.worker; auto const& task = admitted.task;
-    auto const& worker = reviewed_compute_worker(profile, status.identity);
     reject(admitted.owner_identity == profile.native.compute_owner_identity && !admitted.owner_id.empty() &&
         (admitted.local_fallback || admitted.broker_identity == profile.native.compute_broker_identity),
         "compute task owner or broker differs from the reviewed authenticated scope");
+    std::optional<ComputeWorkerEnvelope> remote;
+    if (profile.native.adaptive_remote_workers && status.identity != profile.native.compute_owner_identity)
+    {
+        reject(!admitted.local_fallback, "a remote worker cannot act as the migration's local producer");
+        remote = independent_compute_worker(profile, status.identity, status.hardware);
+    }
+    auto const& worker = remote ? *remote : reviewed_compute_worker(profile, status.identity);
     reject(!status.instance.empty() && status.capacity.slots && status.capacity.host_bytes &&
         status.capacity.cpu_threads <= worker.cpu_threads && status.capacity.slots <= worker.slots &&
         status.baseline_host_bytes <= worker.standing_host_bytes &&
@@ -189,6 +224,15 @@ inline void bind_replot_compute(pos2gpu::GroupOptions& options, Profile const& p
         !profile.native.compute_broker_identity.empty() && !profile.native.compute_broker_host.empty(),
         "compute credentials differ from the reviewed owner/broker/worker scope");
     require(!options.compute_session, "bind reviewed compute before starting an automatic session");
+    if (profile.native.adaptive_remote_workers)
+    {
+        require(options.automatic_compute && options.pool_broker == "auto" && options.pool_offer_ram && options.backend == "cpu",
+            "adaptive remote compute requires the saved local broker and CPU producer");
+        options.compute_admit_remote = [&profile, identity](std::string const& peer, pool::WorkerHardware const& hardware)
+        {
+            if (peer != identity) (void)independent_compute_worker(profile, peer, hardware);
+        };
+    }
     uint64_t cpu_minimum = 0;
     if (options.backend == "cpu")
     {
@@ -238,7 +282,7 @@ inline void bind_replot_compute(pos2gpu::GroupOptions& options, Profile const& p
         }
     };
     options.compute_admit_task = [&profile, codec_task = add(options.window, options.pool_frame_bytes),
-        codec_output = options.pool_codec_ram, backend = options.backend](WorkerTaskAdmission const& task)
+        codec_output = options.pool_codec_ram, backend = options.compute_backend()](WorkerTaskAdmission const& task)
     { require_compute_task(profile, task, codec_task, codec_output, backend); };
     if (options.pool_offer_ram)
     {

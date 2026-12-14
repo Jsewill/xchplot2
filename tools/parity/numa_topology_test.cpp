@@ -199,6 +199,16 @@ int main()
         sample(losing, {}, 15); sample(losing, cores, 18); sample(losing, {}, 15); sample(losing, {}, 16);
         sample(losing, {}, 15); sample(losing, cores, 18);
         all_ok = check(losing.next() == Placement{}, "placement: separated losses keep the inherited baseline") && all_ok;
+        // Mature jobs can see a different competing workload with no change
+        // in the thread grant. A late sample must not cross a trial boundary.
+        for (int i = 0; i < 8; ++i) sample(losing, {}, 16);
+        for (int ms : {17, 16, 100, 15, 18, 15, 17, 16}) sample(losing, {}, ms);
+        for (int i = 0; i < 8; ++i) sample(losing, {}, 24);
+        sample(losing, {}, 25); sample(losing, cores, 19); sample(losing, cores, 19); sample(losing, {}, 24);
+        for (int i = 0; i < 8; ++i) sample(losing, cores, 19);
+        for (int i = 0; i < 8; ++i) sample(losing, cores, 13);
+        sample(losing, cores, 13); sample(losing, {}, 11); sample(losing, {}, 11); sample(losing, cores, 13);
+        all_ok = check(losing.next() == Placement{}, "placement: reconsider the original mask after contention clears") && all_ok;
         PlacementTrials recovered(true, TablePages::prefer_small);
         sample(recovered, {}, 20); sample(recovered, cores, 25); sample(recovered, {}, 20);
         sample(recovered, pages, 18); sample(recovered, pages, 18); sample(recovered, {}, 20);
@@ -207,6 +217,8 @@ int main()
         for (unsigned i = 0; i < first_pass; ++i) sample(recovered, both, 17);
         sample(recovered, both, 17); sample(recovered, cores, 15); sample(recovered, cores, 14); sample(recovered, both, 16);
         all_ok = check(recovered.next() == cores, "placement: a deferred candidate can beat the confirmed winner") && all_ok;
+        recovered.observe(recovered.sequence(), PlacementTrials::Clock::duration::max());
+        all_ok = check(recovered.next() == Placement{}, "placement: return to inherited settings when the winning pin fails") && all_ok;
         PlacementTrials noisy(false, TablePages::prefer_small);
         for (int ms : {10, 6, 15, 10}) noisy.observe(noisy.sequence(), Ms(ms));
         all_ok = check(noisy.next() == Placement{}, "placement: one fast sample preserves the inherited default") && all_ok;

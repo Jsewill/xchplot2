@@ -11,7 +11,11 @@ namespace pos2gpu
 struct PlotRuntimeOptions
 {
     std::string temp_directory;
+#ifdef XCHPLOT2_NATIVE_CUDA
+    static constexpr std::uint64_t default_vram_margin = 256ULL << 20;
+#else
     static constexpr std::uint64_t default_vram_margin = 128ULL << 20;
+#endif
     std::uint64_t max_vram = 0, vram_margin = default_vram_margin;
     bool vram_margin_specified = false;
     std::uint64_t reserve_ram = 0;

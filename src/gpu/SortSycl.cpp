@@ -92,6 +92,13 @@ using CoalescedTile = RadixTile<6, 512, 8, true>;
 // Both layouts budget one histogram entry per 64 rows of a full tile.
 static_assert(WideTile::digits * StandardTile::rows == StandardTile::digits * WideTile::rows);
 
+using FragmentTile = RadixTile<7, 1024, 7>;
+// A fragment tile keeps only offsets in the usual two-column workspace.
+static_assert(FragmentTile::rows >= WideTile::rows && FragmentTile::digits <= 2 * WideTile::digits);
+// For at least one full tile, even a partial last tile fits its histogram
+// and at most one scan sum per digit in the unused 64-bit key buffer.
+static_assert(2 * FragmentTile::digits <= FragmentTile::rows);
+
 bool supports_wide_tile(sycl::device const& device)
 {
     return device.get_info<sycl::info::device::max_work_group_size>() >= WideTile::threads &&
@@ -142,17 +149,20 @@ uint32_t wg_exclusive_scan(sycl::nd_item<1> const& it,
                            sycl::local_accessor<uint32_t, 1> scratch,
                            int tid, uint32_t v)
 {
+    // Combine four adjacent ranges per pass, then let the whole
+    // workgroup finish reading the old offsets before reusing them.
     scratch[tid] = v;
     it.barrier(sycl::access::fence_space::local_space);
-    for (int d = 1; d < WG_SIZE; d <<= 1) {
-        uint32_t const add = (tid >= d) ? scratch[tid - d] : 0u;
+    for (int d = 1; d < WG_SIZE; d <<= 2) {
+        uint32_t add = 0;
+        if (tid >= d) add += scratch[tid - d];
+        if (tid >= 2 * d) add += scratch[tid - 2 * d];
+        if (tid >= 3 * d) add += scratch[tid - 3 * d];
         it.barrier(sycl::access::fence_space::local_space);
         scratch[tid] += add;
         it.barrier(sycl::access::fence_space::local_space);
     }
-    uint32_t const excl = scratch[tid] - v;   // inclusive - own value = exclusive
-    it.barrier(sycl::access::fence_space::local_space);   // before caller reuses scratch
-    return excl;
+    return scratch[tid] - v;
 }
 
 // One workgroup streams the input in order. Read a whole chunk before
@@ -443,7 +453,7 @@ void scatter_pairs_u32(
     // the per-digit prefix scan (one per bucket; 16 iterations) yields
     // ranks in input order, preserving stability. Each iteration:
     //   1. Each thread counts its items that match the current digit.
-    //   2. exclusive_scan_over_group turns those counts into per-thread
+    //   2. The workgroup scan turns those counts into per-thread
     //      offsets within the bucket.
     //   3. Each thread scatters its matching items to local_bases[d] +
     //      offset, advancing one position per matching item.
@@ -580,24 +590,25 @@ template<class Tile, bool Xbits, class Key, class Value>
 void sort_tiles(void* storage, size_t& temp_bytes,
                 Key* keys_in, Key* keys_out, Value* values_in, Value* values_out,
                 uint64_t count, int begin_bit, int end_bit, sycl::queue& q, bool banded,
-                uint32_t* xbits_in, uint32_t* xbits_out, bool in_place = false)
+                uint32_t* xbits_in, uint32_t* xbits_out, bool in_place = false, Key** selected = nullptr,
+                Key* alternate = nullptr)
 {
     auto const tiles = (count + Tile::rows - 1) / Tile::rows;
     size_t const n = Tile::digits * tiles;
-    size_t const bytes = sizeof(uint32_t) * (2 * n + scan_block_count(n));
+    constexpr bool reuse_keys = std::is_same_v<Tile, FragmentTile>;
+    size_t const bytes = sizeof(uint32_t) * (reuse_keys ? n : 2 * n + scan_block_count(n));
     if (!storage) {
         temp_bytes = bytes;
         return;
     }
     if (temp_bytes < bytes) throw std::invalid_argument("SYCL radix sort: temp_bytes too small");
     auto* hist = static_cast<uint32_t*>(storage);
-    auto* offsets = hist + n;
-    auto* sums = offsets + n;
+    auto* offsets = reuse_keys ? hist : hist + n;
     if constexpr (std::is_same_v<Value, uint64_t>) {
         if (!banded) throw std::logic_error("direct metadata scatter requires ranked bands");
     }
 
-    auto* dst_keys = keys_out;
+    auto* dst_keys = alternate ? alternate : keys_out;
     auto* dst_values = values_out;
     auto* dst_xbits = xbits_out;
     auto* const result_keys = in_place ? keys_in : keys_out;
@@ -605,7 +616,15 @@ void sort_tiles(void* storage, size_t& temp_bytes,
     auto* const result_xbits = in_place ? xbits_in : xbits_out;
     for (int bit = begin_bit; bit < end_bit; bit += Tile::bits) {
         unsigned const mask = (1u << std::min(Tile::bits, end_bit - bit)) - 1u;
+        // The scan finishes before scatter overwrites the destination.
+        // Only the offsets survive it. Rebind after every buffer swap.
+        if constexpr (reuse_keys) hist = reinterpret_cast<uint32_t*>(dst_keys);
+        auto* sums = (reuse_keys ? hist : offsets) + n;
         radix_offsets<Tile>(q, keys_in, hist, offsets, sums, count, tiles, bit, mask, banded);
+        // An independent writer slot can take the last scatter directly.
+        // Keep all earlier passes and any in-buffer histograms on the device.
+        if constexpr (std::is_same_v<Key, uint64_t>)
+            if (alternate && end_bit - bit <= Tile::bits) dst_keys = keys_out;
         if (banded) {
             scatter_ranked_bands<Tile, Xbits>(q, keys_in, values_in, xbits_in,
                                               dst_keys, dst_values, dst_xbits, offsets, count, tiles, bit, mask);
@@ -620,6 +639,11 @@ void sort_tiles(void* storage, size_t& temp_bytes,
     }
 
     // An even number of passes leaves the result in the original input.
+    // Fragment consumers that own both buffers can drain that one directly.
+    if (selected) {
+        *selected = keys_in;
+        return;
+    }
     if (keys_in != result_keys) {
         q.memcpy(result_keys, keys_in, sizeof(Key) * count);
         if constexpr (std::is_same_v<Key, uint32_t>) q.memcpy(result_values, values_in, sizeof(Value) * count);
@@ -671,19 +695,30 @@ template<bool Xbits = false, class Key, class Value>
 void sort_radix(void* storage, size_t& temp_bytes,
                 Key* keys_in, Key* keys_out, Value* values_in, Value* values_out,
                 uint64_t count, int begin_bit, int end_bit, sycl::queue& q,
-                uint32_t* xbits_in = nullptr, uint32_t* xbits_out = nullptr)
+                uint32_t* xbits_in = nullptr, uint32_t* xbits_out = nullptr, Key** selected = nullptr,
+                Key* alternate = nullptr)
 {
     auto const device = q.get_device();
     bool const banded = supports_direct_match_sort(device);
     if (banded && supports_wide_tile(device)) {
+        if constexpr (std::is_same_v<Key, uint64_t> && !Xbits) {
+            // Eight passes for k28. Keep the wide-tile size query so a
+            // capacity allocation also serves smaller runs and short tails.
+            if (storage && begin_bit == 0 && end_bit == 56 && count >= FragmentTile::rows &&
+                device.get_backend() == sycl::backend::level_zero &&
+                device.get_info<sycl::info::device::max_work_group_size>() >= FragmentTile::threads &&
+                device.get_info<sycl::info::device::local_mem_size>() >= FragmentTile::local_bytes)
+                return sort_tiles<FragmentTile, false>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
+                                                       count, begin_bit, end_bit, q, true, nullptr, nullptr, false, selected, alternate);
+        }
         if (coalesce_wide_tile(device))
             return sort_tiles<CoalescedTile, Xbits>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
-                                                     count, begin_bit, end_bit, q, true, xbits_in, xbits_out);
+                                                     count, begin_bit, end_bit, q, true, xbits_in, xbits_out, false, selected, alternate);
         sort_tiles<WideTile, Xbits>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
-                                    count, begin_bit, end_bit, q, true, xbits_in, xbits_out);
+                                    count, begin_bit, end_bit, q, true, xbits_in, xbits_out, false, selected, alternate);
     } else {
         sort_tiles<StandardTile, Xbits>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
-                                        count, begin_bit, end_bit, q, banded, xbits_in, xbits_out);
+                                        count, begin_bit, end_bit, q, banded, xbits_in, xbits_out, false, selected, alternate);
     }
 }
 
@@ -722,10 +757,10 @@ void launch_sort_keys_u64_sycl(
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
     int begin_bit, int end_bit,
-    sycl::queue& q)
+    sycl::queue& q, uint64_t** selected, uint64_t* alternate)
 {
     sort_radix(d_temp_storage, temp_bytes, keys_in, keys_out, static_cast<uint32_t*>(nullptr),
-               static_cast<uint32_t*>(nullptr), count, begin_bit, end_bit, q);
+               static_cast<uint32_t*>(nullptr), count, begin_bit, end_bit, q, nullptr, nullptr, selected, alternate);
 }
 
 void launch_sort_match_columns_sycl(

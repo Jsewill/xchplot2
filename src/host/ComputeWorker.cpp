@@ -15,7 +15,7 @@
 #include "host/GroupFarmAdapters.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
 #include "plot/Plotter.hpp"
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #include "gpu/DeviceIds.hpp"
 #include "gpu/AsyncErrorLog.hpp"
 #include "host/WorkerGpuProcess.hpp"
@@ -35,10 +35,13 @@
 #include <cinttypes>
 #include <exception>
 #include <future>
+#include <iomanip>
+#include <locale>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #ifdef _WIN32
@@ -53,6 +56,25 @@
 
 namespace group_grow
 {
+std::string WorkerGenerationPrior::profile(std::string const& owner, WorkerTaskObservation const& task,
+    pool::GenerationRoute const& route, uint64_t ingress_bytes_per_second)
+{
+    // Only the early forecast can cross a worker restart. It still requires
+    // a fresh matching receipt. Live routing always uses the exact instance.
+    std::ostringstream key;
+    key.imbue(std::locale::classic());
+    auto const& d = task.generation_resources;
+    key << owner << ' ' << route.identity;
+    if (!ingress_bytes_per_second) key << ' ' << route.instance;
+    key << ' ' << std::quoted(route.host) << ' ' << std::quoted(route.gpu_identity) << ' '
+        << std::quoted(route.endpoint.host) << ' ' << route.endpoint.port << ' ' << std::quoted(route.endpoint.server_name)
+        << ' ' << task.ingress_interface << ' ' << ingress_bytes_per_second << ' ' << unsigned(task.kind)
+        << ' ' << unsigned(task.k) << ' ' << unsigned(task.strength) << ' ' << unsigned(task.generation_output)
+        << ' ' << task.independent_members << ' ' << task.work_units << ' ' << d.cpu_threads << ' '
+        << d.host_bytes << ' ' << d.gpu_bytes << ' ' << d.slots << ' ' << route.cpu_slots << ' ' << route.gpu_slots;
+    return key.str();
+}
+
 namespace worker_detail
 {
 using group_tools::require;
@@ -375,9 +397,10 @@ class ResourceSampler
     profile_detail::CgroupCpuPressure cgroup_cpu_;
 #endif
     std::optional<HardwareTelemetry> gpu_telemetry_;
-    std::string gpu_activity_id_;
+    hardware_telemetry_detail::ThermalHold thermal_;
+    std::vector<std::string> gpu_activity_ids_;
     std::optional<Clock::time_point> quiet_since_, idle_sample_;
-    bool idle_ = false;
+    std::optional<bool> idle_;
 public:
     static constexpr auto sample_interval = std::chrono::milliseconds(50);
     ResourceSampler() : sampler_(profile_detail::host_name())
@@ -389,7 +412,20 @@ public:
         memory.capacity = profile_detail::physical_memory(); memory.capacity_known = memory.capacity != 0;
         profile_.resources = {std::move(cpu), std::move(memory)};
     }
-    void select_gpu(std::string const& activity_id) { gpu_activity_id_ = activity_id; }
+    void select_gpu(std::string const& activity_id) { gpu_activity_ids_.push_back(activity_id); }
+    bool cooling()
+    {
+#ifdef __linux__
+        std::lock_guard lock(mutex_);
+        if (gpu_activity_ids_.size() != 1 || gpu_activity_ids_.front().empty()) return false;
+        return thermal_.active(Clock::now(), [&] {
+            if (!gpu_telemetry_) gpu_telemetry_.emplace();
+            return gpu_telemetry_->thermal_alarm(gpu_activity_ids_.front());
+        });
+#else
+        return false;
+#endif
+    }
     void select_harvester(std::filesystem::path const& root, unsigned deadline_ms)
     {
         farm::HarvesterAdapterOptions options; options.root = profile_detail::chia_root(root);
@@ -438,19 +474,26 @@ public:
 #endif
         sampled_ = now; active_cpu_ = active_cpu; return available_;
     }
-    bool idle(uint32_t active_cpu, bool check_gpu)
+    std::optional<bool> idle(uint32_t active_cpu, bool check_gpu)
     {
         (void)sample(active_cpu);
         std::lock_guard lock(mutex_);
         auto now = Clock::now();
         if (idle_sample_ && now - *idle_sample_ < std::chrono::seconds(1)) return idle_;
         idle_sample_ = now;
-        bool quiet = cpu_busy_ && *cpu_busy_ <= 100;
+        auto unknown = [&] { quiet_since_.reset(); idle_.reset(); return idle_; };
+        if (!cpu_busy_) return unknown();
+        bool quiet = *cpu_busy_ <= 100;
         if (quiet && check_gpu)
         {
+            if (gpu_activity_ids_.empty()) return unknown();
             if (!gpu_telemetry_) gpu_telemetry_.emplace();
-            auto busy = gpu_telemetry_->gpu_busy_percent(gpu_activity_id_);
-            quiet = busy && *busy <= 10;
+            for (auto const& adapter : gpu_activity_ids_)
+            {
+                auto busy = gpu_telemetry_->gpu_busy_percent(adapter);
+                if (!busy) return unknown();
+                if (*busy > 10) { quiet = false; break; }
+            }
         }
         if (!quiet) quiet_since_.reset();
         else if (!quiet_since_) quiet_since_ = now;
@@ -798,6 +841,13 @@ auto refresh_routes(std::vector<std::shared_ptr<Registration>> const& brokers, s
 }
 } // namespace worker_detail
 using namespace worker_detail;
+
+std::function<std::optional<bool>()> local_idle_probe(std::vector<std::string> const& adapters)
+{
+    auto sampler = std::make_shared<ResourceSampler>();
+    for (auto const& adapter : adapters) sampler->select_gpu(adapter);
+    return [sampler, check_gpu = !adapters.empty()] { return sampler->idle(0, check_gpu); };
+}
 
 void WorkerCancellation::check() const
 {
@@ -1275,7 +1325,7 @@ struct WorkerService::Impl
     GpuProfiles gpu_profiles; // possible original profiles, immutable after startup
     uint32_t independent_k_mask = 0;
     std::map<GpuShape, std::vector<GpuProducerPreflight>> gpu_tiers;
-    struct NativeGpuOffer { uint64_t bytes = 0; GpuProfiles profiles; };
+    struct NativeGpuOffer { uint64_t bytes = 0; GpuProfiles profiles; bool cooling = false; };
     SharedSnapshot<NativeGpuOffer const> native_gpu;
     bool sample_gpu = false; // jobs_mutex
     Clock::time_point next_gpu_sample{}; // jobs_mutex
@@ -1287,6 +1337,13 @@ struct WorkerService::Impl
         worker_gpu::Profiles<uint64_t> minimum_owning{};
     };
     SharedSnapshot<Recovery const> gpu_recovery;
+    std::string gpu_pause_reason() const
+    {
+        if (auto state = gpu_recovery.load()) return state->gpu_bytes ? "" : state->cause;
+        if (auto native = native_gpu.load(); native && native->cooling)
+            return "Thermal limit. Waiting for the GPU to cool. Check cooling if this continues.";
+        return {};
+    }
     pos2gpu::GpuDeviceInfo gpu_identity;
     bool distinct_gpu = false;
     uint64_t probe_host_bytes = 0;
@@ -1446,7 +1503,7 @@ struct WorkerService::Impl
     std::optional<bool> waiting_for_idle() const
     {
         if (!config.idle_only) return {};
-        return !resource_sampler.idle(offered_cpu.active().first, gpu_enabled);
+        return !resource_sampler.idle(offered_cpu.active().first, gpu_enabled).value_or(false);
     }
     pool::WorkerAdmission effective_admission(std::optional<bool> farming_pressure, std::optional<bool> idle,
                                               std::optional<bool> cpu_available = {}) const
@@ -1505,7 +1562,7 @@ struct WorkerService::Impl
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (gpu_enabled)
             value.local_gpu = pos2gpu::device_label(config.device) + (gpu_identity.name.empty() ? "" : " " + gpu_identity.name);
-        if (auto state = gpu_recovery.load(); state && !state->gpu_bytes) value.gpu_recovery = state->cause;
+        value.gpu_recovery = gpu_pause_reason();
 #endif
         auto const memory = budget->active();
         value.active = {sampled.active_cpu, memory.second, memory.first, gpu_active.load()};
@@ -1915,7 +1972,8 @@ struct WorkerService::Impl
     {
         // Only the GPU thread owns these allocations. Sample between jobs so
         // another task's temporary tables can never be credited as reusable.
-        auto room = native_headroom(gpu ? gpu->device_resident_bytes() : 0);
+        bool const cooling = resource_sampler.cooling();
+        auto room = cooling ? 0 : native_headroom(gpu ? gpu->device_resident_bytes() : 0);
         if (gpu && recycle)
         {
             auto const* next = native_tier({gpu_k, gpu_strength}, room);
@@ -1923,11 +1981,11 @@ struct WorkerService::Impl
             {
                 discard_gpu();
                 if (gpu_recovery.load()) return 0;
-                room = native_headroom(0);
+                room = cooling ? 0 : native_headroom(0);
             }
         }
         auto previous = native_gpu.load();
-        bool changed = !previous;
+        bool changed = !previous || previous->cooling != cooling;
         for (auto const& [shape, tiers] : gpu_tiers)
         {
             if (changed || room == previous->bytes) break;
@@ -1944,6 +2002,7 @@ struct WorkerService::Impl
         if (changed)
         {
             auto value = std::make_shared<NativeGpuOffer>();
+            value->cooling = cooling;
             for (auto const& [shape, tiers] : gpu_tiers)
                 if (auto const* selected = native_tier(shape, room)) value->profiles.emplace(shape, *selected);
             // The grant serializes one device. Keep it stable while the same
@@ -2608,7 +2667,11 @@ struct WorkerService::Impl
                 auto const live = refresh_native_gpu(false);
                 auto const allowed = grant ? std::min(live, grant->gpu_bytes) : live;
                 auto const* selected = native_tier({k, strength}, allowed);
-                if (!selected) throw GenerationCapacityChanged("GPU tier no longer fits available device memory");
+                if (!selected)
+                {
+                    if (auto reason = gpu_pause_reason(); !reason.empty()) throw GenerationCapacityChanged(reason);
+                    throw GenerationCapacityChanged("GPU tier no longer fits available device memory");
+                }
                 if (!gpu || gpu_k != k || gpu_strength != strength || gpu_threads != threads || gpu->tier() != selected->tier || !gpu->apply_device_budget(allowed))
                 {
                     // Keep the old persistent reservation charged while
@@ -3221,8 +3284,7 @@ struct WorkerService::Impl
           cpu_available = advertised_cpu_available; standing = advertised_baseline;
           if (advertised_capacity.generation_profiles) value.generation_profiles = *advertised_capacity.generation_profiles;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-          if (auto state = gpu_recovery.load(); !value.capacity.gpu_bytes && state && !state->gpu_bytes)
-              value.gpu_recovery = state->cause;
+          if (!value.capacity.gpu_bytes) value.gpu_recovery = gpu_pause_reason();
 #endif
         }
         value.capabilities = pool::capability(pool::Kind::Pack) | pool::capability(pool::Kind::GenerateCpu);
@@ -3552,8 +3614,8 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
     result.capacity = sampled.capacity; result.standing_host_bytes = sampled.standing;
     if (!members || members > impl_->config.max_batch_members || !pos2gpu::supported_plot_parameters(k, strength)) return result;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-    if (auto state = impl_->gpu_recovery.load(); state && !state->gpu_bytes)
-    { result.gpu_recovery = state->cause; return result; }
+    result.gpu_recovery = impl_->gpu_pause_reason();
+    if (!result.gpu_recovery.empty()) return result;
     if (impl_->gpu_enabled && (!result.capacity.gpu_bytes || !impl_->gpu_profile(k, strength)))
     {
         result.demand.host_bytes = impl_->minimum_gpu_host_bytes(k,strength,members,result.standing_host_bytes - impl_->service_baseline);

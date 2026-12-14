@@ -1,12 +1,13 @@
 // sycl_sort_bench — wall-clock A/B for the SYCL radix sort in SortSycl.cpp.
 // Times launch_sort_pairs_u32_u32 (u32 keys, the Xs/T1/T2 shape, bits [0,k))
-// and launch_sort_keys_u64 (u64 keys, the T3 shape, bits [0,2k)) at a
+// and launch_sort_fragment_buffers (u64 keys, the T3 shape, bits [0,2k)) at a
 // caller-chosen count, so the scan variants can be compared on any backend:
 //
 //   ./sycl_sort_bench [count] [iters]            # automatic scan
 //   ./sycl_sort_bench <count> 3 --scan parallel  # force block scan for large inputs
 //   ./sycl_sort_bench <count> 3 --scan serial    # serial control
 //   ./sycl_sort_bench <count> 3 --scan acpp      # AdaptiveCpp lookback
+//   ./sycl_sort_bench 131073 2 --scan parallel --cpu  # OpenMP host device
 //
 // A k=28 plot sorts at count~2^28 (scan_n~4.2M), where scan parallelism
 // matters. Reports the min wall time over `iters` timed runs after one warmup.
@@ -25,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -107,9 +109,9 @@ double time_keys(uint64_t count, int iters, int end_bit, bool& sorted_ok)
     for (int it = -1; it < iters; ++it) {
         q.memcpy(d_in, h_keys.data(), sizeof(uint64_t) * count).wait();
         auto const t0 = clock_t_::now();
-        pos2gpu::launch_sort_keys_u64(
+        pos2gpu::launch_sort_fragment_buffers(
             ds ? ds : reinterpret_cast<void*>(uintptr_t{1}), sb,
-            d_in, d_out, count, 0, end_bit, q);
+            d_in, d_out, count, end_bit, q);
         q.wait();
         auto const t1 = clock_t_::now();
         if (it >= 0)
@@ -129,6 +131,10 @@ double time_keys(uint64_t count, int iters, int end_bit, bool& sorted_ok)
 
 int main(int argc, char** argv)
 {
+    if (argc > 1 && std::string_view(argv[argc - 1]) == "--cpu") {
+        pos2gpu::sycl_backend::set_current_device_id(pos2gpu::kCpuDeviceId);
+        --argc;
+    }
     uint64_t const count = (argc > 1) ? std::strtoull(argv[1], nullptr, 0) : (1ull << 26);
     int const      iters = (argc > 2) ? std::atoi(argv[2]) : 3;
     using Scan = pos2gpu::PlotRuntimeOptions::Scan;

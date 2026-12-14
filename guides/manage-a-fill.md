@@ -17,6 +17,7 @@ before changing the job.
 | The terminal closed or the machine restarted | `xchplot2 fill /mnt/farm/disk1` continues the saved job with its keys. |
 | You paused or drained work | [Resume the same scope](#pause-drain-or-resume-work), either the job or a destination. |
 | The fill is still running | `xchplot2 status /mnt/farm/disk1 --tui` opens its dashboard. |
+| You want another machine to help | [Join the pool or check who owns the job](#use-another-machine). |
 | You used `plot` or `batch` | [Use the saved manifest](plot.md#resume-from-a-manifest). |
 
 [Change a limit](#change-a-saved-plan) · [Start a separate job](#start-a-separate-job-or-replace-an-unused-preview) · [Pause or drain](#pause-drain-or-resume-work) · [Missing drive](#recover-when-a-drive-is-missing) · [Relocation](#relocate-a-returning-drive)
@@ -228,9 +229,24 @@ acquiring construction locks. New jobs use each drive's durable progress record,
 including its observation time and last writer state. `--watch` repeats the
 report. Use `xchplot2 status DIR --inspect` to check which files are
 present now. It also reports the number of missing sealed files and their
-member count. On the original destination, a normal `xchplot2 fill DIR`
-can rebuild missing ordinary groups with their saved identities and
-membership. To wait for backups, run `xchplot2 pause DIR --destination DIR
+member count.
+
+To replace only missing groups from an ordinary saved fill, stop the
+writer and run these commands on the original destination.
+
+```sh
+xchplot2 plan DIR --repair-only
+xchplot2 fill DIR --repair-only
+```
+
+The optional preview lists missing members. The repair uses the original
+group identities and membership, then stops even if the drive has room.
+If a drive stays paused, the command can restore other groups and exit
+with code 4. Run `xchplot2 status DIR --inspect` to see what remains.
+A normal `xchplot2 fill DIR` also resumes filling the remaining space.
+For a replot, [restore the verified replacements](troubleshooting.md#a-plot-is-missing-or-damaged-on-a-connected-drive).
+
+To wait for backups, run `xchplot2 pause DIR --destination DIR
 --policy-only`. Other active drives keep their existing grants. Once the
 destination writer has stopped, restore the original files, then run
 `xchplot2 resume DIR --destination DIR`. A rebuilt group keeps its original identity and uses its new publication
@@ -239,14 +255,36 @@ An empty or truncated working file without a checkpoint stays in place when
 you retire a destination. If it occupies the exact path needed to rebuild a
 group, the diagnostic identifies the file to move aside before resuming.
 
-Inspection checks publication identity, membership and construction records.
-Use `xchplot2 verify FILE --full` to check proofs. If a published file is
-damaged or belongs to another job, stop the writer and preserve that file
-outside the destination before running `fill DIR` to rebuild it. Keep the
-saved job and unfinished construction files in place. If a whole drive is
-offline, restore the original drive. An available member can continue the
-job under its saved grants. Reviewed replot migrations follow their own
-journal and recovery controls.
+### Rebuild a damaged group
+
+Stop the writer. Use `xchplot2 verify FILE --full` to check proofs.
+If you have a good backup, restore it. Otherwise, for a group from an
+ordinary saved fill, name the damaged file explicitly.
+
+```sh
+xchplot2 plan DIR --repair-damaged FILE
+xchplot2 fill DIR --repair-damaged FILE
+```
+
+The optional preview shows the backup path. **Fill moves the selected
+file out of harvesting** and keeps it in the `.xchplot2` directory on
+that same drive. It needs space for both files. The command also
+restores missing groups, then stops. If interrupted after the move,
+resume with `xchplot2 fill DIR --repair-only`. Check the rebuilt plot
+before deciding what to do with the preserved file.
+
+The header, memo and member count must match the saved assignment.
+If the file can't be identified, the drive lacks a private backup
+directory or there's too little space, preserve the original outside
+the destination and use `--repair-only`. Keep the saved job and
+unfinished construction files in place.
+
+If [a whole drive is offline](#recover-when-a-drive-is-missing), reconnect it
+before deciding which files to rebuild. For a replot, follow the
+[migration recovery steps](replot.md#restore-a-replacement-from-backup).
+
+### Inspect a saved plan
+
 `status PLAN` checks that destination metadata belongs to the reviewed job.
 For a fresh preview created and executed by older releases, use
 `status --manifest FILE` if the preview cannot identify its running job.
@@ -263,6 +301,35 @@ record, exact process generation and a bound heartbeat. Remote or ambiguous
 ownership remains unknown; a PID or recent timestamp alone does not establish
 liveness. A stopped owner and a stale record left by a killed owner are reported
 separately. These checks do not establish full payload integrity.
+
+### Use another machine
+
+For extra compute, leave `fill` on the machine with the drives. Run
+[`xchplot2 compute join`](compute.md#start-the-pool-and-join-a-worker)
+on the other machine. It needs no copy of the job, keys or plots.
+
+For an **unfinished replot**, keep using the original controller and
+account. Its [private migration records](replot.md#back-up-the-migration-and-its-recovery-records)
+control which old plots can retire. A copy of a destination cannot grant
+another machine permission to delete them.
+
+To move an **ordinary fill** after a controller failure, first make sure
+the original controller has stopped or can no longer write to any job
+drive. A quiet dashboard or an old heartbeat alone cannot confirm this.
+
+1. Preserve every destination, any scratch drives and the owning account's
+   [private state](fill.md#locate-and-back-up-job-records). Keep a backup
+   until you have verified the move.
+2. Mount the drives on the new machine. Run `xchplot2 doctor DIR` as the
+   account that will own the job. Check that it found your saved job.
+3. Run `xchplot2 status DIR --inspect` and read **Controller recovery**.
+   If a writer lock is held, check the original machine. Keep the lock
+   files intact. Resolve any missing mounts or incompatible checkpoints.
+   Follow [the relocation steps](#relocate-a-returning-drive) for a copy.
+4. Run `xchplot2 fill --resume DIR` with all required members attached.
+   Leave `--allow-missing` off. This checks the required drives and takes
+   their writer locks before plotting. Plain `fill DIR` can continue an
+   ordinary job on just the drives it can see.
 
 ### Check live services
 

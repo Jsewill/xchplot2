@@ -1,6 +1,6 @@
 #requires -Version 7.3
 # Build the shared-compute TLS dependency in the current VS developer shell.
-param([string]$BuildDir = 'build/windows-openssl')
+param([string]$BuildDir = 'build/windows-openssl', [switch]$StaticRuntime)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if (-not (Get-Command perl -ErrorAction SilentlyContinue) -or (& perl -e 'print $^O') -ne 'MSWin32') {
@@ -24,9 +24,10 @@ $source = Join-Path $root "openssl-$version"
 if (-not (Test-Path $source)) { tar -xzf $archive -C $root }
 Push-Location $source
 try {
-    # Static libraries avoid a second DLL deployment mechanism. Match the
-    # application's dynamic MSVC runtime; no assembler dependency is required.
-    perl Configure $platform no-shared no-asm no-tests no-makedepend /MD "--prefix=$prefix" --libdir=lib
+    # The native CUDA build uses the static CRT selected by no-shared.
+    $runtime = @()
+    if (-not $StaticRuntime) { $runtime += '/MD' }
+    perl Configure $platform no-shared no-asm no-tests no-makedepend @runtime "--prefix=$prefix" --libdir=lib
     nmake /nologo
     nmake /nologo install_sw
     Copy-Item LICENSE.txt (Join-Path $prefix 'openssl-license.txt')

@@ -2051,4 +2051,14 @@ inline FarmingDestination farming_device_profile(StorageDevice const& device, Fa
     value.read_bytes_per_second = std::min(value.read_bytes_per_second, static_cast<long double>(ceiling));
     return value;
 }
+// An uncalibrated destination gets the media estimate without any harvester
+// lookup samples. A measured rate cannot outrun a known link on this path.
+inline long double destination_write_rate(StorageDevice const& device, long double ns_per_byte)
+{
+    auto rate = ns_per_byte > 0 ? 1'000'000'000.0L / ns_per_byte :
+        farming_device_profile(device, {}).read_bytes_per_second;
+    for (auto const& link : device.links)
+        if (link.bytes_per_second) rate = std::min<long double>(rate, link.bytes_per_second);
+    return rate;
+}
 } // namespace group_grow

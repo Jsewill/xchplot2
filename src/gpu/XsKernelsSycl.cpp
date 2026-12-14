@@ -20,7 +20,8 @@ void launch_xs_gen(
     launch_xs_gen_range(keys, keys_out, vals_out, 0, total, k, xor_const, q);
 }
 
-void launch_xs_gen_range(
+template<bool WriteXs>
+static void generate_range(
     AesHashKeys keys,
     uint32_t* keys_out,
     uint32_t* vals_out,
@@ -61,11 +62,11 @@ void launch_xs_gen_range(
                 auto const pos = i + 2 * lanes * j;
                 if (pos < range_n) {
                     keys_out[pos] = states[j].w[0] & mask;
-                    vals_out[pos] = static_cast<uint32_t>(pos_begin + pos);
+                    if constexpr (WriteXs) vals_out[pos] = static_cast<uint32_t>(pos_begin + pos);
                 }
                 if (pos + 1 < range_n) {
                     keys_out[pos + 1] = states[j].w[1] & mask;
-                    vals_out[pos + 1] = static_cast<uint32_t>(pos_begin + pos + 1);
+                    if constexpr (WriteXs) vals_out[pos + 1] = static_cast<uint32_t>(pos_begin + pos + 1);
                 }
             }
         }).wait();
@@ -97,9 +98,21 @@ void launch_xs_gen_range(
                 uint32_t x = static_cast<uint32_t>(pos_begin + local_idx);
                 uint32_t mixed = x ^ xor_const;
                 keys_out[local_idx] = pos2gpu::g_x_smem(keys_copy, mixed, k, sT);
-                vals_out[local_idx] = x;
+                if constexpr (WriteXs) vals_out[local_idx] = x;
             });
     }).wait();
+}
+
+void launch_xs_gen_range(AesHashKeys keys, uint32_t* keys_out, uint32_t* vals_out,
+                         uint64_t begin, uint64_t end, int k, uint32_t xor_const, sycl::queue& q)
+{
+    generate_range<true>(keys, keys_out, vals_out, begin, end, k, xor_const, q);
+}
+
+void launch_xs_hash_range(AesHashKeys keys, uint32_t* hashes, uint64_t begin,
+                          uint64_t end, int k, sycl::queue& q)
+{
+    generate_range<false>(keys, hashes, nullptr, begin, end, k, 0, q);
 }
 
 void launch_xs_pack(

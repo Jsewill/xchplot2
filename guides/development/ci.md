@@ -161,6 +161,32 @@ download link. The Actions artifact link requires a GitHub login.
 Physical-device checks use the same kit with the default k28 run.
 [Workflow](../../.github/workflows/apple-silicon.yml)
 
+## Compare SYCL tiers on a CPU
+
+With a full SYCL build and AdaptiveCpp's OpenMP backend, run this check
+before reserving GPU time.
+
+```bash
+cmake --build build --target sycl_tier_parity
+OMP_NUM_THREADS=4 build/tools/parity/sycl_tier_parity 18 2 --cpu
+```
+
+The test runs the SYCL kernels on the CPU. It checks host memory guards,
+phase timing, fragment counts and bytes across the streaming and spill
+paths. A successful run ends with `all tiers agree`. The final output
+test deliberately injects a transfer error to check that the writer
+rejects the result. Use a physical GPU for driver checks and timing.
+
+For sort changes, compare the order of keys and values on the host.
+The last command exercises a parallel scan with a partial final block.
+
+```bash
+cmake --build build --target sycl_sort_parity sycl_sort_u32_u64_parity sycl_sort_bench
+OMP_NUM_THREADS=4 build/tools/parity/sycl_sort_parity --cpu
+OMP_NUM_THREADS=4 build/tools/parity/sycl_sort_u32_u64_parity --cpu
+OMP_NUM_THREADS=4 build/tools/parity/sycl_sort_bench 131073 2 --scan parallel --cpu
+```
+
 ## GPU CI
 
 Hosted PR jobs lint and build without GPU hardware. `GPU hardware` runs only
@@ -272,8 +298,10 @@ useful starting point for the k=28 suites. Configure device visibility in the
 runner environment (`CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, or
 `ZE_AFFINITY_MASK`). Jobs set the AdaptiveCpp backend mask themselves and fail
 if zero or multiple GPUs remain visible. No PR workflow targets these hosts.
-The harness serializes GPU tests per host; other GPU workloads, including a
-desktop, can still inflate driver memory measurements.
+The harness checks the archive and builds small CPU references before it
+waits for the host's GPU. It keeps the memory-intensive k28 reference and
+GPU tests inside the same exclusive run. Unrelated GPU workloads, including
+a desktop, can still inflate driver memory measurements.
 
 For a fleet containing only an NVIDIA 24 GiB card with about 32 GiB host RAM,
 start with this `GPU_CORRECTNESS_MATRIX` value:

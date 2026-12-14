@@ -240,6 +240,8 @@ struct ListenerAddress
 // Resolve the configured bind for printed firewall rules without opening a
 // listener. A scoped IPv6 address carries its interface separately.
 std::vector<ListenerAddress> listener_addresses(Endpoint const&, std::chrono::steady_clock::time_point deadline);
+// Receive ceiling for a resolved physical adapter. Zero means unavailable.
+uint64_t ingress_bytes_per_second(uint32_t index) noexcept;
 inline Endpoint parse_endpoint(std::string const& value)
 {
     auto require = [](bool ok, char const* message) { if (!ok) throw std::runtime_error(message); };

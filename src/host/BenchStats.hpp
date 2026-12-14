@@ -47,6 +47,16 @@
 
 namespace pos2gpu {
 
+// The ordinary CPU producer writes its own file. A GPU can generate the
+// next member while its dedicated consumer finishes the preceding one.
+struct PlotStageTimes {
+    double generation = 0, sort = 0, compression = 0, publication = 0, slot_wait = 0, transfer_wait = 0;
+    double writer() const { return sort + compression + publication; }
+    double seconds_per_plot(bool sequential) const {
+        return sequential ? generation + writer() : std::max(generation, writer());
+    }
+};
+
 // One worker's timeline. Offsets are seconds from the RUN's epoch, shared by
 // every worker in the batch (run_batch hands the same steady_clock origin to
 // each slice). Offsets taken from a per-worker epoch cannot be compared across
@@ -70,6 +80,7 @@ struct WorkerTimeline {
     // are then not comparable, however carefully everything else was matched.
     // bench's --compute-only A/B is exactly that shape.
     std::string pipeline;
+    std::vector<PlotStageTimes> stages = {};  // Same order as completion_seconds when requested.
 };
 
 inline bool matching_bench_pipelines(std::vector<WorkerTimeline> const& first,
@@ -132,10 +143,19 @@ struct WorkerStats {
     // Non-zero means it sat idle while a slower peer drained the queue.
     double idle_tail_seconds = 0.0;
     bool measured = false;  // false → contributed nothing to the aggregate
+    PlotStageTimes stages{};
+    double service_floor = 0;  // Seconds per plot at measured stage rates, zero if unavailable.
     // Set whenever measured == false. Print THIS, never a guess: the two
     // printers used to hardcode "too few plots", which is the wrong reason for
     // every worker excluded by the window.
     Unmeasured why = Unmeasured::No;
+};
+
+// Across the full work queue, in seconds per plot. The alternatives
+// halve one stage on every worker, keeping the others at measured cost.
+// These describe the scope for improvement, never the measured run rate.
+struct BenchStageModel {
+    double baseline = 0, generation = 0, sort = 0, compression = 0, publication = 0;
 };
 
 struct BenchStats {
@@ -150,6 +170,7 @@ struct BenchStats {
     // contributed nothing and s_per_plot is a LOWER BOUND on the rig.
     std::size_t workers_unmeasured = 0;
     bool valid = false;
+    BenchStageModel model{};
 };
 
 inline BenchStats compute_bench_stats(
@@ -223,6 +244,30 @@ inline BenchStats compute_bench_stats(
         }
 
         s.plots_measured = kept.size();
+        if (!w.pipeline.empty() && w.stages.size() == s.plots_total) {
+            // Use the same completions as the per-worker rate. The producer
+            // can run during warmup of the writer and vice versa.
+            PlotStageTimes mean;
+            for (std::size_t i = 0; i < kept.size(); ++i) {
+                auto const& t = w.stages[s.warmup_dropped + i];
+                if (!(t.generation > 0 && t.writer() > 0 && t.sort >= 0 && t.compression >= 0 &&
+                      t.publication >= 0 && t.slot_wait >= 0 && t.transfer_wait >= 0 &&
+                      std::isfinite(t.generation + t.writer() + t.slot_wait + t.transfer_wait))) {
+                    mean = {};
+                    break;
+                }
+                mean.generation += t.generation;
+                mean.sort += t.sort;
+                mean.compression += t.compression;
+                mean.publication += t.publication;
+                mean.slot_wait += t.slot_wait;
+                mean.transfer_wait += t.transfer_wait;
+            }
+            double const count = static_cast<double>(kept.size());
+            s.stages = {mean.generation / count, mean.sort / count, mean.compression / count,
+                        mean.publication / count, mean.slot_wait / count, mean.transfer_wait / count};
+            s.service_floor = s.stages.seconds_per_plot(w.pipeline == "cpu");
+        }
         double const window = kept.back() - epoch;
         s.s_per_plot = window / static_cast<double>(kept.size());
         rate_sum += static_cast<double>(kept.size()) / window;
@@ -269,6 +314,22 @@ inline BenchStats compute_bench_stats(
     out.window_begin = window_begin;
     out.window_end = window_end;
     out.valid = true;
+    if (window_mode == RateWindow::FullQueue && !out.workers_unmeasured &&
+        std::all_of(out.workers.begin(), out.workers.end(), [](auto const& w) { return w.service_floor > 0; })) {
+        // Sum rates just as for the real run. Doubling a stage on a GPU
+        // cannot shorten the writer running alongside it, and vice versa.
+        auto estimate = [&](double PlotStageTimes::*stage) {
+            double rate = 0;
+            for (std::size_t i = 0; i < workers.size(); ++i) {
+                auto t = out.workers[i].stages;
+                if (stage) t.*stage *= .5;
+                rate += 1.0 / t.seconds_per_plot(workers[i].pipeline == "cpu");
+            }
+            return 1.0 / rate;
+        };
+        out.model = {estimate(nullptr), estimate(&PlotStageTimes::generation), estimate(&PlotStageTimes::sort),
+                     estimate(&PlotStageTimes::compression), estimate(&PlotStageTimes::publication)};
+    }
     return out;
 }
 

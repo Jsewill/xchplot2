@@ -1,0 +1,523 @@
+// Owner-side, read-only diagnostics. The ordinary planner and harvester
+// checks remain authoritative for the work the user actually starts.
+#pragma once
+#include "gpu/DeviceIds.hpp"
+#include "gpu/GpuDeviceList.hpp"
+#include "host/GroupFarmFile.hpp"
+#include "host/GroupFarmMetadata.hpp"
+#include "host/GroupHarvesterProfile.hpp"
+#include "host/GroupPlotter.hpp"
+#include "host/GroupDashboard.hpp"
+#include "host/Json.hpp"
+#include "host/PlotNames.hpp"
+#include "plot_directory.hpp"
+#include "pos2_keygen.h"
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+#include "host/ComputeIdentity.hpp"
+#include "host/ComputeSession.hpp"
+#endif
+#include <map>
+#include <set>
+
+namespace pos2gpu::doctor
+{
+struct Check
+{
+    std::string name, status, detail;
+};
+struct Report
+{
+    std::vector<Check> checks;
+    bool failed = false;
+    void add(std::string name, std::string status, std::string detail)
+    {
+        failed |= status == "error";
+        checks.push_back({std::move(name), std::move(status), std::move(detail)});
+    }
+    int print(bool json, bool quiet) const
+    {
+        if (json) std::cout << "{\"ok\":" << (failed ? "false" : "true") << ",\"checks\":[";
+        bool first = true;
+        for (auto const& check : checks)
+        {
+            if (json)
+            {
+                if (!first) std::cout << ',';
+                first = false;
+                std::cout << "{\"name\":"; write_json_text(std::cout, check.name);
+                std::cout << ",\"status\":"; write_json_text(std::cout, check.status);
+                std::cout << ",\"detail\":"; write_json_text(std::cout, check.detail);
+                std::cout << '}';
+            }
+            else if (!quiet || check.status == "error" || check.status == "warning")
+            {
+                std::cout << '[' << check.status << "] " << check.name << "  ";
+                for (unsigned char c : check.detail) std::cout << (c < 32 || c == 127 ? '?' : char(c));
+                std::cout << '\n';
+            }
+        }
+        if (json) std::cout << "]}\n";
+        return failed ? 2 : 0;
+    }
+};
+
+// Compare one RPC snapshot with the requested local directories. Never
+// open a path received from the harvester or infer proof validity from it.
+inline void compare_paths(Report& report, std::vector<std::filesystem::path> const& roots,
+                          std::vector<group_grow::LoadedPlot> const& plots, uint64_t expected, bool verbose, bool inspect)
+{
+    namespace fs = std::filesystem;
+    namespace io = group_grow::file_io;
+    std::map<fs::path, group_grow::LoadedPlot const*> loaded;
+    for (auto const& plot : plots)
+    {
+        auto const& name = plot.path;
+        if (name.find('\0') != std::string::npos) continue;
+        auto const path = io::native_path(name);
+        if (path.is_absolute()) loaded.emplace(path.lexically_normal(), &plot);
+    }
+    if (loaded.size() != expected)
+    {
+        report.add("Plot paths", "warning", "The harvester did not report a unique absolute path for every plot. Skipped comparison.");
+        return;
+    }
+    size_t matched = 0, absent = 0, unreadable = 0, stale = 0, different = 0;
+    auto warn = [&](size_t& count, char const* name, fs::path const& path, std::string message = {}) {
+        if (++count <= 3 || verbose) report.add(name, "warning", io::path_text(path) + message);
+    };
+    plot_directory::walk(roots, true, [&](fs::path const& path, io::Stat const&) {
+        auto entry = loaded.extract(path);
+        if (entry.empty()) { warn(absent, "Not listed by Chia", path); return true; }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        if (inspect)
+        {
+            auto const field = inspect_loaded_plot(path, *entry.mapped());
+            if (!field.empty())
+            {
+                warn(different, "Harvester mismatch", path, "  Different " + field + ". Check the original file and let Chia refresh.");
+                return true;
+            }
+        }
+#endif
+        ++matched;
+        return true;
+    }, [&](fs::path const& path, char const* reason) {
+        warn(unreadable, "Scan incomplete", path, std::string("  ") + reason);
+    });
+    if (cancel_requested()) { report.add("Plot paths", "error", "Scan interrupted."); return; }
+    std::set<fs::path> selected(roots.begin(), roots.end());
+    for (auto const& [path, plot] : loaded)
+    {
+        for (auto dir = path.parent_path(); !dir.empty(); dir = dir.parent_path())
+        {
+            if (selected.contains(dir)) { warn(stale, "Listed but not seen in scan", path); break; }
+            if (dir == dir.root_path()) break;
+        }
+    }
+    bool const incomplete = absent || unreadable || stale || different;
+    auto detail = std::to_string(matched) + " matched, " + std::to_string(absent) + " unlisted, " +
+        std::to_string(stale) + " listed but unseen, " + std::to_string(unreadable) + " scan errors.";
+    if (inspect) detail += " " + std::to_string(different) + " header mismatches.";
+    if (incomplete) detail += " Check mounts, directory aliases and Chia plot directories. Repeat after the next refresh.";
+    if (!verbose && std::max({absent, unreadable, stale, different}) > 3) detail += " Use --verbose to see all paths.";
+    report.add("Plot paths", incomplete ? "warning" : "info", detail);
+}
+
+struct NvmeHealth
+{
+    unsigned used, warning;
+    std::optional<uint64_t> host_bytes;
+};
+
+// Keep only the standard NVMe counters. Vendor-specific ATA attributes
+// don't have portable units. A partial log cannot establish a healthy drive.
+inline std::optional<NvmeHealth> nvme_health(std::string_view output)
+{
+    using namespace group_grow::profile_detail;
+    try
+    {
+        auto const document = JsonReader(output, 4 << 20).read();
+        auto const log = field(document, "nvme_smart_health_information_log");
+        if (!log) return {};
+        auto const used = field(*log, "percentage_used"), warning = field(*log, "critical_warning");
+        if (!used || !warning || integer(*used) > 255 || integer(*warning) > 255) return {};
+        NvmeHealth result{unsigned(integer(*used)), unsigned(integer(*warning)), {}};
+        if (auto const written = field(*log, "data_units_written"))
+        {
+            constexpr uint64_t unit = 512000;
+            auto const units = integer(*written);
+            if (units <= UINT64_MAX / unit) result.host_bytes = units * unit;
+        }
+        return result;
+    }
+    catch (std::runtime_error const&) { return {}; }
+}
+
+// The SMART host count and the endurance-group count have different
+// scopes and units. Read both counters from one Endurance Group log (09h)
+// for the group identified by this namespace, never a guessed group.
+template<class Query>
+std::string nvme_amplification(std::string const& path, Query const& query)
+{
+    auto const ns = query({"id-ns", path, "--output-format=binary"}, 4096);
+    if (ns.size() != 4096) return {};
+    auto const group = uint8_t(ns[102]) | (unsigned(uint8_t(ns[103])) << 8);
+    if (!group || group == 0xffff) return {};
+    auto const log = query({"endurance-log", path, "--group-id=" + std::to_string(group), "--output-format=binary"}, 512);
+    if (log.size() != 512) return {};
+    // The two little-endian 128-bit totals are rounded up to whole GB.
+    // Zero means unavailable. Suppress saturated or too coarse readings.
+    auto count = [&](size_t offset)
+    {
+        double value = 0;
+        bool saturated = true;
+        for (size_t i = 16; i; --i)
+        {
+            auto const byte = uint8_t(log[offset + i - 1]);
+            saturated &= byte == 0xff;
+            value = value * 256 + byte;
+        }
+        return saturated ? 0.0 : value;
+    };
+    auto const host = count(64), media = count(80);
+    if (host <= 1 || media < host) return {};
+    auto const low = group_grow::dashboard_number((media - 1) / host, 1);
+    if (low != group_grow::dashboard_number(media / (host - 1), 1)) return {};
+    return "Estimated lifetime write amplification " + low + "x for endurance group " + std::to_string(group) + ".";
+}
+
+#if defined(__linux__) && defined(XCHPLOT2_GROUP_COMMANDS)
+inline void drive_health(Report& report, std::vector<std::filesystem::path> const& roots)
+{
+    using namespace group_grow;
+    std::set<std::string> seen;
+    std::filesystem::path smartctl;
+    for (auto path : {"/usr/sbin/smartctl", "/usr/bin/smartctl", "/usr/local/sbin/smartctl"})
+        if (!::access(path, X_OK)) { smartctl = path; break; }
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (auto const& root : roots)
+    {
+        if (cancel_requested()) return;
+        try
+        {
+            for (auto const& path : local_nvme_devices(root))
+            {
+                if (!seen.insert(path).second) continue;
+                if (smartctl.empty())
+                {
+                    if (seen.size() == 1) report.add("NVMe", "info", "Install smartmontools to check drive endurance.");
+                    continue;
+                }
+                auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+                if (cancel_requested()) return;
+                if (left.count() <= 0 || ::access(path.c_str(), R_OK))
+                {
+                    report.add("NVMe", "info", path + (left.count() <= 0 ? "  Health check timed out." : "  SMART unavailable to this account."));
+                    continue;
+                }
+                auto const query = profile_detail::run_query(smartctl, {"-j", "-A", "-H", path}, left, 256 << 10);
+                auto const health = nvme_health(query.output);
+                if (!query.started || query.timed_out || query.limit_exceeded || !health)
+                {
+                    report.add("NVMe", "info", path + "  No readable SMART health log.");
+                    continue;
+                }
+                auto message = path + "  " + std::to_string(health->used) + "% endurance used.";
+                if (health->host_bytes) message += " Lifetime host writes " + dashboard_bytes(*health->host_bytes) + ".";
+                if (health->warning) message += " Critical warning " + std::to_string(health->warning) + ".";
+                bool const attention = query.exit_code || health->warning || health->used >= 100;
+                if (attention) message += " Review the drive's SMART report before using it for scratch.";
+                report.add("NVMe", attention ? "warning" : "info", message);
+            }
+        }
+        catch (std::exception const&) { report.add("NVMe", "info", "Drive health unavailable for " + file_io::path_text(root)); }
+    }
+    // Use only the time left after checking basic health on every drive.
+    std::filesystem::path nvme;
+    for (auto path : {"/usr/sbin/nvme", "/usr/bin/nvme", "/usr/local/sbin/nvme"})
+        if (!::access(path, X_OK)) { nvme = path; break; }
+    if (nvme.empty()) return;
+    for (auto const& path : seen)
+    {
+        if (cancel_requested() || std::chrono::steady_clock::now() >= deadline) return;
+        if (::access(path.c_str(), R_OK)) continue;
+        auto message = nvme_amplification(path, [&](std::vector<std::filesystem::path> const& args, size_t size) -> std::string
+        {
+            auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+            if (cancel_requested() || left.count() <= 0) return {};
+            auto result = profile_detail::run_query(nvme, args, left, size);
+            if (!result.started || result.exit_code || result.timed_out || result.limit_exceeded) return {};
+            return std::move(result.output);
+        });
+        if (!message.empty()) report.add("NVMe", "info", path + "  " + message);
+    }
+}
+#endif
+
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+inline void check_compute(Report& report, std::string const& directory, bool live, bool verbose, uint64_t available,
+                          std::chrono::steady_clock::time_point deadline)
+{
+    using namespace group_grow;
+    auto missing = [&]
+    {
+        if (directory.empty())
+            report.add("Compute", "info", "No saved pool. A new automatic fill can create one.");
+        else
+            report.add("Compute", "warning", "No saved pool in " + directory + ". Check --compute-directory or start a new automatic fill.");
+    };
+    if (!live)
+    {
+        auto const identity = pool::load_pool(directory.empty() ? pool::pool_directory() : file_io::native_path(directory));
+        if (!identity) return missing();
+        report.add("Compute", "info", "Saved pool found. Add --live to check brokers and workers.");
+        return;
+    }
+    // Inspect the same sources a new fill can use. The bounded status
+    // query never launches a service or claims a worker lease.
+    GroupOptions query;
+    query.command = "status"; query.directory_farm = true; query.backend = "auto";
+    query.max_ram = available;
+    query.pool_directory = directory;
+    query.cancelled = [] { return cancel_requested(); };
+    auto const observed = inspect_group_compute(query, deadline);
+    if (observed.status == "not-configured") return missing();
+    bool const ready = observed.complete && observed.status == "compatible-workers-observed";
+    std::string detail;
+    if (observed.brokers)
+        detail = "Brokers reached " + std::to_string(observed.brokers) + ". Registered workers " +
+            std::to_string(observed.registered_workers) + ". Accepting generation " +
+            std::to_string(observed.accepting_generation) + ", encoding " + std::to_string(observed.accepting_codec) + ". ";
+    if (ready)
+        detail += "Fill checks each worker's resources before assigning work.";
+    else
+    {
+        detail += observed.reason;
+        if (!detail.empty() && !detail.ends_with('.')) detail += '.';
+        if (!observed.next_action.empty()) detail += " Next step: " + observed.next_action;
+    }
+    report.add("Compute", ready ? "ok" : "warning", std::move(detail));
+    if (verbose) for (auto const& issue : observed.issues)
+        report.add("Compute route", "warning", issue.endpoint + "  " + issue.reason);
+}
+#endif
+
+inline void check_contract(Report& report, group_grow::ChiaDetectionOptions const& options,
+                           std::filesystem::path const& root, std::string const& hash)
+{
+    using namespace group_grow::profile_detail;
+    auto const result = run_query(options.executable, {"--root-path", root, "rpc", "farmer", "get_pool_state"},
+        options.timeout, options.max_output_bytes);
+    if (auto status = process_status(result); !status.empty())
+    {
+        report.add("Plot NFT", "error", "Farmer " + status + ". Check the farmer service or run this check on the farmer host.");
+        return;
+    }
+    // A pool-state response can contain private data. Report only the match
+    // and public configuration, never response text or parser excerpts.
+    try
+    {
+        auto const document = JsonReader(result.output, options.max_memory_bytes).read();
+        if (!boolean(required_field(document, "success")))
+        {
+            report.add("Plot NFT", "error", "The farmer could not list its Plot NFTs. Check the farmer service and selected Chia root.");
+            return;
+        }
+        auto const route = farmer_contract(document, hash, [] {});
+        if (!route)
+        {
+            report.add("Plot NFT", "error", "The farmer has no matching contract. Check the Chia network and the Pool contract address in chia plotnft show.");
+            return;
+        }
+        auto const mode = text(required_field(route->config, "pool_url")).empty() ? "self-pooling" : "external pool";
+        std::string detail = std::string("Contract found on the farmer (") + mode + "). ";
+        if (route->version) detail += "The farmer reports a v" + std::to_string(*route->version) + " Plot NFT.";
+        else detail += "The farmer did not report the Plot NFT version. Check it with chia plotnft show on the wallet machine.";
+        report.add("Plot NFT", route->version ? "ok" : "info", std::move(detail));
+    }
+    catch (std::runtime_error const&)
+    {
+        report.add("Plot NFT", "error", "The farmer returned incomplete, inconsistent or unsupported pool data. Check the farmer version and chia plotnft show.");
+    }
+}
+
+template<class Help>
+int run(std::span<std::string const> tokens, Help help)
+{
+    using namespace group_grow;
+    namespace fs = std::filesystem;
+    bool json = false, quiet = false, verbose = false, replot = false, live = false, inspect = false, literal = false;
+    std::vector<fs::path> destinations, roots;
+    std::set<fs::path> supplied;
+    std::string contract;
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    std::string compute_directory;
+#endif
+    ChiaDetectionOptions options;
+    options.timeout = std::chrono::seconds(5);
+    for (size_t i = 0; i < tokens.size(); ++i)
+    {
+        auto const& key = tokens[i];
+        if (!literal && key == "--") { literal = true; continue; }
+        if (literal || !key.starts_with('-')) { destinations.push_back(file_io::native_path(key)); continue; }
+        if (help(key)) return 0;
+        if (key == "--json" || key == "--no-json") json = key == "--json";
+        else if (key == "--replot" || key == "--no-replot") replot = key == "--replot";
+        else if (key == "--live" || key == "--no-live") live = key == "--live";
+        else if (key == "--inspect" || key == "--no-inspect") inspect = key == "--inspect";
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        else if (key == "--compute-directory")
+        {
+            if (++i >= tokens.size() || tokens[i].empty()) throw std::invalid_argument("missing value for " + key);
+            compute_directory = tokens[i];
+        }
+#endif
+        else if (key == "-q" || key == "--quiet" || key == "--no-quiet") quiet = key != "--no-quiet";
+        else if (key == "-v" || key == "--verbose" || key == "--no-verbose") { verbose = key != "--no-verbose"; if (verbose) quiet = false; }
+        else if (key == "--chia-root" || key == "--chia-executable" || key == "-c" || key == "--pool-contract-address")
+        {
+            if (++i >= tokens.size() || tokens[i].empty()) throw std::invalid_argument("missing value for " + key);
+            if (key == "--chia-root") options.root = file_io::native_path(tokens[i]);
+            else if (key == "--chia-executable") options.executable = file_io::native_path(tokens[i]);
+            else contract = tokens[i];
+        }
+        else throw std::invalid_argument("unknown doctor option " + key);
+    }
+    if (inspect && (!live || destinations.empty()))
+        throw std::invalid_argument("doctor --inspect needs --live and a directory to compare with Chia");
+#ifndef XCHPLOT2_GROUP_COMMANDS
+    if (inspect) throw std::invalid_argument("doctor --inspect needs a build with farm support");
+#endif
+    Report report;
+    auto const memory = profile_detail::memory_bound();
+    report.add("Host", "info", std::to_string(profile_detail::logical_cpus()) + " logical CPUs. " +
+        (memory.observed ? dashboard_bytes(memory.available) + " RAM available." : "Available RAM could not be determined."));
+    try
+    {
+        auto const devices = list_gpu_devices();
+        if (devices.empty()) report.add("GPU", "info", "No visible GPUs. Use --devices cpu for CPU plotting.");
+        for (auto const& d : devices)
+        {
+            auto const label = device_label(int(d.id));
+            auto detail = d.name + " (" + d.backend + ")  ";
+            if (d.free_memory_bytes) detail += dashboard_bytes(*d.free_memory_bytes) + " free of ";
+            detail += dashboard_bytes(d.vram_bytes);
+            if (d.host_unified_memory.value_or(false)) detail += d.backend == "metal" ? " unified working set" : " shared memory";
+            if (!d.physical_identity.empty()) detail += "  " + d.physical_identity;
+            if (!d.plotting_error.empty()) detail += ". " + d.plotting_error;
+            else if (!d.free_memory_bytes) detail += ". Cannot check free device memory. Check the driver with xchplot2 devices -v.";
+            else if (!*d.free_memory_bytes) detail += ". No device memory is free. Wait for other GPU work to finish or use --devices cpu.";
+            else if (!d.auto_dispatchable) detail += ". Outside automatic selection. Check xchplot2 devices -v.";
+            bool const ready = d.auto_dispatchable && d.free_memory_bytes.value_or(0) && d.plotting_error.empty();
+            report.add(label, ready ? "ok" : "warning", detail);
+        }
+    }
+    catch (std::exception const& e) { report.add("GPU", "warning", std::string(e.what()) + ". CPU plotting is still available."); }
+    for (auto const& path : destinations)
+    {
+        try
+        {
+            auto const root = fs::canonical(path);
+            if (!fs::is_directory(root)) throw std::runtime_error("expected a directory");
+            if (supplied.insert(root).second) roots.push_back(root);
+        }
+        catch (std::exception const& e)
+        { report.add("Storage", "error", file_io::path_text(path) + "  " + e.what() + ". Confirm the mount and access permissions."); }
+    }
+    std::vector<FillStorageCheck> selected;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    try
+    {
+        selected = inspect_fill_storage(roots, memory.observed ? memory.available : options.max_memory_bytes);
+    }
+    catch (std::exception const& error)
+    {
+        report.add("Fill selection", "warning", std::string(error.what()) +
+            " Showing only the supplied directories. Check the drive selection with xchplot2 plan.");
+    }
+#endif
+    if (selected.empty()) for (auto const& path : roots) selected.push_back({path, {}});
+    std::vector<fs::path> drives;
+    for (auto const& entry : selected)
+    {
+        auto const& path = entry.path;
+        if (entry.skipped)
+        {
+            report.add("Skipped by fill", "warning", file_io::path_text(path) + "  " + entry.issue);
+            continue;
+        }
+        try
+        {
+            auto const space = fs::space(path);
+            auto detail = file_io::path_text(path) + "  " + dashboard_bytes(space.available) + " available.";
+            if (!entry.issue.empty()) detail += " " + entry.issue + ". Check mount options and directory permissions.";
+            report.add(supplied.contains(path) ? "Storage" : "Storage selected by fill",
+                       space.available && entry.issue.empty() ? "info" : "warning", detail);
+            if (!entry.saved_job.empty())
+                report.add("Saved job", entry.needs_attention ? "warning" : "info", file_io::path_text(path) + "  " + entry.saved_job);
+            drives.push_back(path);
+        }
+        catch (std::exception const& error)
+        { report.add("Storage", "error", file_io::path_text(path) + "  " + error.what() + ". Check the original mount."); }
+    }
+#if defined(__linux__) && defined(XCHPLOT2_GROUP_COMMANDS)
+    if (live && !drives.empty()) drive_health(report, drives);
+#endif
+    std::string contract_hash;
+    if (!contract.empty())
+    {
+        std::array<uint8_t, 32> decoded{};
+        bool const valid = pos2_keygen_decode_address(contract.c_str(), decoded.data()) == POS2_OK;
+        if (valid && live) contract_hash = plot_id_hex(decoded);
+        else report.add("Plot NFT", valid ? "ok" : "error", valid ?
+            "Address format is valid. Add --live to check the contract and NFT version with the farmer." :
+            "Use the Pool contract address from chia plotnft show instead of a wallet address or launcher ID.");
+    }
+    try
+    {
+        auto const root = profile_detail::chia_root(options.root);
+        bool const config = !root.empty() && fs::is_regular_file(root / "config/config.yaml") && bool(std::ifstream(root / "config/config.yaml"));
+        auto const executable = options.executable.empty() ? profile_detail::find_chia_executable() : fs::canonical(options.executable);
+        bool found = !executable.empty() && fs::is_regular_file(executable);
+#ifndef _WIN32
+        if (found && ::access(executable.c_str(), X_OK)) found = false;
+#endif
+        auto const missing = replot || live ? "error" : "info";
+        report.add("Chia config", config ? "ok" : !options.root.empty() ? "error" : missing,
+            config ? file_io::path_text(root) : "No readable config/config.yaml. Set --chia-root DIR for a local Chia farm.");
+        report.add("Chia CLI", found ? "ok" : !options.executable.empty() ? "error" : missing,
+            found ? file_io::path_text(executable) : profile_detail::chia_executable_not_found);
+        if (live && config && found)
+        {
+            options.executable = executable;
+            if (!contract_hash.empty()) check_contract(report, options, root, contract_hash);
+            std::vector<LoadedPlot> loaded;
+            auto const farm = detect_farming_profile(options, roots.empty() ? nullptr : &loaded);
+            if (!farm.inventory_available)
+                report.add("Harvester", "error", farm.inventory_status + ". Check the local Chia harvester and selected network.");
+            else
+                report.add("Harvester", farm.inventory_failed_files || farm.inventory_no_key_files ? "warning" : "ok",
+                    std::to_string(farm.inventory_v1_files) + " PoS1 files, " + std::to_string(farm.inventory_v2_files) +
+                    " PoS2 files, " + std::to_string(farm.inventory_failed_files) + " failed to open, " +
+                    std::to_string(farm.inventory_no_key_files) + " without keys.");
+            if (farm.inventory_available && !roots.empty())
+                compare_paths(report, roots, loaded, farm.inventory_v1_files + farm.inventory_v2_files, verbose, inspect);
+        }
+        else if (replot && !live && found && config) report.add("Harvester", "info", "Use --live to check loaded plots.");
+        else if (!contract_hash.empty()) report.add("Plot NFT", "warning", "Address format is valid. Restore access to Chia to check the contract.");
+    }
+    catch (std::exception const& e)
+    { report.add("Chia", replot || live || !options.executable.empty() || !options.root.empty() ? "error" : "warning", e.what()); }
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    try
+    {
+        check_compute(report, compute_directory, live, verbose, memory.observed ? memory.available : options.max_memory_bytes,
+            std::chrono::steady_clock::now() + options.timeout);
+    }
+    catch (std::exception const& e)
+    { report.add("Compute", "warning", std::string(e.what()) + ". Check xchplot2 compute status or use --compute off."); }
+#endif
+    if (replot) report.add("Replot", "info", "Run xchplot2 plan --replot with the same paths to review deletion and storage limits.");
+    return report.print(json, quiet);
+}
+}

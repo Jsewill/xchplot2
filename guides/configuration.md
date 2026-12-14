@@ -130,6 +130,15 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 
 | Option | Effect | Former environment setting |
 |---|---|---|
+| `--compare` | On `plan`, [compare faster hardware](fill.md#compare-hardware) using earlier fills. Off by default. | — |
+| `--replot-objective MODE` | In a new replot, choose `balanced` (default), `continuity`, `fastest` or `efficient`. See [replotting](replot.md). | — |
+| `--scratch-write-limit SIZE` | Use `2TiB` for one run or `2TiB/day` for a rolling 24 hours. New jobs default to `unlimited`. [Saved fills remember a daily limit](fill.md#group-construction-on-your-filesystem). | — |
+| `--web` | On `status`, [watch in a browser](dashboard.md#watch-in-a-browser) on this machine. Off by default. | — |
+| `--web-dir DIR` | Enable the browser view in an existing private folder, such as a mounted share. Defaults to the system temporary folder with `--web`. | — |
+| `--recursive` | On `verify`, [check a directory](check-a-plot.md#check-a-directory) and its subdirectories. Off by default. | — |
+| `--incremental DIR` | On `verify --recursive`, keep checks and a member inventory in a private directory. Off by default. | — |
+| `--idle-only` | On `verify --recursive`, [wait for idle hardware](check-a-plot.md#check-plots-while-the-machine-is-idle). Off by default. | — |
+| `--live` | On `doctor`, [check the harvester and broker](troubleshooting.md#check-this-machine) when configured. Off by default. | — |
 | `--max-vram SIZE` | Limit local GPU memory admission. Zero uses measured headroom. | `POS2GPU_MAX_VRAM_MB` |
 | `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
 | `--phase-timing on\|off` | Print stage times. Each completed ordinary plot reports compression, buffered writing, stdio flush, file sync, close and publication including directory durability. Group jobs report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |

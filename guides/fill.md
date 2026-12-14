@@ -170,6 +170,20 @@ projection retains the time to the first file and scales the remaining
 publications. Missing measurements are shown as unmeasured. The current pool
 and its grants are checked during execution. Use `-v` to compare observed
 construction policies or look at `completion_forecast` in JSON.
+
+When you plot locally with `--compute off`, the planner can still show
+a time range after recent timings expire. It needs at least two local
+fills in the last 30 days that match the hardware, layout, member count
+and resource limits. On Linux, the estimate can survive a reboot if
+the planner can identify the same hardware and system limits. Look for
+`local-hardware-history` in JSON. Current load can change the timing,
+so the scheduler uses fresh measurements to assign work.
+
+The estimated completion date assumes you start now. It uses the plotting
+machine's local time. For the range, check `seconds_low` and `seconds_high`.
+If timing is unknown, a drive is missing, or you set a pace, the preview
+leaves `estimated_completion_local` empty. A paced preview still shows
+the estimated plotting time without the extra waits.
 For pooled incremental construction, the preview also compares whole fills
 that received only packed members with those that received only complete
 encoded groups on the same layout. If automatic worker output has no matching
@@ -194,6 +208,75 @@ When earlier fills supplied an initial estimate, `plan_comparison` compares
 that estimate separately, even if some stage timings are unknown. A positive
 difference means the job took longer than predicted. A partial schedule, a
 changed target or an interruption can leave the comparison unavailable.
+
+### Compare hardware
+
+```bash
+xchplot2 plan /mnt/farm --compare
+```
+
+Use this preview before buying more hardware. It doubles the capacity of
+one stage at a time and holds the others steady. If faster generation and
+delivery would save little time, check assembly and storage before adding
+another GPU.
+
+**Add one comparable worker** estimates how much sooner the job might
+finish if a new worker delivered at a rate between the slowest and
+fastest sources in a matching fill. **Lose one worker** shows how much
+longer it could take. A source can be a local device or a remote worker.
+If only one source delivered work, there is no measured rate for the
+job without it.
+
+These estimates need at least four new published members in a fill with
+the same workers throughout. They assume the remaining workers keep
+their rates and share the same link and storage capacity. The range
+shows what those observed rates imply for this job. It cannot predict
+the speed of a particular GPU that you haven't used yet.
+
+**Upgrade worker links to 10 GbE** appears when a matching fill received
+work over a known slower link. It uses the amount of data transferred and
+the receive speed on the plotting host. The two ends of the range assume
+that transfer time either overlaps generation or adds to it. Faster links,
+storage traffic and other work stay unchanged. The estimate assumes that
+the workers, switch and cables can sustain the upgrade.
+
+Read the **time saved** range across comparable fills. The percentage
+uses each fill's total time, including startup and final writes. If the
+range starts at zero, another stage limited at least one fill. The
+**modeled minimum** includes only measured stages. Use the completion
+forecast to plan when the job will finish. If you see no measurements,
+finish a fill on this setup without a rate limit and try again.
+
+**Observed on this layout** lists real, completed fills from the past 30
+days. Compare RAM and CPU allowances, active destinations and delivery
+routes. A lower time per member means the whole job was faster. Background
+load and available workers can change between runs, so a faster result
+alone cannot tell you how much time an upgrade would save.
+
+For example, after a fill with 32 GiB of RAM, preview a 16 GiB limit on the
+same layout with `xchplot2 plan /mnt/farm --max-host-ram 16GiB --compare`.
+The earlier result can appear even if the new limit has no estimate yet.
+
+**RAM limit** and **CPU threads** compare allowances you have tried on
+this layout. For example, to see whether you can spare more CPU time
+for farming, compare runs with `--workers 4` and `--workers 8`. Keep
+the RAM allowance the same. A comparison needs at least two completed
+fills at each setting with matching controller, workers and active drives.
+The estimate includes the time to publish the last file. If the ranges
+overlap, the results don't show a clear advantage. Different loads can
+affect the timings. The planner doesn't extrapolate to an untested limit.
+
+**Add separate scratch** compares a fill without an extra drive to one
+that wrote scratch to a separate HDD, SSD or NVMe drive. Run `plan --compare`
+without `--temp-dir` to see this estimate. It takes two fills with each
+setup, the same RAM limit and the same workers. The extra drive must be
+identifiable and share no disks with the destinations. Offering a drive
+that the job never used doesn't count.
+
+In JSON, `observed_configurations` holds the measurements.
+`observed_ram_changes` and `observed_scratch_changes` compare tested
+configurations. `hardware_comparison` holds the modeled changes.
+A negative time saving means a slower fill.
 
 ### Save a plan and run it later
 
@@ -305,6 +388,14 @@ names beginning with `-` or `@`.
 xchplot2 plan --paths-from destinations.txt
 printf '%s\0' /disk-*/plots | xchplot2 plan --paths0-from -
 ```
+
+### Read fill results in JSON
+
+`plan --json` prints a single report. For an ordinary directory fill,
+read `fill --json` one line at a time. The plan has a `farming_plan`
+field. When plotting finishes, the summary includes `members`,
+`scratch_peak_bytes` and `construction_choice_reason`. Check the exit
+code too. A plan alone doesn't mean any plots were written.
 
 ### Read paths in JSON output
 
@@ -540,6 +631,93 @@ destinations is an error.
 | Add mounted drives directly to an existing job | `xchplot2 fill /existing/plots --discover-drives /mnt/new-drives` |
 
 ## Group construction on your filesystem
+
+To cap external scratch writes across the entire run, add
+`--scratch-write-limit 2TiB`. Set it to `0` to avoid external scratch when
+starting new groups. Automatic construction can use a method that works
+in the destination file. If you choose `--construction external`, both
+`plan` and `fill` check that the first scratch allocation fits before
+saving a new job. This check covers startup. Later writes can still reach
+the limit. Keep the checkpoint and increase the limit in the resume
+command if the drive allows it. A plain size resets on restart. With a limit,
+the next group waits for its turn to write scratch so the active group
+can finish its merge first.
+
+With automatic construction, the planner checks both the space needed
+at once and the expected writes from merging temporary files. When the
+writes would exceed the remaining allowance, it prefers a method that
+can finish without external scratch. The limit still applies to each
+write if the actual batch sizes or file sizes change.
+
+For a long fill, use a rolling allowance.
+
+```bash
+xchplot2 fill /mnt/farm --scratch-write-limit 2TiB/day -f FARMER_KEY -c POOL_ADDRESS
+```
+
+The writers share 2 TiB over the preceding 24 hours. An earlier write
+frees its allowance after 24 hours, rounded up to the next minute.
+Automatic construction checks the remaining allowance before starting a
+group. If a new group needs more scratch credit, `fill` can wait for enough
+earlier writes to leave the window. The dashboard shows a countdown.
+Ctrl-C stops safely. The same account on this controller remembers the
+daily limit and usage for this job, including during a replot.
+
+```bash
+xchplot2 plan /mnt/farm     # Check remaining credit without spending it
+xchplot2 fill /mnt/farm     # Resume with the saved daily limit
+```
+
+To change the daily limit, pass the new value to `fill`. A plain size
+or `unlimited` overrides it for one run. A preview with a different
+limit leaves the saved value alone. If you change accounts or move
+the job, supply the limit again. The usage history stays on the old
+controller, so account for any writes in the last 24 hours.
+
+If the limit interrupts a write, `fill` keeps the checkpoint and waits
+for a full allowance before retrying. If another full allowance runs out
+without advancing the checkpoint, it stops to avoid repeating the same writes.
+A single operation larger than the daily limit stops immediately. In
+either case, increase the limit if the drive allows it or use incremental
+construction for new groups. A preview reports shortfalls immediately.
+
+**Set a default for every job.** Put these settings in your
+[default config file](configuration.md#choose-a-configuration-file).
+If you have a `[plan]` or `[fill]` section, add the line there.
+
+```toml
+[plan]
+scratch-write-limit = "2TiB/day"
+
+[fill]
+scratch-write-limit = "2TiB/day"
+```
+
+Command-line options take precedence over the config file. Both take
+precedence over the saved limit. After a crash the record can include
+up to 256 MiB of unused credit or one larger pending write. This counts
+against the limit until it ages out.
+
+The daily allowance covers this job's external scratch. Other jobs,
+writes made under a one-run override and destination writes are separate.
+
+If the usage record is unreadable, check that you are using the original
+account and restore the record from a backup if possible. To see whether
+you can continue without external scratch, run
+`xchplot2 plan /mnt/farm --scratch-write-limit 0`. If the plan fits,
+use the same option with `fill`. Keep existing checkpoints. An unfinished
+group that already uses external scratch may still need its original
+temporary files and write allowance.
+
+Open **Resources** to see writes on each scratch filesystem. Directories
+on the same filesystem share a counter. After two new publications, the
+dashboard can estimate remaining writes if a member forecast is available.
+The estimate assumes the same mix of construction methods. Use `--verbose`
+for final totals in text mode.
+
+The counter includes scratch headers, data and any reservation that must
+write out an extent. It excludes destination writes, filesystem metadata
+and GPU offload files. It can't cap physical drive wear.
 
 Group construction needs
 ordinary, uncompressed, unencrypted files, consistent file identifiers,

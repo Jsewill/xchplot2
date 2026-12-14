@@ -36,13 +36,23 @@ void launch_sort_pairs_u32_u32(
 // Sort uint64 keys over [begin_bit, end_bit) bits. Used for the final
 // T3 fragment sort (sort by proof_fragment's low 2k bits).
 // Same in/out ping-pong contract as launch_sort_pairs_u32_u32.
+// An optional third, disjoint buffer of count keys lets SYCL scatter
+// the last pass directly into keys_out even for an even pass count.
 void launch_sort_keys_u64(
     void* d_temp_storage,
     size_t& temp_bytes,
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
     int begin_bit, int end_bit,
-    sycl::queue& q);
+    sycl::queue& q, uint64_t* alternate = nullptr);
+
+// Both full-capacity buffers are owned by this caller. After sorting,
+// sorted holds the result and spare is available for the next upload.
+// The pointers can trade places to avoid a copy after an even pass count.
+void launch_sort_fragment_buffers(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint64_t*& spare, uint64_t*& sorted, uint64_t count,
+    int end_bit, sycl::queue& q);
 
 // Sort (uint32 key, uint64 value) pairs by key over [begin_bit, end_bit).
 // Used by the T1 metadata sort, including per-bucket streaming sorts.

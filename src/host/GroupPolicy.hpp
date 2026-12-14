@@ -559,7 +559,7 @@ struct ConstructionPrior
     uint64_t low_ns = 0, high_ns = 0, oldest_utc = 0;
     unsigned samples = 0;
 };
-enum class ConstructionModeReason { ordinary, partial_batch, forecast, measured, prior, trial, required, recovery, fallback };
+enum class ConstructionModeReason { ordinary, partial_batch, forecast, measured, prior, trial, required, recovery, fallback, write_limit };
 inline char const* construction_reason(ConstructionModeReason reason)
 {
     switch (reason)
@@ -573,6 +573,7 @@ inline char const* construction_reason(ConstructionModeReason reason)
         case ConstructionModeReason::required: return "requested construction or required streaming input";
         case ConstructionModeReason::recovery: return "resuming the recorded construction";
         case ConstructionModeReason::fallback: return "scratch capacity or workspace unavailable";
+        case ConstructionModeReason::write_limit: return "expected scratch writes exceed the remaining --scratch-write-limit allowance";
     }
     return "";
 }
@@ -582,6 +583,10 @@ struct ConstructionModeChoice
     ConstructionModeReason reason = ConstructionModeReason::ordinary;
     uint64_t prior_oldest_utc = 0;
     unsigned prior_samples = 0;
+    bool fallback() const
+    {
+        return reason == ConstructionModeReason::fallback || reason == ConstructionModeReason::write_limit;
+    }
 };
 inline ConstructionModeChoice choose_construction_mode(bool partial,
     SharedConstructionHistory::Publication::Shape ram_shape, SharedConstructionHistory::Publication::Shape scratch_shape,
@@ -652,16 +657,34 @@ struct ExecutionWork
     long double scratch_bytes = 0, destination_bytes = 0;
     unsigned missing = 0;
     long double scratch_write_bytes = 0, destination_write_bytes = 0;
-    uint32_t ingress_interface = 0;
-    long double ingress_bytes = 0;
+    // Keep the usual single receiver inline. A lane can contain several
+    // cohorts, each priced against a different known adapter.
+    struct Ingress
+    {
+        uint32_t adapter = 0;
+        long double bytes = 0;
+        std::vector<std::pair<uint32_t, long double>> others;
+        template<class Visit>
+        void each(Visit visit) const
+        {
+            if (adapter && bytes) visit(adapter, bytes);
+            for (auto const& [id, amount] : others) visit(id, amount);
+        }
+        void add(uint32_t id, long double amount)
+        {
+            if (!id || !amount) return;
+            if (!adapter || id == adapter) { adapter = id; bytes += amount; return; }
+            for (auto& [other, total] : others)
+                if (id == other) { total += amount; return; }
+            others.emplace_back(id, amount);
+        }
+    } ingress;
     void price_destination_writes(long double ns_per_byte)
     { destination = std::max(destination, destination_write_bytes * ns_per_byte); }
     // Repeated fresh files retain their per-publication writes and syncs.
     void add_files(ExecutionWork const& file, uint64_t count)
     {
-        if (!batches) ingress_interface = file.ingress_interface;
-        if (ingress_interface != file.ingress_interface) ingress_interface = 0;
-        ingress_bytes = ingress_interface ? ingress_bytes + file.ingress_bytes * count : 0;
+        file.ingress.each([&](uint32_t id, long double bytes) { ingress.add(id, bytes * count); });
         known = batches ? known && file.known : file.known;
         io_overlap = file.io_overlap;
         batches += file.batches * count;
@@ -673,7 +696,7 @@ struct ExecutionWork
         missing |= file.missing;
     }
 };
-enum class ExecutionLimit { unknown, generation, codec, disk, shared_storage, committed };
+enum class ExecutionLimit { unknown, generation, codec, disk, shared_storage, committed, worker_link };
 struct ExecutionEstimate
 {
     long double completion = 0, generation = 0, cpu = 0, scratch = 0, destination = 0;
@@ -691,6 +714,10 @@ struct ExecutionEstimate
     bool open_extent = false, shared_storage_unmeasured = false;
     ExecutionLimit limit = ExecutionLimit::unknown;
     unsigned missing = 0;
+    // Worker ingress and storage fabrics share the link service slot.
+    std::array<long double, size_t(ExecutionLimit::committed)> service_ns{};
+    // Counterfactual for plan --compare only. Scheduling uses actual rates.
+    long double worker_wire_saved_ns = 0, upgraded_link_ns = 0;
 };
 inline std::string execution_unmeasured_costs(ExecutionEstimate const& estimate)
 {
@@ -712,6 +739,7 @@ inline char const* execution_limiting_resource(ExecutionEstimate const& estimate
         case ExecutionLimit::codec: return "owner codec CPU";
         case ExecutionLimit::disk: return "physical disk";
         case ExecutionLimit::shared_storage: return "shared storage bandwidth";
+        case ExecutionLimit::worker_link: return "worker network bandwidth";
         case ExecutionLimit::committed: return "committed work";
         default: return "unknown";
     }
@@ -736,16 +764,17 @@ struct ExecutionLane
     // this writer still owns its terminal output.
     std::vector<size_t> retained_scratch;
     bool successor_active = false;
-    struct Link { size_t id; long double generation = 0, scratch = 0, destination = 0; };
+    struct Link { size_t id; long double generation = 0, scratch = 0, destination = 0, wire_saved = 0; };
     std::vector<Link> links;
     bool opaque_backing = false;
 };
 // Bind each phase before replacing destination/scratch indices with their
 // writer groups. Independent disks retain their own service and queues.
-inline std::pair<size_t, bool> execution_links(std::span<ExecutionLane> lanes, std::span<StorageDevice const> devices)
+inline std::pair<size_t, bool> execution_links(std::span<ExecutionLane> lanes, std::span<StorageDevice const> devices,
+                                              uint64_t (*ingress_rate)(uint32_t) = nullptr)
 {
     struct Path { size_t read, write; uint64_t rate; bool shared = false; size_t first; };
-    std::map<std::string_view, Path> paths;
+    std::map<std::string, Path> paths;
     size_t count = 0;
     for (size_t i = 0; i < devices.size(); ++i) for (auto const& link : devices[i].links)
     {
@@ -763,19 +792,37 @@ inline std::pair<size_t, bool> execution_links(std::span<ExecutionLane> lanes, s
             if (!link.full_duplex) path.write = path.read;
         }
     }
+    // Workers can share an adapter even when every destination is local.
+    // A NAS on that adapter already has a read queue and, for full duplex,
+    // a separate write queue. Charge generation traffic to the read side.
     bool unmeasured = false;
+    if (ingress_rate) for (auto const& lane : lanes)
+        lane.work.ingress.each([&](uint32_t adapter, long double) {
+            auto id = storage_detail::network_link(adapter);
+            auto at = paths.find(id);
+            if (at != paths.end() && at->second.rate) return;
+            auto const rate = ingress_rate(adapter);
+            if (!rate) { unmeasured = true; return; }
+            if (at != paths.end()) at->second.rate = rate;
+            else
+            {
+                paths.emplace(std::move(id), Path{count, count, rate, false, SIZE_MAX});
+                ++count;
+            }
+        });
     for (auto& lane : lanes)
     {
         auto const& work = lane.work;
         lane.opaque_backing = storage_backing_unknown(devices[lane.destination]) ||
             std::any_of(lane.scratch.begin(), lane.scratch.end(), [&](auto const& part) { return storage_backing_unknown(devices[part.resource]); }) ||
             std::any_of(lane.retained_scratch.begin(), lane.retained_scratch.end(), [&](size_t id) { return storage_backing_unknown(devices[id]); });
-        auto use = [&](size_t id, long double ns, long double ExecutionLane::Link::*phase)
+        auto use = [&](size_t id, long double ns, long double ExecutionLane::Link::*phase, long double wire_saved = 0)
         {
             if (!ns) return;
             auto at = std::find_if(lane.links.begin(), lane.links.end(), [&](auto const& item) { return item.id == id; });
             if (at == lane.links.end()) at = lane.links.insert(at, {id});
             (*at).*phase += ns;
+            at->wire_saved += wire_saved;
         };
         auto storage = [&](size_t index, long double bytes, long double writes, long double service, long double ExecutionLane::Link::*phase)
         {
@@ -798,15 +845,20 @@ inline std::pair<size_t, bool> execution_links(std::span<ExecutionLane> lanes, s
                 }
             }
         };
-        if (work.ingress_interface && work.ingress_bytes)
-        {
-            auto at = paths.find(storage_detail::network_link(work.ingress_interface));
+        work.ingress.each([&](uint32_t adapter, long double bytes) {
+            auto at = paths.find(storage_detail::network_link(adapter));
             if (at != paths.end())
             {
-                if (at->second.rate) use(at->second.read, work.ingress_bytes * 1000000000 / at->second.rate, &ExecutionLane::Link::generation);
+                if (auto const rate = at->second.rate)
+                {
+                    constexpr uint64_t ten_gbe = 10000000000ULL / 8;
+                    auto const ns = bytes * 1000000000 / rate;
+                    use(at->second.read, ns, &ExecutionLane::Link::generation,
+                        rate < ten_gbe ? ns - bytes * 1000000000 / ten_gbe : 0);
+                }
                 else unmeasured = true;
             }
-        }
+        });
         storage(lane.destination, work.destination_bytes, work.destination_write_bytes, work.destination, &ExecutionLane::Link::destination);
         for (auto const& part : lane.scratch) storage(part.resource, work.scratch_bytes * part.byte_fraction,
             work.scratch_write_bytes * part.byte_fraction, (work.scratch_read + work.scratch_write) * part.byte_fraction, &ExecutionLane::Link::scratch);
@@ -990,11 +1042,16 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
     };
     std::vector<State> states(lanes.size());
     std::vector<long double> demand(resources), transport(links);
+    struct WorkerLink { bool used = false; long double saved = 0; };
+    std::vector<WorkerLink> worker_link(links);
     std::vector<size_t> scratch_indices(resources, SIZE_MAX);
     size_t const max_blocks = std::max(size_t(1), size_t(4096) / lanes.size());
     long double cpu = 0, scratch_bytes = 0, destination_bytes = 0;
     auto bound = [&](long double ns, ExecutionLimit limit)
     {
+        auto const stage = limit == ExecutionLimit::worker_link ? ExecutionLimit::shared_storage : limit;
+        auto& service = result.service_ns[size_t(stage) - 1];
+        service = std::max(service, ns);
         if (ns > result.lower_bound) { result.lower_bound = ns; result.limit = limit; }
     };
     for (size_t index = 0; index < lanes.size(); ++index)
@@ -1028,6 +1085,11 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
         {
             if (link.id >= links) return {};
             transport[link.id] += link.generation + link.scratch + link.destination;
+            if (link.generation > 0)
+            {
+                worker_link[link.id].used = true;
+                worker_link[link.id].saved += link.wire_saved;
+            }
         }
         demand[lane.destination] += work.destination;
         long double scratch_service = 0;
@@ -1050,11 +1112,19 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
     result.cpu = cpu / std::min<long double>(workers, active * static_cast<long double>(granted));
     bound(result.generation, ExecutionLimit::generation); bound(result.cpu, ExecutionLimit::codec);
     bound(*std::max_element(demand.begin(), demand.end()), ExecutionLimit::disk);
-    for (auto ns : transport) bound(ns, ExecutionLimit::shared_storage);
+    for (size_t i = 0; i < links; ++i)
+    {
+        bound(transport[i], worker_link[i].used ? ExecutionLimit::worker_link : ExecutionLimit::shared_storage);
+        // Only the worker payload gets faster. Leave traffic on the same
+        // adapter and service on every other link in the comparison.
+        result.worker_wire_saved_ns += worker_link[i].saved;
+        result.upgraded_link_ns = std::max(result.upgraded_link_ns, transport[i] - worker_link[i].saved);
+    }
     std::fill(transport.begin(), transport.end(), 0);
-    if (concurrent_scratch_bandwidth > 0) bound(scratch_bytes / concurrent_scratch_bandwidth, ExecutionLimit::shared_storage);
-    if (concurrent_storage_bandwidth > 0)
-        bound((scratch_bytes + destination_bytes) / concurrent_storage_bandwidth, ExecutionLimit::shared_storage);
+    auto const shared = std::max(concurrent_scratch_bandwidth > 0 ? scratch_bytes / concurrent_scratch_bandwidth : 0,
+        concurrent_storage_bandwidth > 0 ? (scratch_bytes + destination_bytes) / concurrent_storage_bandwidth : 0);
+    bound(shared, ExecutionLimit::shared_storage);
+    result.upgraded_link_ns = std::max(result.upgraded_link_ns, shared);
     if (!result.lower_bound) return result;
     enum Stage { generate, consume, publish };
     struct Event { long double at; size_t sequence, lane; Stage stage; };

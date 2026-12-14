@@ -958,6 +958,27 @@ void confirmed_generation_prior()
     task.ingress_interface = 7; task.generation = {100, 20, 20, 10, 20};
     auto routes = std::make_shared<pool::GenerationRoster>();
     routes->routes.push_back({"worker","active",endpoint,"host","device",0,1});
+    auto const& active = routes->routes.front();
+    auto restart = active; restart.instance = "new";
+    auto const profile = WorkerGenerationPrior::profile("owner", task, active, 125000000);
+    require(profile == WorkerGenerationPrior::profile("owner", task, restart, 125000000) &&
+        WorkerGenerationPrior::profile("owner", task, active, 0) != WorkerGenerationPrior::profile("owner", task, restart, 0),
+        "only a measured route can confirm forecast history across a restart");
+    require(profile != WorkerGenerationPrior::profile("owner", task, restart, 1250000000) &&
+        profile != WorkerGenerationPrior::profile("another", task, restart, 125000000),
+        "different link speed or controller reused a forecast profile");
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        auto altered = restart;
+        auto grant = task;
+        if (i == 0) altered.identity = "other";
+        if (i == 1) altered.gpu_identity = "other";
+        if (i == 2) ++altered.endpoint.port;
+        if (i == 3) ++grant.generation_resources.cpu_threads;
+        if (i == 4) ++grant.ingress_interface;
+        require(profile != WorkerGenerationPrior::profile("owner", grant, altered, 125000000),
+            "worker, device, endpoint, grant or adapter change reused a forecast profile");
+    }
     unsigned lookups = 0;
     Planning planner(10000, [&](auto const& observed, auto const& route, uint64_t compute, uint64_t wire) {
         ++lookups;
@@ -989,6 +1010,17 @@ void confirmed_generation_prior()
     require(!forecast().member_ns && lookups == 3, "an unknown physical ingress reused the dated route");
     task.ingress_interface = 7; task.generation.frame_read_ns = task.generation.send_ns = 20; receive();
     require(forecast().dated_prior, "restoring the measured ingress failed to reconfirm the prior");
+    changed = std::make_shared<pool::GenerationRoster>(*changed);
+    changed->routes.front().instance = task.worker_instance = restart.instance;
+    planner.capacity(18, 2, changed, planner.selections());
+    require(!forecast().member_ns, "worker restart carried live timing into the new instance");
+    task.generation.worker_ns = 200; receive();
+    require(!forecast().member_ns, "a restarted worker outside its measured range reused stale evidence");
+    changed = std::make_shared<pool::GenerationRoster>(*changed);
+    changed->routes.front().instance = task.worker_instance = "next";
+    planner.capacity(18, 2, changed, planner.selections());
+    task.generation.worker_ns = 100; receive();
+    require(forecast().dated_prior, "a fresh matching receipt did not confirm a restarted worker's forecast");
     auto const failed = planner.selected(task, endpoint); planner.failed(task, endpoint, failed);
     planner.released(task.worker_identity, failed);
     require(!forecast().member_ns, "a failed delivery left the dated route available for the following assignment");

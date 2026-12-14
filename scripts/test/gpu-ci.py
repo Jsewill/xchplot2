@@ -2,7 +2,7 @@
 """GPU correctness, production VRAM boundaries, and physical small-card checks."""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 import filecmp
 import hashlib
@@ -453,12 +453,10 @@ def main():
                 raise RuntimeError(f"{label}: full proof candidate search did not run on {device}")
             return int(counts[0])
 
-        summary["stage"] = "gpu-lock"
-        print("Waiting for exclusive GPU test access", flush=True)
-        with gpu_lock(), (tempfile.TemporaryDirectory(prefix=".gpu-archive-", dir=scratch)
-                          if args.archive else nullcontext()) as archive_directory:
+        with ExitStack() as resources:
             if args.archive:
                 summary["stage"] = "archive"
+                archive_directory = resources.enter_context(tempfile.TemporaryDirectory(prefix=".gpu-archive-", dir=scratch))
                 summary["archive"] = dict(name=args.archive.name, path=str(args.archive.resolve()))
                 binary, archive_metadata = archive_binary(args.archive.resolve(), build, Path(archive_directory))
                 summary["archive"] = archive_metadata
@@ -468,6 +466,39 @@ def main():
                 run("archive-version", [binary, "--version"])
                 check_archive_version((logs / "archive-version.log").read_text(encoding="utf-8"),
                                       archive_metadata["buildinfo"])
+            k = 18 if args.suite == "quick" else 28
+            vectors = plot_vectors(k, release_archive=args.archive is not None)
+            summary.update(k=k, vectors=[dict(vector, status="pending") for vector in vectors])
+            references = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix=".gpu-references-", dir=scratch)))
+
+            def prepare_reference(vector):
+                name = vector["name"]
+                prefix = "" if name == "baseline" else name + "-"
+                directory = references / name
+                directory.mkdir()
+                reference = directory / ("reference.plot2" if vector["raw"] else "reference.gplot")
+                cpu_reference(binary, f"{prefix}cpu-reference", vector, reference, ram_flags, run)
+                summary["stage"] = f"{prefix}cpu-reference-hash"
+                with reference.open("rb") as source:
+                    vector["reference_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
+                if name == "baseline":
+                    summary["reference_sha256"] = vector["reference_sha256"]
+                return reference
+
+            # Unpacking, version checks and small CPU vectors do not need a
+            # GPU slot. Keep k28 inside the lock to avoid overlapping the
+            # large host allocation with another runner's memory checks.
+            prepared = {}
+            for vector in summary["vectors"]:
+                if vector["k"] < 28:
+                    summary["vector"] = vector["name"]
+                    prepared[vector["name"]] = prepare_reference(vector)
+                    summary.pop("vector")
+            summary.pop("log", None)
+            summary["stage"] = "gpu-lock"
+            (logs / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            print("Waiting for exclusive GPU test access", flush=True)
+            resources.enter_context(gpu_lock())
             gpu_process_snapshot(logs, "start", args.backend)
             summary["stage"] = "inventory"
             summary["log"] = "inventory.log"
@@ -490,10 +521,7 @@ def main():
             tiers = list(caps) if caps else [tier for tier in TIERS if tier in info]
             if archive_correctness:
                 summary["tiers_exceeding_device_capacity"] = [tier for tier in TIERS if tier in info and tier not in caps]
-            k = 18 if args.suite == "quick" else 28
-            summary.update(k=k, tiers=tiers)
-            vectors = plot_vectors(k, release_archive=args.archive is not None)
-            summary["vectors"] = [dict(vector, status="pending") for vector in vectors]
+            summary["tiers"] = tiers
             (logs / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
             run("devices", [binary, "devices", "--config", os.devnull])
             run_ctest(run, build, logs, scratch, args.backend, host_env, runtime)
@@ -512,13 +540,7 @@ def main():
                     vector["status"] = "running"
                     prefix = "" if vector["name"] == "baseline" else vector["name"] + "-"
                     extension = ".plot2" if vector["raw"] else ".gplot"
-                    reference = work / ("reference" + extension)
-                    cpu_reference(binary, f"{prefix}cpu-reference", vector, reference, ram_flags, run)
-                    summary["stage"] = f"{prefix}cpu-reference-hash"
-                    with reference.open("rb") as source:
-                        vector["reference_sha256"] = hashlib.file_digest(source, "sha256").hexdigest()
-                    if vector["name"] == "baseline":
-                        summary["reference_sha256"] = vector["reference_sha256"]
+                    reference = prepared.pop(vector["name"], None) or prepare_reference(vector)
                     vector["full_proofs_validated"] = {}
                     (logs / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
                     for tier in tiers:

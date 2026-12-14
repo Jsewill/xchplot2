@@ -70,6 +70,12 @@ their changed inputs. Manual builds can select one platform and host
 architecture. New tag runs build both architectures on each platform.
 Only tag pushes attach archives to a draft release; manual checks against a
 tag retain their archives as workflow artifacts.
+
+Start hardware checks as soon as the archive, checksum and matching
+qualification tools appear in the workflow artifacts. Use the same run,
+platform and architecture for all three. The extracted-package tests may
+still be running. Wait for both workflows to pass before publishing.
+
 Keep the version in `Cargo.toml`, `Cargo.lock`, and `CMakeLists.txt` identical
 on `main` and `cuda-only`. Tag `main` as `vVERSION` and native CUDA as
 `vVERSION-cuda-only`, and push both tags together. The CUDA tag identifies

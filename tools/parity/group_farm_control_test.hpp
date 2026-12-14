@@ -230,6 +230,17 @@ inline void run(fs::path const& parent)
                 farming_control_state_text(parse_farming_controls(many, farming_control_state_text(reunited), memory)) == farming_control_state_text(reunited),
                 "many-actor control reconciliation exceeded its deterministic size or parser bound");
             (void)mailbox.submit_control("resume", {selected});
+            std::vector<std::optional<stream_state::Stamp>> stamps;
+            auto const same = mailbox.control_state(&stamps);
+            check(stamps.size() == many.directories.size() && std::all_of(stamps.begin(), stamps.end(), [](auto const& stamp) { return stamp.has_value(); }) &&
+                farming_control_view(many, {}, same).effective(0) == "active", "identical control replicas lost their individual publication stamps");
+            auto const last = farming_metadata_path(file_io::native_path(many.directories.back().directory), "grow-farm.update.controls", false);
+            auto const saved = bytes(last);
+            auto damaged = saved;
+            damaged.front() ^= 1; // Keep the same trailing checksum as the healthy replicas.
+            stream_state::atomic_save(last, damaged);
+            rejects([&] { (void)mailbox.control_state(); }, "an identical recorded digest hid a damaged control replica");
+            stream_state::atomic_save(last, saved);
         }
         auto const old = farming_control_state_text(branches.front());
         stream_state::atomic_save(farming_metadata_path(file_io::native_path(many.directories.front().directory), "grow-farm.update.controls", false),

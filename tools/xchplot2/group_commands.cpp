@@ -11,7 +11,14 @@ constexpr std::string_view fill_pace_help =
     "                           transition follows Chia's PoS1 phase-out when the node is synced\n"
     "                           120/day (members), 2T/day (TiB), 500G/6h, 2.5s/member or 1w2d\n"
     "                           use s, m, h, d, w or full words. Dates are UTC (YYYY-MM-DD or YYYY-MM-DDTHH:MMZ)\n";
+constexpr std::string_view scratch_limit_help =
+    "  --scratch-write-limit SIZE  external scratch across drives (new jobs default to unlimited)\n"
+    "                           2TiB or unlimited applies to one run. 2TiB/day rolls over 24 hours.\n"
+    "                           Saved fills remember the daily limit on this account.\n";
 constexpr std::string_view replot_delete_ahead_help =
+    "  --replot-objective balanced|continuity|fastest|efficient\n"
+    "                           prioritize ready drives (default), require replacement first,\n"
+    "                           favor faster drives, or favor local replacement on roomy drives\n"
     "  --replot-delete-ahead auto|off|SIZE\n"
     "                           auto deletes old plots before replacements are ready only as needed (default)\n"
     "                           off keeps each old plot until its replacement is ready\n"
@@ -53,7 +60,7 @@ void command_usage(std::string_view command)
 {
     if (command == "status")
     {
-        std::cout << "Usage: xchplot2 status [DIR | PLAN | --manifest FILE] [--tui] [--watch] [--inspect] [--live]\n";
+        std::cout << "Usage: xchplot2 status [DIR | PLAN | --manifest FILE] [--tui | --web | --web-dir DIR] [--watch] [--inspect] [--live]\n";
         return;
     }
     if (command == "pause" || command == "drain" || command == "resume" || command == "retire")
@@ -117,12 +124,13 @@ void command_help_all(std::string_view command)
         "  --resource-setting SETTING  advanced reviewed resource bound by stable ID; repeatable\n"
         "  --metadata-only          plan: inspect saved metadata without checking destinations or recovery\n"
         "  --assess-jobs             plan: check saved plans together against one harvester budget\n"
+        "  --compare                 plan: compare construction timings and modeled hardware limits\n"
         "  --inventory              plan: inspect explicit existing farm roots without changing files\n"
         "  --replot                 replace eligible old plots; plan previews, fill authorizes execution\n"
         "                           new jobs use conservative limits and live farming health checks\n"
         "  --replot-inventory FILE  reuse a saved inventory instead of scanning selected roots\n"
         "  --replot-confirmation directory|file  farming acknowledgement scope; default directory\n"
-        "  --replot-verification MODE  replacement checks (default structural):\n"
+        "  --replot-verification MODE  strict for automatic replot pools, otherwise structural by default\n"
         "                           structural: headers and chunk index\n"
         "                           sampled: also sample full proofs for selected groups\n"
         "                           strict: also sample full proofs for every group\n"
@@ -135,7 +143,7 @@ void command_help_all(std::string_view command)
         << replot_delete_ahead_help <<
         "  --status                 read ordinary job or migration progress without writer locks\n"
         "  --watch                  refresh status until interrupted\n"
-        "  --inspect                status: scan outputs and check recovery checkpoints\n"
+        "  --inspect                status: check outputs, checkpoints and controller recovery\n"
         "  --live                   status: query shared compute and migration service readiness\n"
         "  --timeout-ms N           status --live: total query time in milliseconds, 100..3600000; default 5000\n"
         "  --revalidate             plan: save a successor for updated resources or verification policy\n"
@@ -145,6 +153,8 @@ void command_help_all(std::string_view command)
         "  --update                 revise capacity and parameters for future groups\n"
         "  --cancel-update          cancel a queued ordinary-job update\n"
         "  --allow-missing          with --resume, continue available destinations; incomplete exit 4\n"
+        "  --repair-only            rebuild missing groups from a saved fill, then stop before new work\n"
+        "  --repair-damaged FILE    preserve one identified group in .xchplot2 and include it in --repair-only\n"
         "  --relocate OLD NEW       move a saved destination; NEW locates the job, OLD must be offline\n";
     std::cout <<
         "  -k, --k N                 default 28 for farming; even 18..26 for testing\n"
@@ -177,6 +187,7 @@ void command_help_all(std::string_view command)
         "  --destination-temp off|on|ssd|hdd  allow temporary files on destinations\n"
         "                           default on without --temp-dir; otherwise off\n"
         "  --temp-capacity-bytes N   temporary capacity per filesystem\n"
+        << scratch_limit_help <<
         "  --construction auto|incremental|staged|merged|external\n"
         "  --member-storage compact|raw  temporary member storage format\n"
         "  --window-bytes N          I/O window size in bytes\n"
@@ -240,8 +251,11 @@ void command_help(std::string_view command, bool all)
             "Supply a saved member or its recorded parent. Without a selector, use the current directory.\n\n"
             "  --watch                  refresh until interrupted\n"
             "  --tui                    watch in an interactive dashboard (q closes)\n"
+            "  --web                    watch using a private local HTML page (Ctrl-C removes it, no server)\n"
+            "  --web-dir DIR            create the page inside an existing private folder, such as a mounted share\n"
+            "                           readers can see farm paths, job progress and worker names\n"
             << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
-            "  --inspect                scan outputs and check recovery checkpoints\n"
+            "  --inspect                check outputs, checkpoints and controller recovery\n"
             "  --live                   query shared compute and migration service readiness\n"
             "  --timeout-ms N           total live query time in milliseconds, 100..3600000; default 5000\n"
             "  --compute off|auto       select whether live status inspects shared compute\n"
@@ -292,10 +306,12 @@ void command_help(std::string_view command, bool all)
             "  --resource-setting SETTING  declare a remaining inventory/replot resource bound; repeatable\n"
             "  --metadata-only           read saved PLAN or --manifest FILE without live checks\n"
             "  --assess-jobs PLAN...      check saved plans together against one harvester budget\n"
+            "  --compare                 compare previous fills and the effect of faster resources\n"
+            << scratch_limit_help <<
             "  --inventory ROOT...      inspect existing farms; optionally --save-plan inventory.plan\n"
             "  --replot                 preview replacement of eligible old plots; inventory is automatic\n"
             "  --replot-inventory FILE  optionally reuse a saved inventory\n"
-            "  --replot-verification MODE  replacement checks (default structural):\n"
+            "  --replot-verification MODE  strict for automatic replot pools, otherwise structural by default\n"
             "                           structural: headers and chunk index\n"
             "                           sampled: also sample full proofs for selected groups\n"
             "                           strict: also sample full proofs for every group\n"
@@ -327,6 +343,7 @@ void command_help(std::string_view command, bool all)
             "  --update                  revise capacity or future group parameters during fill\n"
             "  --cancel-update           cancel a waiting update\n"
             "  --plan-only               preview without plotting\n"
+            << scratch_limit_help <<
             "  --replot                  replace eligible old plots; no separate plan command required\n"
             "  --replot-inventory FILE   optionally reuse a saved inventory\n"
             "  --replot-confirmation directory|file  confirm each directory, then reconcile (default), or every file\n"

@@ -129,6 +129,14 @@ struct ChiaDetectionOptions
     uint64_t max_memory_bytes = 256 * 1024 * 1024;
     bool discover_chia = true;
 };
+// A read-only view for diagnostics. Never serialize the harvester's paths
+// or plot identities into a saved hardware profile.
+struct LoadedPlot
+{
+    std::string path, id;
+    uint64_t size = 0, members = 0;
+    std::optional<uint64_t> collection, bytes;
+};
 inline uint64_t farming_profile_metadata_memory(FarmingProfileMetadata const& profile)
 {
     uint64_t bytes = sizeof(profile);
@@ -1147,6 +1155,39 @@ inline std::string hex_string(Json const& value, size_t bytes)
         "native farm adapter returned an invalid public identifier");
     return id;
 }
+// Match a farmer's public route, not just the address encoding. The
+// references remain valid while the caller retains the RPC response.
+struct FarmerContract
+{
+    Json const& row;
+    Json const& config;
+    std::optional<uint64_t> version;
+};
+template<class Check>
+inline std::optional<FarmerContract> farmer_contract(Json const& response, std::string_view hash, Check check)
+{
+    auto const& pools = required_field(response, "pool_state");
+    profile_require(pools.kind == Json::array, "target farmer pool-state view is not an array");
+    Json const* selected = nullptr;
+    for (auto const& row : pools.items)
+    {
+        check();
+        if (hex_string(required_field(row, "p2_singleton_puzzle_hash"), 32) != hash) continue;
+        profile_require(!selected, "target farmer reports duplicate pool-contract routes");
+        selected = &row;
+    }
+    if (!selected) return {};
+    auto const& config = required_field(*selected, "pool_config");
+    profile_require(hex_string(required_field(config, "p2_singleton_puzzle_hash"), 32) == hash,
+        "target farmer pool-contract route is inconsistent");
+    FarmerContract result{*selected, config, {}};
+    if (auto const* version = field(config, "version"))
+    {
+        result.version = integer(*version);
+        profile_require(*result.version == 1 || *result.version == 2, "target farmer reports an unsupported pooling protocol version");
+    }
+    return result;
+}
 // Current Chia exposes separate V1 and V2 fields in both get_plots and the
 // farmer's completed receiver view. Older readers use the packed size/ID pair.
 inline void normalize_native_plots(Json& plots, size_t limit = SIZE_MAX)
@@ -1181,7 +1222,7 @@ inline void normalize_native_plots(Json& plots, size_t limit = SIZE_MAX)
         row.fields.erase("compression_level");
     }
 }
-inline void inventory(Json object, FarmingProfile& profile)
+inline void inventory(Json object, FarmingProfile& profile, std::vector<LoadedPlot>* loaded = nullptr)
 {
     auto const* success = field(object, "success"); profile_require(success && boolean(*success), "Chia inventory RPC was unsuccessful");
     auto plots = object.fields.find("plots"); profile_require(plots != object.fields.end(), "missing Chia plot inventory");
@@ -1209,14 +1250,40 @@ inline void inventory(Json object, FarmingProfile& profile)
     };
     profile.inventory_failed_files = count("failed_to_open_filenames"); profile.inventory_no_key_files = count("not_found_filenames");
     profile.inventory_v1_files = v1; profile.inventory_v2_files = v2; profile.inventory_v2_members = members;
+    if (loaded)
+        for (auto& plot : plots->second.items)
+        {
+            auto it = plot.fields.find("filename");
+            if (it == plot.fields.end() || it->second.kind != Json::string) continue;
+            LoadedPlot row;
+            row.path = std::move(it->second.scalar);
+            row.size = integer(required_field(plot, "size"));
+            if (auto id = field(plot, "plot_id")) row.id = hex_string(*id, 32);
+            if (auto bytes = field(plot, "file_size")) row.bytes = integer(*bytes);
+            if (row.size & 0x80)
+            {
+                row.members = integer(required_field(plot, "group_size"));
+                for (auto name : {"meta_group", "collection"})
+                    if (auto value = field(plot, name))
+                    {
+                        auto const index = integer(*value);
+                        profile_require(index <= 255 && (!row.collection || *row.collection == index),
+                            "invalid or inconsistent collection in Chia inventory");
+                        row.collection = index;
+                    }
+            }
+            loaded->push_back(std::move(row));
+        }
     profile.inventory_available = true;
     profile.inventory_status = "loaded-plot snapshot only; refresh completion and outside workload costs are unknown";
 }
 } // namespace profile_detail
 
-inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options = {})
+inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options = {},
+    std::vector<LoadedPlot>* loaded = nullptr)
 {
     using namespace profile_detail;
+    if (loaded) loaded->clear();
     profile_require(options.timeout.count() > 0 && options.max_output_bytes && options.max_output_bytes <= 64 * 1024 * 1024 && options.max_memory_bytes,
         "invalid Chia detection timeout, output limit or parsing memory budget");
     FarmingProfile result; result.source = "local-detection";
@@ -1271,9 +1338,10 @@ inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options
     std::string{}.swap(version.output);
     auto const plots = run_chia(executable, root, "get_plots", options.timeout, capture_limit);
     result.inventory_status = process_status(plots); if (!result.inventory_status.empty()) return result;
-    try { inventory(JsonReader(plots.output, options.max_memory_bytes).read(), result); }
+    try { inventory(JsonReader(plots.output, options.max_memory_bytes).read(), result, loaded); }
     catch (std::exception const& error)
     {
+        if (loaded) loaded->clear();
         result.inventory_status = std::string_view(error.what()).find("memory budget") != std::string_view::npos ?
             "unavailable: Chia inventory exceeds the detection parsing memory budget" : "unavailable: invalid or unsupported Chia plot inventory response";
     }

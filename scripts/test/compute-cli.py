@@ -867,7 +867,9 @@ def check(binary, root, service_manager=False):
         for args in (("--tls-timeout-ms", 3600001), ("--max-frame-bytes", "65M", "--max-task-bytes", "128M"),
                      ("--offer-backend", "gpu", "--device", 2147483647, "--offer-vram", "2G"),
                      ("--tier", "unknown"), ("--listen", broker_address), ("--background", "--listen", broker_address)):
-            run("open-worker", "join", *args, code=1)
+            rejected = run("open-worker", "join", *args, code=1)
+            if args[0] == "--tier":
+                assert "--tier expects" in rejected.stderr and "compact" in rejected.stderr, rejected
             assert profile.read_bytes() == before and open_worker.process.poll() is None
             assert registered_instance() == instance
         assert "Pairing code:" not in open_worker.log.read_text()
@@ -984,13 +986,15 @@ def check(binary, root, service_manager=False):
         if sys.platform == "linux":
             # A known worker acknowledges controls after it saves the new intent.
             with (directories["worker"] / "membership.lock").open("rb") as lock:
-                for action, timeout, code in (("resume", 5000, 0), ("pause", 500, 1)):
+                # The local listener is also visible via the broker. Its save
+                # can take longer than an individual discovery route's budget.
+                for action, timeout, code, target in (("resume", 5000, 0, ()), ("pause", 500, 1, ("--worker", worker_address))):
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     if not code:
-                        release = threading.Timer(1.5, fcntl.flock, (lock, fcntl.LOCK_UN))
+                        release = threading.Timer(3.75, fcntl.flock, (lock, fcntl.LOCK_UN))
                         release.start()
                     try:
-                        result = json.loads(run("worker", action, "--worker", worker_address, "--timeout-ms", timeout,
+                        result = json.loads(run("worker", action, *target, "--timeout-ms", timeout,
                                                 "--json", code=code).stdout)
                     finally:
                         if code:
@@ -1002,7 +1006,7 @@ def check(binary, root, service_manager=False):
                         assert not result["changed"] and error["endpoint"] == worker_address, result
                         assert "timed out" in error["message"] and "Check compute status" in error["message"], result
                     else:
-                        assert result["changed"] == 1 and not result["errors"], result
+                        assert result["brokers"] and result["changed"] == 1 and not result["errors"], result
                         check_lending_admission(result["workers"][0])
             def saved_pause():
                 live = observe_worker(run, "worker", worker_address)
@@ -1556,6 +1560,12 @@ def check(binary, root, service_manager=False):
         assert combined["node_id"] == primary["node_id"] and [p["pool_id"] for p in combined["additional_pools"]] == [second_pool]
         assert {b["pool_id"] for b in combined["brokers"]} == {primary["pool_id"], second_pool}, combined
         assert {w["pool_id"] for w in combined["workers"]} == {primary["pool_id"], second_pool}, combined
+        # Missing Chia is a separate error. The live compute check should
+        # still cover the plotter's two selected pools and shared workers.
+        health = pool.run([binary, "doctor", "--live", "--compute-directory", directories["fill-owner"],
+                           "--chia-root", root / "no-chia-here", "--json", "--config", os.devnull], code=2)
+        compute, = (check for check in json.loads(health.stdout)["checks"] if check["name"] == "Compute")
+        assert "Brokers reached 2." in compute["detail"] and "Accepting generation" in compute["detail"], compute
         reports = [json.loads(line) for line in fill.finish(timeout=180).splitlines() if line.startswith("{")]
         report, = [r for r in reports if "pool_packed_members" in r]
         assert report["pool_packed_members"] + report["pool_contribution_members"] >= 2, report

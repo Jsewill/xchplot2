@@ -4,6 +4,7 @@
 #include "host/CpuPlotMemory.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/PlotRuntimeOptions.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -34,16 +35,10 @@ struct Placement {
 class PlacementTrials {
 public:
     using Clock = std::chrono::steady_clock;
-    PlacementTrials(bool physical, TablePages advice)
+    PlacementTrials(bool physical, TablePages advice) : physical_(physical), advice_(advice)
     {
         if (advice == TablePages::prefer_large) best_.pages = advice;
-        if (physical) trials_[count_++] = {true, best_.pages};
-        if (advice != TablePages::system) {
-            const auto other = advice == TablePages::prefer_small ? advice : TablePages::system;
-            trials_[count_++] = {false, other};
-            if (physical) trials_[count_++] = {true, other};
-        }
-        first_pass_ = count_;
+        start_pass();
     }
 
     unsigned sequence() const { return completed_; }
@@ -55,8 +50,12 @@ public:
     void observe(unsigned sequence, Clock::duration elapsed)
     {
         // Several workers with the same grant can start the same trial.
-        if (sequence != completed_ || index_ == count_) return;
+        if (sequence != completed_ || !count_) return;
         ++completed_;
+        if (index_ == count_) {
+            observe_winner(elapsed);
+            return;
+        }
         if (hold_) { --hold_; return; }
         switch (phase_) {
         case Phase::baseline:
@@ -81,19 +80,62 @@ public:
         phase_ = Phase::baseline;
         ++index_;
         // Try the alternative page policy on the winning CPU mask first.
-        if (index_ == 1 && first_pass_ == 3 && best_.physical) std::swap(trials_[1], trials_[2]);
+        if (index_ == 1 && first_pass_ == 3 && best_.physical != trials_[1].physical)
+            std::swap(trials_[1], trials_[2]);
         // Give short jobs the benefit of the winner. A long job can retry
         // first losses once, after as many members as the initial pass took.
-        if (index_ == first_pass_ && index_ < count_) hold_ = completed_;
+        if (index_ == first_pass_ && index_ < count_) hold_ = completed_ - pass_start_;
     }
 
 private:
+    void start_pass()
+    {
+        // Keep the last winner as the baseline. Preserve the sequence so
+        // late members from a previous pass cannot count as fresh samples.
+        pass_start_ = completed_;
+        index_ = count_ = 0;
+        if (physical_) trials_[count_++] = {!best_.physical, best_.pages};
+        if (advice_ != TablePages::system) {
+            const auto other = best_.pages == TablePages::system ? advice_ : TablePages::system;
+            trials_[count_++] = {best_.physical, other};
+            if (physical_) trials_[count_++] = {!best_.physical, other};
+        }
+        first_pass_ = count_;
+        steady_ = {};
+        samples_ = 0;
+    }
+
+    void observe_winner(Clock::duration elapsed)
+    {
+        // The selected affinity or page mapping may no longer be available.
+        if (elapsed == Clock::duration::max()) {
+            best_ = {};
+            start_pass();
+            return;
+        }
+        recent_[samples_++] = elapsed;
+        if (samples_ != recent_.size()) return;
+        samples_ = 0;
+        std::sort(recent_.begin(), recent_.end());
+        const auto median = recent_[3] + (recent_[4] - recent_[3]) / 2;
+        // Recheck under a substantially different load. Compare whole
+        // windows so a slow first allocation or one interrupt cannot do it.
+        if (steady_ == Clock::duration{}) steady_ = median;
+        const auto smaller = std::min(median, steady_);
+        if (std::max(median, steady_) - smaller > smaller / 4) start_pass();
+    }
+
     enum class Phase { baseline, trial, repeat, confirm };
     Phase phase_ = Phase::baseline;
     Placement best_;
     // Two CPU masks and two page policies give at most three challengers.
     std::array<Placement, 3 * 2> trials_{};
     Clock::duration reference_{};
+    bool physical_;
+    TablePages advice_;
+    std::array<Clock::duration, 8> recent_{};
+    Clock::duration steady_{};
+    unsigned samples_ = 0, pass_start_ = 0;
     unsigned index_ = 0, count_ = 0, first_pass_ = 0, completed_ = 0, hold_ = 0;
 };
 

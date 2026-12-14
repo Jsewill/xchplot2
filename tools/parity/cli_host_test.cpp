@@ -1,10 +1,15 @@
 #include "host/PlotRuntimeOptions.hpp"
 // Exercise the real CLI/config/manifest code; plotting entry points are inert.
 #undef NDEBUG
+#ifdef XCHPLOT2_NATIVE_CUDA
+#include "gpu/CudaDeviceList.hpp"
+#else
 #include "gpu/SyclDeviceList.hpp"
+#endif
 #include "host/BatchPlotter.hpp"
 #include "host/BatchGpuSelection.hpp"
 #include "../xchplot2/device_options.hpp"
+#include "../xchplot2/doctor.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupFile.hpp"
 #include "host/DashboardPreferences.hpp"
@@ -129,6 +134,9 @@ std::array<uint8_t, 32> plot_id_for_group(
     id[31] ^= uint8_t(meta ^ 0xa5);
     return id;
 }
+#ifdef XCHPLOT2_NATIVE_CUDA
+CudaDeviceQueryResult list_cuda_devices() { return {}; }
+#endif
 std::vector<GpuDeviceInfo> list_gpu_devices()
 {
     ++gpu_discovery_calls;
@@ -191,6 +199,16 @@ void change_dashboard_plotting_pool(std::filesystem::path const&, std::string co
 bool saved_compute_available(std::filesystem::path const&, std::string*, bool) { return false; }
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed, std::string_view owner)
 { auto result = seed; for (size_t i = 0; i < owner.size(); ++i) result[i % result.size()] ^= uint8_t(owner[i]); return result; }
+#ifdef __linux__
+std::vector<std::string> local_nvme_devices(std::filesystem::path const&) { return {}; }
+#endif
+std::string inspect_loaded_plot(std::filesystem::path const&, group_grow::LoadedPlot const&) { return {}; }
+std::vector<FillStorageCheck> inspect_fill_storage(std::vector<std::filesystem::path> const& paths, uint64_t)
+{
+    if (paths.empty()) return {};
+    auto const& root = paths.front();
+    return {{root / "mounted", "read-only mount"}, {root / "other", "outside the saved job", true}};
+}
 int run_group(GroupOptions const& options)
 { ++group_calls; last_group_options = options; return 0; }
 void install_farm_output_checks() {}
@@ -239,6 +257,7 @@ VerifyResult verify_plot_file(std::string const& path, size_t trials, bool full,
 }
 extern "C" {
 int pos2_keygen_decode_address(char const*, uint8_t*) { return POS2_BAD_ADDRESS; }
+int pos2_sha256_segments(pos2_sha256_segment const*, size_t, uint8_t*) { return POS2_BAD_HASH_INPUT; }
 bool pos2_keygen_matches_memo(uint8_t const* memo, size_t size, uint8_t, uint8_t const* id)
 { return (size == 112 || size == 128) && std::equal(memo + size - 32, memo + size, id); }
 int pos2_keygen_derive_group(uint8_t const* seed, size_t, uint8_t const* farmer, uint8_t const* pool,
@@ -318,6 +337,8 @@ int main(int argc, char** argv)
         assert(!parse_devices_arg("pci:0000:00:20.0", selection));
         assert(!parse_devices_arg("pci:0000:01:00.0:", selection));
         assert(!parse_devices_arg("pci:01:00", selection));
+        assert(!parse_devices_arg("gpu0:pool", selection));
+        assert(parse_devices_arg("gpu0:pinned", selection) == group_grow::valid_gpu_tier("pinned"));
     }
     put(manifest, line("18 2 0 0 gplot-v2"));
     assert(cli({"batch", manifest.string(), "--config", (dir / "absent.toml").string()}) == 1);
@@ -337,6 +358,95 @@ int main(int argc, char** argv)
         auto const* original = std::getenv(variable);
         auto const saved = original ? std::optional<std::string>(original) : std::nullopt;
         set_base(settings.string().c_str());
+        {
+            auto const before = gpu_discovery_calls;
+            auto const health = pos2gpu::doctor::nvme_health(
+                R"({"nvme_smart_health_information_log":{"percentage_used":103,"critical_warning":2,"data_units_written":10}})");
+            assert(health && health->used == 103 && health->warning == 2 && health->host_bytes == 5120000 &&
+                !pos2gpu::doctor::nvme_health(R"({"nvme_smart_health_information_log":{"percentage_used":0}})") &&
+                !pos2gpu::doctor::nvme_health("unsupported") &&
+                !pos2gpu::doctor::nvme_health(R"({"nvme_smart_health_information_log":{"percentage_used":1,"critical_warning":256}})"));
+            {
+                std::string ns(4096, 0), log(512, 0);
+                auto estimate = [&]
+                {
+                    using Args = std::vector<std::filesystem::path>;
+                    return pos2gpu::doctor::nvme_amplification("/dev/nvme3n2", [&](Args const& args, size_t size)
+                    {
+                        if (size == 4096)
+                        {
+                            assert((args == Args{"id-ns", "/dev/nvme3n2", "--output-format=binary"}));
+                            return ns;
+                        }
+                        assert((size == 512 && args == Args{"endurance-log", "/dev/nvme3n2", "--group-id=384",
+                                                           "--output-format=binary"}));
+                        return log;
+                    });
+                };
+                assert(estimate().empty());
+                ns[102] = char(128);
+                ns[103] = 1;
+                assert(estimate().empty());
+                log[64] = 2;
+                log[80] = 3;
+                assert(estimate().empty()); // Rounded GB counts are too coarse.
+                log[65] = 2;
+                log[81] = 3;
+                assert(estimate().find("1.5x for endurance group 384") != std::string::npos);
+                log[81] = 1;
+                assert(estimate().empty());
+                log[72] = 2;
+                log[88] = 5;
+                assert(estimate().find("2.5x") != std::string::npos);
+                log.replace(80, 16, 16, char(255));
+                assert(estimate().empty());
+                log.resize(511);
+                assert(estimate().empty());
+                ns.resize(103);
+                assert(estimate().empty());
+            }
+            auto const [help_status, help] = capture({"doctor", "--json", "--help"});
+            assert(help_status == 0 && help.find("Usage:") != std::string::npos && gpu_discovery_calls == before);
+            std::filesystem::create_directory(dir / "mounted");
+            {
+                auto const scan = dir / "scan";
+                std::filesystem::create_directory(scan);
+                put(scan / "a.gplot", "a");
+                put(scan / "b.gplot", "b");
+                int visits = 0;
+                pos2gpu::plot_directory::walk({scan}, false,
+                    [&](auto const&, auto const&) { ++visits; return false; },
+                    [](auto const&, auto const&) { assert(false); });
+                assert(visits == 1);
+            }
+            auto const [ok, report] = capture({"doctor", "--json", dir.string()});
+            assert(ok == 0 && report.find("\"ok\":true") != std::string::npos && report.find("Storage") != std::string::npos);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            assert(report.find("Storage selected by fill") != report.npos && report.find("read-only mount") != report.npos &&
+                report.find("Skipped by fill") != report.npos && report.find("outside the saved job") != report.npos);
+#endif
+            pos2gpu::GpuDeviceInfo device{};
+            device.name = "test GPU"; device.backend = "test"; device.auto_dispatchable = true;
+            device.vram_bytes = 8ULL << 30;
+            visible_gpus = {device};
+            auto gpu_report = [&] { return capture({"doctor", "--json"}).second; };
+            assert(gpu_report().find("Cannot check free device memory") != std::string::npos);
+            visible_gpus.front().free_memory_bytes = 0;
+            auto const busy = gpu_report();
+            assert(busy.find("0 B free of 8 GiB") != busy.npos && busy.find("--devices cpu") != busy.npos);
+            visible_gpus.front().free_memory_bytes = 6ULL << 30;
+            visible_gpus.front().host_unified_memory = true;
+            assert(gpu_report().find("6 GiB free of 8 GiB shared memory") != std::string::npos);
+            visible_gpus.clear();
+            assert(!std::filesystem::exists(dir / "mounted" / ".xchplot2"));
+            assert(!std::filesystem::exists(dir / ".xchplot2"));
+            assert(cli({"doctor", "--replot", "--chia-root", (dir / "absent").string()}) == 2);
+            assert(cli({"doctor", "--inspect", dir.string()}) == 1);
+            assert(cli({"doctor", "--inspect", "--live"}) == 1);
+            assert(cli({"doctor", "--inspect", "--no-inspect", dir.string()}) == 0);
+            assert(cli({"doctor", "--save-plan", (dir / "no-write").string()}) != 0 && !std::filesystem::exists(dir / "no-write"));
+            gpu_discovery_calls = before;
+        }
         assert(cli({"verify", "test.gplot"}) == 0 && verified_trials == 100);
         using namespace group_grow;
         auto const preference = automatic.parent_path() / "dashboard.appearance";
@@ -394,6 +504,15 @@ int main(int argc, char** argv)
     }
     put(config, "");
     assert(cli({"batch", dir.string(), "--config", config.string()}) == 2);
+#ifdef XCHPLOT2_NATIVE_CUDA
+    for (std::vector<std::string> command : std::vector<std::vector<std::string>>{
+             {"bench"}, {"plot"}, {"batch", dir.string()}}) {
+        command.insert(command.end(), {"--tier", "pinned", "--config", config.string()});
+        std::string errors;
+        assert(capture(command, &errors).first == 1);
+        assert(errors.find("--tier expects") != errors.npos);
+    }
+#endif
     auto empty_manifest = dir / "empty.tsv";
     put(empty_manifest, "# unfinished job\n");
     assert(cli({"batch", empty_manifest.string(), "--resume", "--config", config.string()}) == 2);
@@ -541,9 +660,11 @@ int main(int argc, char** argv)
         assert(cli({"batch", manifest.string(), "--config", config.string(), "--pipeline-depth", value}) == 1);
         assert(cli({"test", value, std::string(64, 'a'), "--config", config.string()}) == 1);
     }
+#ifndef XCHPLOT2_NATIVE_CUDA
     static_assert(pos2gpu::gpu_requires_explicit_index(true, 0x8086, true));
     static_assert(!pos2gpu::gpu_requires_explicit_index(true, 0x8086, false));
     static_assert(!pos2gpu::gpu_requires_explicit_index(false, 0x8086, true));
+#endif
     auto const keys_before_invalid = keygen_calls;
     for (auto const& [k, strength] : {std::pair{"18", "1"}, {"18", "16"}, {"28", "18"}}) {
         assert(cli({"bench", "--config", config.string(), "--devices", "cpu", "--k", k, "--strength", strength}) == 1);
@@ -566,9 +687,18 @@ int main(int argc, char** argv)
         test[position + 1] = "2junk";
         assert(cli(test) == 1);
     }
+    static_assert(group_grow::valid_gpu_tier("pool") && group_grow::valid_gpu_tier("auto"));
+#ifdef XCHPLOT2_NATIVE_CUDA
+    static_assert(!group_grow::valid_gpu_tier("pinned"));
+#else
+    static_assert(group_grow::valid_gpu_tier("pinned"));
+#endif
+    static_assert(!group_grow::valid_gpu_tier("") && !group_grow::valid_gpu_tier("plain compact"));
+    static_assert(!group_grow::valid_gpu_tier("tin") && !group_grow::valid_gpu_tier("tiny "));
     for (auto const* shell : {"bash", "zsh", "fish"}) {
         auto const [code, script] = capture({"completions", shell, "--config", config.string()});
         assert(code == 0 && script.find("verify") != std::string::npos);
+        assert(script.find(group_grow::streaming_tier_names) != std::string::npos);
         for (auto const* option : {"save-plan", "from-plan", "save-profile", "harvester", "help-all",
                 "version", "replot-delete-ahead",
                 "discover-drives", "mounts-under", "leave-free", "headroom-bytes", "watch", "inspect", "destination", "retire",
@@ -1449,6 +1579,27 @@ int main(int argc, char** argv)
     }
     assert(cli({"plan", "--config", config.string(), "--replot", "--discover-farm"}) == 0);
     assert(last_group_options.replot && last_group_options.plan_only && last_group_options.discover_farm && last_group_options.target.empty());
+    assert(cli({"plan", "--replot-objective", "continuity", "--replot", "--discover-farm"}) == 0);
+    assert(last_group_options.replot_delete_ahead_bytes == 0 && last_group_options.replot_objective == "continuity");
+    assert(cli({"plan", "--replot", "--replot-delete-ahead", "1G", "--replot-objective", "continuity"}) != 0);
+    assert(cli({"plan", "--replot", "--replot-objective", "invalid"}) != 0);
+    assert(cli({"plan", "--replot-objective", "balanced", "."}) != 0);
+    assert(cli({"plan", "--compare", "--scratch-write-limit", "2TiB", dir.string()}) == 0);
+    assert(last_group_options.compare && last_group_options.scratch_writes->remaining() == (2ull << 40));
+    assert(!last_group_options.scratch_writes->daily());
+    assert(cli({"plan", "--scratch-write-limit", "2TiB/day", dir.string()}) == 0);
+    assert(last_group_options.scratch_writes->setting() == std::to_string(2ull << 40) + "/day");
+    assert(cli({"plan", "--scratch-write-limit", "1G/hour", dir.string()}) != 0);
+    put(config, "[plan]\nscratch-write-limit=512M/day\n");
+    assert(cli({"plan", "--config", config.string(), dir.string()}) == 0);
+    assert(last_group_options.scratch_writes->daily() && last_group_options.scratch_writes->remaining() == (512ull << 20));
+    assert(cli({"plan", "--config", config.string(), "--scratch-write-limit", "unlimited", dir.string()}) == 0);
+    assert(!last_group_options.scratch_writes && last_group_options.scratch_write_setting() == "unlimited");
+    assert(cli({"plan", "--scratch-write-limit", "unlimited/day", dir.string()}) != 0);
+    assert(cli({"plan", "--config", config.string(), "--scratch-write-limit", "0", dir.string()}) == 0);
+    assert(!last_group_options.scratch_writes->daily() && !last_group_options.scratch_writes->remaining());
+    assert(cli({"plan", "--scratch-write-limit", "0", "--construction", "external", dir.string()}) != 0);
+    assert(cli({"fill", "--compare", dir.string()}) != 0);
     for (auto const* command : {"plan", "fill"}) {
         for (bool enabled : {false, true}) {
             auto const value = enabled ? "true" : "false";
@@ -1596,6 +1747,16 @@ int main(int argc, char** argv)
 #endif
     assert(cli({"status", "--config", config.string(), other.string(), third.string()}) != 0);
     assert(cli({"status", "--config", config.string(), "--discover-drives", other.string()}) != 0);
+    assert(cli({"status", "--config", config.string(), other.string(), "--web"}) == 0 && last_group_options.status_web);
+    assert(cli({"status", "--web", "--json", other.string()}) != 0);
+    assert(cli({"status", "--web", "--tui", other.string()}) != 0);
+    assert(cli({"status", other.string(), "--web-dir", dir.string()}) == 0 && last_group_options.status_web &&
+        last_group_options.status_web_directory == dir);
+    assert(cli({"status", other.string(), "--web-dir", dir.string(), "--no-web"}) == 0 &&
+        !last_group_options.status_web && last_group_options.status_web_directory.empty());
+    assert(cli({"status", other.string(), "--web-dir", ""}) != 0);
+    assert(cli({"fill", other.string(), "--web-dir", dir.string()}) != 0);
+    assert(cli({"fill", "--web", other.string()}) != 0);
     std::string status_scope_error;
     int const status_scope_code = capture({"status", "--config", config.string(), "--paths-from", "missing-path-list"}, &status_scope_error).first;
     assert(status_scope_code != 0 && status_scope_error.find("farm status accepts a job selector") != std::string::npos);
@@ -1710,6 +1871,17 @@ int main(int argc, char** argv)
     put(config, "[compute.join]\noffer-ram=\"1000000000\"\n");
     assert(cli({"compute", "join", "--config", config.string(), "--offer-ram", "2000000000"}) == 0);
     assert((last_compute == std::vector<std::string>{"join", "--offer-ram", "1000000000", "--offer-ram", "2000000000"}));
+    put(config, "[compute.join]\ntier=pool\n");
+    assert(cli({"compute", "join", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"join", "--tier", "pool"}));
+    put(config, "[bench]\ntier=pool\n");
+    assert(cli({"bench", "--config", config.string()}) == 1);
+    put(config, "[compute.join]\ntier=pinned\n");
+#ifdef XCHPLOT2_NATIVE_CUDA
+    assert(cli({"compute", "join", "--config", config.string()}) == 1);
+#else
+    assert(cli({"compute", "join", "--config", config.string()}) == 0);
+#endif
     put(config, "[compute.join]\nbackground=true\n");
     assert(cli({"compute", "join", "--config", config.string(), "--no-background"}) == 0);
     assert((last_compute == std::vector<std::string>{"join", "--background", "--no-background"}));

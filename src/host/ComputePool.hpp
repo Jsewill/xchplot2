@@ -480,6 +480,9 @@ struct BrokerOptions
     // Relative virtual service: generation members or Pack windows, divided
     // by this stable owner ID's share. This is not a wall-time guarantee.
     std::map<std::string, uint32_t> owner_shares;
+    // Optional host policy of a broker running inside a migration. Checked
+    // for each registration and refresh before a worker can receive leases.
+    std::function<void(std::string const&, WorkerHardware const&)> admit_worker;
 };
 // In-memory leases are fenced by a fresh restart epoch. Owner plot commits and
 // recovery remain local; a lease/transport acknowledgement is never a commit.

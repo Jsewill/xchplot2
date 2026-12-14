@@ -44,7 +44,9 @@ def package(build, output):
     with tarfile.open(output, "w:gz", compresslevel=1, dereference=True) as archive:
         archive.add(build / "BUILDINFO.txt", arcname="BUILDINFO.txt")
         archive.add(build / "candidate.sha256", arcname="candidate.sha256")
-        for name in ("gpu_ci_info", "hellosycl"):
+        info = (build / "BUILDINFO.txt").read_text(encoding="utf-8").splitlines()
+        native = "Backend: native CUDA" in info
+        for name in (("gpu_ci_info",) if native else ("gpu_ci_info", "hellosycl")):
             path = Path("tools/sanity") / (name + suffix)
             archive.add(build / path, arcname=path.as_posix())
         archive.add(build / manifest, arcname=manifest.as_posix())

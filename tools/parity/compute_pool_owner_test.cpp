@@ -173,6 +173,16 @@ void failed_successor_publication(grow_controller_test::Arguments args, fs::path
         require(contents(published(destination, i)) == contents(published(args.target, i)),
             "a failed speculative receipt changed the canonical published prefix");
 
+    args.target = root / "bounded-successor"; fs::create_directory(args.target);
+    args.temporary = {root / "bounded-scratch"}; fs::create_directory(args.temporary.front());
+    args.construction = "auto"; args.generation_overlap = true;
+    args.scratch_writes = std::make_shared<group_grow::ScratchWriteBudget>(0);
+    require(run_farming(args) == 0 && args.scratch_writes->writes().empty(),
+        "a speculative successor required scratch despite the zero write limit");
+    for (unsigned i = 0; i < 2; ++i)
+        require(contents(published(destination, i)) == contents(published(args.target, i)),
+            "a scratch write limit changed a published member");
+
     WorkerCancellation expired; expired.deadline = std::chrono::steady_clock::now();
     require(!receive_optional_successor([&] { expired.check(); return 1; }), "optional receipt retained an expired task");
     require(!receive_optional_successor([]() -> size_t { throw WorkerGenerationFailed("signed device failure"); }),
@@ -264,11 +274,12 @@ void completed_worker_output_forecast()
     // The worker supplied two packed members after the encoded request.
     auto fill = plan("encoded"); fill.published("incremental"); fill.finished = true;
     fill.packed = 2;
+    group_grow::ScratchWriteBudget budget(UINT64_MAX);
     DashboardJob::Progress publication{};
     publication.first_fresh = publication.fresh = 2;
     publication.files = publication.delivery_routes = 1;
     publication.first_seconds = publication.last_seconds = publication.elapsed_seconds = 8;
-    fill.completed("incremental", publication);
+    fill.completed("incremental", publication, budget);
     auto const packed = plan("auto").forecast;
     require(packed.worker_outputs[0].samples == 1 && packed.worker_outputs[0].fast == 4 &&
         !packed.worker_outputs[1].samples && std::string_view(packed.source) == "unmeasured" &&
@@ -277,7 +288,7 @@ void completed_worker_output_forecast()
 
     fill.packed = 0; fill.contributions = 2; fill.fresh_groups = 1;
     publication.first_seconds = publication.last_seconds = publication.elapsed_seconds = 4;
-    fill.completed("incremental", publication);
+    fill.completed("incremental", publication, budget);
     auto const both = plan("auto").forecast;
     require(both.worker_outputs[0].samples == 1 && both.worker_outputs[0].fast == 4 &&
         both.worker_outputs[1].samples == 1 && both.worker_outputs[1].fast == 2 &&
@@ -2943,6 +2954,115 @@ void dashboard_resource_history()
 {
     using Frame = DashboardFrame;
     using Kind = Frame::ResourceKind;
+#ifdef __linux__
+    {
+        Directory root;
+        auto const slot = root.path / "0000:03:00.0";
+        auto const chip = root.path / "hwmon0";
+        using hardware_telemetry_detail::temperature_alarm;
+        require(temperature_alarm(chip).empty(), "unavailable sensor reported an alarm");
+        fs::create_directories(chip);
+        for (auto const* file : {"temp1_input", "temp2_alarm", "temp3_max_alarm", "temp4_lcrit_alarm",
+                                 "temp_crit_alarm", "temp0_crit_alarm", "power1_crit_alarm", "temp5x_crit_alarm"})
+            std::ofstream(chip / file) << "1\n";
+        std::ofstream(chip / "temp1_crit_alarm") << "0\n";
+        std::ofstream(chip / "temp2_crit_alarm") << "1x\n";
+        require(temperature_alarm(chip).empty(), "unrelated or invalid sensor reading triggered cooldown");
+        std::ofstream(chip / "temp2_crit_alarm") << "1\n";
+        require(temperature_alarm(chip) == "temp2", "a second GPU sensor could not request cooldown");
+        std::ofstream(chip / "temp2_crit_alarm") << "0\n";
+        std::ofstream(chip / "temp10_emergency_alarm") << "1\n";
+        require(temperature_alarm(chip) == "temp10", "emergency alarm or cleared sensor was ignored");
+        auto const driver = root.path / "test-driver";
+        fs::create_directories(slot); fs::create_directories(driver / "module");
+        std::ofstream(slot / "class") << "0x030000\n";
+        std::ofstream(slot / "modalias") << "pci:vendor-device-A\n";
+        fs::create_directory_symlink(driver, slot / "driver");
+        auto fingerprint = [&] {
+            std::ostringstream text;
+            hardware_telemetry_detail::accelerator_scope(text, root.path);
+            return text.str();
+        };
+        std::ofstream(driver / "module/version") << "1\n";
+        auto const original = fingerprint();
+        std::ofstream(slot / "gpu_busy_percent") << "97\n";
+        require(!original.empty() && original == fingerprint(), "transient GPU activity changed the hardware key");
+        std::ofstream(driver / "module/version") << "2\n";
+        auto const upgraded = fingerprint();
+        std::ofstream(slot / "modalias") << "pci:vendor-device-B\n";
+        require(original != upgraded && upgraded != fingerprint(), "a driver or GPU replacement retained the same hardware key");
+        fs::remove(driver / "module/version");
+        auto const builtin = fingerprint();
+        std::ofstream(driver / "module/srcversion") << "bb23\n";
+        require(builtin != fingerprint(), "a rebuilt driver without a release number reused its hardware key");
+        auto cpu = [](std::string const& model, std::string const& freq, std::string const& revision) {
+            std::istringstream info("processor : 0\nvendor_id : CPU\nmodel name\t: " + model +
+                "\ncpu MHz : " + freq + "\nmicrocode : " + revision + "\nSerial : excluded\n\n");
+            return hardware_telemetry_detail::processor_scope(info);
+        };
+        auto const first = cpu("A", "3400", "12");
+        require(!first.empty() && first.find("excluded") == first.npos && first == cpu("A", "900", "12") &&
+            first != cpu("B", "3400", "12") && first != cpu("A", "3400", "13") && cpu("", "900", "13").empty(),
+            "local CPU comparison needs a stable model and revision, independent of clocks and serial numbers");
+    }
+    {
+        Directory root;
+        auto zone = [&](std::string const& path, std::string_view name, std::string_view reading) {
+            fs::create_directory(root.path / path);
+            std::ofstream(root.path / path / "name") << name << '\n';
+            std::ofstream(root.path / path / "energy_uj") << reading << '\n';
+        };
+        zone("intel-rapl:0", "package-0", "1000000");
+        zone("intel-rapl-mmio:0", "package-0", "2000000");
+        zone("intel-rapl:0:0", "core", "1100000");
+        zone("intel-rapl:1", "package-1", "0");
+        zone("intel-rapl:2", "package-2", "unavailable");
+        auto packages = hardware_telemetry_detail::package_counters(root.path);
+        require(packages.size() == 2 && packages.contains("0") && packages.contains("1"), "CPU power counted overlapping or unavailable domains");
+        auto& cpu = packages.at("0");
+        DashboardJob activity;
+        require(!cpu.sample(1000000, 0, activity.progress()) && cpu.sample(91000000, 1, activity.progress()) == 90,
+            "CPU energy did not need a contiguous pair of samples");
+        activity.published(2, 0, {}, {}, {}, 1ull << 31);
+        require(cpu.sample(361000000, 1, activity.progress()) == 270 && cpu.energy.per_member() == 0.05 &&
+            cpu.energy.per_tib() == 0.0512, "CPU energy double averaged the interval or counted the initial counter");
+        require(!cpu.sample(1, 1, activity.progress()) && !cpu.energy.per_member() && !cpu.sample({}, 1, activity.progress()) &&
+            !cpu.sample(90000000, 1, activity.progress()) && !cpu.sample(150000000, 6, activity.progress()),
+            "CPU energy spanned a reset, missing counter or missing interval");
+    }
+#endif
+    DashboardJob job;
+    auto const limited = hardware_telemetry_detail::clock_limits(0x04 | 0x40);
+    require(limited.find("Thermal throttling") != limited.npos && limited.find("Power limit") != limited.npos &&
+        hardware_telemetry_detail::clock_limits(0x01 | 0x08).empty() &&
+        hardware_telemetry_detail::clock_limits(0x20).find("Thermal throttling") != limited.npos,
+        "device event reasons attributed power or idle clocks to a thermal limit");
+    hardware_telemetry_detail::ThermalHold cooling;
+    auto const epoch = std::chrono::steady_clock::time_point{};
+    unsigned probes = 0;
+    auto held = [&](unsigned ms, unsigned reasons) {
+        return cooling.active(epoch + std::chrono::milliseconds(ms), [&] {
+            ++probes;
+            return hardware_telemetry_detail::thermal_limit(reasons);
+        });
+    };
+    require(!held(0, 0x04 | 0x80) && held(1000, 0x20) && held(1750, 0) && probes == 2 &&
+        held(5000, 0x40) && held(6000, 0) && held(9999, 0) && !held(10000, 0),
+        "thermal admission ignored cooling, a renewed alarm, sampling cost or automatic recovery");
+    hardware_telemetry_detail::Energy energy;
+    energy.sample(180, 0, job.progress());
+    require(!energy.per_member(), "an unpublished group was charged for energy");
+    job.published(2, 0, {}, {}, {}, 1ull << 31);
+    energy.sample(180, 2, job.progress());
+    require(energy.per_member() == 0.05 && energy.per_tib() == 0.0512,
+        "device energy did not match new durable members and bytes");
+    energy.sample(180, 1, job.progress());
+    require(energy.per_member() == 0.05, "unpublished energy was charged to a previous group");
+    job.published(3, 2, {}, {}, {}, 1ull << 32);
+    energy.sample(180, 1, job.progress());
+    require(energy.per_member() && !energy.per_tib(), "an inherited prefix was reported as fresh bytes");
+    energy.sample(180, 15, job.progress());
+    require(!energy.per_member() && !energy.per_tib(), "a missing device interval was treated as measured power");
     hardware_telemetry_detail::History history;
     history.begin(0);
     history.record(Kind::network_receive, "port", {}, 125000000);
@@ -2974,6 +3094,41 @@ void dashboard_resource_history()
         baseline.substr(16, 9) == std::string(9, ' ') && baseline[25] != ' ' &&
         baseline.substr(26, 24) == std::string(24, ' ') && baseline[50] != ' ',
         "five-second readings, measured zero, an unknown sample or a long gap drew an incorrect chart");
+
+    Frame web;
+    web.member_limit_progress.emplace(2, 10);
+    web.resource_history = {slow, {Kind::gpu_activity, "<gpu> & screen", 100, {{50000, {}}}}};
+    web.add(Frame::workers, "<worker>", "farm & operator");
+    web.add_destination({"</th><script>", "offline"});
+    web.add_destination({"Drive B", "paused"});
+    web.add_destination({"Drive C", "active"});
+    web.add(Frame::decisions, "Drive B", "The scheduler checks again automatically.", Frame::Section::waiting);
+    web.add(Frame::stages, "Past failure", "Already resolved");
+    auto const actions = dashboard_actions(web);
+    require(actions.size() == 2 && actions[0].detail.find("original drive") != std::string::npos &&
+        actions[1].value == "Drive B", "actions lost an offline drive or a wait, or revived a resolved event");
+    auto html = DashboardWeb::render(web);
+    require(html.find("href=\"#drive-2\"") != html.npos && html.find("id=\"drive-2\"") != html.npos &&
+        html.find(">! 1</a>") != html.npos && html.find(">= 2</a>") != html.npos && html.find(">&gt; 3</a>") != html.npos,
+        "drive map lost a status or link to its drive");
+    for (auto state : {"inspection-incomplete", "publication-pending", "legacy-checkpoint-blocked", "misplaced-outputs"})
+    {
+        Frame::Ledger interrupted{"disk", state};
+        require(interrupted.mark() == "!" && interrupted.needs_attention() && !interrupted.action().empty(),
+            "a blocked drive lost its recovery guidance");
+    }
+    require(html.find("2 of 10 member limit") != html.npos && html.find("10 members complete") == html.npos &&
+        html.find("<svg") != html.npos && html.find("50.0 seconds") != html.npos &&
+        html.find("&lt;gpu&gt; &amp; screen") != html.npos && html.find("Unmeasured") != html.npos &&
+        html.find("href=\"#workers\"") != html.npos && html.find("id=\"workers\"") != html.npos &&
+        html.find("&lt;worker&gt;") != html.npos && html.find("<script") == html.npos && html.find("Actions (2)") != html.npos,
+        "web status lost a capacity limit, measurement gap, navigation link or text escaping");
+#if defined(__linux__) || defined(_WIN32)
+    html = DashboardWeb::render(dashboard_lookup_fixture());
+    require(html.find("id=\"lookups\"") != html.npos && html.find("Over deadline") < html.find("Partial log") &&
+        html.find(">1.20 s</td>") != html.npos && html.find("No recent data") != html.npos,
+        "web status confused a quiet source with a measured lookup or hid an overrun");
+#endif
 
     HardwareTelemetry host;
     Frame initial; host.sample(initial, uint64_t(1) << 30, 1);
@@ -3117,8 +3272,220 @@ void dashboard_large_farm()
     require(shown == 4 && fill.progress().fresh == 6, "omitted drive lost global progress or changed visible counts");
 }
 
+void dashboard_scratch_projection()
+{
+    constexpr uint64_t gib = 1ull << 30;
+    for (bool daily : {false, true})
+    {
+        auto budget = std::make_shared<ScratchWriteBudget>(8 * gib, daily);
+        DashboardJob job(std::chrono::steady_clock::now(), budget);
+        FillCompletionForecast forecast;
+        forecast.members.expected = 12;
+        job.plan_fill(forecast);
+        auto display = [&]
+        {
+            DashboardFrame frame;
+            job.scratch_resources(frame, !daily);
+            return frame.rows[DashboardFrame::resources];
+        };
+        require(display().empty(), "unused scratch got a projection");
+        budget->claim(4 * gib);
+        *budget->counter(1, "/a") += gib;
+        *budget->counter(1, "/alias") += 2 * gib;
+        *budget->counter(2, "/b") += gib;
+        job.published(2, 0, {}, {}, {}, 2 * gib);
+        auto rows = display();
+        require(rows.size() == 3 && rows[0].detail.find("more") == std::string::npos &&
+            rows[1].detail.starts_with("3 GiB") && rows[1].detail.ends_with("/a"),
+            "one publication was projected or an alias counted twice");
+        job.published(2, 0, {}, {}, {}, 2 * gib);
+        rows = display();
+        require(rows[0].detail.find("About 8 GiB more") != std::string::npos &&
+            rows[0].detail.find(daily ? "24 hours" : "incremental") != std::string::npos &&
+            rows[1].detail.find("About 6 GiB more") != std::string::npos &&
+            rows[2].detail.find("About 2 GiB more") != std::string::npos,
+            "scratch projection mixed the allowance, remaining workload or filesystem shares");
+        forecast.members.waiting = true;
+        job.plan_fill(forecast);
+        require(display()[1].detail.find("more") == std::string::npos, "scratch forecast ignored a waiting drive");
+        forecast.members.waiting = false;
+        job.plan_fill(forecast);
+        job.published(2, 1, {}, {}, {}, 2 * gib);
+        require(display()[0].detail.find("more") == std::string::npos, "scratch forecast charged inherited bytes");
+    }
+}
+
+void durable_destination_history()
+{
+    using Cache = group_grow::ConstructionCache;
+    Directory root;
+    auto const base = root.path / "rates";
+    auto const key = stream_state::digest("destination A");
+    auto const other = key.substr(0, 2) + stream_state::digest("destination B").substr(2);
+    auto const now = uint64_t(std::time(nullptr));
+    constexpr uint64_t gib = 1ull << 30;
+    require(!Cache::destination_prior(base, key).samples && !fs::exists(base),
+        "a cold planning read created a cache");
+    DurableWriteHistory burst;
+    burst.add(gib, 1, 0, DurableWriteHistory::Clock::now());
+    Cache::record_destination(base, key, burst);
+    require(!fs::exists(base), "a short buffered burst seeded a destination rate");
+    DurableWriteHistory measured;
+    require(measured.add(2 * gib, 3 * gib, gib, DurableWriteHistory::Clock::now()), "no durable service sample");
+    Cache::record_destination(base, "", measured);
+    require(!fs::exists(base), "an unidentified drive taught another job");
+    Cache::record_destination(base, key, measured, now - 2);
+    require(!Cache::destination_prior(base, key, now).samples, "one observation changed destination order");
+    Cache::record_destination(base, key, measured, now - 1);
+    DurableWriteHistory slower;
+    slower.add(gib, 3 * gib, gib, DurableWriteHistory::Clock::now());
+    Cache::record_destination(base, key, slower, now);
+    auto const prior = Cache::destination_prior(base, key, now);
+    require(prior.samples == 3 && prior.low_ns == 2 * gib && Cache::destination_service(prior, now) == 4,
+        "destination history omitted the sync, byte normalization or slow sample");
+    require(!Cache::destination_service(prior, now + 86400) && !Cache::destination_prior(base, key, now + 86401).samples &&
+        !Cache::destination_prior(base, other, now).samples, "unrelated or stale destination samples survived");
+    for (unsigned i = 0; i < 60; ++i) Cache::record_destination(base, other, measured, now);
+    require(Cache::destination_prior(base, other, now).samples == 8 && Cache::destination_prior(base, key, now).samples == 3,
+        "one busy drive displaced another drive in its cache file");
+    StorageDevice drive;
+    drive.drives = {"ssd"}; drive.nonrotating = true; drive.nvme = true;
+    require(destination_write_rate(drive, 0) > destination_write_rate(drive, 4) &&
+        destination_write_rate(drive, 4) == 250000000, "observed writes did not replace media estimate");
+    drive.links.push_back({"shared", 100000000});
+    require(destination_write_rate(drive, 4) == 100000000 && destination_write_rate(drive, 0) == 100000000,
+        "opening drive exceeded its link");
+}
+
+void hardware_profile_retention()
+{
+    using Cache = group_grow::ConstructionCache;
+    Directory root;
+    auto const key = stream_state::digest("host, adapters and drive layout");
+    auto const scratch = stream_state::digest("host, adapters and drive layout plus a scratch drive");
+    auto const now = uint64_t(std::time(nullptr));
+    constexpr uint64_t day = 86400;
+    std::array<uint64_t, 4> const single{1024, 2, 1, 1}, paired{2048, 4, 2, 3};
+    {
+        Cache cache(root.path / "hardware", Cache::Kind::Hardware);
+        cache.completed(key, false, 30, single, now - 31 * day);
+        cache.completed(key, false, 25, single, now - 28 * day);
+        std::array<uint64_t, 6> const scoped{2048, 4, 1, 2, 17, 19};
+        cache.completed(key, false, 26, scoped, now);
+        std::array<uint64_t, 8> const extra{2048, 4, 1, 2, 17, 19, Cache::layout_tag(key), 3};
+        cache.completed(scratch, false, 22, extra, now);
+        for (unsigned i = 0; i < 11; ++i) cache.completed(key, false, 10 + i, paired, now);
+    }
+    {
+        Cache cache(root.path / "fill", Cache::Kind::Fill);
+        cache.completed(key, false, 25, now - 2 * day);
+        std::array<uint64_t, 12> const stages{2, 3, 2, 5, 4, 3, 2, 1, 2, 6, 4, 2};
+        for (size_t count : {4, 8, 10, 12})
+            cache.completed(key, true, count, std::span<uint64_t const>(stages).first(count), now);
+    }
+    Cache history(root.path / "hardware", Cache::Kind::Hardware, Cache::Access::read_only);
+    Cache timings(root.path / "fill", Cache::Kind::Fill, Cache::Access::read_only);
+    require(!timings.evidence(key, false).samples, "old hardware timing still influences assignment");
+    unsigned measured = 0;
+    timings.fill_stages(key, true, [&](uint64_t elapsed, auto const& phases)
+    {
+        require(phases.size() == elapsed && (elapsed == 8 || (elapsed >= 10 && phases[8] == 2 && phases[9] == 6)) &&
+            (elapsed != 12 || (phases[10] == 4 && phases[11] == 2)),
+            "fill service cache confused an earlier record with a worker or network measurement");
+        ++measured;
+    }, now);
+    require(measured == 3, "cache did not retain all full stage formats");
+    unsigned older = 0, recent = 0, scoped = 0;
+    history.hardware_profiles(key, [&](uint64_t at, uint64_t time, auto const& grant)
+    {
+        if (grant.size() == 6) { require(time == 26 && grant[4] == 17 && grant[5] == 19, "hardware comparison identity changed"); ++scoped; }
+        else if (at != now) { require(time == 25 && grant[1] == 2, "an expired hardware grant survived"); ++older; }
+        else { require(time >= 13 && grant[1] == 4, "hardware history lost its per-grant window"); ++recent; }
+    }, now);
+    require(older == 1 && recent == 8 && scoped == 1, "a run of one configuration evicted the last comparison");
+    unsigned distinct = 0;
+    history.scratch_profiles(key, [&](auto const& id, uint64_t at, uint64_t elapsed, auto const& grant) {
+        require(id == scratch && at == now && elapsed == 22 && grant[7] == 3, "scratch trial lost the actual device layout");
+        ++distinct;
+    }, now);
+    require(distinct == 1, "scratch comparison dropped a fill or mixed in other hardware");
+    history.scratch_profiles(scratch, [](auto...) { require(false, "scratch drive supplied its own baseline"); }, now);
+    history.scratch_profiles(key, [](auto...) { require(false, "stale scratch comparison"); }, now + 31 * day);
+    history.hardware_profiles(key, [](auto...) { require(false, "stale profile survived a month"); }, now + 31 * day);
+    FillCompletionForecast estimate;
+    estimate.members.expected = 12;
+    estimate.observe_hardware(now - day, 2000000000);
+    estimate.use_history();
+    require(!estimate.seconds, "one old sample was presented as hardware calibration");
+    estimate.observe_hardware(now - 3 * day, 3000000000);
+    estimate.conditional_pool = true;
+    estimate.use_history();
+    require(!estimate.seconds, "local samples predicted the speed of an unknown pool");
+    estimate.conditional_pool = false;
+    estimate.use_history();
+    require(estimate.seconds == 30 && estimate.low == 24 && estimate.high == 36 &&
+        std::string_view(estimate.source) == "local-hardware-history" && !estimate.faster_policy &&
+        !estimate.history[estimate.policy].samples && estimate.local_history.oldest_utc == now - 3 * day,
+        "the older hardware range lost its source or became a scheduling prior");
+    estimate.history[estimate.policy] = {1, 1, 1};
+    estimate.use_history();
+    require(estimate.seconds == 12 && std::string_view(estimate.source) == "previous-fills" && !estimate.low && !estimate.high,
+        "a recent observation did not displace the older point and range");
+}
+
+void scratch_wait_recovery()
+{
+    using namespace std::chrono;
+    using namespace group_grow::controller;
+    static auto now = ScratchWriteBudget::Clock::time_point{};
+    Arguments args;
+    args.quiet = true;
+    args.scratch_writes = std::make_shared<ScratchWriteBudget>(8192, true, [] { return now; });
+    args.dashboard_job = std::make_shared<DashboardJob>(steady_clock::now(), args.scratch_writes);
+    FarmAdmission admission(args);
+    auto& budget = *args.scratch_writes;
+    auto exhaust = [&] {
+        budget.claim(8192);
+        try { budget.claim(1); }
+        catch (ScratchWriteLimit const& error) { return error; }
+        throw std::runtime_error("missing rolling allowance refusal");
+    };
+    auto const limit = exhaust();
+    auto poll = [&] {
+        DashboardFrame frame;
+        args.dashboard_job->fill(frame, true);
+        require(frame.state == "Waiting" && frame.summary.starts_with("Daily scratch limit"), "missing scratch countdown");
+        return false;
+    };
+    require(admission.wait_for_scratch(args, limit, poll) && !budget.remaining(), "a control change released credit");
+    budget.refund(4096, ScratchWriteBudget::Minute{});
+    bool held = false;
+    try { budget.require_available(1); }
+    catch (ScratchWriteLimit const& blocked) { held = blocked.retry_bytes == budget.limit; }
+    require(held, "a control change let an interrupted merge spend a partial allowance");
+    auto expire = [&] { now += hours(24) + minutes(1); return true; };
+    require(admission.wait_for_scratch(args, limit, expire) && budget.remaining() == 8192 && admission.paced(),
+        "a scratch wait did not expire or would have trained the planner");
+    budget.claim(4096);
+    budget.checkpoint_advanced();
+    budget.claim(4096);
+    require(admission.wait_for_scratch(args, limit, expire) && budget.remaining() == 8192,
+        "a productive merge was stopped before the next checkpoint");
+    auto const again = exhaust();
+    bool stopped = false;
+    try { admission.wait_for_scratch(args, again, expire); }
+    catch (ScratchWriteLimit const& error) { stopped = !error.retry_bytes; }
+    require(stopped && !budget.remaining(), "unproductive recovery would spend another day of writes");
+    require(!admission.wait_for_scratch(args, ScratchWriteLimit("bad history"), expire),
+        "an invalid usage history became a timed wait");
+}
+
 void owner_dashboard_feed()
 {
+    scratch_wait_recovery();
+    dashboard_scratch_projection();
+    durable_destination_history();
+    hardware_profile_retention();
     dashboard_resource_history();
     dashboard_activity_headline();
     dashboard_pool_generation();
@@ -3244,8 +3611,154 @@ void owner_dashboard_feed()
         "an unavailable drive provided an unverified denominator or inherited prefix");
     DashboardJob progress;
     FillCompletionForecast forecast;
+    FillService model{{4, 3, 2, 1, 0}};
+    require(model.floor() == 4 && model.floor(0) == 3 && model.floor(1) == 4 &&
+        model.delay_without(2, 4, 10) == 40 && !model.delay_without(4, 4, 10),
+        "comparison ignored the remaining limits or inferred a rate with no remaining producer");
+    auto const faster = model.duration(0, {5, 6, 2}, 10);
+    require(faster && faster->first == 40 && faster->second == 50 &&
+        !model.duration(0, {3, 4, 1}, 10) && !model.duration(0, {}, 10),
+        "hardware comparison lost overhead, used inconsistent evidence or invented an ETA");
+    FillComparison workers;
+    workers.observe(model, 5, 8, 2, 6);
+    std::ostringstream changes;
+    workers.json(changes, 10);
+    require(workers.added.samples == 1 && std::abs(workers.added.difference.low - 0.8) < 1e-8 &&
+        workers.added.difference.high == 1 && workers.added.duration.low == 4 &&
+        workers.removed.samples == 1 && std::abs(workers.removed.difference.low - 4.0 / 3) < 1e-8 &&
+        workers.removed.duration.high == 17 && changes.str().find("\"extra_seconds_high\":120") != std::string::npos &&
+        workers.comparison(10).find("8.00 to 10.00 s") != std::string::npos,
+        "adding or losing a worker ignored the delivery range, overhead or another bottleneck");
+    workers.observe(model, 5, 8, 8, 8);
+    workers.observe(model, 5, 8, 3, 6);
+    workers.observe(model, 5, 3, 1, 2);
+    workers.observe(model, 3, 8, 2, 6);
+    workers.observe({{2, 1, 1, 0, 0}, true}, 5, 8, 2, 6);
+    require(workers.sole == 1 && workers.added.samples == 2 && workers.removed.samples == 1 &&
+        workers.comparison(10).find("no measured rate") != std::string::npos,
+        "insufficient or inconsistent observations invented a worker rate");
+    model.seconds[2] = 10;
+    FillComparison constrained;
+    constrained.observe(model, 11, 8, 4, 4);
+    require(!constrained.added.difference.high && !constrained.removed.difference.high,
+        "a slower disk was ignored in the worker comparison");
+    require(model.delay_without(2, 4, 10) == 0, "worker removal invented a delay behind a slower disk");
+    FillComparison network;
+    FillService linked{{4, 1, 2, 5, 0}, false, 3, 1};
+    network.observe(linked, 6, 8, 2, 6);
+    std::ostringstream network_json;
+    network.json(network_json, 10);
+    require(network.faster_link.samples == 1 && network.faster_link.difference.low == 1 &&
+        network.faster_link.difference.high == 3 && network.faster_link.duration.low == 3 &&
+        network.faster_link.duration.high == 5 && network_json.str().find("\"worker_links_10gbe\"") != std::string::npos &&
+        network.comparison(10).find("10 GbE") != std::string::npos,
+        "network comparison counted the same transfer twice or omitted a slower disk");
+    linked.seconds[2] = 5;
+    network.observe(linked, 6, 8, 2, 6);
+    linked.partial = true;
+    network.observe(linked, 6, 8, 2, 6);
+    require(network.faster_link.samples == 2 && !network.faster_link.difference.low && !workers.faster_link.samples,
+        "network comparison credited a disk bottleneck or insufficient timing evidence");
+    FillComparison hardware;
+    hardware.record(70, 5000000000, 512 << 20, 4, 1, 0);
+    hardware.record(60, 8000000000, 256 << 20, 4, 1, 0);
+    hardware.record(50, 3000000000, 512 << 20, 4, 1, 0);
+    require(hardware.profiles.size() == 2 && hardware.profiles.front().latest == 70 &&
+        hardware.profiles.front().count == 2 && hardware.profiles.front().seconds.low == 3 &&
+        hardware.profiles.front().seconds.high == 5 && hardware.samples == 0,
+        "hardware history mixed grants or became a scheduling estimate");
+    {
+        FillComparison paired;
+        auto sample = [&](uint64_t ram, uint64_t ms, uint64_t workers = 7, uint64_t threads = 4, uint64_t disks = 1)
+        { paired.record(10, ms * 1000000, ram << 20, threads, disks, 2, {42, workers}); };
+        sample(512, 5000); sample(512, 4000);
+        sample(768, 2000); sample(768, 100, 8); sample(768, 100, 7, 8); sample(768, 100, 7, 4, 2);
+        paired.record(10, 1000000, 768 << 20, 4, 1, 2);
+        paired.compare_hardware(512 << 20, 4);
+        require(paired.ram_changes.empty(), "one pair, other worker sets or unscoped samples supplied a time estimate");
+        sample(768, 3000);
+        sample(512, 11000, 9); sample(512, 11000, 9);
+        sample(768, 10000, 9); sample(768, 10000, 9);
+        paired.compare_hardware(512 << 20, 4);
+        std::ostringstream changes;
+        paired.changes_json(changes, 10, paired.ram_changes);
+        require(paired.ram_changes.size() == 1 && paired.ram_changes[0].difference.low == 1 &&
+            paired.ram_changes[0].difference.high == 3 && changes.str().find("\"seconds_saved_high\":30") != std::string::npos &&
+            paired.comparison(10).find("10.000 to 30.000 s faster") != std::string::npos,
+            "RAM comparison subtracted unrelated fills or lost the slower estimate");
+        paired.compare_hardware(768 << 20, 4);
+        require(paired.comparison(10).find("10.000 to 30.000 s slower") != std::string::npos,
+            "the smaller memory allowance appeared faster");
+        sample(768, 5500);
+        paired.compare_hardware(512 << 20, 4);
+        require(paired.comparison(10).find("No clear benefit") != std::string::npos,
+            "overlapping measurement ranges implied a speedup");
+        auto extra = [&](std::string const& layout, uint64_t ms, uint64_t ram = 512, uint64_t workers = 7) {
+            paired.record(10, ms * 1000000, ram << 20, 4, 1, 2, {42, workers}, FillComparison::Scratch::nvme, layout);
+        };
+        auto const observed = paired.profiles.front().count;
+        extra("a", 2000); extra("b", 10); extra("a", 100, 512, 8);
+        extra("a", 500, 768); extra("a", 550, 768);
+        paired.compare_hardware(512 << 20, 4);
+        require(paired.scratch_changes.empty(), "scratch comparison joined different devices, workers or RAM allowances");
+        extra("a", 3000);
+        paired.compare_hardware(512 << 20, 4);
+        std::ostringstream drives;
+        paired.changes_json(drives, 10, paired.scratch_changes);
+        require(paired.scratch_changes.size() == 1 && paired.scratch_changes[0].difference.low == 1 &&
+            paired.scratch_changes[0].difference.high == 3 && paired.profiles.front().count == observed &&
+            paired.comparison(10).find("Add separate NVMe scratch") != std::string::npos &&
+            drives.str().find("\"scratch_medium\":\"NVMe\"") != std::string::npos &&
+            drives.str().find("\"seconds_saved_low\":10") != std::string::npos && !paired.samples,
+            "scratch comparison changed the existing schedule or used unmatched hardware");
+        sample(512, 1500, 7, 8);
+        sample(768, 2500, 7, 8);
+        sample(512, 1200, 8, 8);
+        paired.compare_hardware(512 << 20, 4);
+        require(paired.thread_changes.empty(), "mixed grants implied a benefit from a higher CPU allowance");
+        sample(512, 2500, 7, 8);
+        paired.compare_hardware(512 << 20, 4);
+        std::ostringstream cpus;
+        paired.changes_json(cpus, 10, paired.thread_changes);
+        require(paired.thread_changes.size() == 1 && paired.thread_changes[0].difference.low == 1.5 &&
+            paired.thread_changes[0].difference.high == 3.5 && paired.comparison(10).find("CPU threads 4 to 8") != std::string::npos &&
+            cpus.str().find("\"from_cpu_threads\":4,\"to_cpu_threads\":8") != std::string::npos &&
+            cpus.str().find("\"seconds_saved_low\":15") != std::string::npos, "wrong CPU comparison or incompatible samples mixed");
+        paired.compare_hardware(512 << 20, 8);
+        require(paired.thread_changes.size() == 1 && paired.thread_changes[0].difference.high == -1.5 &&
+            paired.scratch_changes.empty(), "scratch and thread changes must not be credited together");
+    }
+    hardware.observe({{4, 1, 1, 0, 0}}, 5);
+    hardware.observe({{1, 1, 6, 0, 0}}, 7);
+    auto const& compute = hardware.doubled[0];
+    auto const& disk = hardware.doubled[2];
+    require(hardware.samples == 2 && hardware.baseline.low == 4 && hardware.baseline.high == 6 &&
+        compute.minimum.low == 2 && compute.minimum.high == 6 && compute.saving.low == 0 && compute.saving.high == 2 &&
+        compute.percent.low == 0 && compute.percent.high == 40 && std::abs(disk.percent.high - 300.0 / 7) < 1e-9 &&
+        hardware.scenario(0, 86400).find("0.0 to 40.0%") != std::string::npos &&
+        hardware.scenario(0, 86400).find("3.000 to 7.000 d to finish") != std::string::npos &&
+        compute.duration.low == 3 && compute.duration.high == 7 && disk.duration.low == 4 && disk.duration.high == 5 &&
+        hardware.scenario(1, 10).find("Another stage") != std::string::npos,
+        "hardware comparison blended incompatible observations or lost the stage that actually limited each run");
+    hardware.observe({{2, 1, 1, 0, 0}, true}, 1);
+    std::ostringstream uncertain;
+    hardware.json(uncertain, 10);
+    require(!hardware.consistent && hardware.partial && uncertain.str().find("seconds_saved") == std::string::npos,
+        "an impossible stage cost generated a hardware savings prediction");
     forecast.members.expected = 10; forecast.members.maximum = 12; forecast.members.open = true;
     forecast.history[0] = {1, 1, 1};
+    {
+        auto long_job = forecast;
+        long_job.members.expected = 86400;
+        long_job.project({2., 3., 2}, "previous-fills");
+        require(long_job.description().find("2.00 to 3.00 d to final publication (2.50 s/member)") != std::string::npos &&
+            !long_job.finish_time().empty(), "a long forecast lost its readable range, member rate or calendar date");
+        long_job.members.waiting = true;
+        require(long_job.finish_time().empty(), "a missing drive got a completion date");
+        long_job.members.waiting = false; long_job.paced = true;
+        require(long_job.finish_time().empty() && long_job.description().find("selected pace") != std::string::npos,
+            "a paced preview promised an unpaced finish");
+    }
     DashboardJob overdue(std::chrono::steady_clock::now() - std::chrono::seconds(20));
     overdue.plan_fill(forecast);
     auto late = overdue.fill_prediction();
@@ -3258,9 +3771,70 @@ void owner_dashboard_feed()
     auto partial = progress.fill_prediction();
     require(partial && partial->members.expected == 9 && partial->scheduled_members == 2 && partial->lower_bound &&
         std::string_view(partial->source) != "live-schedule", "open grant lost future publications or priced them as complete");
-    progress.schedule_fill(9, 9, 1, "physical disk", 0, false, {}, false);
+    progress.schedule_fill(9, 9, 4.5, "physical disk", 0, false, {}, false, {{0.3, 0.1, 0.5, 0, 0}});
     require(progress.fill_prediction()->schedule_observed, "complete current schedule did not reach the forecast");
+    auto shows_schedule = [&] {
+        DashboardFrame display;
+        progress.fill(display, true);
+        auto const& overview = display.rows[DashboardFrame::overview];
+        auto const& resources = display.rows[DashboardFrame::resources];
+        auto const shown = std::any_of(overview.begin(), overview.end(), [](auto const& row) {
+            return row.value.find("modeled minimum 0.500") != std::string::npos &&
+                row.value.find("50% of modeled peak rate") != std::string::npos &&
+                row.detail.find("disk service 0.500") != std::string::npos; });
+        auto const stages = std::count_if(resources.begin(), resources.end(),
+            [](auto const& row) { return row.value.starts_with("Model   ["); });
+        require(stages == (shown ? 3 : 0), "incomplete schedule retained stage estimates or showed zero-cost stages");
+        if (shown) require(std::any_of(resources.begin(), resources.end(), [](auto const& row) {
+            return row.value.find("[#####-----]   50%   disk service") != std::string::npos &&
+                row.detail.find("sets the modeled minimum") != std::string::npos; }),
+            "stage estimate did not label the modeled bottleneck");
+        return shown;
+    };
+    require(shows_schedule(), "a fully measured schedule lost its stage costs");
+    progress.pacing("Pacing");
+    require(!shows_schedule(), "paced plotting showed a misleading performance ceiling");
+    progress.pacing({});
+    {
+        DashboardJob sharing(std::chrono::steady_clock::now() - std::chrono::seconds(10));
+        sharing.plan_fill(forecast);
+        sharing.roster(18, 2, 2, true, true, true, {{"old", "p", "previous", "GPU", "a", 1},
+                                                   {"new", "q", "current", "GPU", "b", 1}});
+        auto schedule = [&] { sharing.schedule_fill(10, 20, 10, "compute", 0, false, {}, false, {{1, 0, 0, 0, 0}}); };
+        auto describe = [&](std::string const& host) {
+            DashboardFrame display;
+            sharing.fill(display, true);
+            for (auto const& row : display.rows[DashboardFrame::workers])
+                if (row.value == host) return row.detail;
+            return std::string{};
+        };
+        sharing.delivery("old", "p", 2, 100, 10, 4, 2, 3, 0);
+        sharing.delivery("new", "q", 2, 100, 10, 4, 2, 3, 0);
+        schedule();
+        auto detail = describe("current");
+        require(detail.find("s/member") != detail.npos && detail.find("Est. 10.0 s saved") != detail.npos,
+            "a worker's measured deliveries and projected contribution were missing");
+        sharing.pacing("Pacing");
+        require(describe("current").find("s saved") == detail.npos, "paced work was credited as time saved");
+        sharing.pacing({});
+        sharing.published(4, 0);
+        require(sharing.progress().least_delivered == 2 && sharing.progress().most_delivered == 2 &&
+            !sharing.progress(true).producer_scope.empty() && sharing.progress().producer_scope.empty(),
+            "stable worker deliveries did not reach completed fill observations");
+        sharing.roster(18, 2, 1, true, true, true, {{"new", "q", "current", "GPU", "b", 1}});
+        sharing.delivery("old", "p", 3, 100, 10, 4, 2, 3, 0);
+        sharing.delivery("new", "q", 1, 100, 10, 4, 2, 3, 0);
+        schedule();
+        detail = describe("current");
+        require(describe("previous").starts_with("5 delivered") && detail.starts_with("3 delivered") &&
+            detail.find("100.0%") != detail.npos && detail.find("s saved") == detail.npos,
+            "a departed worker's late delivery was lost or distorted the current worker's contribution");
+        sharing.published(4, 0);
+        require(!sharing.progress().least_delivered && !sharing.progress().most_delivered && sharing.progress(true).producer_scope.empty(),
+            "worker turnover fabricated a stable whole-fill delivery range");
+    }
     progress.roster(18, 2, 0, false, false, false, {});
+    require(!shows_schedule(), "stale schedule retained after a worker change");
     auto pending = progress.fill_prediction();
     require(pending && !pending->seconds && pending->members.expected == 9 && !pending->schedule_observed,
         "lost worker observations retained obsolete timing or discarded durable progress");
@@ -3394,6 +3968,29 @@ void owner_dashboard_feed()
         attach_status_owner(saved, std::move(frame), probe);
         require(saved.rows[DashboardFrame::workers].size() == delivered.size() + 2,
             "a saved observation fabricated a second live compute probe");
+        DashboardFrame inventory, heartbeat;
+        constexpr size_t count = DashboardFrame::row_limit + 400;
+        for (size_t i = 0; i < count; ++i)
+        {
+            DashboardFrame::Ledger drive{"bay-" + std::to_string(i), i + 1 == count ? "offline" : "complete"};
+            inventory.add_destination(drive, count);
+            heartbeat.add_destination(std::move(drive));
+        }
+        inventory.prioritize_destinations();
+        require(heartbeat.omitted_destinations == 400 && heartbeat.ledger.back().needs_attention(),
+            "the bounded owner snapshot dropped a late drive failure");
+        attach_status_owner(inventory, std::move(heartbeat), probe);
+        auto const page = DashboardWeb::render(inventory);
+        require(!inventory.omitted_destinations && inventory.ledger.size() == count &&
+            inventory.ledger.front().state == "offline" && dashboard_actions(inventory).size() == 1 &&
+            page.find("id=\"drive-" + std::to_string(count) + "\"") != page.npos &&
+            page.find("bay-" + std::to_string(count - 2)) != page.npos,
+            "a partial heartbeat hid drives from the complete read-only map");
+        DashboardFrame inspected, live_drive;
+        inspected.add_destination({"inspected", "missing-outputs"});
+        live_drive.add_destination({"running", "active"});
+        attach_status_owner(inspected, std::move(live_drive), probe, true);
+        require(inspected.ledger.front().state == "missing-outputs", "the live writer hid the on-disk inspection");
     }
 #if defined(__linux__) || defined(_WIN32)
     std::string const job(64, 'f');

@@ -10,6 +10,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -161,10 +162,11 @@ public:
 
     static uint64_t memory_bytes(unsigned workers)
     {
-        uint64_t const per_worker = sizeof(std::thread) +
+        constexpr uint64_t per_worker = sizeof(std::thread) +
             sizeof(std::function<void()>) + 256;
-        group_tools::require(workers && workers <= (UINT64_MAX - sizeof(CodecScheduler)) / per_worker,
+        static_assert(uint64_t(std::numeric_limits<unsigned>::max()) <= (UINT64_MAX - sizeof(CodecScheduler)) / per_worker,
             "codec scheduler memory estimate overflow");
+        group_tools::require(workers, "codec worker count must be positive");
         return sizeof(CodecScheduler) + uint64_t(workers) * per_worker;
     }
     enum class Execution { enabled, preview };
@@ -480,6 +482,15 @@ public:
         CodecScheduler::Lease compute(scheduler_.get());
         auto const result = inspect_encoded(ordinal, payload, members, visit ? &visit : nullptr);
         return {summary(ordinal, members), result.first};
+    }
+
+    // A staged append needs just the two edges to validate joins. Older
+    // streams can decode to a terminal pair without a canonical FSE summary.
+    std::pair<uint64_t, uint64_t> endpoints(uint64_t ordinal, EncodedChunk contribution)
+    {
+        CodecScheduler::Lease compute(scheduler_.get());
+        auto const decoded = inspect_encoded(ordinal, contribution.bytes, contribution.members);
+        return {decoded.first, decoded.last - uint64_t(contribution.members - 1) * range_per_chunk()};
     }
 
     // A complete fresh stream needs the validated symbol count without

@@ -531,7 +531,7 @@ static size_t write_plot_file(
     BatchEntry const& entry,
     unsigned thread_count,
     std::function<void()> const& check_cancelled,
-    PlotVisibleCallback const& on_visible)
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
 {
     check_gpu_output();
     if (check_cancelled) check_cancelled();
@@ -564,7 +564,8 @@ static size_t write_plot_file(
         throw std::invalid_argument("empty plot or proof fragment exceeds the plot's bit width");
 
     using Clock = std::chrono::steady_clock;
-    bool const timing = plot_runtime_options().phase_timing;
+    bool const report = plot_runtime_options().phase_timing;
+    bool const timing = report || stages;
     auto const now = [timing] { return timing ? Clock::now() : Clock::time_point{}; };
     if (thread_count == 0)
         thread_count = static_cast<unsigned>(WriterThreadPool::instance().size());
@@ -729,7 +730,13 @@ static size_t write_plot_file(
     io::sync_and_close(std::exchange(directory_lock.fd, -1), parent, "plot publication directory");
     check_parent();
 #endif
-    if (timing) {
+    if (stages) {
+        const auto elapsed = Clock::now() - phase_begin - callback;
+        stages->compression = std::chrono::duration<double>(compression).count();
+        stages->sort += std::chrono::duration<double>(export_sort).count();
+        stages->publication = std::chrono::duration<double>(elapsed - export_sort - compression).count();
+    }
+    if (report) {
         auto const close = close_times.closed - close_times.closing;
         // Publication includes identity checks, the name change and directory durability.
         auto const publish = Clock::now() - close_times.synced - close - callback;
@@ -755,22 +762,25 @@ static size_t write_plot_file(
 
 size_t write_plot_file_parallel(
     std::string const& filename, std::span<uint64_t const> fragments, BatchEntry const& entry,
-    unsigned threads, std::function<void()> const& check, PlotVisibleCallback const& on_visible)
+    unsigned threads, std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
 {
     validate_batch_entry(entry);
-    return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible);
+    return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible, stages);
 }
 
 size_t write_cpu_plot_file(
     std::string const& filename, BatchEntry const& entry, unsigned threads, uint64_t ram_bytes,
-    std::function<void()> const& check, PlotVisibleCallback const& on_visible)
+    std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
 {
     // A failed GPU setup can retry on this thread. These fragments are
     // generated from scratch, so keep the original queue's errors separate.
     ScopedAsyncErrors cpu_errors(std::make_shared<AsyncErrorLog>());
     validate_batch_entry(entry);
     auto const params = PlotProofParams::create_raw(PlotId(entry.plot_id.data()), uint8_t(entry.k), uint8_t(entry.strength));
+    using Clock = std::chrono::steady_clock;
+    auto const start = stages ? Clock::now() : Clock::time_point{};
     auto buckets = cpu::generate_buckets(params, threads, ram_bytes, check);
+    if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
     unsigned const bits = entry.raw ? PlotFile::CHUNK_SPAN_RANGE_BITS : PlotGroupFile::PROOFS_PER_CHUNK_BITS;
     uint64_t const range = uint64_t{1} << (entry.k + bits);
     uint64_t const chunks = uint64_t{1} << (entry.k - bits);
@@ -779,10 +789,12 @@ size_t write_cpu_plot_file(
     // The persistent chunk sizes, window boundaries and encoded prefixes also
     // fit in the sort grant. Skew can instead use the ordinary whole-span writer.
     if (!buckets.fits_destination(chunks * 128, buckets.window_bins(range), 80)) {
+        auto const sorting = stages ? Clock::now() : Clock::time_point{};
         auto fragments = buckets.collect(check);
-        return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible);
+        if (stages) stages->sort = std::chrono::duration<double>(Clock::now() - sorting).count();
+        return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible, stages);
     }
-    return write_plot_file(filename, {}, &buckets, entry, threads, check, on_visible);
+    return write_plot_file(filename, {}, &buckets, entry, threads, check, on_visible, stages);
 }
 
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full, VerifyDevices const& devices)
@@ -813,6 +825,11 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
             group->getPlotGroup().getInfo().k, group->getPlotGroup().getInfo().strength,
             group->getPlotGroup().getInfo().meta_group)
         : raw->getGroupParams();
+
+    auto const first = group_params.get_plot_params_for_index(0);
+    std::copy_n(first.get_plot_id().span().begin(), res.member_zero_id.size(), res.member_zero_id.begin());
+    if (grouped) res.member_count = group->getPlotGroup().getInfo().group_size;
+    else res.first_member = raw->getPlotProofParams().get_plot_index();
 
     std::optional<VerifyCandidateSearch> candidate_search;
     if (full) {

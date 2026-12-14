@@ -8,6 +8,95 @@
 | A replot stopped | [Recover the reviewed migration](#recover-an-interrupted-replot) |
 | A GPU is missing or fails to start | [Check the GPU backend](#troubleshoot-a-gpu) |
 
+## Check this machine
+
+Run `doctor` under the same account that will run `fill`. You can list
+several directories or omit them to check just the machine.
+
+```bash
+xchplot2 doctor /mnt/farm
+```
+
+Check the listed drives before you start. With a parent directory,
+`doctor` checks the mounts that `fill` would select. Look for skipped
+drives, access warnings and saved jobs. Run `plan` to check how much
+will fit. The report also checks available RAM, GPUs, the Chia
+installation and the compute pool. It doesn't start a broker, write
+test files or change a job.
+
+To check a [Plot NFT](plot.md#choose-the-right-plot-nft), run this on
+the machine running the Chia farmer. Use the **Pool contract address**
+from `chia plotnft show`.
+
+```bash
+xchplot2 doctor --live -c POOL_ADDRESS
+```
+
+Look for **Plot NFT**. A match shows self-pooling or an external pool.
+Both v1 and v2 addresses work. If the farmer omits the version, check it
+on the wallet machine. A match confirms the farmer's configuration.
+It cannot confirm that an external pool is accepting partials.
+Without `--live`, the check covers only the address format.
+
+Use `xchplot2 doctor --live` to check the compute pools selected for plotting.
+If you run `fill` with `--compute-directory DIR`, give `doctor` the same
+option. **Compute** shows how many brokers responded, how many workers
+registered and how many accept generation or encoding. A paused worker
+can still be registered. Run `xchplot2 compute status --verbose` to see why
+a worker is waiting. For a running job, use `xchplot2 status DIR --live`
+to check that job's worker selection.
+
+For each GPU, compare the memory free now with the total. Shared memory
+also serves the CPU. If a GPU is busy, wait for the other work to finish
+or use `--devices cpu`. If the free amount is unavailable, check
+`xchplot2 devices -v` for driver details. Plotting checks memory again
+before choosing a tier.
+
+For a **Saved job**, look for a running writer, an unclean stop or a
+pending revision. Keep both copies of a pending revision. If a checksum
+fails, preserve the records and check your backups. `doctor` checks each
+drive's local copy. Use `xchplot2 status DIR --inspect` to compare the
+job across drives and check interrupted work before resuming.
+
+To check whether the local Chia harvester sees the plots on a drive, run
+
+```bash
+xchplot2 doctor --replot --live /mnt/farm/disk1
+```
+
+Check **Plot paths**. An unlisted file might still be waiting for a
+refresh. Check the mount and Chia plot directories, then repeat with
+`--verbose` to see every mismatch. A mount alias can give one file two
+names. Omit the directory to get counts without scanning files.
+
+If you replaced a file at the same path, check that Chia loaded the
+new plot. This reads the public header of each listed file on the drive.
+
+```bash
+xchplot2 doctor /mnt/farm/disk1 --live --inspect
+```
+
+**Harvester mismatch** identifies what differs, such as the plot ID,
+collection or member count. Let Chia refresh before checking again.
+Use [verify](check-a-plot.md) to check proofs.
+
+On Linux, `--live` can also show the percentage of estimated endurance
+used and lifetime host writes for NVMe drives behind the listed directories.
+It needs `smartctl` and read access to the device. The numbers cover the
+drive’s other users too.
+
+With `nvme-cli`, the same check can show **estimated lifetime write
+amplification**. For example, 1.5x means the SSD wrote about 1.5 GB
+internally per 1 GB the host sent. Both counters must come from the
+same endurance group, which can cover several volumes. If the drive
+doesn’t report both counters precisely enough, xchplot2 omits the estimate.
+For this job’s scratch writes, check **Resources** in the dashboard.
+A missing health reading doesn’t prevent plotting.
+
+`--live` also queries the configured broker if one is saved. Check errors
+first. A warning can leave other ways to plot available. For example, a
+missing GPU doesn't rule out CPU plotting. [All diagnostic options](../REFERENCE.md#diagnostics)
+
 ## Drives, files and space
 
 For a saved fill, replace `DIR` with a directory on a **connected** drive
@@ -45,9 +134,9 @@ For an ordinary fill, choose the recovery that matches the file.
 
 | Situation | Action |
 |---|---|
-| Missing, no backup | Run `xchplot2 fill DIR` to rebuild the missing group. |
+| Missing, no backup | Stop the writer. Run `xchplot2 fill DIR --repair-only` to restore missing groups, or `xchplot2 fill DIR` to also fill any remaining space. |
 | Missing, with a good copy | Pause the destination with `xchplot2 pause DIR --destination DIR --policy-only`. Wait for writing there to stop, restore the original file, then run `xchplot2 resume DIR --destination DIR`. |
-| Damaged | Stop the writer. Preserve the damaged file outside the plot directory, then restore a good copy or rebuild the missing group. |
+| Damaged | Stop the writer. Restore a good copy or [preserve and rebuild the group](manage-a-fill.md#rebuild-a-damaged-group) with `xchplot2 fill DIR --repair-damaged FILE`. |
 | The publication path is occupied | Move the existing file to a safe location. Repeat `fill` to publish the completed group. Other plots can share the directory. |
 
 **During a replot**, put one intact copy on the reviewed destination and

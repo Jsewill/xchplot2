@@ -789,12 +789,14 @@ public:
         result.native_binding = farming_control_native_digest(state_);
         result.source_revision = state_.policy_revision; result.source_policy = farming_policy_digest(state_);
         if (stamps) stamps->clear();
+        std::set<std::string> merged;
+        uint64_t read_bound = 0;
         for (auto const& replica : replicas_)
         {
             auto const path = replica->metadata->path / "grow-farm.update.controls";
             if (!farm_metadata_detail::present(path)) { if (stamps) stamps->push_back({}); continue; }
-            require(stream_state::stamp(path).bytes <= grow_add(farming_control_handoff_size_bound(state_, control_bindings_), 65),
-                "farming control snapshot exceeds its read bound");
+            if (!read_bound) read_bound = grow_add(farming_control_handoff_size_bound(state_, control_bindings_), 65);
+            require(stream_state::stamp(path).bytes <= read_bound, "farming control snapshot exceeds its read bound");
             FarmingStateFile file;
             for (unsigned attempt = 0; ; ++attempt)
             {
@@ -805,8 +807,14 @@ public:
                     if (attempt >= 2 || stream_state::stamp(path) == before) throw;
                 }
             }
-            auto const incoming = parse_farming_controls(state_, file.body, memory_, control_bindings_);
-            result = merge_farming_controls(state_, result, incoming);
+            // read_farming_state verifies every replica's bytes and stamp.
+            // Identical snapshots have the same causal history. Merge each
+            // once per observation, retaining all stamps for publication.
+            if (merged.insert(file.digest).second)
+            {
+                auto const incoming = parse_farming_controls(state_, file.body, memory_, control_bindings_);
+                result = merge_farming_controls(state_, result, incoming);
+            }
             if (stamps) stamps->push_back(file.stamp);
         }
         check(); return result;

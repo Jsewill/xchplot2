@@ -55,7 +55,7 @@ inline bool applies(std::string_view sections, std::string_view section)
 }
 
 enum class Value { flag, text, filename, integer, bytes, choice, hex, plot_k, device, devices, verify_devices, runtime, decimal,
-    address, tiers, pool_id, endpoint, pace, alternatives, owner_share, identifier, printable_name,
+    address, tiers, pool_id, endpoint, pace, scratch_limit, alternatives, owner_share, identifier, printable_name,
     saved_interface, firewall_source, firewall_interface };
 struct Rule {
     std::string_view names, sections;
@@ -68,22 +68,24 @@ constexpr std::string_view batch = "plot batch", plots = "plot batch bench", far
     build_group = "plot batch plan fill grow", plot_resources = "plot batch bench plan fill grow",
     farm_control = "pause drain resume retire", status = "compute.status compute.pause compute.drain compute.resume",
     dashboards = "plot batch plan fill grow status compute.join compute.status compute.plotting.add-pool compute.plotting.remove-pool compute.discover",
-    public_commands = "plot batch bench test verify devices parity-check plan fill grow status pause drain resume retire compute";
+    public_commands = "plot batch bench test doctor verify devices parity-check plan fill grow status pause drain resume retire compute";
 constexpr Rule rules[] = {
     {"verbose quiet", public_commands, Value::flag},
     {"progress", plot_resources, Value::flag},
     {"tui", dashboards, Value::flag},
     {"tui-layout", dashboards, Value::choice, "instrument explorer"},
     {"tui-theme", dashboards, Value::choice, "auto mint amber light terminal mono"},
-    {"json", "bench plan fill grow status pause drain resume retire compute.status compute.pause compute.drain compute.resume compute.discover compute.approve compute.deny", Value::flag},
+    {"json", "bench doctor verify plan fill grow status pause drain resume retire compute.status compute.pause compute.drain compute.resume compute.discover compute.approve compute.deny", Value::flag},
     {"resume", "plot batch plan fill grow", Value::flag}, {"skip-existing continue-on-error host-bounce", batch, Value::flag},
     {"auto-spill cpu shard-plot pipeline-plot", plots, Value::flag},
     {"testnet", "plot bench test", Value::flag}, {"gpu-all profile raw", "test", Value::flag},
-    {"full", "verify", Value::flag}, {"keep compute-only", "bench", Value::flag},
+    {"full recursive idle-only", "verify", Value::flag}, {"incremental", "verify", Value::text},
+    {"keep compute-only", "bench", Value::flag},
     {"replot discover-farm directory-only extend update allow-missing plan-only", farm, Value::flag},
-    {"metadata-only assess-jobs inventory calibrate revalidate upgrade-job", "plan", Value::flag},
+    {"metadata-only assess-jobs inventory calibrate revalidate upgrade-job compare", "plan", Value::flag},
     {"cancel-update", "fill", Value::flag}, {"policy-only", farm_control, Value::flag},
     {"status watch inspect live", "plan fill status", Value::flag},
+    {"web", "status", Value::flag}, {"web-dir", "status", Value::text}, {"live replot inspect", "doctor", Value::flag},
     {"start", "compute.create", Value::flag}, {"background", "compute.join", Value::flag},
     {"harvester-log relocate", farm, Value::text},
     {"k", "plot bench plan fill grow", Value::plot_k}, {"strength", "plot bench plan fill grow", Value::integer, {}, 2, 17},
@@ -94,12 +96,12 @@ constexpr Rule rules[] = {
     {"manifest", "plot plan fill status pause drain resume retire", Value::text},
     {"farmer-pk pool-pk", "plot plan fill grow", Value::hex, {}, 48, 48},
     {"pool-ph seed", "plot plan fill grow", Value::hex, {}, 32, 32},
-    {"pool-contract-address", "plot plan fill grow", Value::address},
+    {"pool-contract-address", "plot plan fill grow doctor", Value::address},
     {"memo", "test grow", Value::hex, {}, 0, 255}, {"group-id", "grow", Value::hex, {}, 32, 32},
     {"devices", plot_resources, Value::devices}, {"devices", "verify", Value::verify_devices},
     {"cpu-workers", plots, Value::integer, "auto max off none", 0, 64},
-    {"tier", "plot batch plan fill grow compute.join", Value::choice, "auto pool plain compact minimal tiny pinned"},
-    {"tier", "bench", Value::choice, "auto plain compact minimal tiny pinned"},
+    {"tier", "plot batch plan fill grow compute.join", Value::choice, group_grow::gpu_tier_names},
+    {"tier", "bench", Value::choice, group_grow::streaming_tier_names},
     {"strategy", batch, Value::choice, "auto work-queue workqueue pipeline pipeline-plot shard shard-plot"},
     {"pipeline-depth", batch, Value::integer, {}, 1, INT_MAX}, {"pipeline-stage-tiers", batch, Value::tiers},
     {"max-host-ram", plots, Value::bytes, "min"},
@@ -107,9 +109,14 @@ constexpr Rule rules[] = {
     {"phase-timing", "plot batch bench test plan fill grow compute.join compute.broker", Value::runtime},
     {"gpu-trace max-vram vram-margin", "plot batch bench test plan fill grow compute.join", Value::runtime},
     {"host-guard", "plot batch bench test", Value::runtime},
+#ifdef XCHPLOT2_NATIVE_CUDA
+    {"check-vram reserve-ram drain-slots spill-io-threads allow-ram-temp adaptive-cpu pipeline-peer-copy", plots, Value::runtime},
+#else
     {"check-vram reserve-ram drain-slots spill-io-threads allow-ram-temp adaptive-cpu pipeline-peer-copy sycl-cpu-test", plots, Value::runtime},
+#endif
     {"temp-dir", plot_resources, Value::text}, {"temp-dirs", "plan fill grow", Value::text},
     {"capacity-bytes temp-capacity-bytes window-bytes", build_group, Value::bytes, {}, 1},
+    {"scratch-write-limit", build_group, Value::scratch_limit},
     {"leave-free headroom-bytes", build_group, Value::bytes},
     {"checkpoint-bytes", build_group, Value::bytes, "auto", 1},
     {"destination-temp", build_group, Value::choice, "on off hdd ssd"},
@@ -139,6 +146,7 @@ constexpr Rule rules[] = {
     {"farming-deadline-ms", farm, Value::integer, {}, 1},
     {"farming-deadline-ms", "compute.join", Value::integer, {}, 1, UINT_MAX},
     {"harvester chia-root chia-executable", "plan fill status", Value::text},
+    {"chia-root chia-executable", "doctor", Value::text},
     {"farm-adapter", "plan fill status", Value::choice, "chia gigahorse drchia"},
     {"harvester", "compute.join", Value::choice, "local"}, {"chia-root", "compute.join", Value::text},
     {"farm-adapter-timeout-ms", farm, Value::integer, {}, 1, 3600000},
@@ -146,6 +154,7 @@ constexpr Rule rules[] = {
     {"replot-confirmation", farm, Value::choice, "directory file"},
     {"replot-proof-first-groups replot-proof-every-groups", farm, Value::integer},
     {"replot-inventory replot-source-root replot-exclude-root", farm, Value::text},
+    {"replot-objective", farm, Value::choice, "balanced continuity fastest efficient"},
     {"replot-max-source-files", farm, Value::integer, {}, 1}, {"replot-max-source-bytes", farm, Value::bytes, {}, 1},
     {"replot-delete-ahead", farm, Value::bytes, "auto off"}, {"reclaim-before-bytes", farm, Value::bytes},
     {"calibration-samples", "plan", Value::integer, {}, 1, 1024},
@@ -284,6 +293,10 @@ inline bool valid_scalar(Rule const& rule, std::string_view section, std::string
     }
     case Value::tiers: parse_pipeline_tiers(value); return true;
     case Value::pace: parse_fill_pace(value); return true;
+    case Value::scratch_limit: {
+        bool daily = false;
+        return parse_scratch_write_limit(value, number, daily);
+    }
     case Value::alternatives: farming_alternative_names(value); return true;
     case Value::endpoint:
         if (value.size() > rule.maximum) return false;

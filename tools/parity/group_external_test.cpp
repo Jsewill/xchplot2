@@ -1,6 +1,7 @@
 #include "host/GroupExternal.hpp"
 #include "host/GroupStaging.hpp"
 #include <iostream>
+#include <thread>
 #include <sys/wait.h>
 using namespace group_grow;
 namespace fs = std::filesystem;
@@ -3177,8 +3178,77 @@ try
         require(failed, "reopened construction lost a hard extent-map error");
         extent_error = 0;
         std::array<uint8_t, 4> const header{17, 38, 74, 159};
-        external_detail::write(file.fd, 0, header);
-        external_detail::reserve_file(file.fd, 8192);
+        ScratchWriteBudget allowance(8192);
+        auto* device = allowance.counter(1, "storage");
+        require(allowance.counter(1, "alias") == device && allowance.counter(2, "other") != device, "scratch filesystem accounting");
+        external_detail::IOContext limited{"segment", nullptr, nullptr, nullptr, nullptr, &allowance, device};
+        external_detail::write(file.fd, 0, header, nullptr, limited);
+        require(allowance.remaining() == 8192 - header.size(), "a scratch header escaped the allowance");
+        external_detail::reserve_file(file.fd, 8192, limited);
+        require(!allowance.remaining(), "a portable reservation escaped the scratch allowance");
+        failed = false;
+        try { external_detail::write(file.fd, 8192, header, nullptr, limited); }
+        catch (std::runtime_error const& error) { failed = std::string(error.what()).find("--scratch-write-limit") != std::string::npos; }
+        require(failed, "a scratch writer silently exceeded the allowance");
+        auto const writes = allowance.writes();
+        require(writes.size() == 1 && writes[0].first == "storage" && writes[0].second == 8192,
+            "filesystem totals lost a reservation or counted a rejected write");
+        ScratchWriteBudget concurrent(4097);
+        std::atomic<unsigned> written{};
+        {
+            std::vector<std::jthread> writers;
+            for (unsigned i = 0; i < 4; ++i)
+                writers.emplace_back([&] {
+                    try { for (;;) { concurrent.claim(header.size()); written += header.size(); } }
+                    catch (std::runtime_error const&) {}
+                });
+        }
+        require(written == 4096 && concurrent.remaining() == 1, "concurrent writers did not share a single allowance");
+        {
+            using namespace std::chrono;
+            static ScratchWriteBudget::Clock::time_point now{};
+            ScratchWriteBudget day(8192, true, [] { return now; });
+            auto const first = day.claim(4096);
+            now += hours(12);
+            auto const second = day.claim(4096);
+            now += hours(12);
+            require(!day.remaining(), "a rolling scratch grant reset at the day boundary");
+            bool blocked = false;
+            try { day.claim(1); }
+            catch (ScratchWriteLimit const& e) {
+                auto const text = std::string(e.what());
+                blocked = text.find("24-hour window") != text.npos && text.find("0 h 1 min") != text.npos &&
+                    e.interrupted_write && e.retry_bytes == 8192 && day.retry_delay(e.retry_bytes) == hours(12) + minutes(1);
+            }
+            require(blocked, "a rolling scratch grant exceeded its cap");
+            blocked = false;
+            try { day.require_available(4097); }
+            catch (ScratchWriteLimit const& e) {
+                blocked = std::string(e.what()).find("12 h 1 min") != std::string::npos &&
+                    !e.interrupted_write && e.retry_bytes == 4097 && day.retry_delay(4096) == minutes(1);
+            }
+            require(blocked && !day.remaining(), "scratch admission suggested retrying before enough credit would return");
+            blocked = false;
+            try { day.claim(8193); }
+            catch (ScratchWriteLimit const& e) {
+                auto const text = std::string(e.what());
+                blocked = !e.retry_bytes && text.find("8193 bytes") != text.npos && text.find("entire daily limit") != text.npos &&
+                    text.find("24-hour window") == text.npos && text.find("retry in") == text.npos;
+            }
+            require(blocked, "a single oversized allocation suggested waiting for the allowance to refill");
+            now += minutes(1);
+            day.require_available(4096);
+            require(day.remaining() == 4096, "a day-old scratch write did not expire");
+            day.refund(1024, first);
+            require(day.remaining() == 4096, "a stale short write refunded expired scratch credit");
+            day.refund(1024, second);
+            require(day.remaining() == 5120, "a current short write lost its scratch credit");
+            day.claim(5120);
+            now += hours(12);
+            require(day.remaining() == 3072, "a partial write was refunded twice");
+            now += hours(24);
+            require(day.remaining() == 8192, "idle scratch credit was not restored");
+        }
         auto const data = contents(segment);
         require(data.size() == 8192 && std::equal(header.begin(), header.end(), data.begin()),
             "external reservation fallback lost the segment header or extent");

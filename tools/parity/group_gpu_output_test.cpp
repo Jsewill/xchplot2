@@ -3,6 +3,7 @@
 #include "host/GroupGpu.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/PoolSizing.hpp"
+#include "host/HostMatchOffsets.hpp"
 #include "host/StreamingHostSort.hpp"
 #include "host/VramBudget.hpp"
 
@@ -439,6 +440,25 @@ void member_output(std::span<uint64_t const> source)
     rejects([&] { empty_output.destination(0); });
 }
 
+void host_bucket_offsets()
+{
+    for (uint32_t const buckets : {16u, 4096u, 8192u}) {
+        int const shift = buckets == 16 ? 24 : buckets == 4096 ? 16 : 15;
+        for (size_t const rows : {0u, 1u, buckets * 63u, buckets * 64u, buckets * 129u}) {
+            std::vector<uint32_t> keys(rows);
+            // Empty prefixes at both ends, duplicates and a heavily skewed bucket.
+            for (size_t i = 0; i < rows; ++i)
+                keys[i] = uint32_t(i < rows / 2 ? 1 : 1 + (i - rows / 2) * (buckets - 3) / (rows - rows / 2)) << shift;
+            auto const offsets = pos2gpu::host_match_offsets(keys.data(), rows, buckets, shift);
+            require(offsets.size() == buckets + 1 && offsets.back() == rows, "match index lost its sentinel");
+            for (uint32_t i = 0; i < buckets; ++i) {
+                auto const expected = std::lower_bound(keys.begin(), keys.end(), i << shift) - keys.begin();
+                require(offsets[i] == uint64_t(expected), "host match index lost a sorted bucket boundary");
+            }
+        }
+    }
+}
+
 void fragment_partitions()
 {
     pos2gpu::GpuPipelineConfig cfg{};
@@ -836,6 +856,7 @@ int main()
         overlapped_output(source);
         sorted_device_output();
         member_output(source);
+        host_bucket_offsets();
         fragment_partitions();
         streaming_host_sorts();
         automatic_overlap();

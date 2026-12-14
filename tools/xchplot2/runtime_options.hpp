@@ -16,7 +16,11 @@ inline bool plot_runtime_option(std::string_view key)
 {
     return group_runtime_option(key) || key == "--check-vram" || key == "--reserve-ram" ||
         key == "--drain-slots" || key == "--spill-io-threads" || key == "--allow-ram-temp" ||
+#ifdef XCHPLOT2_NATIVE_CUDA
+        key == "--adaptive-cpu" || key == "--host-guard" || key == "--pipeline-peer-copy";
+#else
         key == "--adaptive-cpu" || key == "--host-guard" || key == "--pipeline-peer-copy" || key == "--sycl-cpu-test";
+#endif
 }
 inline void set_plot_runtime_option(std::string const& key, std::string const& value,
                                     PlotRuntimeOptions& o = plot_runtime_options())
@@ -44,7 +48,9 @@ inline void set_plot_runtime_option(std::string const& key, std::string const& v
         else if (key == "--check-vram") o.check_vram = enabled;
         else if (key == "--allow-ram-temp") o.allow_ram_temp = enabled;
         else if (key == "--adaptive-cpu") o.adaptive_cpu = enabled;
+#ifndef XCHPLOT2_NATIVE_CUDA
         else if (key == "--sycl-cpu-test") o.sycl_cpu_test = enabled;
+#endif
         else if (key == "--pipeline-peer-copy") o.pipeline_peer_copy = enabled;
         else if (key == "--host-guard") o.host_guard = enabled;
         else throw std::invalid_argument("unknown plotting option: " + key);
@@ -52,14 +58,20 @@ inline void set_plot_runtime_option(std::string const& key, std::string const& v
 }
 inline constexpr char plot_runtime_help[] =
     "  --max-vram SIZE           cap local GPU memory (0 for automatic)\n"
+#ifdef XCHPLOT2_NATIVE_CUDA
+    "  --vram-margin SIZE        reserve GPU headroom above the modeled peak (default 256M)\n"
+#else
     "  --vram-margin SIZE        reserve GPU headroom above the modeled peak (default 128M)\n"
+#endif
     "  --phase-timing on|off     report detailed phase timings\n"
     "  --gpu-trace on|off        trace GPU allocations and kernel diagnostics\n";
 inline constexpr char batch_tuning_help[] =
     "  --check-vram on|off       fail if sampled dedicated GPU memory exceeds the model (default: warn)\n"
     "  --host-guard on|off       check pinned allocations with guard regions\n"
     "  --reserve-ram SIZE        reserve host RAM for other work\n"
+#ifndef XCHPLOT2_NATIVE_CUDA
     "  --sycl-cpu-test on|off    exercise the SYCL kernels on a CPU for backend qualification\n"
+#endif
     "  --pipeline-peer-copy on|off  use device memory for the two-GPU pipeline handoff\n"
     "  --adaptive-cpu on|off     adjust batch CPU concurrency to measured GPU speed\n"
     "  --drain-slots N           use 1..3 pinned output slots, or 0 for automatic\n"

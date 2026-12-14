@@ -66,8 +66,7 @@ members once their file reaches disk. [Read progress](guides/dashboard.md) · [M
 Run this on a compatible harvester. Your network must have active PoS2,
 with a synced full node, connected farmer and running solver. A new replot
 includes the harvester's configured plot directories. For `-c`, use the
-[Plot NFT](guides/plot.md#choose-the-right-plot-nft) for the replacements. To use remote workers,
-[set up the pool first](guides/replot.md#start-a-replot).
+[Plot NFT](guides/plot.md#choose-the-right-plot-nft) for the replacements.
 
 **Old plots can be deleted before replacements are ready.** To keep each
 old plot until its replacement is ready, add `--replot-delete-ahead off`.
@@ -77,6 +76,11 @@ That still deletes old plots later and requires room to start. To restrict the j
 ```bash
 xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 ```
+
+On a trusted LAN, run `xchplot2 compute join` on each extra machine.
+A fresh replot with enough RAM starts a pool and checks proof samples from
+every replacement group. Use `--compute off` to stay local.
+[When workers can join](guides/replot.md#start-a-replot)
 
 xchplot2 looks for `chia` on `PATH` and in common install locations. It uses
 `CHIA_ROOT` or `~/.chia/mainnet`. [Change Chia settings](guides/replot.md#chia-settings-and-defaults) · [Replot and recover a farm](guides/replot.md)
@@ -113,6 +117,8 @@ xchplot2 status /mnt/farm/disk1 --inspect
 | Job interrupted, drives and files present | `xchplot2 fill /mnt/farm/disk1` continues the whole job with its saved keys. |
 | Paused or drained | [Resume the job or destination you paused](guides/manage-a-fill.md#pause-drain-or-resume-work). |
 | Missing drive or file | [Check recovery options](guides/troubleshooting.md#drives-files-and-space) before changing the job. |
+| Check this machine | Run [`xchplot2 doctor /mnt/farm`](guides/troubleshooting.md#check-this-machine) on the plotting machine. |
+| Check finished files | [`xchplot2 verify /mnt/farm --recursive`](guides/check-a-plot.md#check-a-directory) samples the `.gplot` files under that path. |
 
 ## Hardware compatibility
 

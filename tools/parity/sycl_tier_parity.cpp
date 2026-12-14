@@ -30,8 +30,9 @@
 // num_match_keys passes) engages at every k this supports, so a small k
 // exercises the same code shape as k=28.
 //
-//   sycl_tier_parity [k] [strength]
+//   sycl_tier_parity [k] [strength] [--cpu]
 
+#include "gpu/SyclAllocation.hpp"
 #include "gpu/SyclBackend.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/GpuPipeline.hpp"
@@ -48,6 +49,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -152,6 +154,32 @@ bool pooled_writer_slots(size_t window_bytes)
         expected[i].assign(rows.begin(), rows.end());
     }
     if (expected[0].empty() || expected[0] == expected[1]) return false;
+    // A grouped producer can lend its completed output to a separate
+    // worker while the next member reuses both pool columns.
+    auto& queue = sycl_backend::queue();
+    auto release = [&](uint64_t* ptr) { sycl::free(ptr, queue); };
+    std::unique_ptr<uint64_t, decltype(release)> owned(nullptr, release);
+    if (!window_bytes) {
+        derive_plot_id(cfg.plot_id, 1);
+        owned.reset(sycl_backend::malloc_device<uint64_t>(expected[0].size(), queue));
+        if (!owned) return false;
+        std::span<uint64_t> output(owned.get(), expected[0].size());
+        GpuDeviceFragmentOutput destination{&output, [](void* ptr, uint64_t) {
+            return *static_cast<std::span<uint64_t>*>(ptr);
+        }};
+        auto const result = run_gpu_pipeline(cfg, pool, destination);
+        if (!result.fragments().empty() || result.t3_count != output.size()) return false;
+    }
+    if (window_bytes && sycl_backend::queue().get_device().get_info<sycl::info::device::host_unified_memory>()) {
+        // Both transient producers retire their shared sort allocations
+        // before the caller reads the result. Keep the first result live
+        // through the second allocation to catch a borrowed pointer.
+        auto const pooled = run_gpu_pipeline(cfg);
+        derive_plot_id(cfg.plot_id, 1);
+        auto const streamed = run_gpu_pipeline_streaming(cfg);
+        if (pooled.external_fragments_ptr || streamed.external_fragments_ptr ||
+            pooled.t3_fragments_storage != expected[1] || streamed.t3_fragments_storage != expected[0]) return false;
+    }
 
     // Defer both reads until the second generation has reused the device
     // columns. The synchronous fallback also has to preserve each slot.
@@ -162,6 +190,11 @@ bool pooled_writer_slots(size_t window_bytes)
     }
     for (int i = 0; i < 2; ++i)
         if (copies[i].valid() && !std::ranges::equal(copies[i].get(), expected[i])) return false;
+    if (owned) {
+        std::vector<uint64_t> saved(expected[0].size());
+        queue.memcpy(saved.data(), owned.get(), saved.size() * sizeof(uint64_t)).wait_and_throw();
+        if (saved != expected[0]) return false;
+    }
     return true;
 }
 
@@ -260,10 +293,25 @@ Run run_tier(TierSpec const& spec, int k, int strength, uint8_t seed,
 
 int main(int argc, char** argv)
 {
+    bool const cpu = argc > 1 && std::strcmp(argv[argc - 1], "--cpu") == 0;
+    if (cpu) --argc;
+    if (argc > 3) {
+        std::fprintf(stderr, "usage: sycl_tier_parity [k] [strength] [--cpu]\n");
+        return 2;
+    }
     int const k        = (argc > 1) ? std::atoi(argv[1]) : 22;
     int const strength = (argc > 2) ? std::atoi(argv[2]) : 2;
     uint8_t const seed = 7;
 
+    if (cpu) {
+        using namespace pos2gpu;
+        sycl_backend::set_current_device_id(kCpuDeviceId);
+        plot_runtime_options().host_guard = true;
+        plot_runtime_options().phase_timing = true;
+        auto const device = sycl_backend::queue().get_device();
+        std::printf("SYCL host parity with guards and timing on %s\n",
+                    device.get_info<sycl::info::device::name>().c_str());
+    }
     std::printf("=== tier parity: k=%d strength=%d ===\n", k, strength);
 
     Run reference;

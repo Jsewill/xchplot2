@@ -270,16 +270,31 @@ static bool requires_explicit_index(sycl::device const& device)
         device.get_info<sycl::info::device::vendor_id>(), device.get_info<sycl::info::device::host_unified_memory>());
 }
 
-std::vector<int> sycl_backend::auto_dispatchable_indices()
+// Inventory and automatic selection must agree even when another process
+// is allocating GPU memory. Take one reading per visible adapter.
+static std::vector<int> dispatchable_indices(std::vector<sycl::device> const& devices,
+                                             std::vector<GpuDeviceInfo>* inventory = nullptr)
 {
-    auto const devices = usable_gpu_devices();
     std::vector<int> eligible, preferred;
     std::map<std::string, size_t> physical;
     for (size_t i = 0; i < devices.size(); ++i) {
+        auto const& device = devices[i];
+        bool const explicit_only = requires_explicit_index(device);
+        if (!inventory && explicit_only) continue;
+        auto const reason = sycl_backend::plotting_error(device);
+        if (!inventory && reason) continue;
         size_t free = 0, total = 0;
-        if (requires_explicit_index(devices[i]) || plotting_error(devices[i]) ||
-            !device_memory_probe(int(i), free, total)) continue;
-        auto const identity = physical_identity(devices[i]);
+        bool const measured = device_memory_probe(int(i), free, total);
+        if (!inventory && !measured) continue;
+        auto const identity = physical_identity(device);
+        if (inventory) {
+            auto& info = (*inventory)[i];
+            info.requires_explicit_index = explicit_only;
+            if (reason) info.plotting_error = reason;
+            if (measured) info.free_memory_bytes = free;
+            info.physical_identity = identity;
+            if (explicit_only || reason || !measured) continue;
+        }
         if (!identity.empty()) {
             auto [it, inserted] = physical.emplace(identity, eligible.size());
             if (!inserted) {
@@ -292,8 +307,13 @@ std::vector<int> sycl_backend::auto_dispatchable_indices()
         eligible.push_back(int(i));
     }
     for (int id : eligible)
-        if (is_auto_dispatchable(devices[size_t(id)])) preferred.push_back(id);
+        if (sycl_backend::is_auto_dispatchable(devices[size_t(id)])) preferred.push_back(id);
     return preferred.empty() ? eligible : preferred;
+}
+
+std::vector<int> sycl_backend::auto_dispatchable_indices()
+{
+    return dispatchable_indices(usable_gpu_devices());
 }
 
 int default_gpu_device()
@@ -303,29 +323,22 @@ int default_gpu_device()
 
 std::vector<GpuDeviceInfo> list_gpu_devices()
 {
-    std::vector<GpuDeviceInfo> out;
-    auto devs = sycl_backend::usable_gpu_devices();
-    auto const automatic = sycl_backend::auto_dispatchable_indices();
-    out.reserve(devs.size());
+    auto const devs = sycl_backend::usable_gpu_devices();
+    std::vector<GpuDeviceInfo> out(devs.size());
+    for (auto id : dispatchable_indices(devs, &out)) out[size_t(id)].auto_dispatchable = true;
     for (std::size_t i = 0; i < devs.size(); ++i) {
         auto const& d = devs[i];
-        GpuDeviceInfo info{};
+        auto& info = out[i];
         info.id              = i;
         info.name            = d.get_info<sycl::info::device::name>();
         info.vram_bytes      = d.get_info<sycl::info::device::global_mem_size>();
         info.cu_count        = static_cast<unsigned>(
                                    d.get_info<sycl::info::device::max_compute_units>());
-        info.requires_explicit_index = requires_explicit_index(d);
-        info.auto_dispatchable = std::find(automatic.begin(), automatic.end(), int(i)) != automatic.end();
-        size_t free = 0, total = 0;
-        info.memory_probe_available = info.auto_dispatchable || device_memory_probe(int(i), free, total);
-        info.physical_identity = physical_identity(d);
 #ifdef _WIN32
         info.activity_luid = activity_luid(d);
 #endif
         info.backend = sycl_backend::backend_name(d.get_backend());
         info.is_cuda_backend = d.get_backend() == sycl::backend::cuda;
-        if (auto reason = sycl_backend::plotting_error(d)) info.plotting_error = reason;
         if (d.get_backend() == sycl::backend::cuda || d.get_backend() == sycl::backend::hip) {
             info.host_unified_memory = native_gpu_unified_memory(info.backend, info.physical_identity);
         } else if (d.get_backend() == sycl::backend::level_zero
@@ -340,7 +353,6 @@ std::vector<GpuDeviceInfo> list_gpu_devices()
             if (cl.domain_known) info.host_unified_memory = cl.unified;
 #endif
         }
-        out.push_back(std::move(info));
     }
     return out;
 }

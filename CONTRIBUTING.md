@@ -53,6 +53,22 @@ ctest --test-dir build-reference-tests --output-on-failure --no-tests=error --ti
 This Linux suite covers construction, crash recovery, cross-build checkpoints,
 compute admission, and authenticated loopback worker/membership operations.
 
+### Check a worker from another build
+
+Use two Linux executables to test a mixed pool over loopback. The first
+build runs the plotting jobs and brokers. The second runs the shared worker.
+For example, run the SYCL build with a native CUDA worker, then swap paths
+to check the other direction.
+
+```bash
+python3 scripts/test/group-cli.py /path/to/sycl/xchplot2 --suite groups \
+    --automatic-compute --worker-binary /path/to/cuda/xchplot2
+```
+
+The pool test uses CPU plotting. It checks late joins, sharing one worker
+between two brokers, worker replacement, local fallback and plot contents.
+Omit `--worker-binary` to use the same executable for every role.
+
 ### Check Windows share identity
 
 To test Windows storage with a separate SMB login, map a writable share as
@@ -80,33 +96,36 @@ The parity binaries under `tools/parity/` are the correctness gate:
 
 ### Preserve saved-job compatibility
 
-Farming plan compatibility uses its schema, farming model and key-derivation
-identities with matching numeric representation; the
-recorded source build is provenance for new plans. Bump the schema for
-incompatible saved-policy or plan-format changes,
-the model identity when assessment semantics change, and the key-derivation
-identity when owner/seed derivation, family/collection schedules or group-key
-derivation changes. Keep existing plan bytes and parent digests stable when
-loading compatible records. New construction checkpoints use explicit format,
-algorithm and native-representation identities; bump the affected identity when
-its recovery contract changes. Retain the original producer build as provenance.
-Cross-build recovery fixtures must cover interrupted construction and compare
-completed output with the pinned CPU reference. Legacy plans and checkpoints
-retain their original exact-build requirement, including after a compatible
-reader saves them again.
+When changing saved data, update the identity that describes what a reader
+must understand.
+
+| Change | Identity to review |
+|---|---|
+| Saved policy or plan format | Plan schema |
+| Farming assessment rules | Farming model |
+| Owner or seed derivation, family and collection schedules, group keys | Key derivation |
+| Construction checkpoint | Format, algorithm and native representation |
+
+Keep compatible plan bytes, parent digests and producer build records intact.
+New records can cross builds when their compatibility identities and numeric
+representations agree. Legacy plans and checkpoints retain their original
+exact-build requirement even after a compatible reader saves them again.
+Test interrupted construction across builds and compare the completed
+output with the pinned CPU reference.
 
 ### Preserve compute membership and recovery
 
-Compute compatibility uses explicit identities in
-`src/host/ComputeCompatibility.cpp`. Bump `pool::protocol_version` for wire-format
-changes, the task identity for task semantics, the generation identity for
-canonical CPU/GPU output, the codec identity for chunk encoding/join behavior,
-and the representation identity for packed-field interpretation. Generation
-also depends on the codec contract because it can produce coencoded
-contributions. Source hashes identify producer provenance, not eligibility;
-resource profiles and supported task kinds are negotiated separately. The
-compatibility fixture independently links differing producer/contract variants,
-checks real generation/codec parity, and rejects incompatible leases.
+Check [ComputeCompatibility.cpp](src/host/ComputeCompatibility.cpp) on
+both branches. Change `pool::protocol_version` when the wire format changes.
+The task identity covers task semantics, the generation identity covers
+canonical output and the representation identity covers packed fields.
+Change the codec identity when encoding or joining chunks changes.
+Generation also depends on the codec because a worker can encode its
+contribution before sending it.
+
+The broker negotiates supported tasks and resource grants separately.
+The compatibility fixture links different producers, checks generation
+and codec parity, and tests rejection of incompatible leases.
 
 ### Compare kernel and format changes
 
@@ -181,15 +200,16 @@ rejected). The *what* is in the diff.
 
 ## PRs
 
-The `main` branch carries the SYCL/AdaptiveCpp port; the
-[`cuda-only`](https://github.com/Jsewill/xchplot2/tree/cuda-only)
-branch is the original CUDA-only path, preserved as the most-tested
-NVIDIA configuration. A PR that only helps NVIDIA may still land on
-`main`, but don't regress parity on AMD (`gfx1031`) along the way.
+Keep shared user-facing behavior consistent across the two builds.
+For a backend change, identify the devices and tiers you tested and any
+untested paths. Include the plot size, strength and comparison settings
+when reporting a performance improvement.
 
 ## Reporting bugs
 
-Open an issue with:
+Follow [the private reporting instructions](SECURITY.md) for security
+issues. For other bugs, include the details below. Redact seeds, invitations,
+credentials and plot memos from commands and logs.
 
 - Exact command line and the full stderr output.
 - GPU vendor + model + VRAM (`nvidia-smi -L` / `rocminfo | grep gfx`).
@@ -199,44 +219,47 @@ Open an issue with:
 
 ## Architecture
 
-```text
-src/gpu/                  GPU kernels and sort backends
-src/host/
-├── GpuPipeline           Xs → T1 → T2 → T3 orchestration
-├── GpuBufferPool         persistent device buffers and host drain slots
-├── CpuTables / CpuPlotMemory   native CPU member generation and RAM admission
-├── BatchPlotter          workers, memory admission, and writer queues
-├── BatchManifest         saved identities and recovery manifests
-├── GroupPlotter          group construction, drive scheduling and recovery
-├── GroupFarming          farming layout and admission model
-├── ComputePool/Worker    broker leases and globally bounded executors
-├── ComputeSession        automatic job services and saved pool membership
-├── ComputeIdentity       enrollment, signed membership policy and renewal
-├── GroupFile             native allocation, positioned I/O and recovery locks
-└── PlotFileWriterParallel  CPU reference boundary, writer, and verification
-tools/xchplot2/           CLI and shell completions
-tools/parity/             parity and host tests
-keygen-rs/                BLS key derivation, plot IDs, and memo encoding
-```
+The [SYCL build](https://github.com/Jsewill/xchplot2/tree/main) and
+[native CUDA build](https://github.com/Jsewill/xchplot2/tree/cuda-only)
+currently use separate source branches. The CLI, farm policy, CPU plotting,
+storage and recovery code can use the same contracts. GPU discovery,
+allocation, kernels and transfer lifetimes depend on the backend.
+Keep SYCL headers and runtime dependencies out of the native CUDA build.
+
+| Follow this operation | Start here | What to check |
+|---|---|---|
+| Choose a layout and forecast a fill | `GroupFarming`, `GroupFillForecast`, `GroupPolicy` | Admission, pacing and estimates when measurements are missing |
+| Fill or replot drives | `GroupPlotter`, `GroupFarmReplotSources`, `GroupFarmMigration` | Space, replacement readiness and retirement order |
+| Resume after interruption | `GroupFarmState`, `GroupFile`, `BatchManifest` | Identity, ownership, durable checkpoints and missing drives |
+| Distribute work | `ComputeSession`, `ComputePool`, `ComputeWorker` | Membership, leases, resource grants and worker loss |
+| Generate members on CPU | `CpuTables`, `CpuPlotMemory` | Memory limits and agreement with the CPU reference |
+| Generate members on GPU | `GroupGpu`, `GpuPipeline`, `GpuBufferPool` and kernels in `src/gpu/` | Tier selection, device limits and buffer reuse |
+| Publish and verify files | `BatchPlotter`, `PlotFileWriterParallel` and [directory verification](tools/xchplot2/verify_directory.hpp) | Writer queues, file visibility and proof checks |
+| Report job state | `GroupDashboard`, `GroupDashboardFeed`, `GroupDashboardWeb` | Live and attached views, waiting states and missing telemetry |
+
+The named components live in `src/host/`. Start with [the CLI](tools/xchplot2/cli.cpp)
+for command handling and [keygen-rs](keygen-rs/src/lib.rs) for key and identity
+derivation. The [host and parity tests](#building-and-running-tests) live in
+`tools/parity/`.
 
 Memory responsibilities are split between [VramBudget.hpp](src/host/VramBudget.hpp)
 for base tier peaks, `GpuBufferPool` for backend allocation requirements,
 and `BatchPlotter` for worker admission and host spill policy. Each worker
 must fit its own budget. Keep the driver watchdog and allocation accounting
-consistent; an allocation trace alone is not a physical VRAM measurement.
+consistent. Measure physical VRAM separately from allocation traces.
 
 Pool buffers persist across plots. Streaming tiers progressively tile work
 and keep more intermediate data on the host. Pinned scratch can be reused
 only after its previous consumer is finished. Writer/drain queues bound
 the number of in-flight plots and prevent early buffer reuse.
 
-The user-facing tier models are in [REFERENCE.md](guides/hardware.md#memory-requirements).
+The user-facing tier models are in [hardware requirements](guides/hardware.md#memory-requirements).
 Measured throughput and memory use are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
 ## CI workflows
 
-[Run and interpret CI workflows checks](guides/development/ci.md#ci-workflows).
+[Run and interpret CI checks](guides/development/ci.md#ci-workflows).
 
 ## Install CI
 

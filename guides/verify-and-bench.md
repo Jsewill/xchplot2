@@ -57,6 +57,43 @@ Each worker's warmup is excluded separately. `-v` adds the steady-state
 window and detailed per-worker measurements to the report. Increase `-n` if a short run
 cannot measure a slower worker.
 
+### Find the slowest stage
+
+Run `xchplot2 bench -n 10 -v -o /mnt/plots` to see where each worker spends
+time. The **writer** total includes sorting the exported fragments,
+compressing them and publishing the file. Publication includes buffered
+writes and waiting for the filesystem to make the file durable.
+
+A CPU worker generates and writes each plot in sequence. A GPU can generate
+the next plot while its writer finishes the previous one. For example,
+with 2 seconds of generation and 3 seconds of writing, full overlap would
+give about 3 seconds per plot. If the writer takes longer and the GPU waits
+for an output slot, try a faster destination before adding another GPU.
+
+**Writer waiting for transfer** measures how long the writer had to wait
+for the GPU's output after taking a job. A zero can mean the transfer
+finished before the writer was ready or that generation included the copy.
+Both wait times are separate from the estimate because other work can
+overlap them.
+
+The estimate uses the measured stage speeds. Actual intervals can differ
+because of other workloads, queued transfers and the measurement window.
+`--json` includes `stage_seconds_per_plot` for workers with complete
+measurements. It excludes warmup and queue drain just like the reported
+rate. Multi-GPU sharding and split pipelines report the overall rate only.
+
+When every worker reports its timings, the last two lines of the stage
+report show how much faster the machine could plot if one stage ran at
+twice its current speed. Compare each number with the estimated baseline
+on the preceding line. For example, if doubling publication speed leaves
+the estimate unchanged, a faster output drive alone is unlikely to help.
+The calculation adds the workers' rates, assumes full overlap on each GPU
+and holds all other stage times constant. Look for
+`modeled_seconds_per_plot` in the JSON output. Use the measured rate
+for planning.
+
+### Compare two runs
+
 When comparing two builds or settings, use the same output filesystem,
 GPU tier and warmup. Run each twice, reversing the order on the second
 pair. Record any other GPU work during the measured plots. A desktop,

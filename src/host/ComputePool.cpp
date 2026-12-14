@@ -2314,6 +2314,35 @@ struct BrokerServer::Impl
             if (!granted) return;
         }
     }
+    void check_host_partitions(std::string const& identity, WorkerHardware const& hardware) const
+    {
+        if (!options.admit_worker) return;
+        options.admit_worker(identity, hardware);
+        // A second executor (often a second GPU) shares the host, but not
+        // the first executor's slots. Charge the whole service partition,
+        // including currently idle memory, once per registered identity.
+        auto used = hardware.partition;
+        used.slots = 0;
+        Resources bound{hardware.logical_cpus, 0, hardware.total_host_bytes, hardware.total_gpu_bytes};
+        for (auto const& [peer, worker] : workers)
+        {
+            auto const& h = worker.offer.hardware;
+            if (peer == identity || h.host != hardware.host) continue;
+            bound.cpu_threads = std::min(bound.cpu_threads, h.logical_cpus);
+            bound.host_bytes = std::min(bound.host_bytes, h.total_host_bytes);
+            auto share = h.partition;
+            share.slots = 0;
+            if (h.gpu_identity != hardware.gpu_identity) share.gpu_bytes = 0;
+            else bound.gpu_bytes = std::min(bound.gpu_bytes, h.total_gpu_bytes);
+            auto available = bound;
+            require(fits(used, available), "worker hardware changed. Check the other offers on this host");
+            subtract(available, used);
+            require(fits(share, available), "combined worker offers exceed this host's CPU, RAM or GPU memory. Reduce the offers or stop a worker on this host");
+            used.cpu_threads += share.cpu_threads;
+            used.host_bytes += share.host_bytes;
+            used.gpu_bytes += share.gpu_bytes;
+        }
+    }
     void check_capacity(std::string const& identity, Resources capacity, Job const* releasing = nullptr) const
     {
         require(capacity.slots && capacity.host_bytes, "invalid refreshed worker capacity");
@@ -2744,6 +2773,7 @@ struct BrokerServer::Impl
                 std::any_of(offer.generation_profiles.begin(), offer.generation_profiles.end(),
                     [](GenerationProfile const& profile) { return profile.kind == Kind::GenerateGpu; }),
                 "GPU offer needs a generation resource profile");
+            check_host_partitions(identity, offer.hardware);
             auto it = workers.find(identity);
             if (it == workers.end()) require(workers.size() < options.max_workers, "broker worker capacity is full");
             else require(it->second.offer.instance == offer.instance, worker_registration_conflict);

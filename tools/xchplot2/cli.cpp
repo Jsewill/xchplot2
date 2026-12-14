@@ -8,13 +8,19 @@
 
 #include "host/PlotParameters.hpp"
 #include "host/PlotNames.hpp"
-#include "gpu/SyclDeviceList.hpp" // list_gpu_devices() — backs the
-                                  // `devices` subcommand below. Plain
-                                  // types only; the SYCL include lives
-                                  // in SyclDeviceList.cpp (acpp-built).
+#ifdef XCHPLOT2_NATIVE_CUDA
+#include "gpu/CudaDeviceList.hpp"
+#else
+#include "gpu/GpuDeviceList.hpp"
+#endif
 #include "config_options.hpp"
 #include "device_options.hpp"
 #include "runtime_options.hpp"
+#include "verify_directory.hpp"
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+#include "host/ComputeWorker.hpp"
+#endif
+#include "doctor.hpp"
 #include "size_options.hpp"
 #include "host/ShellArgument.hpp"
 #include "gpu/DeviceIds.hpp"   // device_label() — never print a raw device id
@@ -23,6 +29,7 @@
 #include "host/BatchPlotter.hpp"
 #include "host/GroupFile.hpp"
 #include "host/GroupNativeIdentity.hpp"
+#include "host/GroupScratchBudget.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/WindowsFile.hpp"
 #include "group_commands.hpp"
@@ -156,7 +163,7 @@ bool check_plot_parameters(int k, int strength)
     return true;
 }
 
-pos2gpu::VerifyDevices resolve_verify_gpus(pos2gpu::BatchOptions& selection)
+pos2gpu::VerifyDevices resolve_verify_gpus(pos2gpu::BatchOptions& selection, std::vector<std::string>& activity_ids)
 {
     pos2gpu::VerifyDevices devices;
     devices.allow_cpu = !selection.devices_specified || selection.cpu_selected();
@@ -191,6 +198,13 @@ pos2gpu::VerifyDevices resolve_verify_gpus(pos2gpu::BatchOptions& selection)
     pos2gpu::bind_batch_pci_devices(selection, available);
     if (!devices.allow_cpu && selection.device_ids.empty())
         throw std::runtime_error("No eligible GPU for proof verification. Run xchplot2 devices -v or use --devices cpu.");
+    for (auto id : selection.device_ids)
+        for (auto const& gpu : available) if (gpu.id == size_t(id))
+#ifdef _WIN32
+            activity_ids.push_back(gpu.activity_luid);
+#else
+            activity_ids.push_back(gpu.physical_identity);
+#endif
     devices.gpu_ids = std::move(selection.device_ids);
     return devices;
 }
@@ -217,7 +231,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "  " << prog << " fill [OPTIONS] [--] [DIR... | PLAN]\n"
         << "  " << prog << " fill --replot [OPTIONS] [DIR...]\n"
         << "  " << prog << " fill --resume [OPTIONS] [DIR...]\n"
-        << "  " << prog << " status [DIR|PLAN|--manifest FILE] [--watch] [--inspect] [--live] [--tui]\n"
+        << "  " << prog << " status [DIR|PLAN|--manifest FILE] [--watch] [--inspect] [--live] [--tui | --web | --web-dir DIR]\n"
         << "  " << prog << " pause|drain|resume|retire [DIR|--manifest FILE] [--destination DIR]...\n"
         << "  " << prog << " grow FILE [--max-members N] [OPTIONS]\n"
         << "  " << prog << " compute COMMAND [OPTIONS]\n"
@@ -297,8 +311,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      `cpu` — repeats dedup, as `0,0` does.\n"
         << "                                      Any GPU selector accepts a `:tier`\n"
         << "                                      suffix to pin the streaming tier for\n"
-        << "                                      that device(s). Tier ∈ plain | compact\n"
-        << "                                      | minimal | tiny | pinned | auto.\n"
+        << "                                      that device. Streaming choices\n"
+        << "                                      " << pos2gpu::gpu_tier_help(group_grow::streaming_tier_names) << ".\n"
         << "                                      Per-GPU override wins over gpu:<tier>\n"
         << "                                      wins over global --tier. Examples:\n"
         << "                                        gpu,2:tiny      all GPUs auto, 2 = tiny\n"
@@ -308,7 +322,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      `cpu:<tier>` is rejected (no tier on\n"
         << "                                      CPU worker).\n"
         << "                                      Omitted = single device via default\n"
-        << "                                      SYCL selector (zero-config).\n"
+        << "                                      GPU selector (zero-config).\n"
         << "    CPU plotting is OPT-IN: ask for it with `--devices cpu` / `--devices all`\n"
         << "    (or --cpu, which adds it to whatever GPUs are already selected). CPU\n"
         << "    plots run alongside the GPUs, niced below them, and on a multi-socket\n"
@@ -345,13 +359,15 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      The Peer default is faster on every\n"
         << "                                      tested topology — NVLink hosts route\n"
         << "                                      direct, PCIe-only hosts get implicit\n"
-        << "                                      single-bounce via SYCL/CUDA D2D, still\n"
+        << "                                      single-bounce via GPU D2D, still\n"
         << "                                      one copy fewer than HostBounce.\n"
-        << "    --tier plain|compact|minimal|tiny|pinned|auto\n"
+        << "    --tier " << pos2gpu::gpu_tier_help(group_grow::streaming_tier_names) << "\n"
         << "                                    : force a streaming tier even if the pool fits.\n"
         << "                                      Every tier must fit its peak plus VRAM buffer.\n"
         << "                                      Lower VRAM tiers use more host RAM.\n"
+#ifndef XCHPLOT2_NATIVE_CUDA
         << "                                      Pinned is manual; Tiny is the automatic floor.\n"
+#endif
         << "                                      auto selects a tier from measured VRAM.\n"
         << "                                      Grouped plot and batch inputs also accept pool.\n"
         << "    -M, --max-host-ram SIZE         : cap modeled host RAM across batch workers.\n"
@@ -364,6 +380,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      shrinks to fit unless --drain-slots fixes its size.\n"
         << "                                      An explicit --max-host-ram still allows disk spill.\n"
         << "  " << prog << " verify <plotfile> [--trials N] [--full] [-d|--devices SPEC]\n"
+        << "  " << prog << " verify DIR --recursive [--incremental DIR] [--idle-only] [--json] [--full] [--trials N]\n"
         << "    Sample quality chains for N random challenges (default 100).\n"
         << "    --full searches for proof candidates on eligible GPUs by default, with CPU fallback.\n"
         << "    Proof reconstruction and validation finish on the CPU.\n"
@@ -375,8 +392,11 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    Default PATH is ./build/tools/parity. Build the tests with\n"
         << "    `cmake --build <build-dir>` first. Useful for post-refactor\n"
         << "    regression screening.\n"
+        << "  " << prog << " doctor [DIR...] [--replot] [--live [--inspect]] [-c POOL_ADDRESS] [--json]\n"
+        << "    Check the local setup and the drives fill would select without starting a job.\n"
+        << "    Use --live to query the local harvester and configured broker.\n\n"
         << "  " << prog << " devices\n"
-        << "    List visible SYCL GPUs and host CPU nodes with their capacity.\n"
+        << "    List visible GPUs and host CPU nodes with their capacity.\n"
         << "    Add -v for backend and GPU sort details. Use the listed IDs with\n"
         << "    --devices, for example --devices 0,cpu0.\n"
         << "  " << prog << " completions <bash|zsh|fish>\n"
@@ -462,11 +482,37 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "  -P, --profile       print phase timings with --gpu-all\n";
     else if (command == "verify")
         out << " [OPTIONS] [--] FILE\n"
+            "       " << prog << " verify --recursive [OPTIONS] [--] DIR\n"
             "Sample quality chains. A sample with no chains is inconclusive.\n"
+            "  --recursive         check .gplot files under DIR and report duplicate plot identities\n"
+            "  --incremental DIR   reuse checks and detect missing members since the last complete scan\n"
+            "                      in an existing private cache directory\n"
+            "  --no-incremental    run fresh challenges even if a cache is configured\n"
+            "  --idle-only         wait for idle hardware before each new check in a recursive scan (CPU by default)\n"
+            "  --no-idle-only      run without waiting for idle hardware\n"
+            "  --json              emit a machine-readable verification report\n"
             "  -n, --trials N      random challenges, default 100\n"
             "  --full              reconstruct and validate full proofs\n"
             "  -d, --devices SPEC  search for proof candidates on cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
             "                      combine selectors with commas. Default for --full is eligible GPUs with CPU fallback.\n";
+    else if (command == "doctor")
+        out << " [OPTIONS] [--] [DIR...]\nCheck the host, selected directories, local Chia installation and saved compute setup.\n"
+            "  --replot             require a readable Chia configuration and executable\n"
+            "  --live               query the local Chia harvester, selected pools and workers\n"
+            "                       compare loaded paths with .plot and .gplot files below each DIR\n"
+#ifdef __linux__
+            "                       read NVMe health for listed drives if smartctl and access are available\n"
+            "                       estimate write amplification with nvme-cli on supported drives\n"
+#endif
+            "  --inspect            with --live and DIR, compare plot headers to Chia's inventory\n"
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+            "  --compute-directory DIR  inspect a different pool configuration\n"
+#endif
+            "  -v, --verbose        list every discrepancy instead of three examples per type\n"
+            "  --chia-root DIR      choose the Chia configuration root\n"
+            "  --chia-executable FILE  choose the installed Chia CLI\n"
+            "  -c, --pool-contract-address ADDRESS  check address format and, with --live, the farmer's Plot NFT and version\n"
+            "  --json               print checks in machine-readable form\n";
     else if (command == "devices")
         out << " [OPTIONS]\nList selectable GPUs and CPU nodes.\n";
     else if (command == "parity-check")
@@ -493,7 +539,7 @@ bool command_help(char const* prog, std::string_view command, std::string_view o
 bool has_command_help(std::string_view command)
 {
     return command == "plot" || command == "batch" || command == "bench" || command == "test" ||
-        command == "verify" || command == "devices" || command == "parity-check" || command == "completions";
+        command == "doctor" || command == "verify" || command == "devices" || command == "parity-check" || command == "completions";
 }
 
 bool known_config_section(std::string_view section)
@@ -866,6 +912,8 @@ struct PlotJobRecovery
                       << " to a new private manifest. Set its output directory to the absolute path of a new empty directory, keep the other fields, "
                          "and run batch on that manifest without --resume.\n";
             std::cerr << '[' << command << "] If the original file identities are available again, return to the original working directory and run ";
+        } else if (dynamic_cast<group_grow::ScratchWriteLimit const*>(failure)) {
+            std::cerr << '[' << command << "] Resume after increasing --scratch-write-limit in this command: ";
         } else {
             std::cerr << '[' << command << "] " << (cpu ? "To resume this job on the CPU, run " : "To resume this job, run ");
         }
@@ -1016,6 +1064,14 @@ void analyze_bench_run(BenchMeasurement& out, std::size_t warmup_per_worker)
 // JSON is opt-in on stdout; the human report remains on stderr.
 using pos2gpu::write_json_text;
 
+std::vector<int> bench_worker_devices(pos2gpu::BenchStats const& stats)
+{
+    std::vector<int> ids;
+    ids.reserve(stats.workers.size());
+    for (auto const& w : stats.workers) ids.push_back(w.device_id);
+    return ids;
+}
+
 void write_bench_json_pass(std::ostream& out, BenchMeasurement const& m,
                            std::string const& label)
 {
@@ -1031,13 +1087,17 @@ void write_bench_json_pass(std::ostream& out, BenchMeasurement const& m,
         << ",\"window_begin_seconds\":" << m.stats.window_begin
         << ",\"window_end_seconds\":" << m.stats.window_end
         << ",\"plots_measured\":" << m.stats.plots_measured
-        << ",\"workers_unmeasured\":" << m.stats.workers_unmeasured
-        << ",\"workers\":[";
-    auto const labels = pos2gpu::worker_labels([&] {
-        std::vector<int> ids;
-        for (auto const& w : m.stats.workers) ids.push_back(w.device_id);
-        return ids;
-    }());
+        << ",\"workers_unmeasured\":" << m.stats.workers_unmeasured;
+    auto const& model = m.stats.model;
+    if (model.baseline > 0) {
+        out << ",\"modeled_seconds_per_plot\":{\"baseline\":" << model.baseline
+            << ",\"double_generation\":" << model.generation
+            << ",\"double_export_sort\":" << model.sort
+            << ",\"double_compression\":" << model.compression
+            << ",\"double_publication\":" << model.publication << '}';
+    }
+    out << ",\"workers\":[";
+    auto const labels = pos2gpu::worker_labels(bench_worker_devices(m.stats));
     for (std::size_t i = 0; i < m.stats.workers.size(); ++i) {
         auto const& w = m.stats.workers[i];
         if (i) out << ',';
@@ -1053,7 +1113,16 @@ void write_bench_json_pass(std::ostream& out, BenchMeasurement const& m,
             << ",\"s_per_plot\":" << w.s_per_plot
             << ",\"interval_min_seconds\":" << w.interval_min
             << ",\"interval_max_seconds\":" << w.interval_max
-            << ",\"interval_stddev_seconds\":" << w.interval_stddev << '}';
+            << ",\"interval_stddev_seconds\":" << w.interval_stddev;
+        if (w.service_floor > 0) {
+            auto const& t = w.stages;
+            out << ",\"stage_seconds_per_plot\":{\"generation\":" << t.generation
+                << ",\"export_sort\":" << t.sort << ",\"compression\":" << t.compression
+                << ",\"publication\":" << t.publication << ",\"output_slot_wait\":" << t.slot_wait
+                << ",\"transfer_wait\":" << t.transfer_wait
+                << ",\"writer\":" << t.writer() << ",\"modeled_minimum\":" << w.service_floor << '}';
+        }
+        out << '}';
     }
     out << "]}";
 }
@@ -1077,6 +1146,31 @@ void print_bench_measurement(char const* label,
     else std::fprintf(stderr, "[bench] %s: %.3g TiB/hour", label, tib_hour);
     if (suffix && suffix[0]) std::fprintf(stderr, "  [%s]", suffix);
     std::fprintf(stderr, "\n");
+    if (!verbose) return;
+    auto const labels = pos2gpu::worker_labels(bench_worker_devices(m.stats));
+    for (std::size_t i = 0; i < m.stats.workers.size(); ++i) {
+        auto const& w = m.stats.workers[i];
+        if (!w.service_floor) continue;
+        auto const& t = w.stages;
+        const bool cpu = m.result.workers[i].pipeline == "cpu";
+        std::fprintf(stderr, "[bench]   %s per plot   generate %.4f s   writer %.4f s   %s\n",
+            labels[i].c_str(), t.generation, t.writer(), cpu ? "sequential" :
+            t.generation > t.writer() ? "generation takes longer" :
+            t.generation < t.writer() ? "writer takes longer" : "equal times");
+        std::fprintf(stderr, "[bench]     writer   sort %.4f s   compress %.4f s   publish %.4f s\n",
+            t.sort, t.compression, t.publication);
+        if (!cpu) std::fprintf(stderr,
+            "[bench]     output slot wait %.4f s   writer waiting for transfer %.4f s\n"
+            "[bench]     with full overlap %.4f s/plot (estimate)\n",
+            t.slot_wait, t.transfer_wait, w.service_floor);
+    }
+    auto const& model = m.stats.model;
+    if (model.baseline > 0) {
+        std::fprintf(stderr,
+            "[bench]   All workers at current stage speeds (estimate)   %.4f s/plot\n"
+            "[bench]   At twice the speed of one stage (s/plot)   generate %.4f   sort %.4f   compress %.4f   publish %.4f\n",
+            model.baseline, model.generation, model.sort, model.compression, model.publication);
+    }
 }
 
 // Per-worker breakdown. On a work-queue this is the only honest view of a
@@ -1111,10 +1205,8 @@ void print_bench_workers(pos2gpu::BenchStats const& stats,
     // the two can be read side by side. It matters here: with --cpu-workers 4
     // every one of these lines would otherwise be called "cpu", and the block's
     // whole purpose is telling workers apart.
-    std::vector<int> worker_devices;
-    worker_devices.reserve(stats.workers.size());
-    for (auto const& w : stats.workers) worker_devices.push_back(w.device_id);
-    std::vector<std::string> const names = pos2gpu::worker_labels(worker_devices);
+    auto const worker_devices = bench_worker_devices(stats);
+    auto const names = pos2gpu::worker_labels(worker_devices);
 
     for (std::size_t wi = 0; wi < stats.workers.size(); ++wi) {
         auto const& w = stats.workers[wi];
@@ -1367,7 +1459,7 @@ bool group_value_option(std::string_view option)
 {
     static constexpr std::string_view options[] = {
         "--backend", "--device", "--workers", "-j", "--batch-members",
-        "--capacity-bytes", "--headroom-bytes", "--leave-free", "--temp-capacity-bytes", "--destination-temp",
+        "--capacity-bytes", "--headroom-bytes", "--leave-free", "--temp-capacity-bytes", "--scratch-write-limit", "--destination-temp",
         "--construction", "--member-storage", "--window-bytes", "--checkpoint-bytes",
         "--io-overlap", "--generation-overlap", "--cache-release"
     };
@@ -1657,6 +1749,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     continue;
                 }
                 if (farm_scope) {
+                    if (argument.flag == "--replot-objective" && !farm_scope->replot) continue;
+                    if ((argument.flag == "--compare" || argument.flag == "--no-compare") &&
+                        (farm_scope->status || farm_scope->inspection() || farm_scope->replot)) continue;
                     if (auto mode = farm_scope->configured_mode(argument.flag)) {
                         if (explicit_farm_mode || !*mode) continue;
                     } else if (farm_scope->restriction(argument.flag)) continue;
@@ -1752,6 +1847,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         return 1;
     }
 
+    if (mode == "doctor") {
+        try {
+            return pos2gpu::doctor::run(std::span<std::string const>(expanded).subspan(2),
+                [&](std::string_view option) { return command_help(argv[0], mode, option); });
+        } catch (std::exception const& e) {
+            std::cerr << "[doctor] " << e.what() << '\n'; return 1;
+        }
+    }
     if (mode == "devices") {
         bool verbose = false, quiet = false;
         for (int i = 2; i < argc; ++i) {
@@ -1766,13 +1869,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         if (quiet && verbose) {
             std::cerr << "Error: -q/--quiet and -v/--verbose are mutually exclusive\n"; return 1;
         }
-        // Enumerate every visible SYCL GPU device + the CPU plotter
-        // (always available via AdaptiveCpp's OpenMP host backend).
-        // Reports id, name, backend, capacity, and which sort path
-        // the runtime dispatcher will route a worker on this device
-        // to (CUB on cuda-backend queues when this build links the
-        // CUB sort path; SortSycl otherwise — see SortDispatch.cpp).
-        // GPU rows show numeric indices; CPU rows show cpu0, cpu1, etc.
+        // Use the same GPU ordinals and CPU nodes as --devices.
         auto devices = pos2gpu::list_gpu_devices();
         auto const cpu_nodes = pos2gpu::available_numa_nodes();
         // "1 CPU" was hard-coded, which a multi-socket host makes a lie — it
@@ -1783,10 +1880,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         for (auto const& d : devices) {
             std::size_t vram_mb =
                 static_cast<std::size_t>(d.vram_bytes / (1024ull * 1024ull));
+#ifdef XCHPLOT2_NATIVE_CUDA
+            constexpr char sort_hint[] = "CUB";
+#else
 #ifdef XCHPLOT2_HAVE_CUB
             char const* sort_hint = d.is_cuda_backend ? "CUB" : "SYCL";
 #else
             char const* sort_hint = "SYCL";
+#endif
 #endif
             // One tag column shared with the CPU rows below, wide enough for the
             // longest tag either side prints ("[cpu0]"). The old hard-coded
@@ -1796,7 +1897,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             // A tiny iGPU is still targetable by explicit index, but auto
             // dispatch (--devices gpu/all, zero-config) skips it — say so.
             char const* auto_note = d.requires_explicit_index ? "  (integrated Intel Level Zero requires an explicit index. Select CPU for production)" :
-                !d.memory_probe_available ? "  (no matching free-memory counter for plotting)" :
+                !d.free_memory_bytes ? "  (no matching free-memory counter for plotting)" :
                 d.auto_dispatchable ? "" : "  (auto-dispatch skips this — explicit --devices only)";
             char const* memory_label = "VRAM";
             if (d.host_unified_memory.value_or(false))
@@ -1806,6 +1907,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (verbose) std::printf("  backend=%s CUs=%u sort:%s physical=%s", d.backend.c_str(), d.cu_count, sort_hint,
                 d.physical_identity.empty() ? "unknown" : d.physical_identity.c_str());
             else if (!quiet && devices.size() > 1 && !d.physical_identity.empty()) std::printf("  %s", d.physical_identity.c_str());
+            if (verbose && d.free_memory_bytes)
+                std::printf("  free=%zu MiB", std::size_t(*d.free_memory_bytes >> 20));
             if (d.plotting_error.empty()) std::printf("%s\n", auto_note);
             else std::printf("  (%s)\n", d.plotting_error.c_str());
         }
@@ -1838,6 +1941,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::printf("\nNo GPU devices visible. CPU plotting remains available; use -v for driver diagnostics.\n");
         }
         if (devices.empty() && verbose) {
+#ifdef XCHPLOT2_NATIVE_CUDA
+            auto const inventory = pos2gpu::list_cuda_devices();
+            if (!inventory.error.empty()) std::printf("CUDA driver: %s\n", inventory.error.c_str());
+            std::printf("Check the NVIDIA driver and CUDA_VISIBLE_DEVICES. Use --devices cpu for CPU plotting.\n");
+#else
             std::printf("\nNo GPU devices visible to AdaptiveCpp / SYCL.\n"
 #ifdef _WIN32
                         "Check your Intel, AMD, or NVIDIA graphics driver in Device Manager,\n"
@@ -1848,6 +1956,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         "relevant SYCL backend was built into AdaptiveCpp.\n"
 #endif
                         "The CPU plotter is always available via `--devices cpu` or `--cpu`.\n");
+#endif
         } else if (verbose) {
             std::printf("\nUse `--devices gpu0` (or bare `0`) for the current index,\n"
                         "     `--devices pci:DOMAIN:BUS:DEVICE.FUNCTION` to select the same PCI slot,\n"
@@ -1937,8 +2046,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (a == "--tier" && need(1)) {
                 std::string t = argv[++i];
                 if (t == "pool" || !group_grow::valid_gpu_tier(t)) {
-                    std::cerr << "Error: --tier expects "
-                                 "plain|compact|minimal|tiny|pinned|auto\n";
+                    std::cerr << "Error: --tier expects " << pos2gpu::gpu_tier_help(group_grow::streaming_tier_names) << "\n";
                     return 1;
                 }
                 opts.streaming_tier = (t == "auto") ? "" : t;
@@ -1987,6 +2095,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::cerr << "Error: -q/--quiet and -v/--verbose are mutually exclusive\n"; return 1;
         }
         opts.progress = resolve_progress(progress_tri, opts.quiet);
+        opts.measure_stages = opts.verbose || json;
 
         std::size_t worker_count;
         try {
@@ -2340,7 +2449,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (a == "--tier" && i + 1 < argc) {
                 std::string t = argv[++i];
                 if (!group_grow::valid_gpu_tier(t)) {
-                    std::cerr << "Error: --tier expects auto|pool|plain|compact|minimal|tiny|pinned (got '"
+                    std::cerr << "Error: --tier expects " << pos2gpu::gpu_tier_help() << " (got '"
                               << t << "'). Use pool for grouped plotting.\n";
                     return 1;
                 }
@@ -2440,6 +2549,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 
     if (mode == "verify") {
         std::string plotfile;
+        std::string cache;
+        bool recursive = false, json = false, idle_only = false;
         size_t trials = 100;
         bool full = false, verbose = false, quiet = false, literal = false;
         pos2gpu::BatchOptions selection;
@@ -2461,6 +2572,18 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                                  "Combine selectors with commas.\n";
                     return 1;
                 }
+            } else if (!literal && a == "--recursive") recursive = true;
+            else if (!literal && a == "--no-recursive") { recursive = idle_only = false; cache.clear(); }
+            else if (!literal && a == "--idle-only") idle_only = true;
+            else if (!literal && a == "--no-idle-only") idle_only = false;
+            else if (!literal && a == "--no-incremental") cache.clear();
+            else if (!literal && a == "--json") json = true;
+            else if (!literal && a == "--no-json") json = false;
+            else if (!literal && a == "--incremental") {
+                if (++i >= argc || !*argv[i]) {
+                    std::cerr << "Error: --incremental requires an existing cache directory\n"; return 1;
+                }
+                cache = argv[i];
             } else if (!literal && a == "--full") full = true;
             else if (!literal && a == "--no-full") full = false;
             else if (!literal && (a == "--verbose" || a == "-v")) verbose = true;
@@ -2475,6 +2598,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             }
         }
         if (plotfile.empty()) { print_command_help(argv[0], mode, std::cerr); return 1; }
+        if (!recursive && idle_only) {
+            std::cerr << "Error: verify --idle-only requires --recursive\n"; return 1;
+        }
+        if (!recursive && !cache.empty()) {
+            std::cerr << "Error: verify --incremental requires --recursive\n"; return 1;
+        }
         if (quiet && verbose) {
             std::cerr << "Error: -q/--quiet and -v/--verbose are mutually exclusive\n"; return 1;
         }
@@ -2486,10 +2615,31 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         try {
             pos2gpu::VerifyDevices devices;
-            if (full && (!selection.devices_specified || gpu_selected)) devices = resolve_verify_gpus(selection);
+            std::vector<std::string> adapters;
+            if (full && ((!selection.devices_specified && !idle_only) || gpu_selected))
+                devices = resolve_verify_gpus(selection, adapters);
+            if (recursive) {
+                pos2gpu::verification::IdleProbe idle;
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+                if (idle_only) idle = group_grow::local_idle_probe(adapters);
+#else
+                if (idle_only) {
+                    std::cerr << "[verify] Activity measurements are unavailable in this build. Run --no-idle-only when the machine is free.\n";
+                    return 4;
+                }
+#endif
+                return pos2gpu::verification::directory(group_grow::file_io::native_path(plotfile),
+                    group_grow::file_io::native_path(cache), trials, full, devices, quiet, verbose, json, idle);
+            }
             if (verbose) std::cerr << "[verify] " << plotfile << ": running " << trials
                       << " random challenges\n";
             auto res = pos2gpu::verify_plot_file(plotfile, trials, full, devices);
+            if (json) {
+                std::cout << "{\"trials\":" << res.trials << ",\"challenges_with_proof\":" << res.challenges_with_proof
+                          << ",\"quality_chains\":" << res.proofs_found << ",\"full_proofs_validated\":" << res.full_proofs_validated
+                          << ",\"status\":\"" << (res.trials != trials ? "interrupted" :
+                              !res.proofs_found || (full && !res.full_proofs_validated) ? "inconclusive" : "verified") << "\"}\n";
+            }
             for (auto const& warning : res.device_warnings) std::cerr << "[verify] WARNING: " << warning << '\n';
             if (verbose && (!res.proof_gpu_devices.empty() || res.cpu_candidate_searches)) {
                 std::cerr << "[verify] full proof candidate search:";
@@ -2505,7 +2655,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (!quiet) std::cerr << "[verify] " << res.trials << " trials, "
                       << res.challenges_with_proof << " with >=1 quality chain, "
                       << res.proofs_found << " quality chains total\n";
-            if (res.proofs_found == 0) {
+            if (!res.proofs_found || (full && !res.full_proofs_validated)) {
                 std::cerr << "[verify] INCONCLUSIVE (no quality chains in this sample). "
                              "Increase --trials and retry.\n";
                 return 4;
@@ -2515,6 +2665,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                               : "[verify] OK (quality-chain sample; use --full to solve and validate)\n");
             return 0;
         } catch (std::exception const& e) {
+            if (json) {
+                std::cout << "{\"status\":\"failed\",\"detail\":";
+                pos2gpu::write_json_text(std::cout, e.what());
+                std::cout << "}\n";
+            }
             std::cerr << "[verify] FAILED: " << e.what() << "\n";
             return 2;
         }
@@ -2787,7 +2942,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if  (a == "--tier" && need(1)) {
                 std::string t = argv[++i];
                 if (!group_grow::valid_gpu_tier(t)) {
-                    std::cerr << "Error: --tier expects auto|pool|plain|compact|minimal|tiny|pinned (got '"
+                    std::cerr << "Error: --tier expects " << pos2gpu::gpu_tier_help() << " (got '"
                               << t << "'). Use pool for grouped plotting.\n";
                     return 1;
                 }
@@ -3229,6 +3384,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         if (command_help(argv[0], mode, argv[2])) return 0;
         std::string const shell = argv[2];
         if (shell == "bash") {
+#ifdef XCHPLOT2_NATIVE_CUDA
+            constexpr char sycl_switch[] = "", sycl_option[] = "";
+#else
+            constexpr char sycl_switch[] = "|--sycl-cpu-test", sycl_option[] = " --sycl-cpu-test";
+#endif
             std::cout << R"(# bash completion for xchplot2 — source this from ~/.bashrc:
 #     source <(xchplot2 completions bash)
 _xchplot2() {
@@ -3236,8 +3396,8 @@ _xchplot2() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subcmds="plan plot fill status pause drain resume retire grow compute batch bench test devices verify parity-check completions"
-    local tiers="plain compact minimal tiny pinned auto"
+    local subcmds="doctor plan plot fill status pause drain resume retire grow compute batch bench test devices verify parity-check completions"
+    local tiers=")" << group_grow::streaming_tier_names << R"("
     case "${COMP_WORDS[1]}" in
         plot|batch|plan|fill|grow) tiers+=" pool" ;;
         compute) [[ "${COMP_WORDS[2]}" == join ]] && tiers+=" pool" ;;
@@ -3260,7 +3420,7 @@ _xchplot2() {
                     --temp-dirs|--exclude-destination|--farm-config) paths="$option" ;;
                     --replot|--no-replot|--discover-farm|--no-discover-farm|--directory-only|--no-directory-only) ;;
                     --policy-only|--no-policy-only|--upgrade-job|--no-upgrade-job) ;;
-                    -r|--resume|--no-resume|--plan-only|--no-plan-only|--metadata-only|--no-metadata-only|--assess-jobs|--no-assess-jobs|--inventory|--no-inventory|--status|--no-status|--watch|--no-watch|--tui|--no-tui|--inspect|--no-inspect|--live|--no-live|--revalidate|--no-revalidate|--calibrate|--no-calibrate|--extend|--no-extend|--update|--no-update|--cancel-update|--no-cancel-update|--allow-missing|--no-allow-missing|--json|--no-json|-q|--quiet|--no-quiet|-v|--verbose|--no-verbose|--progress|--no-progress|-h|--help|--help-all) ;;
+                    -r|--resume|--no-resume|--plan-only|--no-plan-only|--compare|--no-compare|--metadata-only|--no-metadata-only|--assess-jobs|--no-assess-jobs|--inventory|--no-inventory|--status|--no-status|--watch|--no-watch|--web|--no-web|--tui|--no-tui|--inspect|--no-inspect|--live|--no-live|--revalidate|--no-revalidate|--calibrate|--no-calibrate|--extend|--no-extend|--update|--no-update|--cancel-update|--no-cancel-update|--allow-missing|--no-allow-missing|--repair-only|--json|--no-json|-q|--quiet|--no-quiet|-v|--verbose|--no-verbose|--progress|--no-progress|-h|--help|--help-all) ;;
                     -*) values=1 ;;
                 esac
             fi
@@ -3286,7 +3446,9 @@ _xchplot2() {
         --tier)            COMPREPLY=( $(compgen -W "${tiers}" -- "$cur") ); return 0 ;;
         -d|--devices)      COMPREPLY=( $(compgen -W "${devices_tokens}" -- "$cur") ); return 0 ;;
         --pace) COMPREPLY=( $(compgen -W "unlimited transition" -- "$cur") ); return 0 ;;
+        --scratch-write-limit) COMPREPLY=( $(compgen -W "0 unlimited" -- "$cur") ); return 0 ;;
         --compute|--replot-delete-ahead) COMPREPLY=( $(compgen -W "auto off" -- "$cur") ); return 0 ;;
+        --replot-objective) COMPREPLY=( $(compgen -W "balanced continuity fastest efficient" -- "$cur") ); return 0 ;;
         --tui-layout) COMPREPLY=( $(compgen -W "instrument explorer" -- "$cur") ); return 0 ;;
         --tui-theme) COMPREPLY=( $(compgen -W "auto mint amber light terminal mono" -- "$cur") ); return 0 ;;
         --compute-output) COMPREPLY=( $(compgen -W "auto packed encoded" -- "$cur") ); return 0 ;;
@@ -3299,7 +3461,7 @@ _xchplot2() {
         --alternative)     COMPREPLY=( $(compgen -W "memory eligible-groups deadline cpu-cores lookup-workers capacity" -- "$cur") ); return 0 ;;
         --replot-verification) COMPREPLY=( $(compgen -W "structural sampled strict" -- "$cur") ); return 0 ;;
         --replot-confirmation) COMPREPLY=( $(compgen -W "directory file" -- "$cur") ); return 0 ;;
-        -o|--out|-t|--temp-dir|--relocate|--discover-drives|--mounts-under|--destination|--chia-root|--directory|--compute-directory|--replot-source-root|--replot-exclude-root)
+        -o|--out|-t|--temp-dir|--web-dir|--incremental|--relocate|--discover-drives|--mounts-under|--destination|--chia-root|--directory|--compute-directory|--replot-source-root|--replot-exclude-root)
             while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -d -- "$cur")
             return 0 ;;
         -M|--max-host-ram|--leave-free|--headroom-bytes|-j|--workers|--farm-adapter-timeout-ms|--replot-proof-first-groups|--replot-proof-every-groups) return 0 ;;
@@ -3308,7 +3470,7 @@ _xchplot2() {
             while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
             return 0 ;;
         --farm-adapter) COMPREPLY=( $(compgen -W "chia gigahorse drchia" -- "$cur") ); return 0 ;;
-        --invitation|--manifest|--save-plan|-F|--from-plan|--replot-inventory|--save-profile|--chia-executable|--paths-from|--paths0-from|--config|--out-name|--dir|--ca|--cert|--key|--tls-ca|--tls-cert|--tls-key|--compute-ca|--compute-cert|--compute-key)
+        --invitation|--manifest|--repair-damaged|--save-plan|-F|--from-plan|--replot-inventory|--save-profile|--chia-executable|--paths-from|--paths0-from|--config|--out-name|--dir|--ca|--cert|--key|--tls-ca|--tls-cert|--tls-key|--compute-ca|--compute-cert|--compute-key)
             while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
             return 0 ;;
         -f|--farmer-pk|-p|--pool-pk|--pool-ph|-c|--seed|-S) return 0 ;;
@@ -3317,7 +3479,7 @@ _xchplot2() {
         service)           if [[ "${COMP_WORDS[1]}" == compute ]]; then COMPREPLY=( $(compgen -W "install start stop restart status remove print" -- "$cur") ); return 0; fi ;;
         --lend-when)       COMPREPLY=( $(compgen -W "available idle" -- "$cur") ); return 0 ;;
         --firewall)        COMPREPLY=( $(compgen -W "firewalld ufw windows" -- "$cur") ); return 0 ;;
-        --phase-timing|--gpu-trace|--check-vram|--adaptive-cpu|--host-guard|--allow-ram-temp|--pipeline-peer-copy|--sycl-cpu-test) COMPREPLY=( $(compgen -W "on off" -- "$cur") ); return 0 ;;
+        --phase-timing|--gpu-trace|--check-vram|--adaptive-cpu|--host-guard|--allow-ram-temp|--pipeline-peer-copy)" << sycl_switch << R"() COMPREPLY=( $(compgen -W "on off" -- "$cur") ); return 0 ;;
         --role)            if [[ "${COMP_WORDS[2]}" == firewall ]]; then COMPREPLY=( $(compgen -W "worker broker both" -- "$cur") ); else COMPREPLY=( $(compgen -W "worker broker" -- "$cur") ); fi; return 0 ;;
         completions)       COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ); return 0 ;;
     esac
@@ -3325,11 +3487,19 @@ _xchplot2() {
         COMPREPLY=( $(compgen -W "${subcmds} --version -V --help -h" -- "$cur") )
         return 0
     fi
+    if [[ "${COMP_WORDS[1]}" == doctor ]]; then
+        if [[ "$cur" == -* ]]; then
+            COMPREPLY=( $(compgen -W "--replot --no-replot --live --no-live --inspect --no-inspect --compute-directory -c --pool-contract-address --chia-root --chia-executable --json --no-json --config -h --help --help-all -q --quiet --no-quiet -v --verbose --no-verbose" -- "$cur") )
+        else
+            while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -d -- "$cur")
+        fi
+        return 0
+    fi
     if [[ "${COMP_WORDS[1]}" == verify ]]; then
         if [[ "$cur" == -* ]]; then
-            COMPREPLY=( $(compgen -W "--trials -n --full --no-full -d --devices -v --verbose --no-verbose -q --quiet --no-quiet --config -h --help --help-all" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--trials -n --full --no-full --recursive --no-recursive --incremental --no-incremental --idle-only --no-idle-only --json --no-json -d --devices -v --verbose --no-verbose -q --quiet --no-quiet --config -h --help --help-all" -- "$cur") )
         elif [[ "$prev" != --trials && "$prev" != -n ]]; then
-            COMPREPLY=( $(compgen -f -- "$cur") )
+            while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
         fi
         return 0
     fi
@@ -3337,7 +3507,7 @@ _xchplot2() {
         local directory_flags=""
         case "${COMP_WORDS[1]}" in plan|fill) directory_flags="--directory-only --no-directory-only" ;; esac
         if [[ "${COMP_WORDS[1]}" == fill ]]; then directory_flags+=" --pace"; fi
-        COMPREPLY=( $(compgen -W "${directory_flags} -v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --tui-layout --tui-theme --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy --sycl-cpu-test --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "${directory_flags} -v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --tui-layout --tui-theme --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy)" << sycl_option << R"( --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --compare --no-compare --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --web --no-web --web-dir --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-objective --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --repair-only --repair-damaged --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --scratch-write-limit --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
         return 0
     fi
     if [[ "${COMP_WORDS[1]}" == plan || "${COMP_WORDS[1]}" == fill || "${COMP_WORDS[1]}" == status || "${COMP_WORDS[1]}" == pause || "${COMP_WORDS[1]}" == drain || "${COMP_WORDS[1]}" == resume || "${COMP_WORDS[1]}" == retire ]]; then
@@ -3351,13 +3521,13 @@ complete -F _xchplot2 xchplot2
 _xchplot2() {
     local -a subcmds
     local state
-    local tiers="plain compact minimal tiny pinned auto"
+    local tiers=")zsh" << group_grow::streaming_tier_names << R"zsh("
     case "${words[2]}" in
         plot|batch|plan|fill|grow) tiers+=" pool" ;;
         compute) [[ "${words[3]}" == join ]] && tiers+=" pool" ;;
     esac
     local positional='*:: :->args'
-    subcmds=(plan:"Preview farming layout" fill:"Fill destination drives" status:"Inspect farm progress" pause:"Pause at a safe checkpoint" drain:"Finish started files, then stop" resume:"Continue paused or drained work" retire:"Detach destinations, keep plots" grow:"Extend an existing group" compute:"Share compute" batch:"Run a manifest of plots" plot:"Single-plot farmable mode" bench:"Measure plotting throughput" test:"Single test plot" devices:"List available GPU/CPU" verify:"Verify a plot file" parity-check:"Run parity tests" completions:"Emit shell completion script")
+    subcmds=(doctor:"Check the plotting setup" plan:"Preview farming layout" fill:"Fill destination drives" status:"Inspect farm progress" pause:"Pause at a safe checkpoint" drain:"Finish started files, then stop" resume:"Continue paused or drained work" retire:"Detach destinations, keep plots" grow:"Extend an existing group" compute:"Share compute" batch:"Run a manifest of plots" plot:"Single-plot farmable mode" bench:"Measure plotting throughput" test:"Single test plot" devices:"List available GPU/CPU" verify:"Verify a plot file" parity-check:"Run parity tests" completions:"Emit shell completion script")
     if (( CURRENT == 2 )); then
         _arguments '-V[Print version and source revision]' '--version[Print version and source revision]' \
             '-h[Show help]' '--help[Show help]' '1:subcommand:->command'
@@ -3376,8 +3546,22 @@ _xchplot2() {
         _values 'service command' install start stop restart status remove print
         return
     fi
+    if [[ "${words[2]}" == doctor ]]; then
+        _arguments '--no-replot[Skip the local Chia requirement]' '--no-live[Skip live checks]' '--no-json[Text report]' \
+            {-q,--quiet}'[Only warnings and errors]' '--no-quiet[Show all checks]' {-v,--verbose}'[List all paths]' '--no-verbose[Limit examples]' \
+            '--replot[Require local Chia]' '--live[Check services, plot paths and available drive health]' '--json[Report JSON]' \
+            '--inspect[Compare plot headers with live inventory]' '--no-inspect[Skip plot headers]' \
+            '--compute-directory[Inspect a different pool configuration]:directory:_directories' \
+            '--chia-root[Chia root]:directory:_directories' '--chia-executable[Chia executable]:file:_files' \
+            '-c[Check a contract address]:address:' '--pool-contract-address[Check a contract address]:address:' \
+            '--config[Configuration file]:file:_files' '--help[Show help]' '*:directory:_directories'
+        return
+    fi
     if [[ "${words[2]}" == verify ]]; then
         _arguments '--trials[Random challenges]:count:' '-n[Random challenges]:count:' \
+            '--recursive[Verify .gplot files below a directory]' '--no-recursive[Verify one file]' \
+            '--idle-only[Wait for idle hardware]' '--no-idle-only[Check without waiting]' \
+            '--incremental[Reuse checks in a cache directory]:directory:_directories' '--no-incremental[Run fresh challenges]' '--json[Verification results]' '--no-json[Text report]' \
             '--full[Validate full proofs]' '--no-full[Quality-chain sample]' \
             '-d[Full proof candidate search devices]:spec:(all gpu cpu 0 1 2 3 gpu0 gpu1 gpu2 gpu3)' \
             '--devices[Full proof candidate search devices]:spec:(all gpu cpu 0 1 2 3 gpu0 gpu1 gpu2 gpu3)' \
@@ -3428,8 +3612,12 @@ _xchplot2() {
         '--host-guard[Host guard]:switch:(on off)' \
         '--allow-ram-temp[Allow ram temp]:switch:(on off)' \
         '--pipeline-peer-copy[Pipeline peer copy]:switch:(on off)' \
-        '--sycl-cpu-test[Sycl cpu test]:switch:(on off)' \
-        '--firewall[Firewall command syntax]:firewall:(firewalld ufw windows)' \
+)zsh"
+#ifndef XCHPLOT2_NATIVE_CUDA
+                      << R"zsh(        '--sycl-cpu-test[Sycl cpu test]:switch:(on off)' \
+)zsh"
+#endif
+                      << R"zsh(        '--firewall[Firewall command syntax]:firewall:(firewalld ufw windows)' \
         '*--from[Permitted firewall peer or subnet]:address:' \
         '--zone[Firewalld LAN zone]:zone:' \
         '--name[Machine display name]:value:' \
@@ -3449,6 +3637,7 @@ _xchplot2() {
         '--tls-timeout-ms[TLS operation timeout in milliseconds]:value:' \
         '--group-members[Members per file]:value:' \
         '--plan-only[Preview without writing]' \
+        '--compare[Compare construction and hardware limits]' '--no-compare[Omit comparisons]' \
         '--metadata-only[Inspect saved plan metadata without live checks]' \
         '--no-metadata-only[Restore live plan checks]' \
         '--assess-jobs[Check saved plans together against one harvester budget]' \
@@ -3457,6 +3646,7 @@ _xchplot2() {
         '--replot[Replace eligible old plots; plan previews, fill executes]' \
         '--no-replot[Use ordinary plotting]' \
         '--replot-inventory[Optional saved inventory]:file:_files' \
+        '--replot-objective[Replot priority]:objective:(balanced continuity fastest efficient)' \
         '--replot-confirmation[Farming acknowledgement scope]:scope:(directory file)' \
         '--discover-farm[Include configured farm directories]' \
         '--no-discover-farm[Use supplied destinations]' \
@@ -3468,7 +3658,7 @@ _xchplot2() {
         '--replot-proof-every-groups[Proof-check every Nth group across destinations with the sampled policy; 0 disables]:count:' \
         '--status[Inspect saved farm progress]' \
         '--tui-layout[Dashboard layout]:layout:(instrument explorer)' '--tui-theme[Dashboard colors]:theme:(auto mint amber light terminal mono)' \
-        '--tui[Open interactive dashboard]' '--no-tui[Use ordinary output]' '--watch[Refresh status until interrupted]' '--no-watch[Print status once]' \
+        '--tui[Open interactive dashboard]' '--no-tui[Use ordinary output]' '--web[Watch a private local HTML page]' '--web-dir[Write the status page under this private directory]:directory:_directories' '--no-web[Disable the browser view]' '--watch[Refresh status until interrupted]' '--no-watch[Print status once]' \
         '--inspect[Scan outputs and check recovery checkpoints]' '--no-inspect[Read saved status]' \
         '--live[Query shared compute and migration service readiness]' '--no-live[Use saved status only]' \
         '*--destination[Saved destination to control]:directory:_files -/' \
@@ -3495,6 +3685,8 @@ _xchplot2() {
         '--update[Revise future farm policy]' \
         '--cancel-update[Cancel a queued farm update]' \
         '--allow-missing[Resume available destinations]' \
+        '--repair-damaged[Preserve and rebuild one damaged group with missing groups]:file:_files' \
+        '--repair-only[Rebuild only missing groups in a saved fill]' \
         '--relocate[Move a saved destination]:old directory:_files -/:new directory:_files -/' \
         '*--harvester-log[Bind forwarded lookups to a fill destination]:destination:_files -/:log:_files' \
 )zsh"
@@ -3511,6 +3703,7 @@ _xchplot2() {
         '--headroom-bytes[Alias for leave-free]:size:' \
         '--destination-temp[Allow temporary files on destinations]:value:' \
         '--temp-capacity-bytes[Temporary storage limit per filesystem]:value:' \
+        '--scratch-write-limit[Limit external scratch writes per run or rolling 24 hours]:size or size/day:(0 unlimited)' \
         '--member-storage[Temporary member storage format]:value:' \
         '--window-bytes[I/O window size in bytes]:value:' \
         '--checkpoint-bytes[Bytes between recovery checkpoints (default auto)]:size:(auto)' \
@@ -3652,8 +3845,12 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l adapti
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l host-guard -r -a 'on off' -d 'Host guard'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l allow-ram-temp -r -a 'on off' -d 'Allow ram temp'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l pipeline-peer-copy -r -a 'on off' -d 'Pipeline peer copy'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l sycl-cpu-test -r -a 'on off' -d 'Sycl cpu test'
-complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l firewall -r -a 'firewalld ufw windows' -d 'Firewall command syntax'
+)"
+#ifndef XCHPLOT2_NATIVE_CUDA
+                      << R"(complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch bench' -l sycl-cpu-test -r -a 'on off' -d 'Sycl cpu test'
+)"
+#endif
+                      << R"(complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l firewall -r -a 'firewalld ufw windows' -d 'Firewall command syntax'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l from -r -d 'Permitted peer or subnet'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l zone -r -d 'Firewalld LAN zone'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and __fish_seen_subcommand_from firewall' -l role -r -a 'broker worker both' -d 'Inbound listener roles'
@@ -3695,6 +3892,10 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan' -l upgrade-job -d 'Re
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot -d 'Replace eligible old plots; plan previews, fill executes'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l no-replot -d 'Use ordinary plotting'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-inventory -r -F -d 'Optional saved inventory'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-objective -x -a 'balanced continuity fastest efficient' -d 'Replot priority'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan' -l compare -d 'Compare construction and hardware limits'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l scratch-write-limit -x -a '0 unlimited' -d 'External scratch writes per run or rolling 24 hours (SIZE/day)'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan' -l no-compare -d 'Omit comparisons'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-confirmation -r -a 'directory file' -d 'Farming acknowledgement scope'
 )"
                       << R"(complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l discover-farm -d 'Include configured farm directories'
@@ -3707,6 +3908,9 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-proof-
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-proof-every-groups -r -d 'Proof-check every Nth group across destinations with the sampled policy; 0 disables'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l status -d 'Inspect saved farm progress'
 complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l watch -d 'Refresh status until interrupted'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l web -d 'Watch a private local HTML page'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l no-web -d 'Disable the browser view'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l web-dir -r -a '(__fish_complete_directories)' -d 'Create the status page under this private directory'
 complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l inspect -d 'Scan outputs and check recovery checkpoints'
 complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l live -d 'Query shared compute and migration service readiness'
 complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l timeout-ms -r -d 'Total live query time in milliseconds'
@@ -3725,7 +3929,7 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l save-plan -r 
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -s F -l from-plan -r -F -d 'Use a saved plan'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l save-profile -r -F -d 'Export reusable harvester or migration setup'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l resource-setting -r -d 'Declare an inventory/replot bound by stable ID'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test verify devices parity-check compute' -l help-all -d 'Full command reference'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -l help-all -d 'Full command reference'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l harvester -r -F -a local -d 'Local harvester or profile file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l harvester-log -r -a '(__fish_complete_directories)' -d 'Bind forwarded lookups to a destination directory'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l chia-root -r -a '(__fish_complete_directories)' -d 'Local Chia configuration root'
@@ -3740,6 +3944,8 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l extend -d 'Ad
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l update -d 'Revise future farm policy'
 complete -c xchplot2 -n '__fish_seen_subcommand_from fill' -l cancel-update -d 'Cancel a queued farm update'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l allow-missing -d 'Resume available destinations'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l repair-only -d 'Rebuild only missing groups in a saved fill'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l repair-damaged -r -d 'Preserve and rebuild one damaged group with missing groups'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l relocate -r -d 'Old and new destination directories'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -a '(__fish_complete_path)' -d 'Destination directory or saved plan'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l construction -r -d 'Group construction method'
@@ -3818,38 +4024,51 @@ complete -c xchplot2 -n '__fish_use_subcommand' -a 'plot'          -d 'Single-pl
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'bench'         -d 'Measure plotting throughput'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'test'          -d 'Single test plot'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'verify'        -d 'Verify a plot file'
+complete -c xchplot2 -n '__fish_use_subcommand' -a 'doctor' -d 'Check the plotting setup'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l no-replot -d 'Skip the local Chia requirement'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l no-live -d 'Skip live checks'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l inspect -d 'Compare plot headers with live inventory'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l compute-directory -r -a '(__fish_complete_directories)'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l no-inspect -d 'Skip plot headers'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l no-json -d 'Text report'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l live -d 'Check services, plot paths and available drive health'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l replot -d 'Require local Chia'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l json -d 'Report JSON'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l chia-root -r -a '(__fish_complete_directories)'
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -l chia-executable -r -F
+complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -s c -l pool-contract-address -x
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'devices'       -d 'List available GPU/CPU'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'parity-check'  -d 'Run parity tests'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'completions'   -d 'Emit shell completion script'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l tier      -x -a 'plain compact minimal tiny pinned auto'  -d 'Streaming tier'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l tier      -x -a ')" << group_grow::streaming_tier_names << R"('  -d 'Streaming tier'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch plan fill grow join' -l tier -x -a pool -d 'Grouped GPU pool'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s d -l devices -x -a 'all gpu cpu 0 1 2 3' -d 'Device selector'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l manifest  -r -d 'Saved job'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l manifest  -r -d 'Saved job'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui -d 'Open the terminal dashboard'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l no-tui -d 'Use ordinary output'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l progress  -d 'Force aggregate progress line on'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l no-progress -d 'Force aggregate progress line off'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test verify devices parity-check compute' -s v -l verbose -d 'Verbose'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test verify devices parity-check compute' -l no-verbose -d 'Concise output'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test verify devices parity-check compute' -s q -l quiet -d 'Quiet — suppress info-level output'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test verify devices parity-check compute' -l no-quiet -d 'Show informational output'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l cpu-workers -x -a 'auto max off' -d 'CPU workers per node'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l cpu       -d 'Add CPU worker'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l shard-plot     -d 'Single-plot multi-GPU (experimental)'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l pipeline-plot  -d 'Pipeline-parallel multi-stage'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s o -l out  -r -d 'Output dir'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s k -l k -x -d 'Plot size'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s s -l strength -x -d 'Strength'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s f -l farmer-pk -x -d 'Farmer public key'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s p -l pool-pk -x -d 'Pool public key'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s c -l pool-contract-address -x -d 'Plot NFT pool contract address (v1 or v2)'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s i -l plot-index -x -d 'Plot index'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s g -l collection -x -d 'Collection number'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s S -l seed -x -d 'Seed'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -s n -l num -x -d 'Plot count'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l pool-ph -x -d 'Plot NFT contract puzzle hash (v1 or v2)'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l progress  -d 'Force aggregate progress line on'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l no-progress -d 'Force aggregate progress line off'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -s v -l verbose -d 'Verbose'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -l no-verbose -d 'Concise output'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -s q -l quiet -d 'Quiet — suppress info-level output'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -l no-quiet -d 'Show informational output'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l cpu-workers -x -a 'auto max off' -d 'CPU workers per node'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l cpu       -d 'Add CPU worker'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l shard-plot     -d 'Single-plot multi-GPU (experimental)'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pipeline-plot  -d 'Pipeline-parallel multi-stage'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s o -l out  -r -d 'Output dir'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s k -l k -x -d 'Plot size'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s s -l strength -x -d 'Strength'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s f -l farmer-pk -x -d 'Farmer public key'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s p -l pool-pk -x -d 'Pool public key'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s c -l pool-contract-address -x -d 'Plot NFT pool contract address (v1 or v2)'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s i -l plot-index -x -d 'Plot index'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s g -l collection -x -d 'Collection number'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s S -l seed -x -d 'Seed'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s n -l num -x -d 'Plot count'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pool-ph -x -d 'Plot NFT contract puzzle hash (v1 or v2)'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l raw -d 'Temporary raw group member'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-raw -d 'Write a group file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -s G -l gpu-all -d 'Run the GPU test pipeline'
@@ -3857,15 +4076,15 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-gpu-all -d 'Run
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -s P -l profile -d 'Print GPU phase timings'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-profile -d 'Disable GPU phase timings'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -s r -l resume -d 'Resume a saved job'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l skip-existing -d 'Skip completed plots'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l continue-on-error -d 'Continue after plot errors'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l skip-existing -d 'Skip completed plots'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l continue-on-error -d 'Continue after plot errors'
 complete -c xchplot2 -l config -r -d 'Configuration file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s M -l max-host-ram -x -d 'Host RAM budget'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s t -l temp-dir -r -d 'Spill directory'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l no-auto-spill -d 'Refuse automatic spill'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l strategy -x -a 'auto work-queue pipeline shard' -d 'Batch strategy'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l pipeline-depth -x -d 'Pipeline depth'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify' -l pipeline-stage-tiers -x -d 'Pipeline stage tiers'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l no-auto-spill -d 'Refuse automatic spill'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l strategy -x -a 'auto work-queue pipeline shard' -d 'Batch strategy'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pipeline-depth -x -d 'Pipeline depth'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pipeline-stage-tiers -x -d 'Pipeline stage tiers'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l warmup -x -d 'Warmup plots per worker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l keep -d 'Retain benchmark plots'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l compute-only -d 'Add RAM-backed pass'
@@ -3873,6 +4092,14 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l target-size -x -d
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l json -d 'Benchmark JSON on stdout'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -s n -l trials -x -d 'Random challenges'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l full -d 'Validate full proofs'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l recursive -d 'Check .gplot files under a directory'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l no-recursive -d 'Verify one file'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l idle-only -d 'Wait for idle hardware'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l no-idle-only -d 'Check without waiting'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l incremental -r -a '(__fish_complete_directories)' -d 'Directory for cached results'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l no-incremental -d 'Run fresh challenges'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l json -d 'Emit verification results as JSON'
+complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l no-json -d 'Text report'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -l no-full -d 'Quality-chain sample'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -s d -l devices -x -a 'all gpu cpu 0 1 2 3 gpu0 gpu1 gpu2 gpu3' -d 'Full proof candidate search devices'
 complete -c xchplot2 -n '__fish_seen_subcommand_from verify' -F

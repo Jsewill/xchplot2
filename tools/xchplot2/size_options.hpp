@@ -41,6 +41,13 @@ inline bool parse_byte_size(std::string s, std::uint64_t& out_bytes, bool allow_
     return true;
 }
 
+inline bool parse_scratch_write_limit(std::string const& value, uint64_t& bytes, bool& daily)
+{
+    daily = value.ends_with("/day");
+    if (value == "unlimited") { bytes = UINT64_MAX; return true; }
+    return parse_byte_size(daily ? value.substr(0, value.size() - 4) : value, bytes);
+}
+
 inline uint64_t compute_byte_size(std::string const& value, std::string const& option)
 {
     uint64_t bytes = 0;

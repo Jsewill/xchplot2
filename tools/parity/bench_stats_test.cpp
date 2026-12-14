@@ -112,6 +112,47 @@ int main()
 {
     bool all_ok = true;
     {
+        auto gpu = make_worker(0, 0, 1, 2, 4);
+        auto cpu = make_worker(pos2gpu::kCpuDeviceId, 0, 1, 2, 3);
+        gpu.pipeline = "compact";
+        cpu.pipeline = "cpu";
+        // A cold first plot and an expensive GPU drain are outside the window.
+        gpu.stages = {{99, 0, 0, 99, 0, 99}, {1, 0, .25, .75, .5, .75},
+                      {3, 0, .75, .25, 0, .25}, {99, 0, 0, 99, 0, 99}};
+        cpu.stages.assign(3, {.5, .5, .25, .75, 0});
+        auto stats = pos2gpu::compute_bench_stats({gpu, cpu}, 1);
+        auto const& g = stats.workers[0];
+        all_ok = check(g.service_floor == 2 && g.stages.generation == 2 && g.stages.writer() == 1 &&
+                       g.stages.slot_wait == .25 && g.stages.transfer_wait == .5 &&
+                       g.stages.compression == .5 && g.stages.publication == .5,
+                       "stage rates use measured completions without charging slot or transfer waits") && all_ok;
+        all_ok = check(stats.workers[1].service_floor == 2 && stats.workers[1].stages.sort == .5,
+                       "CPU generation and writing run in series") && all_ok;
+        auto const& model = stats.model;
+        all_ok = check(model.baseline == 1 && near(model.generation, 1 / (1 + 1 / 1.75)) &&
+                       near(model.sort, 1 / (.5 + 1 / 1.75)) && near(model.compression, 1 / (.5 + 1 / 1.875)) &&
+                       near(model.publication, 1 / (.5 + 1 / 1.625)),
+                       "aggregate alternatives sum worker rates, including overlap on the GPU only") && all_ok;
+        // Without the CPU peer, the GPU's last plot is inside the window.
+        auto single = gpu;
+        single.stages.assign(4, {2, 0, .25, .75, 0, 0});
+        auto const busy = pos2gpu::compute_bench_stats({single}, 1);
+        all_ok = check(busy.model.baseline == 2 && busy.model.generation == 1 &&
+                       busy.model.publication == 2 && busy.model.compression == 2,
+                       "a faster writer cannot speed up a generation-bound GPU") && all_ok;
+        auto invalid = gpu;
+        invalid.stages[1].sort = -.1;
+        auto const missing = pos2gpu::compute_bench_stats({invalid, cpu}, 1);
+        all_ok = check(!missing.model.baseline && missing.s_per_plot == stats.s_per_plot &&
+                       !pos2gpu::compute_bench_stats({gpu, make_worker(1, 0, 8, 1, 1)}, 1).model.baseline,
+                       "invalid and unmeasured stages suppress the model without affecting the run") && all_ok;
+        gpu.stages[1].publication = 4.75;
+        cpu.stages.pop_back();
+        stats = pos2gpu::compute_bench_stats({gpu, cpu}, 1);
+        all_ok = check(stats.workers[0].service_floor == 3 && !stats.workers[1].service_floor && !stats.model.baseline,
+                       "a slow writer limits overlap and incomplete timelines have no estimate") && all_ok;
+    }
+    {
         pos2gpu::WorkerTimeline cpu, gpu, compact, unknown;
         cpu.device_id = pos2gpu::kCpuDeviceId;
         cpu.pipeline = "cpu";

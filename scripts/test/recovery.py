@@ -95,6 +95,145 @@ def check_public_plot_names(binary, root, farmer):
     damaged = parent / "truncated.gplot"
     damaged.write_bytes(b"PoS2")
     run("verify", damaged, *config, code=2, error="truncated plot header/chunk layout")
+    scan = parent / "farm scan"
+    cache = parent / "verification history"
+    cache.mkdir()
+    (scan / "disk").mkdir(parents=True)
+    first = scan / "disk" / "renamed.gplot"
+    second = scan / "next.GPLOT"
+    shutil.copyfile(renamed, first)
+    shutil.copyfile(other, second)
+    (scan / "ignored.gplot.partial").write_bytes(b"PoS2")
+    if os.name != "nt":
+        (scan / "disk" / "loop").symlink_to(scan, target_is_directory=True)
+
+    def check_scan(*args, code=0):
+        return json.loads(run("verify", scan, "--recursive", "--json", "--devices", "cpu",
+                              "--incremental", cache, *args, *config, code=code))
+
+    initial = check_scan()
+    assert initial["verified"] == 2 and initial["inventory_status"] == "recorded"
+    repeat = check_scan()
+    assert repeat["cached"] == 2 and repeat["inventory_status"] == "compared"
+    run("verify", scan, "--recursive", "--incremental", cache, *config, error="0 missing members")
+    assert check_scan("--idle-only")["cached"] == 2
+    run("verify", first, "--idle-only", *config, code=1, error="requires --recursive")
+    assert check_scan("--no-incremental")["verified"] == 2
+    checks = parent / "checks.toml"
+    checks.write_text("[verify]\nrecursive = true\nincremental = " + json.dumps(cache.as_posix(), ensure_ascii=False) + "\n", encoding="utf-8")
+    fresh = json.loads(run("verify", scan, "--config", checks, "--json", "--no-incremental"))
+    assert fresh["verified"] == 2 and not fresh["cached"] and fresh["inventory_status"] == "disabled", fresh
+    single = json.loads(run("verify", first, "--config", checks, "--json", "--no-recursive"))
+    assert single["status"] == "verified" and "results" not in single
+    inventory, = cache.glob("members-v1-*")
+    inventory_bytes = inventory.read_bytes()
+    saved_check = next(cache.glob("v2-*"))
+    record = saved_check.read_bytes()
+    saved_check.write_bytes(bytes([record[0] ^ 1]) + record[1:])
+    repeated = check_scan()
+    assert repeated["cached"] == repeated["verified"] == 1, repeated
+    assert saved_check.read_bytes() == record and check_scan()["cached"] == 2
+    saved_check.write_bytes(record[:42])
+    assert check_scan()["verified"] == 1 and saved_check.read_bytes() == record
+    assert check_scan()["cached"] == 2
+    unrelated = b"x" * len(record)
+    saved_check.write_bytes(unrelated)
+    assert check_scan()["verified"] == 1 and saved_check.read_bytes() == unrelated
+    if os.name != "nt":
+        saved_check.write_bytes(record[:42])
+        other_link = parent / "other check"
+        os.link(saved_check, other_link)
+        assert check_scan()["verified"] == 1 and saved_check.samefile(other_link)
+        assert other_link.read_bytes() == record[:42]
+        saved_check.unlink()
+        saved_check.symlink_to(other_link)
+        assert check_scan()["verified"] == 1 and saved_check.is_symlink()
+        assert other_link.read_bytes() == record[:42]
+        saved_check.unlink()
+    assert not list(cache.glob("*.partial.*"))
+    saved_check.write_bytes(record)
+    assert check_scan("--full")["verified"] == 2
+    assert check_scan("--full", "-n", 120)["verified"] == 2
+    assert inventory.read_bytes() == inventory_bytes
+    missing_disk = parent / "offline"
+    first.parent.rename(missing_disk)
+    for _ in range(2):
+        absent = check_scan(code=2)
+        assert absent["inventory_status"] == "compared", absent
+        assert absent["missing"] == 1 and absent["failed"] == 0 and inventory.read_bytes() == inventory_bytes, absent
+        assert any(row["status"] == "missing" and Path(row["path"]) == first for row in absent["results"]), absent
+    duplicate = scan / "duplicate.gplot"
+    shutil.copyfile(second, duplicate)
+    overlap = check_scan(code=2)
+    assert overlap["inventory_status"] == "compared" and overlap["duplicates"] == 1, overlap
+    assert overlap["missing_members"] == 1 and inventory.read_bytes() == inventory_bytes, overlap
+    assert any(row["status"] == "missing" and Path(row["path"]) == first for row in overlap["results"])
+    duplicate.unlink()
+    # A healthy drive keeps filling while the other drive is disconnected.
+    # Growing a group adds members even though its basename has not changed.
+    shutil.copyfile(group_file, second)
+    assert check_scan(code=2)["missing"] == 1
+    expanded = inventory.read_bytes()
+    assert expanded != inventory_bytes
+    shutil.copyfile(other, second)
+    for _ in range(2):
+        losses = check_scan(code=2)
+        assert losses["missing"] == 2 and inventory.read_bytes() == expanded, losses
+        assert losses["missing_members"] == 2, losses
+        assert {Path(row["path"]) for row in losses["results"] if row["status"] == "missing"} == {first, second}
+    missing_disk.rename(first.parent)
+    first = first.rename(first.with_name("restored elsewhere.gplot"))
+    remaining = check_scan(code=2)
+    assert remaining["missing"] == 1 and any(row["status"] == "missing" and Path(row["path"]) == second
+                                              for row in remaining["results"]), remaining
+    row, = [r for r in remaining["results"] if r["status"] == "missing"]
+    assert remaining["missing_members"] == 1 and len(row["member_zero_id"]) == 64, remaining
+    assert row["missing_ranges"] == [{"first": 1, "count": 1}] and "Missing member 1 of " in row["detail"], row
+    second.unlink()
+    gone = check_scan(code=2)
+    row, = [r for r in gone["results"] if r["status"] == "missing"]
+    assert gone["missing"] == 1 and gone["missing_members"] == 2, gone
+    assert row["missing_ranges"] == [{"first": 0, "count": 2}] and "Missing members 0-1 of " in row["detail"], row
+    shutil.copyfile(group_file, second)
+    recovered = check_scan()
+    assert recovered["missing"] == recovered["missing_members"] == 0, recovered
+    restored = inventory.read_bytes()
+    assert restored != inventory_bytes
+    inventory.write_bytes(restored[:-1])
+    damaged_inventory = check_scan(code=4)
+    assert damaged_inventory["inventory_status"] == "unavailable"
+    assert damaged_inventory["history_error"] and not damaged_inventory["missing"] and inventory.read_bytes() == restored[:-1]
+    inventory.write_bytes(restored)
+    shutil.copyfile(other, scan / "overlap.gplot")
+    shutil.copyfile(damaged, first)
+    batch = check_scan(code=2)
+    assert batch["inventory_status"] == "partial" and batch["missing_members"] == 0, batch
+    assert batch["unconfirmed_members"] == 1, batch
+    uncertain, = [row for row in batch["results"] if row["status"] == "unconfirmed"]
+    assert Path(uncertain["path"]) == first and "missing_ranges" not in uncertain, uncertain
+    assert uncertain["unconfirmed_ranges"] == [{"first": 0, "count": 1}], uncertain
+    run("verify", scan, "--recursive", "--incremental", cache, *config, code=2, error="1 unconfirmed member")
+    assert batch["duplicates"] == batch["failed"] == batch["cached"] == 1, batch
+    assert len(batch["results"]) == 4 and not batch["interrupted"] and inventory.read_bytes() == restored
+    run("verify", renamed, "--incremental", cache, *config, code=1, error="requires --recursive")
+    assert json.loads(run("verify", damaged, "--json", *config, code=2))["status"] == "failed"
+    run("verify", cache, "--recursive", *config, code=4, error="No .gplot")
+    empty = json.loads(run("verify", cache, "--recursive", "--incremental", cache, "--json", *config, code=4))
+    assert empty["inventory_status"] == "empty"
+    scratch = parent / "bounded scratch"
+    bounded = parent / "bounded output"
+    scratch.mkdir()
+    bounded.mkdir()
+    limited = ["plot", "-k", 18, "-f", farmer, "-p", farmer, "-S", seed, "-o", bounded,
+               "--group-members", 3, "--temp-dir", scratch, *cpu]
+    automatic = Path(run(*limited, "--scratch-write-limit", 0))
+    assert automatic.is_file() and not output_entries(scratch)
+    external = [*limited, "--collection", 2, "--construction", "external"]
+    run(*external, "--scratch-write-limit", 1, code=2, error="--scratch-write-limit")
+    assert list(bounded.glob("*.gplot")) == [automatic] and not output_entries(scratch)
+    resumed = Path(run(*external, "--resume", "--scratch-write-limit", "100MiB"))
+    assert resumed != automatic and resumed.is_file() and not output_entries(scratch)
+    run("verify", resumed, "--full", "--devices", "cpu", *config)
     # With the seed the CLI can also reconstruct a missing private manifest.
     # The newly recorded locator may already have been renamed on disk.
     backup = manifest.rename(parent / "saved private manifest")
@@ -1132,10 +1271,13 @@ def main(cancel_signal):
                             assert alias.read_bytes() == contents == collision.read_bytes()
                             alias.unlink()
                     assert run(command + ["--max-host-ram", "1"], check=False).returncode != 0
-                    diagnostic = run(command + ["--sycl-cpu-test", "on", "--max-host-ram", "1G"], check=False)
-                    log.flush()
-                    assert diagnostic.returncode == 2 and "Use the native CPU plotter" in (
-                        out / "check.log").read_text(encoding="utf-8")
+                    help_text = subprocess.check_output([binary, "--help", "--config", os.devnull],
+                                                        stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+                    if "--sycl-cpu-test" in help_text:
+                        diagnostic = run(command + ["--sycl-cpu-test", "on", "--max-host-ram", "1G"], check=False)
+                        log.flush()
+                        assert diagnostic.returncode == 2 and "Use the native CPU plotter" in (
+                            out / "check.log").read_text(encoding="utf-8")
                     assert not list(work.glob("*.gplot"))
                     # These private group files block publication after admission.
                     # Whichever worker claims the first row must see a writer failure.

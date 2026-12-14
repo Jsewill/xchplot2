@@ -280,6 +280,7 @@ with tempfile.TemporaryDirectory(prefix="xchplot2-archive-check-") as directory:
                              "--backend", "cuda", "--logs", str(root / "mismatch-logs"),
                              "--archive", str(archive)], capture_output=True, text=True)
     assert result.returncode != 0 and "BUILDINFO.txt does not match" in result.stderr
+    assert "Waiting for exclusive GPU test access" not in result.stdout
     assert not (root / "mismatch-logs/inventory.log").exists()
     summary = json.loads((root / "mismatch-logs/summary.json").read_text())
     assert summary["status"] == "failed" and summary["stage"] == "archive"
@@ -608,7 +609,10 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert "could not be verified" in summary["memory_measurement"]
         assert summary["started_at"] and summary["finished_at"]
         assert (result.returncode != 0) == bool(error_type)
-        if backend == "cuda":
+        if failure == "test":
+            assert "Waiting for exclusive GPU test access" not in result.stdout
+            assert not (logs / "inventory.log").exists()
+        elif backend == "cuda":
             assert "3062 MiB" in (logs / "nvidia-smi-start.log").read_text()
         else:
             assert not (logs / "nvidia-smi-start.log").exists()
@@ -624,6 +628,9 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert summary["failure"]["vector"] == "index-collection-max"
             assert [v["status"] for v in summary["vectors"]] == ["passed", "failed", "pending", "pending"]
         if not error_type:
+            before, _, after = result.stdout.partition("Waiting for exclusive GPU test access")
+            assert "Running strength9-cpu-reference" in before and "Running devices" in after
+            assert "Running cpu-reference" in (before if suite == "quick" else after)
             assert "vector" not in summary and len(summary["vectors"]) == len(vectors)
             assert summary["vectors"][0]["k"] == (18 if suite == "quick" else 28)
             assert summary["reference_sha256"] == summary["vectors"][0]["reference_sha256"]

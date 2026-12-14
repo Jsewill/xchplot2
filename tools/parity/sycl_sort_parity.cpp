@@ -269,7 +269,7 @@ bool run_pairs(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 3
     return ok;
 }
 
-bool run_keys(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 48)
+bool run_keys(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 48, bool fragments = false)
 {
     auto& q = pos2gpu::sycl_backend::queue();
 
@@ -305,11 +305,53 @@ bool run_keys(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 48
     std::vector<uint64_t> h_sorted(count);
     q.memcpy(h_sorted.data(), d_out, sizeof(uint64_t) * count).wait();
 
+    bool flexible = true;
+    if (fragments) {
+        // Reuse the returned spare for the next upload. Change the data
+        // between sorts so reading the previous output cannot pass.
+        auto* spare = d_in;
+        auto* sorted = d_out;
+        std::vector<uint64_t> next(count);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (auto& key : h_keys) key = rng();
+            q.memcpy(spare, h_keys.data(), sizeof(uint64_t) * count).wait();
+            auto* before = spare;
+            pos2gpu::launch_sort_fragment_buffers(
+                d_scratch ? d_scratch : reinterpret_cast<void*>(uintptr_t{1}), scratch_bytes,
+                spare, sorted, count, end_bit, q);
+            q.wait_and_throw();
+            flexible &= (spare == d_in && sorted == d_out) || (spare == d_out && sorted == d_in);
+            // The host backend uses four bits per pass.
+            if (q.get_device().get_backend() == sycl::backend::omp)
+                flexible &= (sorted == before) == (((end_bit + 3) / 4) % 2 == 0);
+            q.memcpy(next.data(), sorted, sizeof(uint64_t) * count).wait();
+            std::stable_sort(h_keys.begin(), h_keys.end(), less);
+            flexible &= next == h_keys;
+        }
+        // A pooled producer can also require a specific independent
+        // destination. Only the live rows of that slot belong to this sort.
+        auto* writer = sycl::malloc_device<uint64_t>(count + 2, q);
+        if (!writer) throw std::bad_alloc();
+        for (auto& key : h_keys) key = rng();
+        q.memcpy(d_in, h_keys.data(), count * sizeof(uint64_t)).wait_and_throw();
+        q.fill(writer, UINT64_MAX, count + 2).wait_and_throw();
+        pos2gpu::launch_sort_keys_u64(
+            d_scratch ? d_scratch : reinterpret_cast<void*>(uintptr_t{1}), scratch_bytes,
+            d_in, writer + 1, count, begin_bit, end_bit, q, d_out);
+        q.wait_and_throw();
+        next.resize(count + 2);
+        q.memcpy(next.data(), writer, next.size() * sizeof(uint64_t)).wait_and_throw();
+        sycl::free(writer, q);
+        std::stable_sort(h_keys.begin(), h_keys.end(), less);
+        flexible &= next.front() == UINT64_MAX && next.back() == UINT64_MAX &&
+                    std::equal(h_keys.begin(), h_keys.end(), next.begin() + 1);
+    }
+
     if (d_scratch) sycl::free(d_scratch, q);
     sycl::free(d_in, q);
     sycl::free(d_out, q);
 
-    bool const ok = std::memcmp(ref.data(), h_sorted.data(),
+    bool const ok = flexible && std::memcmp(ref.data(), h_sorted.data(),
                                 sizeof(uint64_t) * count) == 0;
     bool const sorted = std::is_sorted(h_sorted.begin(), h_sorted.end(), less);
     std::printf("%s  keys   seed=%u count=%llu bits=[%d,%d)  [match=%d sorted=%d  %.2fms]\n",
@@ -320,8 +362,14 @@ bool run_keys(uint32_t seed, uint64_t count, int begin_bit = 0, int end_bit = 48
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--cpu") == 0)
+        pos2gpu::sycl_backend::set_current_device_id(pos2gpu::kCpuDeviceId);
+    else if (argc != 1) {
+        std::fprintf(stderr, "usage: sycl_sort_parity [--cpu]\n");
+        return 2;
+    }
     auto& q = pos2gpu::sycl_backend::queue();
     std::printf("device: %s\n",
                 q.get_device().get_info<sycl::info::device::name>().c_str());
@@ -355,7 +403,11 @@ int main()
     // At k28, the pair and fragment sorts take odd and even pass counts
     // respectively. Check both output locations with a partial final tile.
     all_pass &= run_pairs(7, 4097, 0, 28);
-    all_pass &= run_keys(7, 4097, 0, 56);
+    for (int bits : {52, 54, 55, 56})
+        all_pass &= run_keys(7, 4097, 0, bits, /*fragments=*/true);
+    // First full seven-bit tile and first multi-block histogram scan.
+    for (uint64_t n : {7167u, 7168u, 7169u, 114688u, 114689u})
+        all_pass &= run_keys(7, n, 0, 56, /*fragments=*/true);
     // Real per-table counts usually leave a partial final scan block.
     // A missed carry here would shift the start of the next digit.
     for (uint32_t seed : { 1u, 7u, 31u }) {

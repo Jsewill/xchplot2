@@ -633,6 +633,34 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     upgraded.get();
 }
 
+void shared_host(BrokerOptions options, TlsOptions const& first_tls, TlsOptions const& second_tls)
+{
+    options.admit_worker = [](auto const&, auto const& hw) { require(hw.host == "remote", "unexpected host"); };
+    RunningBroker running(options); auto endpoint = running.server.endpoint();
+    BrokerClient first(endpoint, first_tls), second(endpoint, second_tls);
+    auto a = offer("first", 43001), b = offer("second", 43002);
+    for (auto worker : {&a, &b})
+    {
+        auto& h = worker->hardware; h.host = "remote"; h.gpu_identity = "gpu0";
+        h.partition = {2, 1, 4608, 3072}; h.standing_host_bytes = 512;
+        h.logical_cpus = 4; h.total_host_bytes = 9216; h.total_gpu_bytes = 4096; h.observed_at_unix_ms = 1;
+    }
+    first.register_worker(a);
+    rejects([&] { second.register_worker(b); }); // Same GPU.
+    b.hardware.gpu_identity = "gpu1";
+    b.hardware.partition.host_bytes++;
+    rejects([&] { second.register_worker(b); });
+    b.hardware.partition.host_bytes--;
+    b.hardware.partition.cpu_threads++;
+    rejects([&] { second.register_worker(b); });
+    b.hardware.partition.cpu_threads--;
+    second.register_worker(b);
+    first.register_worker(a); // A refresh replaces the original offer.
+    b.hardware.partition.host_bytes++;
+    rejects([&] { second.register_worker(b); });
+    first.unregister_worker(a.instance);
+    second.register_worker(b);
+}
 void selection(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& first_tls, TlsOptions const& second_tls)
 {
     RunningBroker running(options); auto endpoint = running.server.endpoint();
@@ -3808,6 +3836,7 @@ int main() try
     BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = broker_tls;
     options.lease_ms = 800; options.worker_ms = 3000; options.max_tasks = 4;
     broker(options, a_tls, b_tls, tls(ca, wa), tls(ca, wb));
+    shared_host(options, tls(ca, wa), tls(ca, wb));
     selection(options, a_tls, tls(ca, wa), tls(ca, wb));
     concrete_resources(options, a_tls, tls(ca, wa));
     publication_route(options, a_tls, tls(ca, wa), tls(ca, wb));

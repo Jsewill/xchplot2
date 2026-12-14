@@ -428,8 +428,14 @@ int main()
         auto active_result = active.evaluate(memory_stage, now, 999999);
         check(active_result.allowed && active_result.assessment.margins[1].occupied_units == 3700,
               "actual own memory credit changed static whole-phase bounds");
-        check(protected_memory.observe(sample(1, 1, 1, 699), now) && !protected_memory.evaluate(memory_stage, now, 999999).allowed,
+        check(protected_memory.observe(sample(1, 1, 1, 699), now), "protected RAM observation rejected");
+        auto const shortfall = protected_memory.evaluate(memory_stage, now, 999999);
+        check(!shortfall.allowed && shortfall.required_free_ram == 700 && shortfall.available_ram == 699,
               "own memory credit consumed protected farming/proof/foreign transient budget");
+        auto const expired = now + std::chrono::milliseconds(p.gate.max_age_ms + 1);
+        auto const stale = protected_memory.evaluate(memory_stage, expired, 999999);
+        check(!stale.allowed && !stale.required_free_ram && !stale.available_ram,
+              "a stale reading gave an obsolete estimate of how much memory to free");
         check(!active.evaluate(memory_stage, now).allowed, "active memory credit leaked into new admission");
 
         auto proof_stage = memory_stage; proof_stage.construction.clear(); proof_stage.verification = {memory("ram", 2000)};

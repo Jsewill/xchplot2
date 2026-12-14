@@ -101,15 +101,30 @@ class StagingEngine
         uint64_t cached_begin_ = 0;
         size_t cached_size_ = 0;
     };
-    using DecodeTable = std::unique_ptr<FSE_DTable, decltype(&POS2_FSE_freeDTable)>;
-    static DecodeTable decoding_table()
+    // Keep the encoded fields intact. As in MergeEngine::Gather, both
+    // allocations stay fixed while codec tasks borrow the contribution spans.
+    struct Gather
     {
-        auto norm = group_tools::compression_counts();
-        DecodeTable table(POS2_FSE_createDTable(11), POS2_FSE_freeDTable);
-        require(table && !POS2_FSE_isError(POS2_FSE_buildDTable(table.get(), norm.data(), 177, 11)),
-                "cannot build staging decode table");
-        return table;
-    }
+        std::vector<uint8_t> payload;
+        std::vector<EncodedChunk> contributions;
+        size_t used = 0;
+        Gather(size_t bytes, size_t parts)
+        {
+            if (parts) payload.reserve(bytes);
+            contributions.reserve(parts);
+        }
+        void clear() { used = 0; contributions.clear(); }
+        std::span<uint8_t> add(uint64_t size, uint16_t count)
+        {
+            require(size && size <= payload.capacity() - used && contributions.size() < contributions.capacity(),
+                "staged contributions exceed bounded window");
+            if (size > payload.size() - used) payload.resize(used + size_t(size));
+            auto bytes = std::span(payload).subspan(used, size_t(size));
+            contributions.push_back({bytes, count});
+            used += size_t(size);
+            return bytes;
+        }
+    };
     // Like Engine's coalesced codec blocks, keep sequential writes at window
     // granularity rather than issuing a syscall for every small group chunk.
     class BufferedWriter
@@ -419,39 +434,6 @@ class StagingEngine
             result.emplace_back(*this, inputs[i], arena ? std::span<uint8_t>(arena.get() + i * bytes, bytes) : std::span<uint8_t>{});
         return result;
     }
-    void decode(std::span<uint8_t const> payload, uint64_t chunk, uint16_t members,
-                FSE_DTable const* table, std::vector<uint64_t>& fragments, std::vector<size_t>& boundaries)
-    {
-        CodecScheduler::Lease compute(config_.cpu_scheduler.get());
-        auto const [ans, leb] = ans_bounds(payload, payload.size());
-        auto low = payload.subspan(leb + size_t(ans));
-        std::vector<uint8_t> high(low.size() * 8 / (identity_.header.k - 7));
-        require(!high.empty(), "empty staged chunk");
-        size_t const count = POS2_FSE_decompress_usingDTable(high.data(), high.size(), payload.data() + leb, size_t(ans), table);
-        require(count && !POS2_FSE_isError(count), "cannot decode staged chunk");
-        std::vector<uint64_t> fields((low.size() + 7) / 8, 0);
-        std::memcpy(fields.data(), low.data(), low.size()); BitReader bits(fields, low.size() * 8);
-        uint8_t const k = identity_.header.k;
-        uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS), start = chunk * range;
-        uint64_t previous = start, region = 0, bit_count = 0;
-        boundaries.push_back(fragments.size());
-        for (size_t i = 0; i < count; ++i)
-        {
-            auto remainder = bits.read_u64(k - 8), quotient = bits.read_unary_64();
-            require(high[i] < 178 && quotient + k - 7 <= 64, "invalid staged delta");
-            bit_count += quotient + k - 7;
-            uint64_t const delta = quotient * (178ull << (k - 8)) + (uint64_t(high[i]) << (k - 8)) + remainder;
-            require(delta < start + uint64_t(members) * range - previous && (!i || delta), "staged fragment outside group");
-            previous += delta;
-            uint64_t const member = (previous - start) / range;
-            require(member == region || (i && member == region + 1), "empty staged member region");
-            if (member != region) { boundaries.push_back(fragments.size()); region = member; }
-            require(fragments.size() < fragments.capacity(), "decoded staging chunk exceeds bounded workspace");
-            fragments.push_back(previous - member * range);
-        }
-        require(region + 1 == members && (bit_count + 7) / 8 == low.size() &&
-            (!(bit_count & 7) || !(low.back() >> (bit_count & 7))), "noncanonical staged chunk padding/coverage");
-    }
 
 public:
     static uint64_t memory_bytes(uint8_t k, Config const& config, uint16_t batch_members = 1)
@@ -459,18 +441,12 @@ public:
         require(k >= 18 && k <= 28 && !(k & 1), "invalid staging memory-admission k");
         uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
         static_assert(sizeof(Run) + sizeof(BufferedReader) + sizeof(uint64_t) * 2 +
-            sizeof(size_t) + sizeof(FragmentRegion) <= 128);
-        // With W=window_bytes, simultaneous packing storage is bounded by:
-        // decoded uint64 fragments 64W/(k-7), decoder high symbols 8W/(k-7),
-        // bit words W+7, payload W, aggregate read cache W, buffered output W,
-        // and multi-chunk task/frontier metadata W. At k18 this is 127W/11+7,
-        // below 12W for the supported header-sized minimum window. Codec
-        // workers share codec_bytes, including their replacement allocations.
-        // Fixed run/member descriptors cover one chunk when its metadata is
-        // larger than W; size/index arrays also cover the decoder table and
-        // small fixed objects. Every window vector reserves once while empty
-        // and is filled only within that capacity, avoiding replacement peaks.
-        return grow_add(grow_add(grow_add(config.codec_bytes, ParallelEncoder::memory_bytes(config.workers, !config.cpu_scheduler)), multiply(config.window_bytes, 12)),
+            std::max(sizeof(EncodedChunk), sizeof(FragmentRegion)) <= 128);
+        // A window each for encoded payload, aggregate read cache, buffered
+        // output and task/frontier metadata. The fixed descriptors cover a
+        // single chunk with more metadata than a window. Decode scratch is
+        // already charged to each worker's share of the codec budget.
+        return grow_add(grow_add(grow_add(config.codec_bytes, ParallelEncoder::memory_bytes(config.workers, !config.cpu_scheduler)), multiply(config.window_bytes, 4)),
             grow_add(multiply(chunks, sizeof(uint64_t) * 4),
                 grow_add(multiply(UINT16_MAX, 128), multiply(batch_members, sizeof(size_t) * 2))));
     }
@@ -800,11 +776,7 @@ inline AppendResult StagingEngine::append(Members members)
     auto readers = buffered_readers(inputs, read_arena);
     uint16_t const after = uint16_t(before + members.size());
     std::vector<std::pair<uint64_t, uint64_t>> prior_chunks(inputs.size());
-    DecodeTable table(nullptr, POS2_FSE_freeDTable);
-    std::vector<uint64_t> fragments;
-    std::vector<size_t> boundaries;
-    std::vector<FragmentRegion> combined_regions;
-    std::vector<uint8_t> payload;
+    Gather prior(size_t(config_.window_bytes), inputs.size() + !old_sizes_.empty());
     auto prepare = [&](uint64_t chunk)
     {
         uint64_t incoming = 0, end = (chunk + 1) << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
@@ -846,50 +818,6 @@ inline AppendResult StagingEngine::append(Members members)
         bool const fits = combined <= config_.window_bytes &&
             ChunkCodec::estimate_work(k, 0, max_symbols) <= config_.codec_bytes;
         if (!fits) return {false, false, 0, 0, "staged final chunk exceeds codec/window admission", {}};
-        bool decoded_all = false;
-        auto decode_prior = [&](bool all = true)
-        {
-            if (decoded_all) return;
-            if (!table)
-            {
-                table = decoding_table();
-                fragments.reserve(size_t(multiply(config_.window_bytes, 8) / (k - 7)));
-                boundaries.reserve(size_t(before) + 1); combined_regions.reserve(after);
-                payload.reserve(size_t(config_.window_bytes));
-            }
-            fragments.clear(); boundaries.clear(); combined_regions.clear();
-            auto append_payload = [&](uint16_t count)
-            {
-                size_t const first = fragments.size();
-                decode(payload, chunk, count, table.get(), fragments, boundaries);
-                if (first)
-                    codec.validate_delta((1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS)) +
-                        fragments[first] - fragments[first - 1]);
-            };
-            auto consume = [&](uint64_t offset, uint64_t length, uint16_t count)
-            {
-                payload.resize(size_t(length)); read_at(offset, payload);
-                append_payload(count);
-            };
-            if (old_bytes && (all || inputs.empty())) consume(old_position, old_bytes, identity_.header.group_size);
-            for (size_t i = all || inputs.empty() ? 0 : inputs.size() - 1; i < inputs.size(); ++i)
-            {
-                payload.resize(size_t(prior_chunks[i].second)); readers[i].copy(prior_chunks[i].first, payload);
-                append_payload(inputs[i].count);
-            }
-            decoded_all = all;
-        };
-        // A resumed source has not been checked by this instance. Observed
-        // timestamp changes also invalidate self-written-source trust. Keep
-        // malformed input failures distinct from ordinary GSZ admission.
-        if (before)
-        {
-            // Only the immediate predecessor is needed for a normal append.
-            // Validate its rebased bridge even when the GSZ interval fits.
-            decode_prior(validate_sources);
-            codec.validate_delta((1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS)) +
-                regions.front().front() - fragments.back());
-        }
         uint64_t least_symbols = incoming_symbols, most_symbols = incoming_symbols;
         auto add_bounds = [&](std::span<uint8_t const> prefix, uint64_t length, uint16_t count)
         {
@@ -916,28 +844,37 @@ inline AppendResult StagingEngine::append(Members members)
             check_gsz_size(chunk_bound(std::min(max_symbols, most_symbols), after), after);
         }
         catch (UnencodableChunkSize const&) { gsz_proven = false; }
-        if (!gsz_proven)
+        // Recheck every part after a resume or a source change. For our
+        // own unchanged runs only the new bridge needs validation. Exact
+        // sizing also needs all parts, in their original order.
+        if (before)
         {
-            // The proven FSE/low-bit interval usually settles admission using
-            // only existing length prefixes. Sparse and boundary chunks still
-            // use exact combined sizing before any persistent mutation.
-            decode_prior();
-            boundaries.push_back(fragments.size());
-            require(boundaries.size() == size_t(before) + 1, "staged exact sizing member coverage mismatch");
-            for (size_t i = 0; i < before; ++i)
-                combined_regions.emplace_back(std::span<uint64_t const>(fragments).subspan(
-                    boundaries[i], boundaries[i + 1] - boundaries[i]));
-            combined_regions.insert(combined_regions.end(), regions.begin(), regions.end());
-            // The compressed-size bound covers deduplicated symbols, including
-            // incoming regions with many duplicates. Those immutable regions
-            // are borrowed directly; the codec allocates only unique deltas.
+            bool const all = validate_sources || !gsz_proven;
+            prior.clear();
+            if (old_bytes && (all || inputs.empty()))
+                read_at(old_position, prior.add(old_bytes, identity_.header.group_size));
+            for (size_t i = all || inputs.empty() ? 0 : inputs.size() - 1; i < inputs.size(); ++i)
+                readers[i].copy(prior_chunks[i].first, prior.add(prior_chunks[i].second, inputs[i].count));
+
             codec.prepare(ChunkCodec::estimate_work(k, 0, max_symbols));
-            try { (void)codec.encoded_size(chunk, {}, 0, combined_regions); ++stats_.sized_chunks; }
+            uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
+            std::optional<uint64_t> last;
+            for (auto const& part : prior.contributions)
+            {
+                auto const edge = codec.endpoints(chunk, part);
+                if (last) codec.validate_delta(range + edge.first - *last);
+                last = edge.second;
+            }
+            require(last.has_value(), "missing staged predecessor");
+            codec.validate_delta(range + regions.front().front() - *last);
+        }
+        if (!gsz_proven && before)
+        {
+            // Only the final GSZ size may cause ordinary-growth fallback.
+            // Persisted-input errors above must propagate before any write.
+            try { (void)codec.joined_size(chunk, prior.contributions, regions); ++stats_.sized_chunks; }
             catch (UnencodableChunkSize const&)
             {
-                // Persisted-input decoding above and other codec failures must
-                // propagate. Only the codec's GSZ admission diagnostic is a
-                // normal rejection eligible for ordinary-growth fallback.
                 return {false, false, 0, 0, "staged final chunk exceeds GSZ admission", {}};
             }
         }
@@ -1042,24 +979,20 @@ inline Result StagingEngine::finish()
             write_value(record_.staged_end, target); write_at(record_.staged_end + sizeof(Header), identity_.memo);
             sync(); checkpoint(); grow_failpoint("stage-pack-initialized");
         }
-        auto table = decoding_table();
         uint8_t const k = identity_.header.k; uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
         std::unique_ptr<uint8_t[]> read_arena;
         auto readers = buffered_readers(inputs, read_arena);
         uint64_t const metadata_per_task = grow_add(sizeof(ChunkInput) + sizeof(uint64_t) * 8,
-            grow_add(multiply(record_.staged, sizeof(FragmentRegion)), multiply(inputs.size(), sizeof(uint64_t))));
+            grow_add(multiply(record_.staged, sizeof(EncodedChunk)), multiply(inputs.size(), sizeof(uint64_t))));
         size_t const task_limit = size_t(std::max<uint64_t>(1, std::min({chunks, uint64_t(65536),
             config_.window_bytes / metadata_per_task})));
-        std::vector<uint64_t> sizes(size_t(chunks), 0), fragments;
-        fragments.reserve(size_t(multiply(config_.window_bytes, 8) / (k - 7)));
-        std::vector<size_t> boundaries; boundaries.reserve(size_t(record_.staged) + 1);
-        std::vector<FragmentRegion> regions; regions.reserve(size_t(multiply(task_limit, record_.staged)));
+        std::vector<uint64_t> sizes(size_t(chunks), 0);
+        Gather gathered(size_t(config_.window_bytes), size_t(multiply(task_limit, inputs.size() + !old_sizes_.empty())));
         std::vector<ChunkInput> tasks; tasks.reserve(task_limit);
         std::vector<uint64_t> costs; costs.reserve(task_limit + 1);
         std::vector<uint64_t> frontiers; frontiers.reserve(size_t(multiply(task_limit, inputs.size())));
         std::vector<uint64_t> old_frontiers; old_frontiers.reserve(task_limit);
         std::vector<uint64_t> offsets(inputs.size());
-        std::vector<uint8_t> payload; payload.reserve(size_t(config_.window_bytes));
         uint64_t old_position = sizeof(Header) + identity_.memo.size(), packed = old_position;
         uint64_t committed = record_.packed_bytes, old_consumed = old_position;
         BufferedWriter output(*this, record_.staged_end + record_.packed_bytes);
@@ -1069,7 +1002,7 @@ inline Result StagingEngine::finish()
         for (uint64_t first = 0; first < chunks;)
         {
             config_.check_running();
-            fragments.clear(); regions.clear(); tasks.clear(); costs.clear(); frontiers.clear(); old_frontiers.clear();
+            gathered.clear(); tasks.clear(); costs.clear(); frontiers.clear(); old_frontiers.clear();
             costs.push_back(0);
             uint64_t source_bytes = 0, estimated_work = baseline, next = first;
             while (next < chunks && tasks.size() < task_limit)
@@ -1081,33 +1014,23 @@ inline Result StagingEngine::finish()
                     uint64_t const length = readers[i].length(); offsets[i] = inputs[i].cursor;
                     readers[i].skip(length); combined = grow_add(combined, length);
                 }
-                uint64_t const maximum_symbols = multiply(combined, 8) / (k - 7);
-                uint64_t const work = ChunkCodec::estimate_work(k, 0, maximum_symbols) - baseline;
+                uint64_t const work = ChunkCodec::estimate_work(k, combined, 0) - baseline;
                 if (combined > config_.window_bytes - source_bytes || work > config_.codec_bytes - estimated_work)
                 {
                     for (size_t i = 0; i < inputs.size(); ++i) inputs[i].cursor = offsets[i] - sizeof(uint64_t);
                     require(!tasks.empty(), "combined staged chunk exceeds codec/window admission"); break;
                 }
                 source_bytes += combined; estimated_work += work;
-                size_t const fragment_begin = fragments.size(); boundaries.clear();
+                size_t const begin = gathered.contributions.size();
                 if (old_bytes)
-                {
-                    payload.resize(size_t(old_bytes)); read_at(old_position, payload);
-                    decode(payload, next, record_.original.group_size, table.get(), fragments, boundaries);
-                }
+                    read_at(old_position, gathered.add(old_bytes, record_.original.group_size));
                 for (size_t i = 0; i < inputs.size(); ++i)
                 {
-                    payload.resize(size_t(inputs[i].cursor - offsets[i])); readers[i].copy(offsets[i], payload);
-                    decode(payload, next, inputs[i].count, table.get(), fragments, boundaries);
+                    readers[i].copy(offsets[i], gathered.add(inputs[i].cursor - offsets[i], inputs[i].count));
                     frontiers.push_back(inputs[i].cursor);
                 }
-                boundaries.push_back(fragments.size());
-                require(boundaries.size() == size_t(record_.staged) + 1, "staged decoded member coverage mismatch");
-                size_t const region_begin = regions.size();
-                for (size_t i = 0; i < record_.staged; ++i)
-                    regions.emplace_back(std::span<uint64_t const>(fragments).subspan(boundaries[i], boundaries[i + 1] - boundaries[i]));
-                tasks.push_back({next, {}, 0, std::span<FragmentRegion const>(regions).subspan(region_begin, record_.staged)});
-                costs.push_back(grow_add(costs.back(), ChunkCodec::estimate_work(k, 0, fragments.size() - fragment_begin) - baseline));
+                tasks.push_back({next, {}, 0, {}, std::span<EncodedChunk const>(gathered.contributions).subspan(begin)});
+                costs.push_back(grow_add(costs.back(), work));
                 old_position = grow_add(old_position, old_bytes); old_frontiers.push_back(old_position); ++next;
             }
             // Match ParallelEncoder's contiguous ceil-partitions exactly. A

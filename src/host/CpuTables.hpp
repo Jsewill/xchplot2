@@ -237,9 +237,23 @@ public:
     {
 #ifdef XCHPLOT2_CPU_VAES
         if constexpr (width == 32) return hash_quads(states, rounds);
-        if constexpr (width == 16) return hash_pairs(states, rounds);
+        if constexpr (width == 16) { hash_pairs<false>(states, rounds, 0); return; }
 #endif
         hash(states, rounds, std::make_index_sequence<width>{});
+    }
+
+    uint32_t matches(States& states, unsigned rounds, uint32_t filter, unsigned count) const
+    {
+#ifdef XCHPLOT2_CPU_VAES
+        // The last batch may have unused states left by earlier pairs.
+        if constexpr (width == 16)
+            return hash_pairs<true>(states, rounds, filter) & ((1u << count) - 1);
+#endif
+        hash(states, rounds);
+        uint32_t passing = 0;
+        for (unsigned i = 0; i < count; ++i)
+            passing |= uint32_t((uint32_t(rx_vec_i128_w(states[i])) & filter) == 0) << i;
+        return passing;
     }
 
     template<unsigned Stage, class Row, class F>
@@ -299,8 +313,9 @@ private:
             _mm512_storeu_si512(states + 4 * i, quads[i]);
     }
 
+    template<bool Filter>
     __attribute__((target("avx2,vaes")))
-    void hash_pairs(States& states, unsigned rounds) const
+    uint32_t hash_pairs(States& states, unsigned rounds, uint32_t filter) const
     {
         const auto first = _mm256_broadcastsi128_si256(first_);
         const auto second = _mm256_broadcastsi128_si256(second_);
@@ -313,6 +328,20 @@ private:
         }
         for (unsigned i = 0; i < width / 2; ++i)
             _mm256_storeu_si256(reinterpret_cast<__m256i*>(states + 2 * i), pairs[i]);
+        if constexpr (!Filter) return 0;
+        const auto mask = _mm256_set1_epi32(filter);
+        uint32_t result = 0;
+        // Collect the fourth word of each AES state, even states first.
+        // Restore row order before using the bit mask as an index.
+        for (unsigned i = 0; i < width / 2; i += 4) {
+            const auto a = _mm256_unpackhi_epi32(pairs[i], pairs[i + 1]);
+            const auto b = _mm256_unpackhi_epi32(pairs[i + 2], pairs[i + 3]);
+            const auto w = _mm256_unpackhi_epi64(a, b);
+            const auto v = _mm256_permutevar8x32_epi32(w, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+            const auto ok = _mm256_cmpeq_epi32(_mm256_and_si256(v, mask), _mm256_setzero_si256());
+            result |= uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(ok))) << (2 * i);
+        }
+        return result;
     }
 #endif
 
@@ -365,12 +394,7 @@ struct alignas(64) PairBatch {
     void flush(Hash const& hashes, unsigned k, uint32_t filter,
                unsigned rounds, F&& emit)
     {
-        hashes.hash(states, rounds);
-        // Decide the whole batch before scattering any rows. A partial
-        // batch must never emit the unused states, even if they pass.
-        uint32_t passing = 0;
-        for (unsigned i = 0; i < count; ++i)
-            passing |= uint32_t((uint32_t(rx_vec_i128_w(states[i])) & filter) == 0) << i;
+        uint32_t passing = hashes.matches(states, rounds, filter, count);
         for (; passing; passing &= passing - 1) {
             const unsigned i = std::countr_zero(passing);
             const auto state = states[i];
@@ -655,34 +679,51 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
     output.size();
 }
 
-inline void sort_fragments(std::span<uint64_t> values, uint64_t* temp, unsigned bits, Work& work)
+inline void sort_fragments(Table<uint64_t> const& table, unsigned bin, std::span<uint64_t> values,
+                           uint64_t* temp, unsigned bits, Work& work)
 {
-    if (values.size() < 2) return;
-    // Count several digits on one read. The preceding bucket selection
-    // leaves at most 45 varying bits at k28, so five digits suffice.
+    if (values.empty()) return;
+    if (values.size() == 1) {
+        table.visit(bin, [&](auto block) { values[0] = block.front(); });
+        return;
+    }
+    // Bucket selection leaves at most 45 varying bits at k28. Count every
+    // digit in one pass over the blocks, then scatter straight from them.
     constexpr unsigned width = 9, radix = 1u << width, passes = 5;
-    uint64_t* from = values.data();
-    uint64_t* to = temp;
-    for (unsigned shift = 0; shift < bits; ) {
-        std::array<std::array<uint32_t, radix>, passes> counts{};
-        for (size_t i = 0; i < values.size(); ++i) {
-            uint64_t word = from[i] >> shift;
+    if (bits > width * passes) throw std::length_error("CPU fragment bucket exceeds radix sort width");
+    std::array<std::array<uint32_t, radix>, passes> counts{};
+    unsigned seen = 0;
+    table.visit(bin, [&](auto block) {
+        if (!(seen++ % 256)) work.poll();
+        for (auto word : block) {
             for (auto& offsets : counts) {
                 ++offsets[word & (radix - 1)];
                 word >>= width;
             }
         }
-        for (auto& offsets : counts) {
-            if (shift >= bits) break;
-            work.poll();
-            uint32_t sum = 0;
-            for (auto& n : offsets) { const auto count = n; n = sum; sum += count; }
-            for (size_t i = 0; i < values.size(); ++i) to[offsets[(from[i] >> shift) & (radix - 1)]++] = from[i];
-            std::swap(from, to);
-            shift += width;
+    });
+    // Place the last pass in the consumer's buffer for either pass count.
+    uint64_t* from = values.data();
+    uint64_t* to = temp;
+    if (((bits + width - 1) / width) % 2) std::swap(from, to);
+    unsigned shift = 0;
+    for (auto& offsets : counts) {
+        if (shift >= bits) break;
+        work.poll();
+        uint32_t sum = 0;
+        for (auto& n : offsets) { const auto count = n; n = sum; sum += count; }
+        if (!shift) {
+            table.visit(bin, [&](auto block) {
+                if (!(seen++ % 256)) work.poll();
+                for (auto word : block) to[offsets[word & (radix - 1)]++] = word;
+            });
+        } else {
+            for (size_t i = 0; i < values.size(); ++i)
+                to[offsets[(from[i] >> shift) & (radix - 1)]++] = from[i];
         }
+        std::swap(from, to);
+        shift += width;
     }
-    if (from != values.data()) std::copy_n(from, values.size(), values.data());
 }
 
 template<unsigned Width>
@@ -772,13 +813,8 @@ public:
                 const auto bin = first + i;
                 const auto begin = offsets_[bin] - offsets_[first];
                 auto rows = window.subspan(begin, offsets_[bin + 1] - offsets_[bin]);
-                auto dest = rows.begin();
-                unsigned blocks_seen = 0;
-                rows_->visit(unsigned(bin), [&](auto block) {
-                    if (!(blocks_seen++ % 256)) work.poll();
-                    dest = std::copy(block.begin(), block.end(), dest);
-                });
-                detail::sort_fragments(rows, temp.get() + begin, layout_.k * 2 - layout_.bucket_bits, work);
+                detail::sort_fragments(*rows_, unsigned(bin), rows, temp.get() + begin,
+                                       layout_.k * 2 - layout_.bucket_bits, work);
             });
             if (!window.empty()) consume(std::span<const uint64_t>(window));
         }
@@ -789,19 +825,15 @@ public:
     std::vector<uint64_t> collect(std::function<void()> const& check)
     {
         detail::Work work(layout_.lanes, check);
-        std::vector<uint64_t> result;
-        result.reserve(size());
-        for (unsigned bin = 0; bin < layout_.buckets; ++bin) {
-            work.poll();
-            rows_->visit(bin, [&](auto block) { result.insert(result.end(), block.begin(), block.end()); });
-        }
-        rows_.reset();
+        work.poll();
+        std::vector<uint64_t> result(size());
         work.parallel(layout_.buckets, [&](unsigned, size_t bin) {
             auto rows = std::span(result).subspan(offsets_[bin], offsets_[bin + 1] - offsets_[bin]);
-            if (rows.size() < 2) return;
+            if (rows.empty()) return;
             auto temp = std::make_unique_for_overwrite<uint64_t[]>(rows.size());
-            detail::sort_fragments(rows, temp.get(), layout_.k * 2 - layout_.bucket_bits, work);
+            detail::sort_fragments(*rows_, unsigned(bin), rows, temp.get(), layout_.k * 2 - layout_.bucket_bits, work);
         });
+        rows_.reset();
         work.poll();
         return result;
     }

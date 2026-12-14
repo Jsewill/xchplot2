@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <map>
 #include <mutex>
@@ -1088,6 +1089,39 @@ static uint32_t socket_ingress(SocketHandle fd) noexcept
 }
 uint32_t Channel::ingress_interface() const noexcept
 { return impl_ ? socket_ingress(impl_->fd) : 0; }
+uint64_t ingress_bytes_per_second(uint32_t index) noexcept
+{
+    if (!index) return 0;
+    // One dispatch can compare many schedules for the same physical route.
+    // Refresh even on a long-lived connection, e.g. after renegotiation.
+    using Clock = std::chrono::steady_clock;
+    struct Sample { uint32_t index = 0; uint64_t rate = 0; Clock::time_point expires; };
+    static thread_local std::array<Sample, 8> samples{};
+    auto const now = Clock::now();
+    auto& sample = samples[index % samples.size()];
+    if (sample.index == index && now < sample.expires) return sample.rate;
+    sample = {index, 0, now + std::chrono::seconds(1)};
+    try
+    {
+#ifdef _WIN32
+        MIB_IF_ROW2 row{}; row.InterfaceIndex = index;
+        if (::GetIfEntry2(&row) == NO_ERROR && row.OperStatus == IfOperStatusUp &&
+            row.InterfaceAndOperStatusFlags.HardwareInterface && row.InterfaceAndOperStatusFlags.ConnectorPresent &&
+            row.ReceiveLinkSpeed != UINT64_MAX)
+            sample.rate = row.ReceiveLinkSpeed / 8;
+#elif defined(__linux__)
+        char name[IF_NAMESIZE];
+        if (::if_indextoname(index, name))
+        {
+            std::ifstream input(std::filesystem::path("/sys/class/net") / name / "speed");
+            int64_t mbps = 0;
+            if (input >> mbps && mbps > 0 && mbps < UINT32_MAX) sample.rate = uint64_t(mbps) * 125000;
+        }
+#endif
+    }
+    catch (...) {} // Scheduling can use observed delivery times on their own.
+    return sample.rate;
+}
 static std::string socket_local_address(SocketHandle fd)
 {
     sockaddr_storage address{}; AddressSize length = sizeof(address);

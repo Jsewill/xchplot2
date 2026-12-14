@@ -15,7 +15,7 @@
 #include "gpu/DeviceIds.hpp"
 #endif
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 #endif
 #include <algorithm>
 #include <climits>
@@ -247,7 +247,7 @@ void reference_help(char const* program)
         "  --max-total-members N     per-directory total member limit; default fills capacity\n"
         "  --backend cpu|gpu|auto    producer selection (GPU needs a GPU-enabled build)\n"
         "  --device ID               GPU index or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
-        "  --tier T                  pool|plain|compact|minimal|tiny|pinned|auto, default auto\n"
+        "  --tier T                  " << pos2gpu::gpu_tier_help() << ", default auto\n"
         "  --member-storage raw|compact  retained member representation, default compact\n"
         "  --construction auto|incremental|staged|merged|external  assembly method, default auto\n"
         "  --compute-output auto|packed|encoded  preferred pooled generation output\n"
@@ -477,7 +477,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--replot" || key == "--replot-inventory" || key == "--no-replot")
         {
             result.replot_disabled = key == "--no-replot";
-            result.replot = !result.replot_disabled;
+            result.replot = scope.replot;
         }
         if (key == "--replot-proof-worker") proof_worker = true;
         if (key == "--replot-structure-worker") structure_worker = true;
@@ -530,6 +530,12 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--help" && command.empty()) { reference_help(argv[0]); std::exit(0); }
         if (key == "--resume" || key == "-r") { result.resume = result.resume_set = true; continue; }
         if (key == "--plan-only") { result.plan_only = true; continue; }
+        if (key == "--compare" || key == "--no-compare")
+        {
+            require(command == "plan" && !scope.status && !scope.inspection() && !result.replot,
+                "--compare needs an ordinary fill plan. A replot preview already projects deletion timing");
+            result.compare = key == "--compare"; continue;
+        }
         if (key == "--directory-only" || key == "--no-directory-only")
         { result.directory_only = key == "--directory-only"; continue; }
         if (key == "--replot" || key == "--no-replot") continue;
@@ -546,6 +552,12 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--tui" || key == "--no-tui") { result.tui = key == "--tui" ? DashboardStart::open : DashboardStart::off; continue; }
         if (key == "--watch") { result.status_watch = true; continue; }
         if (key == "--no-watch") { result.status_watch = false; continue; }
+        if (key == "--web" || key == "--no-web")
+        {
+            result.status_web = key == "--web";
+            if (!result.status_web) result.status_web_directory.clear();
+            continue;
+        }
         if (key == "--inspect") { result.status_inspect = true; continue; }
         if (key == "--no-inspect") { result.status_inspect = false; continue; }
         if (key == "--live") { result.status_live = true; continue; }
@@ -564,6 +576,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--policy-only") { result.policy_only = true; continue; }
         if (key == "--upgrade-job") { result.upgrade_job = true; continue; }
         if (key == "--allow-missing") { result.allow_missing = true; continue; }
+        if (key == "--repair-only") { result.repair_only = true; continue; }
         if (!command.empty())
         {
             if (key == "--no-resume") { result.resume = command == "grow"; result.resume_set = true; continue; }
@@ -615,6 +628,19 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 result.farming_alternative = value;
             }
             else if (key == "--manifest") result.manifest = path(value);
+            else if (key == "--repair-damaged")
+            {
+                require(result.repair_damaged.empty() && !value.empty(),
+                    "--repair-damaged needs one published file. Repair one damaged group at a time.");
+                result.repair_damaged = path(value);
+                result.repair_only = true;
+            }
+            else if (key == "--web-dir")
+            {
+                require(!value.empty(), "--web-dir needs an existing private directory");
+                result.status_web_directory = path(value);
+                result.status_web = true;
+            }
             else if (key == "--destination" && !command.empty())
             {
                 require(!value.empty(), "invalid destination selector");
@@ -630,6 +656,13 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else if (key == "--farm-adapter") { result.farm_adapter = value; result.farm_adapter_set = true; }
             else if (key == "--farm-adapter-timeout-ms")
             { result.farm_adapter_timeout_ms = number(value.c_str(), argv[i - 1]); result.farm_adapter_timeout_set = true; }
+            else if (key == "--replot-objective")
+            {
+                require(result.replot, key + " belongs in a fresh --replot job");
+                require(value == "balanced" || value == "continuity" || value == "fastest" || value == "efficient",
+                    "--replot-objective requires balanced, continuity, fastest or efficient");
+                result.replot_objective = value;
+            }
             else if (replot_delete_ahead_option(key))
             {
                 require(result.replot, key + " belongs in a fresh --replot job");
@@ -746,6 +779,15 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
                 result.temporary_capacity = number(value.c_str(), argv[i - 1]);
                 require(result.temporary_capacity > 0, "--temp-capacity-bytes must be positive");
             }
+            else if (key == "--scratch-write-limit")
+            {
+                uint64_t bytes = 0;
+                bool daily = false;
+                require(pos2gpu::parse_scratch_write_limit(value, bytes, daily),
+                    "--scratch-write-limit requires a size such as 2TiB for this run, 2TiB/day for a rolling 24 hours or unlimited");
+                result.scratch_unlimited = value == "unlimited";
+                result.scratch_writes = result.scratch_unlimited ? nullptr : std::make_shared<group_grow::ScratchWriteBudget>(bytes, daily);
+            }
             else if (key == "--destination-temp") { result.destination_temp = value; result.destination_temp_set = true; }
             else if (key == "--destination" && command.empty())
             {
@@ -857,12 +899,24 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             "cannot determine an available RAM budget; retry when memory is available or set --max-host-ram");
     }
     bool const farm_command = command == "fill" || command == "plan";
+    if (result.repair_only)
+    {
+        require(farm_command && (!result.resume_set || result.resume) && !result.replot &&
+            !result.replot_revalidate && !result.inventory && !result.metadata_only && !result.assess_jobs &&
+            !result.calibrate && !result.upgrade_job && result.farming_alternative.empty() && !result.update &&
+            !result.extend && !result.cancel_update && result.relocations.empty() && result.from_plan.empty() &&
+            result.save_plan.empty() && result.save_profile.empty(),
+            "--repair-only requires plan or fill with a saved job directory or --manifest. Run updates and replotting separately");
+        result.resume = result.resume_set = true;
+    }
     require(!result.directory_only || farm_command, "--directory-only applies to plan or fill destinations");
     bool const open_dashboard = result.tui == DashboardStart::open;
     require(!open_dashboard || result.replot_status || command == "plan" || command == "fill" || command == "grow" || command == "plot",
         "--tui is available for planning, plotting or status");
     require(!open_dashboard || progress != 0, "choose --tui or --no-progress");
     require((!result.status_watch && !result.status_inspect) || result.replot_status, "--watch and --inspect require status");
+    require(!result.status_web || result.replot_status, "--web requires status");
+    require(!result.status_web || (!open_dashboard && !result.json), "Use --web, --tui or --json separately for status");
     require(!result.status_live || result.replot_status, "--live requires status");
     require(!status_timeout_set || (result.replot_status && result.status_live), "--timeout-ms requires status --live");
     require(result.status_timeout_ms >= 100 && result.status_timeout_ms <= 3600000, "status timeout must be in 100..3600000 ms");
@@ -923,6 +977,12 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         require(!result.quiet || !result.verbose, "--quiet and --verbose are mutually exclusive");
         result.directory_farm = true;
         return result;
+    }
+    if (result.replot_objective == "continuity")
+    {
+        require(!result.replot_delete_ahead_bytes.value_or(0),
+            "continuity keeps old plots until replacement. Use --replot-delete-ahead off or choose a different --replot-objective");
+        result.replot_delete_ahead_bytes = 0;
     }
     require(!result.replot || (farm_command &&
         result.from_plan.empty() && result.manifest.empty() && !result.resume && !result.extend && result.relocations.empty() && !result.allow_missing),
@@ -1067,7 +1127,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     validate_harvester_options(result);
     require(result.backend == "cpu" || result.backend == "gpu" || result.backend == "auto",
             "--backend requires cpu, gpu or auto");
-    require(group_grow::valid_gpu_tier(result.tier), "unknown GPU tier");
+    require(group_grow::valid_gpu_tier(result.tier), "--tier expects " + pos2gpu::gpu_tier_help());
     require(result.device <= INT_MAX, "--device must be between 0 and 2147483647");
     require(result.checkpoint_bytes > 0, "--checkpoint-bytes must be greater than zero bytes");
     require(result.member_storage == "raw" || result.member_storage == "compact",
@@ -1076,6 +1136,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             result.construction == "staged" || result.construction == "merged" || result.construction == "external",
             "--construction requires auto, incremental, staged, merged or external");
     if (!result.destination_temp_set) result.destination_temp = result.temporary.empty() ? "on" : "off";
+    require(!result.scratch_writes || result.scratch_writes->limit || result.construction != "external",
+        "--construction external requires a positive scratch write allowance. Use --construction auto or incremental for a zero allowance");
     require(result.destination_temp == "off" || result.destination_temp == "on" ||
         result.destination_temp == "ssd" || result.destination_temp == "hdd",
         "--destination-temp requires off, on, ssd or hdd");

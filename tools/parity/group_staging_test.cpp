@@ -569,6 +569,10 @@ void buffered_parallel(fs::path const& root, std::vector<std::vector<uint64_t>> 
     auto expected = contents(root / "reference.gplot");
     auto cfg = config(); cfg.workers = 3;
     cfg.memory_limit_bytes = StagingEngine::memory_bytes(18, cfg, uint16_t(input.size()));
+    auto wider = cfg; wider.window_bytes *= 2;
+    require(StagingEngine::memory_bytes(18, wider, uint16_t(input.size())) <=
+                cfg.memory_limit_bytes + 4 * cfg.window_bytes,
+            "encoded staging still reserves space to expand contributions");
     auto parallel = root / "parallel.gplot";
     {
         StagingEngine engine(parallel.string(), cfg, false, initial_identity()); engine.confirm_identity();

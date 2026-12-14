@@ -26,6 +26,7 @@
 namespace pos2gpu {
 
 struct BatchEntry;
+struct PlotStageTimes;
 using PlotVisibleCallback = std::function<void(BatchEntry const&, PublishedPlotFile)>;
 std::array<uint8_t, 32> plot_id_for_group(
     std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection);
@@ -54,7 +55,7 @@ size_t write_plot_file_parallel(
     BatchEntry const& entry,
     unsigned thread_count = 0,
     std::function<void()> const& check_cancelled = {},
-    PlotVisibleCallback const& on_visible = {});
+    PlotVisibleCallback const& on_visible = {}, PlotStageTimes* stages = nullptr);
 
 // Construct the shared compression pool NOW, on the calling thread.
 //
@@ -80,7 +81,8 @@ std::vector<uint64_t> native_cpu_fragments(uint8_t const* plot_id, uint8_t k, ui
 
 // Sort and compress CPU fragment buckets into the same ordinary publication.
 size_t write_cpu_plot_file(std::string const& filename, BatchEntry const& entry, unsigned threads,
-    uint64_t ram_bytes, std::function<void()> const& check, PlotVisibleCallback const& on_visible = {});
+    uint64_t ram_bytes, std::function<void()> const& check, PlotVisibleCallback const& on_visible = {},
+    PlotStageTimes* stages = nullptr);
 
 // Run pos2-chip's CPU `Plotter` end-to-end and return the sorted T3
 // proof_fragment vector. Encapsulated here so other TUs don't need to
@@ -111,6 +113,10 @@ struct VerifyResult {
     std::vector<int> proof_gpu_devices;
     size_t cpu_candidate_searches = 0;
     std::vector<std::string> device_warnings;
+    // The family ID includes the collection. Groups start at index zero,
+    // whereas a raw plot can represent a single member at another index.
+    std::array<uint8_t, 32> member_zero_id{};
+    uint16_t first_member = 0, member_count = 1;
 };
 
 struct VerifyDevices {

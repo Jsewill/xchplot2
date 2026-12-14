@@ -11,7 +11,7 @@ foreach(_target IN LISTS _xchplot2_targets)
     # Plain C++ consumers need the same OpenMP runtime as the SYCL objects.
     # Let AdaptiveCpp choose it; FindOpenMP probes only CMAKE_CXX_COMPILER,
     # which can be GCC even when AdaptiveCpp compiles kernels with Clang.
-    if(ACPP_TARGETS MATCHES "(^|;)omp")
+    if(NOT XCHPLOT2_BACKEND STREQUAL "cuda" AND ACPP_TARGETS MATCHES "(^|;)omp")
         get_target_property(_links ${_target} LINK_LIBRARIES)
         get_target_property(_link_rule ${_target} RULE_LAUNCH_LINK)
         if(_links MATCHES "pos2_gpu" AND NOT _link_rule)
@@ -43,6 +43,10 @@ endif()
 if(BUILD_TESTING AND TARGET aes_parity)
     set_tests_properties(aes_parity aes_bs_parity xs_parity t1_parity t2_parity t3_parity
         PROPERTIES LABELS cuda-required)
+endif()
+if(BUILD_TESTING AND TARGET cuda_cooperative_parity)
+    set_tests_properties(cuda_spill_ops_test cuda_streaming_partition_parity
+        cuda_cooperative_parity gpu_solver_filter_parity PROPERTIES LABELS cuda-required)
 endif()
 if(BUILD_TESTING AND TARGET group_dashboard_console_test)
     set_tests_properties(group_dashboard_console_test PROPERTIES TIMEOUT 30)

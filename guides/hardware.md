@@ -104,7 +104,12 @@ pages. These trials leave system settings unchanged.
 
 The CPU plotter keeps a new setting after two faster samples. It returns
 to the best confirmed setting after a slower trial and can retry that
-trial later in a long job. Use `--phase-timing on` to see the thread count,
+trial later in a long job. Once it chooses a setting, it compares the
+median generation time for each eight members with the first eight.
+If one median is more than 25% higher than the other, it tries the
+alternatives again. A single slow member won't trigger another trial.
+
+Use `--phase-timing on` to see the thread count,
 CPU affinity and page policy for each member. `table_pages=prefer-large`
 means Linux accepted the request. The kernel decides which pages to supply.
 

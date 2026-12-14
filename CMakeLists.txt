@@ -1,7 +1,25 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(pos2-gpu VERSION 0.15.1 LANGUAGES C CXX)
+project(pos2-gpu VERSION 0.16.0 LANGUAGES C CXX)
 include(cmake/BuildVersion.cmake)
+
+set(XCHPLOT2_BACKEND "sycl" CACHE STRING "Plotter backend (sycl or cuda)")
+set_property(CACHE XCHPLOT2_BACKEND PROPERTY STRINGS sycl cuda)
+if(NOT XCHPLOT2_BACKEND MATCHES "^(sycl|cuda)$")
+    message(FATAL_ERROR "Choose -DXCHPLOT2_BACKEND=sycl or -DXCHPLOT2_BACKEND=cuda.")
+endif()
+if(DEFINED XCHPLOT2_CONFIGURED_BACKEND AND NOT XCHPLOT2_CONFIGURED_BACKEND STREQUAL XCHPLOT2_BACKEND)
+    message(FATAL_ERROR "This build directory uses ${XCHPLOT2_CONFIGURED_BACKEND}. Use a separate -B directory for ${XCHPLOT2_BACKEND}.")
+endif()
+set(XCHPLOT2_CONFIGURED_BACKEND "${XCHPLOT2_BACKEND}" CACHE INTERNAL "Configured backend")
+message(STATUS "xchplot2 backend: ${XCHPLOT2_BACKEND}")
+if(XCHPLOT2_BACKEND STREQUAL "cuda")
+    # The same host targets are compiled against the native device interfaces.
+    set(_xchplot2_backend_prefix "backends/cuda/")
+    set(_xchplot2_backend_include "${PROJECT_SOURCE_DIR}/backends/cuda/src")
+    add_compile_definitions(XCHPLOT2_NATIVE_CUDA=1)
+endif()
+include(cmake/Pos2CpuInstructions.cmake)
 
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _USE_MATH_DEFINES)
@@ -32,6 +50,34 @@ if(XCHPLOT2_HOST_TESTS_ONLY)
     set(CMAKE_CXX_EXTENSIONS OFF)
     include(cmake/HostTests.cmake)
     include(cmake/RegisterTests.cmake)
+    return()
+endif()
+
+# pos2-chip dependency.
+#
+# FetchContent clones the pinned pos2-chip revision into this build's
+# dependency directory. Each build owns the checkout it can replace.
+# We use FetchContent rather than `git submodule` because pos2-gpu was
+# created with SHA-256 object format and the upstream pos2-chip repo
+# uses SHA-1 — git refuses to mix the two within a submodule.
+#
+# Devs hacking on pos2-chip locally can override the default by passing
+# -DPOS2_CHIP_DIR=/abs/path/to/pos2-chip on the cmake command line; the
+# fetch is then skipped entirely.
+# In-tree default. Override on the command line with
+# -DPOS2_CHIP_GIT_TAG=<sha> (the cache entry created by -D sticks across
+# reconfigures). We deliberately do NOT use `set(... CACHE STRING)` here:
+# CACHE STRING is no-op when the cache already has a value, so editing this
+# line and reconfiguring an existing build/ dir would silently keep the OLD
+# pin. The `if(NOT DEFINED ...)` guard lets a plain edit take effect on
+# reconfigure while still honouring user -D overrides.
+if(NOT DEFINED POS2_CHIP_GIT_TAG)
+    set(POS2_CHIP_GIT_TAG "077c692b51a32cde748e6a8f1ccefe5354c81fa8")
+endif()
+
+if(XCHPLOT2_BACKEND STREQUAL "cuda")
+    include(backends/cuda/Build.cmake)
+    include(cmake/Install.cmake)
     return()
 endif()
 
@@ -227,11 +273,6 @@ endif()
 # Prints a per-region cycle breakdown to stderr on every launch_t3_match
 # call. Off by default — enable with -DXCHPLOT2_INSTRUMENT_MATCH=ON.
 option(XCHPLOT2_INSTRUMENT_MATCH "Instrument T3 match_all_buckets with clock64 breakdown" OFF)
-
-# SYCL kernels via AdaptiveCpp are the only backend; the previous
-# XCHPLOT2_BACKEND={cuda,sycl} toggle was retired in slice 9 once the
-# CUDA-native wrapper TUs (T*OffsetsCuda.cu, PipelineKernelsCuda.cu)
-# were deleted. AdaptiveCpp is now a hard build dependency.
 
 # AdaptiveCpp target autodetect — must run BEFORE find_package(AdaptiveCpp)
 # so the package config sees a non-empty target list. acpp errors on an
@@ -672,58 +713,7 @@ if(XCHPLOT2_HIP_RUNTIME_H)
     endif()
 endif()
 
-# pos2-chip dependency.
-#
-# FetchContent clones the pinned pos2-chip revision into this build's
-# dependency directory. Each build owns the checkout it can replace.
-# We use FetchContent rather than `git submodule` because pos2-gpu was
-# created with SHA-256 object format and the upstream pos2-chip repo
-# uses SHA-1 — git refuses to mix the two within a submodule.
-#
-# Devs hacking on pos2-chip locally can override the default by passing
-# -DPOS2_CHIP_DIR=/abs/path/to/pos2-chip on the cmake command line; the
-# fetch is then skipped entirely.
-# In-tree default. Override on the command line with
-# -DPOS2_CHIP_GIT_TAG=<sha> (the cache entry created by -D sticks across
-# reconfigures). We deliberately do NOT use `set(... CACHE STRING)` here:
-# CACHE STRING is no-op when the cache already has a value, so editing this
-# line and reconfiguring an existing build/ dir would silently keep the OLD
-# pin. The `if(NOT DEFINED ...)` guard lets a plain edit take effect on
-# reconfigure while still honouring user -D overrides.
-if(NOT DEFINED POS2_CHIP_GIT_TAG)
-    set(POS2_CHIP_GIT_TAG "077c692b51a32cde748e6a8f1ccefe5354c81fa8")
-endif()
-
-if(NOT DEFINED POS2_CHIP_DIR)
-    include(FetchContent)
-    FetchContent_Declare(
-        pos2_chip
-        GIT_REPOSITORY https://github.com/Chia-Network/pos2-chip
-        GIT_TAG        ${POS2_CHIP_GIT_TAG}
-        SOURCE_SUBDIR  ".no-cmakelists-here"   # suppress auto add_subdirectory
-    )
-    FetchContent_MakeAvailable(pos2_chip)
-    set(POS2_CHIP_DIR "${pos2_chip_SOURCE_DIR}")
-endif()
-
-if(NOT EXISTS "${POS2_CHIP_DIR}/src/pos/aes/AesHash.hpp")
-    message(FATAL_ERROR
-        "pos2-chip not found at ${POS2_CHIP_DIR}. "
-        "Either remove -DPOS2_CHIP_DIR to let CMake fetch it automatically, "
-        "or pass -DPOS2_CHIP_DIR=/abs/path/to/pos2-chip.")
-endif()
-message(STATUS "pos2-chip: ${POS2_CHIP_DIR}")
-
-# pos2-chip vendors FSE under lib/fse with its own CMakeLists.txt.
-# Bring it in so we can link against the same static lib pos2-chip uses.
-add_subdirectory("${POS2_CHIP_DIR}/lib/fse" "${CMAKE_BINARY_DIR}/fse" EXCLUDE_FROM_ALL)
-
-# Header-only pos2-chip include surface
-# Keep the upstream checkout intact. Its solver treats a statistical candidate
-# estimate as a hard cap; apply the growing-buffer fix to a build-local copy.
-set(_pos2_solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver")
-find_package(Git REQUIRED)
-include(cmake/PatchedHeaders.cmake)
+include(cmake/Pos2Chip.cmake)
 if(APPLE)
     # Darwin's linker rejects multiple definitions of these header functions.
     # Relative includes must all resolve to the patched AES implementation.
@@ -1068,71 +1058,7 @@ if(WIN32)
     x2_add_sycl_to_target(TARGET pos2_gpu_host SOURCES ${_xchplot2_host_sources})
 endif()
 
-# ----------------------------------------------------------------------------
-# pos2_keygen — Rust staticlib that wraps chia-rs (BLS + compute_plot_id_v2)
-# so the standalone plotter can derive v2 plot_ids + memos without the chia
-# Python toolchain.
-#
-# Built via cargo in keygen-rs/. We shell out to cargo from a custom_command
-# rather than taking the Corrosion dependency, to keep the build system
-# self-contained.
-# ----------------------------------------------------------------------------
-set(POS2_KEYGEN_CRATE_DIR "${CMAKE_SOURCE_DIR}/keygen-rs")
-set(POS2_KEYGEN_TARGET_DIR "${CMAKE_BINARY_DIR}/keygen-rs-target")
-set(POS2_KEYGEN_STATIC_LIB "${POS2_KEYGEN_TARGET_DIR}/release/${CMAKE_STATIC_LIBRARY_PREFIX}pos2_keygen${CMAKE_STATIC_LIBRARY_SUFFIX}")
-
-# Resolve `cargo` once, with HINTS for the rustup default install
-# location ($HOME/.cargo/bin). rustup writes its PATH entry to
-# ~/.bashrc / ~/.profile / ~/.cargo/env at install time, but a non-
-# login `ssh host "cmd"` shell doesn't source any of those — so a
-# CI-style invocation that ran `install-deps.sh` and then immediately
-# tried `cmake --build` from the same ssh session would otherwise
-# fail to find cargo on PATH. Using find_program with HINTS makes
-# the build pick up rustup's cargo regardless of shell login state.
-find_program(POS2_CARGO_EXECUTABLE cargo
-    HINTS "$ENV{HOME}/.cargo/bin"
-          "$ENV{CARGO_HOME}/bin"
-          "/root/.cargo/bin"
-    DOC "Path to the rustup-installed cargo")
-if(NOT POS2_CARGO_EXECUTABLE)
-    message(FATAL_ERROR
-        "xchplot2: cargo not found. Install Rust via rustup "
-        "(scripts/install-deps.sh handles this) and re-run cmake. "
-        "rustup's default install drops cargo at ~/.cargo/bin/cargo.")
-endif()
-
-# Collect the sources so CMake knows when to rebuild.
-file(GLOB_RECURSE POS2_KEYGEN_SRCS
-    "${POS2_KEYGEN_CRATE_DIR}/src/*.rs"
-    "${POS2_KEYGEN_CRATE_DIR}/Cargo.toml"
-    "${POS2_KEYGEN_CRATE_DIR}/Cargo.lock"
-)
-
-add_custom_command(
-    OUTPUT "${POS2_KEYGEN_STATIC_LIB}"
-    COMMAND ${CMAKE_COMMAND} -E env
-            CARGO_TARGET_DIR=${POS2_KEYGEN_TARGET_DIR}
-            ${POS2_CARGO_EXECUTABLE} build --release --locked --manifest-path=${POS2_KEYGEN_CRATE_DIR}/Cargo.toml
-    DEPENDS ${POS2_KEYGEN_SRCS}
-    WORKING_DIRECTORY "${POS2_KEYGEN_CRATE_DIR}"
-    COMMENT "cargo build --release (pos2_keygen Rust shim)"
-    VERBATIM
-)
-add_custom_target(pos2_keygen_build DEPENDS "${POS2_KEYGEN_STATIC_LIB}")
-
-add_library(pos2_keygen STATIC IMPORTED GLOBAL)
-set_target_properties(pos2_keygen PROPERTIES
-    IMPORTED_LOCATION "${POS2_KEYGEN_STATIC_LIB}"
-    INTERFACE_INCLUDE_DIRECTORIES "${POS2_KEYGEN_CRATE_DIR}/include"
-)
-add_dependencies(pos2_keygen pos2_keygen_build)
-
-# Rust staticlibs link in std, which needs these system libs at final link.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_libraries(pos2_keygen INTERFACE pthread dl m)
-elseif(WIN32)
-    target_link_libraries(pos2_keygen INTERFACE ws2_32 userenv bcrypt ntdll advapi32 dbghelp synchronization)
-endif()
+include(cmake/Keygen.cmake)
 
 # xchplot2_cli: the CLI dispatch logic as a static library, with the
 # entrypoint exported as `extern "C" int xchplot2_main(int, char**)`.
@@ -1197,79 +1123,7 @@ elseif(NOT APPLE)
 endif()
 target_link_options(xchplot2 PRIVATE ${_xchplot2_multiple_definitions})
 
-# Ordinary grouped construction and shared compute are part of the installed
-# Linux and Windows CLI. Only the GPU adapter needs AdaptiveCpp; the controller, codecs and
-# network services use the native host compiler, like pos2_gpu_host.
-if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
-    find_package(Threads REQUIRED)
-    include(cmake/GroupPlotter.cmake)
-    pos2_grow_prepare("${POS2_CHIP_DIR}" _pos2_grow_include)
-    include(cmake/ComputePool.cmake)
-    pos2_pool_targets("${POS2_CHIP_DIR}" "${_pos2_grow_include}")
-
-    add_library(xchplot2_group_gpu OBJECT src/host/GroupGpu.cpp)
-    x2_add_sycl_to_target(TARGET xchplot2_group_gpu SOURCES src/host/GroupGpu.cpp)
-    target_compile_features(xchplot2_group_gpu PRIVATE cxx_std_20)
-    target_link_libraries(xchplot2_group_gpu PRIVATE pos2_gpu_host)
-    target_compile_definitions(xchplot2_compute_worker_host PRIVATE GROW_GPU_BACKEND=1)
-    target_link_libraries(xchplot2_compute_worker_host PRIVATE pos2_gpu_host pos2_keygen)
-
-    add_library(xchplot2_groups STATIC src/host/GroupPlotter.cpp src/host/ComputeSession.cpp
-        $<TARGET_OBJECTS:xchplot2_group_gpu>)
-    target_compile_features(xchplot2_groups PRIVATE cxx_std_20)
-    target_compile_definitions(xchplot2_groups PRIVATE
-        XCHPLOT2_GROUP_COMMANDS=1 GROW_GPU_BACKEND=1 GROW_POOL_NETWORK=1)
-    target_include_directories(xchplot2_groups BEFORE PRIVATE
-        "${_pos2_grow_include}" "${POS2_CHIP_DIR}/src" "${POS2_CHIP_DIR}/src/plot"
-        ${_xchplot2_cuda_include})
-    target_link_libraries(xchplot2_groups PUBLIC xchplot2_compute_worker_host pos2_gpu_host pos2_keygen Threads::Threads)
-    pos2_grow_identity(xchplot2_groups "${POS2_CHIP_DIR}" GPU NETWORK)
-    target_sources(xchplot2_cli PRIVATE tools/xchplot2/group_options.cpp tools/xchplot2/group_commands.cpp
-        tools/xchplot2/compute_broker.cpp tools/xchplot2/compute_worker.cpp tools/xchplot2/compute_commands.cpp
-        tools/xchplot2/compute_membership.cpp tools/xchplot2/compute_status.cpp tools/xchplot2/compute_pairing.cpp)
-    if(WIN32)
-        target_sources(xchplot2_cli PRIVATE tools/xchplot2/compute_service_windows.cpp)
-        target_link_libraries(xchplot2_cli PUBLIC taskschd oleaut32 uuid)
-    else()
-        target_sources(xchplot2_cli PRIVATE tools/xchplot2/compute_service.cpp)
-    endif()
-    target_compile_definitions(xchplot2_cli PRIVATE
-        XCHPLOT2_GROUP_COMMANDS=1 GROW_GPU_BACKEND=1 GROW_POOL_NETWORK=1)
-    target_link_libraries(xchplot2_cli PUBLIC xchplot2_groups)
-
-    # Cargo links the same archives and exact TLS libraries selected by CMake.
-    file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/group-link.txt"
-        CONTENT "$<TARGET_FILE:OpenSSL::SSL>\n$<TARGET_FILE:OpenSSL::Crypto>\n")
-    include(cmake/GroupTests.cmake)
-    pos2_group_tests("${POS2_CHIP_DIR}" "${_pos2_grow_include}")
-    foreach(target ${pos2_group_hash_tests}
-                   xchplot2_compute_worker_test xchplot2_compute_worker_client_test compute_compatibility_test)
-        if(TARGET ${target})
-            target_link_libraries(${target} PRIVATE pos2_keygen)
-        endif()
-    endforeach()
-    add_executable(xchplot2_group_gpu_packed_test tools/parity/group_gpu_packed_test.cpp)
-    x2_add_sycl_to_target(TARGET xchplot2_group_gpu_packed_test
-        SOURCES tools/parity/group_gpu_packed_test.cpp)
-    target_compile_features(xchplot2_group_gpu_packed_test PRIVATE cxx_std_20)
-    target_include_directories(xchplot2_group_gpu_packed_test PRIVATE src "${POS2_CHIP_DIR}/src")
-    set_target_properties(xchplot2_group_gpu_packed_test PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
-    target_link_libraries(xchplot2_compute_pool_owner_test PRIVATE pos2_keygen)
-    foreach(target xchplot2_compute_worker xchplot2_compute_pool_codec_test xchplot2_compute_pool_owner_test
-                   compute_compatibility_test compute_compatibility_compatible compute_compatibility_generation
-                   compute_compatibility_task compute_compatibility_codec compute_compatibility_representation)
-        if(NOT TARGET ${target})
-            continue()
-        endif()
-        target_sources(${target} PRIVATE $<TARGET_OBJECTS:xchplot2_group_gpu>)
-        if(XCHPLOT2_BUILD_CUDA)
-            target_sources(${target} PRIVATE $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
-        endif()
-        target_link_libraries(${target} PRIVATE pos2_gpu_host)
-        target_link_options(${target} PRIVATE ${_xchplot2_multiple_definitions})
-    endforeach()
-endif()
+include(cmake/GroupTargets.cmake)
 
 # Standalone low-level runners remain available for the reference and recovery
 # harnesses. They are not required to install or use the public CLI commands.
@@ -1782,8 +1636,4 @@ target_link_libraries(gpu_solver_filter_parity PRIVATE pos2_gpu_host Threads::Th
 include(cmake/HostTests.cmake)
 include(cmake/RegisterTests.cmake)
 
-# Archive packaging is opt-in; ordinary builds need no release tooling.
-option(XCHPLOT2_PACKAGE "Configure binary release packaging" OFF)
-if(XCHPLOT2_PACKAGE)
-    include(cmake/Packaging.cmake)
-endif()
+include(cmake/Install.cmake)

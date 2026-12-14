@@ -1,6 +1,7 @@
 #pragma once
 #include "host/DashboardAppearance.hpp"
 #include "host/GroupFarmPace.hpp"
+#include "host/GroupScratchBudget.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -17,7 +18,9 @@
 #include <utility>
 #include <vector>
 
-namespace group_grow { struct FarmingProfile; struct WorkerConfig; struct WorkerTaskAdmission; struct ProgressRegistry; class DiskIoGovernor; struct WorkerIdentityReservation; class DashboardTerminal; class DashboardJob; }
+namespace group_grow { struct FarmingProfile; struct WorkerConfig; struct WorkerTaskAdmission; struct ProgressRegistry; class DiskIoGovernor; struct WorkerIdentityReservation; class DashboardTerminal; class DashboardJob; class DashboardWeb; }
+
+namespace group_grow::pool { struct WorkerHardware; }
 
 namespace pos2gpu {
 inline std::vector<std::string> farming_alternative_names(std::string const& requested)
@@ -62,6 +65,7 @@ struct GroupComputeOptions
     std::shared_ptr<group_grow::WorkerIdentityReservation> compute_worker_reservation;
     std::function<void()> compute_admit_session;
     std::function<void(group_grow::WorkerConfig const&)> compute_admit_worker;
+    std::function<void(std::string const&, group_grow::pool::WorkerHardware const&)> compute_admit_remote;
     std::function<void(group_grow::WorkerTaskAdmission const&)> compute_admit_task;
     std::string pool_offer_backend = "cpu", pool_output = "auto";
     std::vector<GroupLocalDevice> automatic_devices;
@@ -83,6 +87,7 @@ struct GroupOptions : GroupComputeOptions
     group_grow::DashboardAppearanceOptions appearance;
     std::chrono::steady_clock::time_point command_started = std::chrono::steady_clock::now();
     std::shared_ptr<group_grow::DashboardTerminal> dashboard;
+    std::shared_ptr<group_grow::DashboardWeb> web;
     std::shared_ptr<group_grow::DashboardJob> dashboard_job;
     std::shared_ptr<group_grow::ProgressRegistry> parent_progress;
     std::function<bool()> cancelled;
@@ -100,10 +105,12 @@ struct GroupOptions : GroupComputeOptions
     bool chia_root_set = false, chia_executable_set = false, farming_profile_set = false;
     bool deferred_reader_selection = false;
     std::optional<uint64_t> replot_delete_ahead_bytes; // automatic when unset, replacement-first when zero
+    std::string replot_objective = "balanced";
     std::vector<std::filesystem::path> replot_source_roots, replot_exclude_roots;
     uint64_t replot_max_source_files = 0, replot_max_source_bytes = 0;
     bool replot_status = false, replot_revalidate = false;
-    bool status_watch = false, status_inspect = false, status_live = false;
+    bool status_watch = false, status_inspect = false, status_live = false, status_web = false;
+    std::filesystem::path status_web_directory;
     uint64_t status_timeout_ms = 5000;
     std::string farm_action;
     std::string farming_alternative;
@@ -141,6 +148,13 @@ struct GroupOptions : GroupComputeOptions
     bool max_ram_set = false, workers_set = false, device_set = false;
     uint64_t max_ram_limit = 0;
     uint64_t capacity = 0, headroom = 64 * 1024 * 1024, temporary_capacity = 0;
+    std::shared_ptr<group_grow::ScratchWriteBudget> scratch_writes;
+    bool scratch_unlimited = false;
+    std::string scratch_write_setting() const
+    {
+        if (scratch_unlimited) return "unlimited";
+        return scratch_writes ? scratch_writes->setting() : std::string{};
+    }
     uint64_t window = 16 * 1024 * 1024, workers = 0, batch = 65535, max_members = 65535;
     uint64_t group_members = 0, max_groups = UINT64_MAX, max_total_members = UINT64_MAX;
     static constexpr uint64_t default_checkpoint_bytes = 256ull * 1024 * 1024;
@@ -169,6 +183,7 @@ struct GroupOptions : GroupComputeOptions
     bool window_set = false, checkpoint_set = false, generation_overlap_auto = true;
     bool backend_set = false;
     bool resume = false, group_auto = false, plan_only = false, directory_farm = false, metadata_only = false, assess_jobs = false;
+    bool compare = false;
     bool resume_set = false;
     bool calibrate = false, calibration_worker = false;
     bool replot_proof_worker = false, replot_structure_worker = false, replot_content_check = false;
@@ -179,6 +194,8 @@ struct GroupOptions : GroupComputeOptions
     uint64_t protected_gpu_bytes = 0;
     bool inventory = false;
     bool extend = false, update = false, cancel_update = false, allow_missing = false;
+    bool repair_only = false;
+    std::filesystem::path repair_damaged;
     bool capacity_set = false, headroom_set = false, group_members_set = false, max_groups_set = false, max_total_members_set = false;
     std::optional<std::string> farming_reader, farming_objective;
     std::optional<uint64_t> farming_cores, farming_lookup_workers, farming_memory, farming_index_cache, farming_filter_bits, farming_future_filter_bits, farming_deadline_ms, farming_chain_us, farming_index_ns;
@@ -193,9 +210,14 @@ struct GroupOptions : GroupComputeOptions
     std::map<std::string, std::string> compute_settings;
     std::optional<GroupComputeOptions> compute_requested;
     bool reviewed_fill_pool = false; // The saved migration reserves shared compute.
+    bool automatic_replot_pool = false; // New direct review, before a saved policy exists.
     bool retry_unpooled_generation = false; // This ordinary fill can retry with its original local budget.
     uint64_t compute_reserved_ram = 0;
     std::string compute_requested_backend;
+    // Protected construction reserves the local CPU. The broker can still
+    // select a GPU on an independent worker for an automatic request.
+    std::string const& compute_backend() const
+    { return compute_admit_remote && compute_requested_backend == "auto" ? compute_requested_backend : backend; }
 };
 
 // Resolve saved plotting sources and local offers before validating the job budget.

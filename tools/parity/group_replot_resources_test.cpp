@@ -16,6 +16,56 @@ Demand service(std::string resource, uint64_t work = 100)
 { Demand d; d.resource = std::move(resource); d.required_units = 1; d.work_us = work; d.period_us = 10000000; d.deadline_us = 1000000; d.bounded = true; return d; }
 Demand memory(uint64_t amount)
 { Demand d; d.resource = "ram"; d.transient_units = amount; d.bounded = true; return d; }
+void replot_worker_availability()
+{
+    NativeRequest request;
+    NativeEnvelope native;
+    native.host = "plotter";
+    request.backend = "cpu";
+    auto timing = [&](bool automatic)
+    {
+        std::ostringstream out;
+        replot_compute_scope(out, request, native, automatic);
+        return out.str();
+    };
+    auto const initial = timing(true), local = timing(false);
+    require(initial != local, "the automatic preview borrowed a local-only history");
+    require(replot_worker_loss(request, native, false).mode == ReplotWorkerLoss::Mode::local &&
+        replot_worker_loss(request, native, true).mode == ReplotWorkerLoss::Mode::automatic,
+        "local and fresh automatic migration previews must distinguish the pool");
+    request.compute_enabled = true;
+    request.backend = "gpu";
+    native.compute_broker_host = "other";
+    auto worker = [&](std::string host, uint64_t kinds)
+    {
+        auto& executor = native.compute_workers.emplace_back();
+        executor.host = std::move(host);
+        executor.allowed_kinds = kinds;
+    };
+    worker("plotter", compute_generate_cpu);
+    worker("helper", compute_encode);
+    worker("worker", compute_generate_gpu);
+    worker("worker", compute_generate_gpu);
+    auto risk = replot_worker_loss(request, native, false);
+    require(!risk.local_generation && risk.remote_broker && risk.generation_hosts == 1,
+        "two GPUs on a single host and a separate encoder do not protect GPU generation from a host loss");
+    native.compute_broker_host = native.host;
+    auto const before = timing(false);
+    worker("second", compute_generate_gpu);
+    require(before != timing(false), "a new reviewed worker retained the old migration estimate");
+    risk = replot_worker_loss(request, native, false);
+    require(risk.generation_hosts == 2 && !risk.remote_broker, "independent reviewed generators were lost");
+    request.backend = "cpu";
+    require(replot_worker_loss(request, native, false).local_generation, "local CPU offer is available");
+    native.adaptive_remote_workers = true;
+    native.compute_broker_identity = "enrolled";
+    require(timing(false) == initial, "a fresh automatic migration cannot find the enrolled run");
+    request.compute_enabled = false;
+    require(timing(false) == local, "a local recovery used the saved pool's timings");
+    request.compute_enabled = true;
+    require(replot_worker_loss(request, native, false).mode == ReplotWorkerLoss::Mode::automatic,
+        "a saved adaptive replot retains its local CPU fallback");
+}
 void replot_predelete_selection()
 {
     auto const candidate = [](size_t) { return ReplotPredeleteCandidate{32, true}; };
@@ -143,6 +193,61 @@ void replot_actionable_ranking()
 void replot_source_mapping()
 {
     using namespace controller;
+    std::array<ReplotOpening, 4> opening{{{0, 16, true, 50}, {32, 16, false, 10}, {24, 16, true, 20}, {48, 16, false, 15}}};
+    using Order = std::array<size_t, 4>;
+    auto sequence = [&](std::string_view objective)
+    {
+        auto drives = opening;
+        Order order{0, 1, 2, 3};
+        auto exchange = [&](size_t a, size_t b) { std::swap(order[a], order[b]); };
+        require(order_replot_drives(drives, objective, exchange), "drive order did not change");
+        for (size_t i = 0; i < order.size(); ++i)
+            require(drives[i].room == opening[order[i]].room, "the physical drive and its reservation diverged");
+        require(!order_replot_drives(drives, objective, exchange), "ties changed the ranked order");
+        return order;
+    };
+    require(sequence("balanced") == Order{1, 2, 3, 0} && sequence("fastest") == Order{2, 3, 1, 0} &&
+        sequence("continuity") == Order{3, 1, 2, 0} && sequence("efficient") == Order{2, 3, 1, 0},
+        "drive ordering ignored space or stopped applying the objective after the first destination");
+    require(opening[0].explain("fastest").find("space estimate") != std::string::npos &&
+        opening[2].explain("fastest").find("drive type") != std::string::npos,
+        "opening reason claimed measured writes without a qualifying drive");
+    opening[2].write_samples = 3;
+    require(opening[2].explain("fastest").find("3 recent publications") != std::string::npos &&
+        opening[2].explain("efficient").find("same filesystem") != std::string::npos,
+        "opening reason lost the active objective or its evidence");
+    {
+        // Both drives are full. The only old plot on A exceeds the cap.
+        // Start on B with one eligible file, then cover A after readiness.
+        ReplotInputs full;
+        auto& review = full.review;
+        review.farm.headroom = 0;
+        review.reclaim_before_bytes = 100;
+        for (auto name : {"A", "B"})
+        {
+            review.farm.directories.emplace_back().filesystem = name;
+            review.space.push_back({8, 0, 0, 0, 8});
+            auto& plot = full.inventory.plots.emplace_back();
+            plot.root = full.inventory.roots.size();
+            full.inventory.roots.emplace_back().storage.filesystem = name;
+            plot.identity.allocated_bytes = plot.root ? 100 : 144;
+        }
+        review.batches = {{0, 0, 0, 0, 100}, {1, 0, 0, 0, 100}};
+        map_replot_sources(review, full.inventory, {0, 1}, 16 * mib, {}, nullptr, false);
+        require(!replot_prefix_capacity(full).empty(), "the oversized source was retired above the cap");
+        std::array<ReplotOpening, 2> drives{{{0, 100, true, 50}, {0, 100, true, 10}}};
+        drives[1].early_credit = 100;
+        order_replot_drives(drives, "fastest", [&](size_t a, size_t b) {
+            std::swap(review.farm.directories[a], review.farm.directories[b]);
+            std::swap(review.space[a], review.space[b]);
+        });
+        map_replot_sources(review, full.inventory, {0, 1}, 16 * mib, {}, nullptr, false);
+        std::vector<std::vector<uint64_t>> retire;
+        require(review.farm.directories.front().filesystem == "B" && review.sources.front() == 1 &&
+            replot_prefix_capacity(full, {}, {}, &retire).empty() && retire.size() == 2 &&
+            retire.front().size() == 1 && retire.back().empty() && review.reclaim_before_bytes == 100,
+            "a faster drive without opening credit blocked a feasible rolling replacement");
+    }
     ReplotInputs input; FarmingDirectory destination; destination.filesystem = "shared";
     input.review.farm.directories = {destination, destination}; input.review.farm.headroom = 0;
     input.review.space = {{4096, 0, 0, 0, 8}, {4096, 0, 0, 0, 8}};
@@ -210,6 +315,89 @@ void replot_source_mapping()
     map_replot_sources(locality.review, locality.inventory, {0, 1, 2}, 16 * mib);
     require(!locality.review.batches[0].sources && locality.review.batches[1].sources == locality.inventory.plots.size(),
         "source mapping ignored available same-filesystem replacement locality");
+    auto rolling = locality;
+    rolling.review.reclaim_before_bytes = 0;
+    rolling.review.space[1].free_bytes = 136; // 128 usable, needs 64 more.
+    std::vector<std::vector<uint64_t>> early;
+    std::vector<uint64_t> spare;
+    require(!replot_prefix_capacity(rolling).empty(), "full drive unexpectedly fit without the spare");
+    map_replot_sources(rolling.review, rolling.inventory, {0, 1, 2}, 16 * mib, {}, nullptr, false);
+    require(rolling.review.batches[0].sources == 2 && rolling.review.batches[1].sources == 1 &&
+        replot_prefix_capacity(rolling, {}, {}, &early, {}, &spare).empty() && early.size() == 2 && early[0].empty() && early[1].empty(),
+        "a spare drive did not open the next drive with confirmed replacements alone");
+    rolling.review.farm.directories[0].layout.total_members = 11;
+    rolling.review.farm.directories[1].layout.total_members = 7;
+    auto forecast = replot_projection(rolling, early, spare, {});
+    require(forecast.early == 0 && forecast.cross_drive == 2 && forecast.workspace == 32,
+        "the replot preview disagrees with the capacity simulation");
+    require(!forecast.peak_step && !forecast.peak_early_group,
+        "a spare with no early retirements reported space awaiting replacement");
+    {
+        auto const& sources = rolling.review.sources;
+        std::vector<std::vector<uint64_t>> per_group{{sources[0], sources[1]}, {sources[2]}};
+        auto const upfront = replot_projection(rolling, per_group, spare, {});
+        require(upfront.early_bytes == 320 && upfront.peak_step == 2 && upfront.peak_early_group == 256 &&
+            upfront.exposure(320, 288).find("step 2") != std::string::npos,
+            "sequential coverage treated all early retirements as simultaneous");
+    }
+    auto const& dependencies = forecast.dependencies;
+    require(dependencies.size() == 2 && dependencies.at("other").groups == 1 && dependencies.at("other").sources == 0 &&
+        dependencies.at("other").indirect == 1 && dependencies.at("other").first_shortage == 2 &&
+        dependencies.at("other").shortage_bytes == 64 && !dependencies.at(root.storage.filesystem).indirect &&
+        dependencies.at(root.storage.filesystem).groups == 2 && dependencies.at(root.storage.filesystem).sources == 3 &&
+        dependencies.at(root.storage.filesystem).first == 1,
+        "replot drive-loss projection omitted a cross-drive source or counted a group twice");
+    require(forecast.handoffs.size() == 2 && forecast.handoffs[0].old_left == 1 &&
+        forecast.handoffs[0].ready_members == 11 && forecast.handoffs[0].released_elsewhere == 2 &&
+        forecast.handoffs[1].old_left == 0 && forecast.handoffs[1].ready_members == 18,
+        "the replot rehearsal lost the spare's confirmed replacement capacity");
+    {
+        // The spare releases space on B, which in turn releases space on C.
+        // A second folder on B can still use the room skipped by that outage.
+        ReplotInputs chain;
+        auto& review = chain.review;
+        review.farm.headroom = 0;
+        for (auto name : {"spare", "B", "C", "B"})
+        {
+            review.farm.directories.emplace_back().filesystem = name;
+            review.space.push_back({0, 0, 0, 0, 8});
+        }
+        review.space[0].free_bytes = 108;
+        review.space[1].free_bytes = review.space[3].free_bytes = 76;
+        review.space[2].free_bytes = 8;
+        review.sources = {0, 1};
+        review.batches = {{0, 0, 0, 1, 100}, {1, 0, 1, 1, 100}, {2, 0, 2, 0, 75},
+            {2, 1, 2, 0, 25}, {3, 0, 2, 0, 60}};
+        for (auto name : {"B", "C"})
+        {
+            auto& plot = chain.inventory.plots.emplace_back();
+            plot.root = chain.inventory.roots.size();
+            chain.inventory.roots.emplace_back().storage.filesystem = name;
+            plot.identity.allocated_bytes = 100;
+        }
+        ReplotFileCapacity blocks;
+        chain.inventory.plots[0].identity.allocated_bytes = 144;
+        blocks.reclaim.observe(0, 144, 100);
+        auto outages = [&] {
+            auto const reasons = replot_prefix_capacity(chain, {}, {}, &early, blocks, &spare);
+            if (!reasons.empty()) throw std::runtime_error("invalid outage fixture " + reasons.front());
+            return replot_projection(chain, early, spare, blocks).dependencies;
+        };
+        auto const loss = outages();
+        require(loss.at("spare").indirect == 3 && loss.at("spare").first_shortage == 2 &&
+            loss.at("spare").shortage_bytes == 40 && loss.at("B").indirect == 2 &&
+            loss.at("C").indirect == 0, "replot outages lost a handoff, counted shared blocks or spent skipped output twice");
+        review.space[1].free_bytes = review.space[3].free_bytes = 176;
+        require(!outages().at("spare").indirect, "removing an unnecessary credit held an independently funded group");
+    }
+    ReplotFileCapacity shared;
+    shared.reclaim.observe(0, 32, 0);
+    require(!replot_prefix_capacity(rolling, {}, {}, nullptr, shared).empty(), "shared blocks funded the next replacement");
+    map_replot_sources(rolling.review, rolling.inventory, {0, 1, 2}, 16 * mib, {}, nullptr, false, {}, {}, shared.reclaim);
+    require(rolling.review.batches[0].sources == 3 && replot_prefix_capacity(rolling, {}, {}, nullptr, shared).empty(),
+        "the spare did not account for retained shared blocks");
+    rolling.review.space[0].free_bytes = 8;
+    require(!replot_prefix_capacity(rolling).empty(), "a future retirement funded the spare's own replacement");
 
     auto resources = input; resources.review.farm.directories[0].filesystem = "output-a";
     resources.review.farm.directories[1].filesystem = "output-b"; resources.review.reclaim_before_bytes = 1;
@@ -441,6 +629,7 @@ void pace_admission()
 int main() try
 {
     pace_admission();
+    replot_worker_availability();
     replot_predelete_selection();
     replot_actionable_ranking();
     replot_source_mapping();
@@ -1345,6 +1534,11 @@ int main() try
         auto maximum = request; maximum.ram_bytes = 32 * mib; maximum.adaptive_resources = true;
         auto const high = replot_local_resources(adaptive, maximum, 64 * mib, cpus);
         auto const low = replot_local_resources(adaptive, maximum, 24 * mib, cpus);
+        require(replot_live_ram(16 * mib + 1, 64 * mib, 16 * mib) == 16 * mib + 1 &&
+            replot_live_ram(18 * mib, 64 * mib, 16 * mib) == 17 * mib &&
+            replot_live_ram(32 * mib, 64 * mib, 16 * mib) == 28 * mib &&
+            replot_live_ram(4096 * mib, 32768 * mib, 16 * mib) == 3072 * mib,
+            "live RAM fluctuation reserve either consumed a required member or failed to leave bounded headroom");
         require(high.ram_bytes == maximum.ram_bytes && low.ram_bytes < high.ram_bytes && low.ram_bytes >= 16 * mib,
             "fresh lower and higher headroom did not adapt the native allocation");
         auto selected = maximum; selected.ram_bytes = low.ram_bytes;

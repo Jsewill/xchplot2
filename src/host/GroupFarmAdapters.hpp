@@ -1201,45 +1201,37 @@ class TargetServices
     void pool_route()
     {
         if (!pool_key_.empty()) { pool.mode = "og-public-key-route"; pool_mode = pool.mode; return; }
-        auto response = session_.rpc(AdapterOperation::farmer_pool_state); auto const& pools = inventory_detail::required_field(response, "pool_state");
-        require(pools.kind == Json::array, "target farmer pool-state view is not an array");
-        bool selected = false; TargetPoolState observed;
-        for (auto const& row : pools.items)
-        {
-            session_.running(); auto const id = hex_string(inventory_detail::required_field(row, "p2_singleton_puzzle_hash"), 32);
-            if (id != pool_hash_) continue;
-            require(!selected, "target farmer reports duplicate pool-contract routes"); selected = true;
-            auto const& config = inventory_detail::required_field(row, "pool_config");
-            require(hex_string(inventory_detail::required_field(config, "p2_singleton_puzzle_hash"), 32) == id, "target farmer pool-contract route is inconsistent");
-            observed.pool_url = inventory_detail::string(config, "pool_url");
-            inventory_detail::bounded_text(observed.pool_url, 2048);
-            auto const* version = profile_detail::field(config, "version");
-            observed.version_reported = version != nullptr;
-            observed.protocol_version = version ? profile_detail::integer(*version) : 1;
-            require(observed.protocol_version == 1 || observed.protocol_version == 2, "target farmer reports an unsupported pooling protocol version");
-            // These are public pool route fields in both Plot NFT and
-            // RewardPuzzle v2. They identify the route, not the auth secret.
-            observed.launcher_id = hex_string(inventory_detail::required_field(config, "launcher_id"), 32);
-            observed.owner_public_key = hex_string(inventory_detail::required_field(config, "owner_public_key"), 48);
-            observed.target_puzzle_hash = hex_string(inventory_detail::required_field(config, "target_puzzle_hash"), 32);
-            observed.external = !observed.pool_url.empty();
-            observed.mode = observed.external ? "configured-external-pool" : "configured-self-pooling";
-            if (observed.external)
-            {
-                require(observed.pool_url.starts_with("https://") || (reviewed_network_ != "mainnet" && observed.pool_url.starts_with("http://")),
-                    "target farmer pool URL does not satisfy its network transport policy");
-                observed.difficulty = inventory_detail::integer(row, "current_difficulty");
-                observed.authentication_token_timeout = inventory_detail::integer(row, "authentication_token_timeout");
-                require(observed.difficulty && observed.authentication_token_timeout && observed.authentication_token_timeout <= 255,
-                    "target farmer has not initialized pool difficulty/authentication parameters");
-                // Upstream initializes difficulty from public pool_info. Its
-                // update schedule and counters do not attest registration or
-                // possession of a current v2 bearer token. No partial from a
-                // particular file, startup partial or arbitrary age is required.
-            }
-        }
-        require(selected, "target farmer has no configured route matching the supplied pool-contract hash. "
+        auto response = session_.rpc(AdapterOperation::farmer_pool_state);
+        auto const route = profile_detail::farmer_contract(response, pool_hash_, [&] { session_.running(); });
+        require(route.has_value(), "target farmer has no configured route matching the supplied pool-contract hash. "
             "Check the selected Plot NFT's Pool contract address in chia plotnft show on the wallet machine.");
+        auto const& row = route->row;
+        auto const& config = route->config;
+        TargetPoolState observed;
+        observed.pool_url = inventory_detail::string(config, "pool_url");
+        inventory_detail::bounded_text(observed.pool_url, 2048);
+        observed.version_reported = route->version.has_value();
+        observed.protocol_version = route->version.value_or(1);
+        // These are public pool route fields in both Plot NFT and
+        // RewardPuzzle v2. They identify the route, not the auth secret.
+        observed.launcher_id = hex_string(inventory_detail::required_field(config, "launcher_id"), 32);
+        observed.owner_public_key = hex_string(inventory_detail::required_field(config, "owner_public_key"), 48);
+        observed.target_puzzle_hash = hex_string(inventory_detail::required_field(config, "target_puzzle_hash"), 32);
+        observed.external = !observed.pool_url.empty();
+        observed.mode = observed.external ? "configured-external-pool" : "configured-self-pooling";
+        if (observed.external)
+        {
+            require(observed.pool_url.starts_with("https://") || (reviewed_network_ != "mainnet" && observed.pool_url.starts_with("http://")),
+                "target farmer pool URL does not satisfy its network transport policy");
+            observed.difficulty = inventory_detail::integer(row, "current_difficulty");
+            observed.authentication_token_timeout = inventory_detail::integer(row, "authentication_token_timeout");
+            require(observed.difficulty && observed.authentication_token_timeout && observed.authentication_token_timeout <= 255,
+                "target farmer has not initialized pool difficulty/authentication parameters");
+            // Upstream initializes difficulty from public pool_info. Its
+            // update schedule and counters do not attest registration or
+            // possession of a current v2 bearer token. No partial from a
+            // particular file, startup partial or arbitrary age is required.
+        }
         if (!pool.mode.empty())
         {
             auto previous = pool; previous.difficulty = observed.difficulty;

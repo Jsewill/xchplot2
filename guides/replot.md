@@ -27,11 +27,27 @@ which old files the job may replace and how much free space you have.
 | Replace plots from just one configured directory | `--replot-source-root /disk-a/plots`. A positional path adds to the inventory. |
 | Replace at most one old file | `--replot-max-source-files 1`. Use [output limits](#limit-a-replot-by-directory-or-file-count) separately. |
 
-If you want remote workers, [set up the pool](compute.md#start-the-pool-and-join-a-worker)
-**before** reviewing the migration. On a fresh installation, run
-`xchplot2 compute create` on the plotting machine and `xchplot2 compute join`
-on each worker. [Choose who can join](compute.md#set-enrollment-policy) before
-creating a pool on a shared network. A saved local review stays local.
+**Adding workers on a trusted LAN?** Start the replot, then run
+`xchplot2 compute join` on each extra machine. A fresh automatic job can
+start its own pool when it has enough memory to keep generating locally
+if every worker leaves. `plan --replot` shows when to expect a pool.
+Check **If a worker leaves** in the preview or the **Workers** tab.
+For a fixed pool, the preview counts the machines approved to generate
+members for your selected backend. Two GPUs on one machine count once.
+Keep a remote broker online even if local generation is allowed. The
+preview shows what the review permits. Free resources can change.
+Use `--compute off` to stay local. New pools accept workers by default.
+[Choose who can join](compute.md#set-enrollment-policy) before using a shared network.
+
+The automatic pool accepts workers with independent CPU, memory and GPU
+budgets on machines outside the job's farming and storage reservations.
+The controller checks a full-proof sample from **every** replacement
+group. This check adds time and cannot recover a file deleted early.
+Choosing structural or sampled verification, selecting devices explicitly,
+or supplying a saved inventory skips automatic pool creation.
+
+If you need a fixed set of workers or a saved review, [set up the pool](compute.md#start-the-pool-and-join-a-worker)
+**before** reviewing the migration. Existing jobs keep their saved policy.
 
 ### Preview or start the job
 
@@ -50,6 +66,76 @@ options here** or [run the saved review](#set-a-limit-on-early-deletion).
 ```bash
 xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 ```
+
+### Start with a spare drive
+
+Include the spare among the configured plot directories. To keep old
+plots in place until their replacements are ready, preview the job with
+`continuity` and use the same option when you start it.
+
+```bash
+xchplot2 plan --replot --replot-objective continuity
+xchplot2 fill --replot --replot-objective continuity -f FARMER_KEY -c POOL_ADDRESS
+```
+
+Check **First replacement** for the destination and why it was chosen.
+The number of files to delete before replacement should be zero with
+this policy. A new review can start on the spare and match replacements there to
+old files on another drive. Once those replacements pass the readiness
+checks, `fill` retires the assigned files and can use the released space
+for later groups. Leave the old files where they are. If no drive can
+start the sequence, the preview explains the space requirement.
+
+For a new job, the planner starts with drives that have room. Among
+full drives, it prefers those that can free enough space within your
+early-deletion limit. For example, if a 100 GiB limit fits a whole
+old plot on drive B but none on drive A, the planner can start on B.
+Once the farm recognizes the replacement, an old plot on A can retire.
+The full plan must still pass space and farming checks before plotting.
+
+Use `--replot-objective` to choose among drives with similar constraints.
+It applies throughout a new review. Resuming keeps the saved order.
+
+| Objective | How the planner chooses |
+|---|---|
+| `balanced` (default) | Keep ready drives in input order. For full drives, prefer a smaller shortfall. |
+| `continuity` | Require a replacement before deletion. Start with the most room left after the first reservation. |
+| `fastest` | Prefer higher write speeds based on [recent writes](scheduling.md) or the drive type, limited by the connection speed when known. |
+| `efficient` | Prefer drives with old plots to replace locally, then the most room left. |
+
+**Space awaiting replacement** shows the largest gap in the planned
+sequence, one group at a time. For example, if two groups each need an
+old 100 GiB plot removed first, the gap is 100 GiB when the first group
+is confirmed before the second starts. Parallel work can increase that
+gap up to the [early-deletion limit](#set-a-limit-on-early-deletion).
+The figures count old plot space still in place or covered by a confirmed
+replacement. They don't predict earnings or the size of new files.
+
+Check **Construction requirements** in the Resources view for the RAM to
+start one member and the largest external scratch reservation for one
+group. A larger batch can use more RAM. A scratch reservation measures
+space needed at once. Use [a write limit](fill.md#group-construction-on-your-filesystem)
+to cap the data written across all passes.
+
+When a [rolling scratch limit](fill.md#group-construction-on-your-filesystem)
+delays a replacement, `status` shows **Daily scratch limit**. Leave the
+controller running to retry automatically. The wait grants no extra
+permission to delete old plots.
+
+Add `-v` to see how many selected old files would remain and how many new
+members would be ready after each drive in the planned sequence. For
+each filesystem, the preview also shows the first step that needs it
+and how many groups use it for old files or replacements. Check the
+additional groups that would stall if that filesystem went offline.
+For example, a replacement on the spare can free space on drive B for
+the next group. Without the spare, that group may no longer fit on B.
+The preview reports where space would first run short and by how much.
+Live repairs, parallel work and missing drives can change the order. These
+counts don't estimate farming rewards. The completion date appears when
+the planner has a comparable completed migration, including the time spent
+waiting for the harvester. Local, automatic and fixed-pool runs have
+separate histories. The estimate for an automatic pool reflects the workers
+that participated last time. It can change if different workers join.
 
 ### Chia settings and defaults
 
@@ -102,6 +188,11 @@ established. Later, a missing drive waits while independent work can continue;
 resume through an available destination or the saved review.
 
 Use `xchplot2 status /disk-a/plots` to inspect the job before resuming.
+If the automatic pool is unavailable, use
+`xchplot2 fill /disk-a/plots --compute off` to finish locally. The saved
+plot identities and strict proof checks still apply. A job with a fixed
+resource profile keeps its reviewed worker requirements.
+
 While migration is incomplete, `--no-resume` and `--no-replot` stop the
 command without starting another job on that drive. If a new source limit,
 exclusion, confirmation setting or proof policy conflicts with the review,
@@ -118,16 +209,19 @@ described below.
 New jobs without a declared `farm_resources` profile use automatic conservative
 limits. The plotter caps construction at half the local CPU/RAM ceiling, leaves
 additional farming headroom, and reduces allocations when live memory is tight.
-`--workers` and `-M` can lower those limits. The default producer is CPU; an
-explicit GPU selection retains physical-device checks and leaves VRAM headroom.
-Enrolled workers are discovered through the existing shared-compute setup.
+`--workers` and `-M` can lower those limits. The default local producer uses
+the CPU. An explicit GPU selection retains physical-device checks and leaves
+VRAM headroom. Workers joining an automatic replot pool can use CPUs or GPUs.
 
-During execution, an independently capped health probe checks the synced full
-node, connected farmer/harvester and started solver. Unavailable or stale health
-observations pause work at a recoverable boundary. Local CPU/RAM pressure also
-pauses work. When the selected reader's existing log supplies fresh lookup
-times, slow responses throttle I/O and pause construction; no logging change is
-required. Healthy observations allow recovery. These controls do not establish
+If a replot pauses, check the reason in the terminal or the dashboard.
+Work resumes automatically after CPU load, free RAM and farming checks
+stabilize. Use `--verbose` for the resource identifier and measured limits.
+
+The health check looks for a synced full node, a connected farmer and
+harvester, and a running solver. Missing or stale observations pause work
+at a recoverable boundary. When the reader's existing log supplies fresh
+lookup times, slow responses throttle I/O and pause construction. You can
+keep the current logging settings. These controls do not establish
 a worst-case proof deadline, GPU preemption or future-filter guarantee. RPC
 health remains available when lookup timing is not exposed.
 
@@ -507,9 +601,11 @@ reconfigure the farmer, harvester, remote solver or their services.
 Migration chooses RAM and CPU allocations from current availability on fresh
 execution, resume and safe construction boundaries, within the reviewed
 envelope. An explicit `--max-host-ram`, `--workers` or offered compute limit remains a
-cap. Resource pressure waits for recovery or cancellation; it has no fixed
-overall retry deadline. Retained checkpoints keep their full memory and storage
-requirements until recovery can safely proceed.
+cap. If a fresh reading shows a RAM shortage, the pause message gives
+the shortfall, the available RAM and how much the step needed free at
+that point. You can free memory or leave `fill` running. It resumes
+automatically once readings stay within the limits. Retained checkpoints
+keep their memory and storage requirements until recovery can proceed.
 The reviewed envelope must also allow fresh observations after a restart while
 conservatively retaining the original arrivals until their removal is confirmed.
 The first complete target farming and full-proof cohort is reserved even when

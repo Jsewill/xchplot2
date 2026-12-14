@@ -4,6 +4,36 @@ Press **Enter** on an empty line during an interactive fill to open the
 dashboard. Press **q** to return to normal output and **Enter** to reopen it.
 In a second terminal, use `xchplot2 status DIR --tui` with a directory in the job.
 
+## Watch in a browser
+
+```bash
+xchplot2 status /mnt/farm/disk1 --web
+```
+
+Open the printed file path in a browser **on the same machine**. Leave
+the command running. The read-only page refreshes every five seconds.
+It uses the same status information as the terminal dashboard, including
+saved progress when no live owner is available. No network port opens.
+Use the section links to jump to a drive, a worker or the lookup table.
+Graphs show the latest owner readings. A gap means a reading is missing.
+The lookup table puts sources with overdue requests, slow lookups or
+incomplete logs first.
+
+To watch from another device, use a private share you can open on both
+machines. First check that the share is mounted, then run this on the plotter.
+
+```bash
+xchplot2 status /mnt/farm/disk1 --web-dir /mnt/private-share
+```
+
+On the other device, open the printed subfolder on the share and view
+`index.html` in a browser. Use an account with access to the plotter's
+private files. The page includes drive paths and worker names.
+
+Press **Ctrl-C** in the monitoring terminal to remove the temporary page.
+Plotting continues. If you connect over SSH, `status DIR --tui` lets you
+watch in the same terminal.
+
 ## Check whether plotting is progressing
 
 On the plotting machine, start with **1 Operations**. A durable member
@@ -14,8 +44,43 @@ the published count can stay still while the workers generate them.
 |---|---|
 | Is a file still being built? | **4 Plot activity** shows work in progress, waits and recent activity. |
 | Is the machine short of RAM or VRAM? | **2 Resources** shows readings and configured limits. |
-| Is the second machine helping? | **3 Workers** shows who has registered and who has delivered members. |
+| Is the second machine helping? | **3 Workers** shows who is registered, who delivered members and how much longer the job might take without a worker. |
 | Is a drive or the harvester holding things up? | **5 Farm** shows destinations. Press **o** for **Farm observations**. |
+| Do I need to intervene? | **6 Actions** lists current problems and waits. Press **Enter** to see the next step. |
+
+In **Operations**, compare the scheduled seconds per member with the
+modeled minimum. Open the row for the cost of each stage. Stages can
+overlap, so the longest one sets the minimum.
+
+In **Workers**, the rate and share cover up to the last minute with the
+current workers. A late delivery from a worker that left still counts
+toward the job total. **Est. time saved** estimates how much longer the
+scheduled work would take without that worker if the others kept their
+rates. It needs a measured schedule, at least four accepted members and
+another producer. **No modeled gain** can mean the drives already limit
+throughput.
+
+On Linux, **Resources** shows power for each GPU and CPU package with a
+readable sensor. Each reading covers the whole device, including farming
+and other apps. CPU readings use the change in energy between samples.
+If the kernel restricts access to a counter, plotting continues without it.
+Look for a thermal or power limit beside the clock speed. NVML numbers
+are NVIDIA driver indices. Run `xchplot2 devices -v` for plotter selectors.
+On AMD and Intel, a critical or emergency temperature alarm names the
+reporting sensor, such as `temp2`, and shows its temperature if available.
+A temperature alone doesn't establish throttling.
+Energy per member uses newly published work. Energy per TiB requires an
+exact byte count. A gap or a reset in the counter restarts the measurement.
+The estimate for the remaining work assumes the same workload. It covers
+only the device on that row. It excludes remote workers and other hardware.
+
+**Scratch use** shows the temporary data written during this run. Read
+**Scratch writes** for the share on each filesystem. Two directories on
+the same filesystem share a counter. After two new files, a fill with a
+known remaining workload can estimate further writes at the same rate.
+The estimate can change when drives join or the construction method
+changes. These are logical writes by xchplot2. The SSD's own write count
+also includes other applications. See [scratch limits](fill.md#group-construction-on-your-filesystem).
 
 During a replot, a published group may still be waiting for the harvester.
 **Completed** counts replacements that have finished the old-plot retirement
@@ -23,8 +88,11 @@ step. **Awaiting farm** counts published groups waiting for confirmation.
 **Delete ahead** shows how much of the job-wide allowance is in use.
 [Check a replot or pause it](replot.md#monitor-or-pause-a-migration)
 
-With many drives, check the top of **Farm** first. Offline drives and drives
-with missing groups take priority. If the dashboard cannot list every drive,
+With many drives, check the top of **Farm** first. Drives that need attention
+come first. When there's room, the map shows one symbol per listed drive in
+the same order. Look for `!` and open **6 Actions** for the next step. In
+the browser, select a numbered symbol to jump to that drive.
+If the dashboard cannot list every drive,
 use `xchplot2 status DIR --inspect` for a fresh check of the saved job.
 
 Select a row and press **Enter** for details. **Esc** takes you back.
@@ -83,7 +151,7 @@ activity. Press `2` there for the complete activity list. On a plotting host,
 the header names the current plotting stage, the number of stages running
 together, or the resource the plotter is waiting for. Press `1` for
 Operations, `2` for Resources, `3` for Workers, `4` for
-Plot activity or `5` for Farm. Tab cycles through these views. Resources
+Plot activity, `5` for Farm or `6` for Actions. Tab cycles through these views. Resources
 shows hardware readings and configured limits. Workers shows eligibility
 and deliveries. Plot activity groups current stages under **In progress**,
 explains blocked work under **Waiting** and lists assignments and publications
@@ -97,8 +165,13 @@ returns you to the same item when it is still present.
 ### Inspect destinations and lookup observations
 
 In Farm, press `d` for **Destinations**. Select a drive to see its observed,
-missing and planned groups and members. The ledger labels counts from disk
-inspection or saved progress. Press `o` for **Farm observations**. With a
+missing and planned groups and members. The map follows your selection.
+If the plotting screen says there are more drives, run
+`xchplot2 status DIR --tui` on a job directory for the full list. The
+observer uses saved progress when the live update covers only part of
+the farm. Add `--inspect` to check the files on disk.
+
+Press `o` for **Farm observations**. With a
 harvester log connected, each source has its own 30-second window. **95%
 within** shows the time by which 95% of its recorded lookups finished.
 **Late** counts completions over their deadline. A dash means the reading
@@ -151,6 +224,18 @@ The construction reason and the RAM and scratch forecasts describe the last
 construction choice.
 
 ### Find a resource bottleneck
+
+In **Operations**, look for **Limiting resource** and open it for a
+suggested next step. **Schedule** compares the planned rate with the
+fastest rate the measured stages would allow if they overlapped perfectly.
+For example, a schedule of 2 s/member with a minimum of 1.5 s/member
+reaches 75% of that modeled rate.
+
+In **Resources**, each **Model** bar shows how much of the scheduled
+time that stage needs. The longest bar sets the minimum. Select it and
+press **Enter** for seconds per member. Stages can overlap, so their
+percentages can add up to more than 100%. These rows need a complete
+schedule for the remaining work and disappear while pacing.
 
 Resources shows owner CPU and resident memory. On Linux it also samples
 physical disks and interfaces and reads GPU activity where the driver

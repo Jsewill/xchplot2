@@ -379,6 +379,9 @@ void summaries()
                 joined = codec.combine(joined, codec.summary(chunk, 1), member.front(), chunk);
             }
             auto encoded = copy(codec.encode(chunk, {}, 0, regions));
+            auto const edges = codec.endpoints(chunk, {encoded, uint16_t(members.size())});
+            require(edges.first == members.front().front() && edges.second == members.back().back(),
+                    "staged contribution endpoints differ from the original members");
             require(codec.summary(chunk, uint16_t(members.size())) == joined,
                     "additive summary differs from joined canonical chunk");
             require(ChunkCodec::fresh_summary(k, chunk, regions) == joined,

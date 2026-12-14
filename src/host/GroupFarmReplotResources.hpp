@@ -7,11 +7,76 @@
 #include "host/GroupOptions.hpp"
 #include "host/ComputeSession.hpp"
 #include "host/GroupStorage.hpp"
+#include <iomanip>
 #include <type_traits>
-#include "gpu/SyclDeviceList.hpp"
+#include "gpu/GpuDeviceList.hpp"
 
 namespace group_grow::farm
 {
+// Use only the reviewed physical bindings. A worker slot or a second
+// graphics card on the same host cannot survive the loss of that host.
+struct ReplotWorkerLoss
+{
+    enum class Mode { local, automatic, reviewed };
+    Mode mode = Mode::local;
+    size_t generation_hosts = 1;
+    bool local_generation = true, remote_broker = false;
+
+    std::string describe() const
+    {
+        if (mode == Mode::automatic) return "The local CPU can continue if every remote worker leaves. Completion may take longer.";
+        if (mode == Mode::local) return "Generation is local. No remote worker is required.";
+        std::string result;
+        if (!generation_hosts)
+            result = "No approved host can generate members. Check the worker requirements in the saved review.";
+        else if (local_generation)
+            result = "The review allows local generation if remote workers leave.";
+        else if (generation_hosts == 1)
+            result = "Only one remote host can generate members under this review. Restore it before resuming if it goes offline.";
+        else
+            result = std::to_string(generation_hosts) + " remote hosts are approved for generation. If one leaves, the others still need free resources.";
+        if (remote_broker) result += " Keep the remote broker online.";
+        return result;
+    }
+};
+inline bool automatic_replot_workers(NativeRequest const& request, NativeEnvelope const& native, bool fresh_pool)
+{
+    // A fresh automatic plan deliberately does not enroll the local pool.
+    // Both the preview and the saved adaptive policy require a CPU fallback.
+    return fresh_pool || (request.compute_enabled && native.adaptive_remote_workers);
+}
+inline ReplotWorkerLoss replot_worker_loss(NativeRequest const& request, NativeEnvelope const& native, bool automatic)
+{
+    if (automatic_replot_workers(request, native, automatic)) return {ReplotWorkerLoss::Mode::automatic};
+    if (!request.compute_enabled) return {};
+    std::set<std::string_view> hosts;
+    for (auto const& worker : native.compute_workers)
+        if (worker.allowed_kinds & request.generation_kind()) hosts.insert(worker.host);
+    return {ReplotWorkerLoss::Mode::reviewed, hosts.size(), hosts.contains(native.host), native.compute_broker_host != native.host};
+}
+
+// A read-only automatic preview has no broker identity yet. Match the
+// policy, not that temporary difference. A deliberately local restart and
+// a fixed pool with different reviewed grants need separate timing evidence.
+inline void replot_compute_scope(std::ostream& scope, NativeRequest const& request,
+    NativeEnvelope const& native, bool automatic)
+{
+    scope << " producer " << std::quoted(request.backend) << ' ' << std::quoted(request.engine)
+          << ' ' << request.cpu_threads << ' ' << request.gpu_bytes << ' ' << request.batch_members;
+    if (automatic_replot_workers(request, native, automatic))
+        scope << " automatic";
+    else if (!request.compute_enabled)
+        scope << " local";
+    else
+    {
+        scope << " reviewed " << std::quoted(native.compute_broker_identity) << ' ' << request.compute_codec_ram_bytes;
+        for (auto const& worker : native.compute_workers)
+            scope << '\n' << std::quoted(worker.tls_identity) << ' ' << std::quoted(worker.host) << ' '
+                  << std::quoted(worker.gpu_identity) << ' ' << worker.allowed_kinds << ' ' << worker.slots
+                  << ' ' << worker.host_bytes << ' ' << worker.cpu_threads << ' ' << worker.gpu_bytes;
+    }
+}
+
 struct ReplotSupervision
 {
     // The controller's bounded retained/working ledger, plus one separately
@@ -158,6 +223,14 @@ inline ReplotMemoryObservation replot_memory_observation()
     result.available_bytes = profile_detail::available_memory(); auto const after = owned();
     if (before && after) result.owned_resident_bytes = std::min(*before, *after);
     return result;
+}
+// A grant that uses the last available page can be revoked by the very next
+// sample. Spend at most half the slack above one working member on headroom.
+// Only the live limit needs this adjustment. Keep static and user caps intact.
+inline uint64_t replot_live_ram(uint64_t granted, uint64_t available, uint64_t minimum)
+{
+    if (granted <= minimum) return granted;
+    return granted - std::min({available / 16, uint64_t(1) << 30, (granted - minimum) / 2});
 }
 // Tighten a maximum software allocation against the current reviewed cohort.
 // Current free RAM can reduce the grant, never remove a farming reservation or

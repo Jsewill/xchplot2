@@ -27,7 +27,7 @@ inline constexpr std::string_view dashboard_appearance_help =
     "  --tui-theme THEME         auto, mint, amber, light, terminal or mono\n";
 
 inline constexpr std::string_view dashboard_plot_views_help =
-    "                            1 Operations, 2 Resources, 3 Workers, 4 Plot activity, 5 Farm\n"
+    "                            1 Operations, 2 Resources, 3 Workers, 4 Plot activity, 5 Farm, 6 Actions\n"
     "                            Plot activity shows In progress, Waiting and Recent activity\n";
 
 struct DashboardAppearanceOptions

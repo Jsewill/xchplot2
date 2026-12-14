@@ -10,6 +10,28 @@ The plotting machine owns the destination files, private plot identities and che
 
 The Chia pool associated with a plot and the xchplot2 compute pool serve different purposes. Your plotting keys establish the farming identity. Your compute pool selects machines that can help produce the file. [Join a running fill](compute.md#start-the-pool-and-join-a-worker)
 
+## Decide whether another worker would help
+
+During a fill, select a worker in **Workers**. Its share counts accepted
+members since the last change in available workers. Once several members
+arrive from more than one producer, the scheduler can estimate the extra
+time the remaining assignments would need without that worker.
+
+A large share can come with little time saved. For example, if the drives
+already have a queue of completed members, a second GPU might only lengthen
+that queue. Check **Plot activity** for a wait on storage. If generating
+and transferring members takes longest, check network traffic on the plotting
+machine in **Resources** before adding compute.
+
+For a new job, [`plan DIR --compare`](fill.md#compare-hardware) can use
+earlier runs to estimate the effect of doubling one stage’s capacity.
+The planner models each completed fill separately, keeping startup and
+finishing time with that run. It then reports the range across runs.
+This preserves changes in the slowest stage. A fill that limited the rate
+of new work does not train the hardware estimate. If a measured stage
+would take longer than the whole run, the planner withholds the savings
+estimate.
+
 ## Trace the time to publication
 
 The scheduler aims to minimize the time until the last file is ready for
@@ -164,7 +186,22 @@ Each timing must match the resources the worker would receive for that size.
 Two matching deliveries in the past 24 hours can also guide the choice
 between available workers on a finite job. Reusing full delivery times
 requires the same plotting host, worker instance, data path and resource
-grant. Restarting the broker clears its delivery history.
+grant. A change in the detected receive speed invalidates that route's
+saved timing. Restarting the broker clears its delivery history.
+
+For the early completion estimate, a worker that restarts can confirm its
+recent timings with a new delivery. The worker identity, host, device,
+endpoint, measured link speed, job settings and resource grant must still
+match. Both compute and transfer time must fall within the range of at
+least two previous deliveries from the past 24 hours. The scheduler
+still needs fresh measurements to assign work on the new connection.
+
+Workers sending to local disks still share the plotting machine's network
+adapters. When their routes and link speeds are known, the scheduler limits
+the combined delivery forecast to each adapter's receive speed. Reads from
+a NAS on the same adapter also count toward that limit. On a full-duplex
+link, writes to the NAS can overlap incoming traffic. If the link speed
+is unavailable, the scheduler can still use measured delivery times.
 
 ### Diagnose an unexpected assignment
 
@@ -382,6 +419,12 @@ including the wait to flush them. If a drive slows after its write cache
 fills, these timings change where subsequent work is assigned. Farming reads
 have their own measurements. An otherwise idle slow drive remains eligible
 when it can help, and these measurements add no benchmark writes.
+
+When the controller can identify the drive and its connection, it remembers
+the last eight sustained writes to that destination for up to 24 hours.
+Each must cover at least 1 MiB and one second of writing and flushing a new
+group. After two samples, a new job can use the slower end of that range
+until it measures its own writes. Losing the cache only affects estimates.
 
 With one destination and remote generation, an additional GPU can also
 generate the first member of a later file in spare RAM. The owner uses

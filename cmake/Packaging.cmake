@@ -8,12 +8,22 @@ endif()
 if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     message(FATAL_ERROR "Binary packaging supports Linux and Windows")
 endif()
-if(NOT XCHPLOT2_PACKAGE_GPU STREQUAL "all")
-    message(FATAL_ERROR "SYCL packages must include all GPU backends (XCHPLOT2_PACKAGE_GPU=all)")
-endif()
-if(NOT EXISTS "${XCHPLOT2_RUNTIME_DIR}/libacpp-rt.so" AND
-   NOT EXISTS "${XCHPLOT2_RUNTIME_DIR}/acpp-rt.dll")
-    message(FATAL_ERROR "Collect the AdaptiveCpp runtime first with scripts/build-release.sh or scripts/build-release.ps1")
+if(XCHPLOT2_BACKEND STREQUAL "sycl")
+    if(NOT XCHPLOT2_PACKAGE_GPU STREQUAL "all")
+        message(FATAL_ERROR "SYCL packages must include all GPU backends (XCHPLOT2_PACKAGE_GPU=all)")
+    endif()
+    if(NOT EXISTS "${XCHPLOT2_RUNTIME_DIR}/libacpp-rt.so" AND
+       NOT EXISTS "${XCHPLOT2_RUNTIME_DIR}/acpp-rt.dll")
+        message(FATAL_ERROR "Collect the AdaptiveCpp runtime first with scripts/build-release.sh or scripts/build-release.ps1")
+    endif()
+    set(_release_backend "SYCL/AdaptiveCpp (${XCHPLOT2_PACKAGE_GPU})")
+    set(_release_docs ci/release)
+    set(_release_sycl "SYCL targets: ${ACPP_TARGETS}\n")
+    file(READ "${CMAKE_BINARY_DIR}/runtime-info.txt" _release_runtime)
+    xchplot2_record_installed_revision(xchplot2)
+else()
+    set(_release_backend "native CUDA")
+    set(_release_docs ci/release/cuda)
 endif()
 if(NOT EXISTS "${XCHPLOT2_LICENSE_DIR}/rust.txt")
     message(FATAL_ERROR "Generate the release licenses first with scripts/build-release.sh or scripts/build-release.ps1")
@@ -26,21 +36,19 @@ endif()
 execute_process(COMMAND rustc --version
     OUTPUT_VARIABLE _release_rust OUTPUT_STRIP_TRAILING_WHITESPACE
     COMMAND_ERROR_IS_FATAL ANY)
-file(READ "${CMAKE_BINARY_DIR}/runtime-info.txt" _release_runtime)
 set(_release_cuda "")
 if(XCHPLOT2_BUILD_CUDA)
     set(_release_cuda "CUDA: ${CMAKE_CUDA_COMPILER_VERSION}\nCUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}\n")
 endif()
 set(_release_inventory "${CMAKE_BINARY_DIR}/BUILDINFO.txt.in")
-xchplot2_record_installed_revision(xchplot2)
 file(WRITE "${_release_inventory}"
     "xchplot2 ${PROJECT_VERSION}\n"
-    "Backend: SYCL/AdaptiveCpp (${XCHPLOT2_PACKAGE_GPU})\n"
+    "Backend: ${_release_backend}\n"
     "Source: @source_revision@\n"
     "pos2-chip: ${POS2_CHIP_GIT_TAG} (contrib/pos2-solver-candidates.patch, contrib/pos2-solver-thread-limit.patch and contrib/pos2-inclusive-range.patch applied)\n"
     "System: ${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}\n"
     "C++: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\n"
-    "SYCL targets: ${ACPP_TARGETS}\n"
+    "${_release_sycl}"
     "${_release_cuda}"
     "Rust: ${_release_rust}\n"
     "${_release_runtime}")
@@ -53,12 +61,16 @@ set_target_properties(xchplot2 PROPERTIES
     INSTALL_RPATH "$ORIGIN/../lib" INSTALL_RPATH_USE_LINK_PATH FALSE)
 install(TARGETS xchplot2 RUNTIME DESTINATION bin)
 if(WIN32)
-    install(DIRECTORY "${XCHPLOT2_RUNTIME_DIR}/" DESTINATION bin)
-    install(FILES ci/release/README.windows.txt DESTINATION . RENAME README.txt)
-    install(FILES ci/release/microsoft-runtime.txt DESTINATION licenses)
+    if(XCHPLOT2_BACKEND STREQUAL "sycl")
+        install(DIRECTORY "${XCHPLOT2_RUNTIME_DIR}/" DESTINATION bin)
+    endif()
+    install(FILES ${_release_docs}/README.windows.txt DESTINATION . RENAME README.txt)
+    install(FILES ${_release_docs}/microsoft-runtime.txt DESTINATION licenses)
 else()
-    install(DIRECTORY "${XCHPLOT2_RUNTIME_DIR}/" DESTINATION lib USE_SOURCE_PERMISSIONS)
-    install(FILES ci/release/README.txt DESTINATION .)
+    if(XCHPLOT2_BACKEND STREQUAL "sycl")
+        install(DIRECTORY "${XCHPLOT2_RUNTIME_DIR}/" DESTINATION lib USE_SOURCE_PERMISSIONS)
+    endif()
+    install(FILES ${_release_docs}/README.txt DESTINATION .)
 endif()
 install(FILES LICENSE NOTICE DESTINATION licenses)
 if(TARGET xchplot2_compute_network)
@@ -84,10 +96,10 @@ if(_cccl_patch_applied)
 endif()
 if(WIN32)
     set(CPACK_GENERATOR ZIP)
-    set(_release_platform windows-${_release_arch}-sycl)
+    set(_release_platform windows-${_release_arch}-${XCHPLOT2_BACKEND})
 else()
     set(CPACK_GENERATOR TGZ)
-    set(_release_platform linux-${_release_arch}-sycl)
+    set(_release_platform linux-${_release_arch}-${XCHPLOT2_BACKEND})
 endif()
 set(CPACK_PACKAGE_NAME xchplot2)
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")

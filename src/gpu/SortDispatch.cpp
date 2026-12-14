@@ -15,6 +15,7 @@
 // reduces to a single tail call.
 
 #include "gpu/Sort.cuh"
+#include <utility>
 
 namespace pos2gpu {
 
@@ -73,7 +74,7 @@ void launch_sort_keys_u64_sycl(
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
     int begin_bit, int end_bit,
-    sycl::queue& q);
+    sycl::queue& q, uint64_t** selected, uint64_t* alternate);
 
 void launch_sort_pairs_u32_u64_sycl(
     void* d_temp_storage,
@@ -120,13 +121,13 @@ void launch_sort_pairs_u32_u32(
         count, begin_bit, end_bit, q);
 }
 
-void launch_sort_keys_u64(
+static void sort_keys_u64(
     void* d_temp_storage,
     size_t& temp_bytes,
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
     int begin_bit, int end_bit,
-    sycl::queue& q)
+    sycl::queue& q, uint64_t** selected, uint64_t* alternate)
 {
 #if defined(XCHPLOT2_HAVE_CUB)
     if (q.get_device().get_backend() == sycl::backend::cuda) {
@@ -140,7 +141,25 @@ void launch_sort_keys_u64(
     launch_sort_keys_u64_sycl(
         d_temp_storage, temp_bytes,
         keys_in, keys_out,
-        count, begin_bit, end_bit, q);
+        count, begin_bit, end_bit, q, selected, alternate);
+}
+
+void launch_sort_keys_u64(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint64_t* keys_in, uint64_t* keys_out, uint64_t count,
+    int begin_bit, int end_bit, sycl::queue& q, uint64_t* alternate)
+{
+    sort_keys_u64(d_temp_storage, temp_bytes, keys_in, keys_out, count, begin_bit, end_bit, q, nullptr, alternate);
+}
+
+void launch_sort_fragment_buffers(
+    void* d_temp_storage, size_t& temp_bytes,
+    uint64_t*& spare, uint64_t*& sorted, uint64_t count,
+    int end_bit, sycl::queue& q)
+{
+    auto* selected = sorted; // CUB always writes the requested output.
+    sort_keys_u64(d_temp_storage, temp_bytes, spare, sorted, count, 0, end_bit, q, &selected, nullptr);
+    if (selected == spare) std::swap(spare, sorted);
 }
 
 void launch_sort_pairs_u32_u64(

@@ -37,6 +37,8 @@ struct IOContext
     ExecutionIO* service = nullptr;
     DiskIoGovernor* governor = nullptr;
     Config const* runtime = nullptr;
+    ScratchWriteBudget* scratch_writes = nullptr;
+    std::atomic<uint64_t>* device_writes = nullptr;
 };
 inline bool io_profile()
 {
@@ -365,6 +367,7 @@ private:
     uint64_t next_id_ = 0, final_bound_ = 0, output_bytes_ = 0, packed_chunks_ = 0, contribution_bytes_ = 0;
     uint64_t checkpoint_ceiling_ = 0, packing_checkpoint_bytes_ = 0, checkpoint_tuning_changes_ = 0;
     std::vector<Root> roots_;
+    std::vector<std::atomic<uint64_t>*> scratch_written_;
     std::vector<StorageDevice> scratch_devices_;
     std::vector<size_t> disk_lanes_;
     std::vector<std::unique_ptr<OrderedWriter>> disk_workers_;
@@ -508,6 +511,11 @@ private:
     { return external_.io_governor && external_.io_governor->limits_io() ? external_.io_governor.get() : nullptr; }
     external_detail::IOContext io_context(char const* role, ExecutionIO* service = nullptr)
     { return {role, &path_, service, io_limit(), &config_}; }
+    external_detail::IOContext scratch_context(char const* role, ExecutionIO* service, Segment const& segment)
+    {
+        return {role, &path_, service, io_limit(), &config_, config_.scratch_writes.get(),
+                scratch_written_.empty() ? nullptr : scratch_written_.at(segment.root)};
+    }
     template<class Counters, class Sample> static void add_io(Counters& to, Sample const& from)
     {
         to.read_bytes += from.read_bytes; to.written_bytes += from.written_bytes;
@@ -520,6 +528,13 @@ private:
     void read_target(uint64_t offset, std::span<uint8_t> bytes);
     void write_target(uint64_t offset, std::span<uint8_t const> bytes);
     void save(std::string const& label, std::span<Summary const> summaries = {});
+    // Initialization and reopening an existing checkpoint do not advance
+    // the merge. Count only durable progress made by the current writers.
+    void save_progress(std::string const& label, std::span<Summary const> summaries = {})
+    {
+        save(label, summaries);
+        if (config_.scratch_writes) config_.scratch_writes->checkpoint_advanced();
+    }
     void load();
     void initialize();
     void validate_runs() const;
@@ -579,9 +594,12 @@ inline void write(int fd, uint64_t offset, std::span<uint8_t const> bytes, Stats
         auto permit = context.governor ? context.governor->acquire(fd, bytes.size()) : DiskIoGovernor::Permit{};
         auto const requested = std::min({bytes.size(), size_t(file_io::max_transfer), context.governor ? permit.bytes() : bytes.size()});
         IOTrace trace(fd, "pwrite", context, offset, requested);
+        auto const minute = context.scratch_writes ? context.scratch_writes->claim(requested) : ScratchWriteBudget::Minute{};
         auto const begin = std::chrono::steady_clock::now();
         file_io::Count const n = file_io::write_at(fd, bytes.data(), requested, file_io::Offset(offset));
         int const error = n < 0 ? errno : 0; auto const end = std::chrono::steady_clock::now();
+        if (context.scratch_writes && n != file_io::Count(requested))
+            context.scratch_writes->refund(requested - (n > 0 ? uint64_t(n) : 0), minute);
         uint64_t const elapsed = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(end - begin).count());
         if (stats) { stats->write_ns += elapsed; ++stats->write_calls; }
         if (context.service) { context.service->write_ns += elapsed; ++context.service->write_calls; }
@@ -589,6 +607,7 @@ inline void write(int fd, uint64_t offset, std::span<uint8_t const> bytes, Stats
         permit.complete(n > 0 ? uint64_t(n) : 0, elapsed, end, DiskIoGovernor::Transfer::write);
         if (n < 0 && error == EINTR) continue;
         require(n > 0, "external construction write failed: " + std::string(std::strerror(error)));
+        if (context.device_writes) context.device_writes->fetch_add(uint64_t(n), std::memory_order_relaxed);
         if (stats) stats->written_bytes += uint64_t(n);
         if (context.runtime && context.runtime->progress)
             context.runtime->progress->written_bytes.fetch_add(uint64_t(n), std::memory_order_relaxed);
@@ -1270,7 +1289,7 @@ inline void ExternalEngine::write_summary(std::span<Summary const> summaries)
         Descriptor file(file_io::open_file(path.c_str(), file_io::read_write | file_io::no_follow | file_io::close_on_exec));
         require(file_identity(file.fd) == segment.stamp.file && (!file_io::has_durable_identity(segment.identity) ||
             file_io::matches_durable_identity(file.fd, segment.identity)), "external pending summary handle changed");
-        auto const io = io_context("checkpoint_summary", service);
+        auto const io = scratch_context("checkpoint_summary", service, segment);
         auto const payload = bytes.subspan(offsets[segment.ordinal], size_t(segment.bytes));
         for (uint64_t offset = 0; offset < segment.bytes;)
         {
@@ -1674,6 +1693,8 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
         root_identities.push_back(root_identity);
         require(std::find(canonical_roots.begin(), canonical_roots.end(), grant.directory) == canonical_roots.end(), "duplicate external scratch directory grant");
         canonical_roots.push_back(grant.directory); require_disk_scratch(grant.directory);
+        if (config_.scratch_writes)
+            scratch_written_.push_back(config_.scratch_writes->counter(root_identity.device, grant.directory));
     }
     if (external_.io_governor)
     {
@@ -1934,8 +1955,9 @@ inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
             external_detail::Descriptor file(file_io::open_file(path.c_str(), file_io::create | file_io::exclusive | file_io::read_write | file_io::close_on_exec | file_io::no_follow, 0600));
             segment.stamp = stamp(path); // Preserve ownership even if the first write fails.
             segment.identity = capture_identity(file.fd, path, segment.stamp.file, false, &live_identities_);
-            auto const header = segment_header(run, segment); external_detail::write(file.fd, 0, header, stats, io_context(role, service));
-            external_detail::reserve_file(file.fd, segment.capacity, io_context(role, service));
+            auto const io = scratch_context(role, service, segment);
+            auto const header = segment_header(run, segment); external_detail::write(file.fd, 0, header, stats, io);
+            external_detail::reserve_file(file.fd, segment.capacity, io);
             external_detail::sync(file.fd, stats, io_context(role, service));
             auto const current = stamp(path); require(current.file == segment.stamp.file && file_identity(file.fd) == current.file,
                 "external reservation path was replaced");
@@ -2033,7 +2055,7 @@ public:
                     engine_.file_identity(file_->fd) == segment.stamp.file && (!file_io::has_durable_identity(segment.identity) ||
                     file_io::matches_durable_identity(file_->fd, segment.identity)), "external output segment was replaced"); opened_ = segment_;
             }
-            auto const io = engine_.io_context(role_, &engine_.execution_scratch_);
+            auto const io = engine_.scratch_context(role_, &engine_.execution_scratch_, segment);
             auto const before = engine_.execution_scratch_.write_ns;
             external_detail::write(file_->fd, segment_header_bytes + position_, bytes.first(n), &engine_.stats_, io);
             segment.write_ns += engine_.execution_scratch_.write_ns - before;
@@ -3605,7 +3627,7 @@ inline void ExternalEngine::commit_runs(std::vector<Summary>& summaries, uint64_
     {
         auto* reservation = prepared_ ? &prepared_->summary_ : contributions_ ? &contributions_->summary_ : nullptr;
         if (reservation) { pending_summary_ = std::exchange(*reservation, Run{}); pending_summary_.count = members_; }
-        save("external-run", summaries); summary_cache_ = std::move(summaries);
+        save_progress("external-run", summaries); summary_cache_ = std::move(summaries);
     }
     if (prepared_) release_prepared();
     if (contributions_) release_contributions();
@@ -3650,7 +3672,7 @@ inline bool ExternalEngine::merge_range(size_t first, size_t count)
     output.finish(); grow_failpoint("external-merge-flushed");
     std::vector<Run> retired(runs_.begin() + first, runs_.begin() + first + count);
     runs_.erase(runs_.begin() + first, runs_.begin() + first + count); runs_.insert(runs_.begin() + first, merged);
-    ++stats_.merge_passes; save("external-merge");
+    ++stats_.merge_passes; save_progress("external-merge");
     readers.clear(); for (auto const& run : retired) discard(run); return true;
 }
 inline void ExternalEngine::balance()
@@ -3687,7 +3709,7 @@ inline void ExternalEngine::start_packing()
         }
         // Persist ownership before any index write. An interrupted write can
         // then safely restore this inode; uncheckpointed files are preserved.
-        phase_ = Phase::pack; save("external-pack-initialized");
+        phase_ = Phase::pack; save_progress("external-pack-initialized");
     }
 }
 inline void ExternalEngine::pack(Members members)
@@ -3885,7 +3907,7 @@ inline void ExternalEngine::pack(Members members)
             index_carry_bits_ = uint32_t(index_bits.bitCount());
             index_carry_value_ = index_carry_bits_ ? index_bits.asBytes()[0] : 0;
             for (size_t i = 0; i < runs_.size(); ++i) runs_[i].consumed = cursors[i];
-            save("external-pack");
+            save_progress("external-pack");
         }
         for (size_t i = 0; i < readers.size(); ++i) readers[i]->checkpoint(cursors[i]);
         // Reclaim each segment once. The durable emitted frontier can trail

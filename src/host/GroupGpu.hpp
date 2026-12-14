@@ -75,11 +75,23 @@ private:
 };
 } // namespace detail
 
-inline bool valid_gpu_tier(std::string_view tier)
+// Only grouped generation can use the pool. Keep the streaming choices
+// identical for per-device overrides, benchmarks and the command interface.
+inline constexpr std::string_view gpu_tier_names = "pool plain compact minimal tiny pinned auto";
+inline constexpr auto streaming_tier_names = gpu_tier_names.substr(std::string_view("pool ").size());
+
+inline constexpr bool valid_gpu_tier(std::string_view tier)
 {
-    return tier == "auto" || tier == "pool" || tier == "plain" || tier == "compact" ||
-        tier == "minimal" || tier == "tiny" || tier == "pinned";
+    if (tier.empty() || tier.find(' ') != tier.npos) return false;
+    auto names = gpu_tier_names;
+    for (;;) {
+        auto const end = names.find(' ');
+        if (names.substr(0, end) == tier) return true;
+        if (end == names.npos) return false;
+        names.remove_prefix(end + 1);
+    }
 }
+
 struct GpuProducerOptions
 {
     int device_id = -1; // Automatic GPU unless an ordinal was selected.

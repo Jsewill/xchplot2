@@ -5,12 +5,30 @@
 #include <filesystem>
 #include <string_view>
 
+namespace group_grow { struct LoadedPlot; }
 namespace pos2gpu {
 
 // Shared storage and RAM admission for fixed manifests, growth and filling drives.
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed,
                                            std::string_view owner);
 int run_group(GroupOptions const& options);
+// Inspect the destinations a plain positional fill would select, without
+// creating a job, starting a broker or acquiring a writer lock.
+struct FillStorageCheck
+{
+    std::filesystem::path path;
+    std::string issue;
+    bool skipped = false;
+    std::string saved_job;
+    bool needs_attention = false;
+};
+std::vector<FillStorageCheck> inspect_fill_storage(std::vector<std::filesystem::path> const& roots, uint64_t memory_limit);
+// Compare a locally discovered file with a single harvester observation.
+std::string inspect_loaded_plot(std::filesystem::path const& path, group_grow::LoadedPlot const& loaded);
+#ifdef __linux__
+// Return visible block devices for the same NVMe subsystems the scheduler accounts for.
+std::vector<std::string> local_nvme_devices(std::filesystem::path const& directory);
+#endif
 // Check before a caller creates an auxiliary manifest in an output directory;
 // the group writers repeat this check at their own mutation boundary.
 void install_farm_output_checks();

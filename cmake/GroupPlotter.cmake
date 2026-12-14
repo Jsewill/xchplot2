@@ -31,7 +31,8 @@ function(pos2_grow_identity target upstream_dir)
                  CpuPlotTuning.hpp NumaTopology.hpp NumaTopology.cpp HostCgroup.hpp
                  GroupStaging.hpp GroupStorage.hpp GroupStorageTopology.hpp GroupVolumeCapacity.hpp GroupFilePlacement.hpp
                  GroupMergerfsFile.hpp GroupMounts.hpp GroupMergeState.hpp GroupMerge.hpp GroupExternal.hpp
-                 GroupScratch.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
+                 GroupScratch.hpp GroupScratchBudget.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
+                 GroupDashboardWeb.hpp GroupFillForecast.hpp
                  GroupFarmPreview.hpp GroupFarmUpdate.hpp GroupFarmProgress.hpp GroupFarmControlState.hpp GroupFarmControl.hpp
                  GroupFarmOwner.hpp GroupFarmMembership.hpp GroupFarmMetadata.hpp GroupFarmMigration.hpp GroupFarmRetirement.hpp
                  GroupFarmFile.hpp GroupFarmInventory.hpp GroupFarmCoverage.hpp GroupFarmResources.hpp GroupFarmReplotResources.hpp
@@ -69,12 +70,9 @@ function(pos2_grow_identity target upstream_dir)
         "${repo_dir}/keygen-rs/include/pos2_keygen.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt")
     if(grow_GPU)
-        list(APPEND local_sources "${host_dir}/GroupGpu.cpp"
-            "${host_dir}/GroupGpuPacked.hpp")
-        file(GLOB_RECURSE gpu_sources CONFIGURE_DEPENDS
-            "${repo_dir}/src/*.hpp" "${repo_dir}/src/*.h" "${repo_dir}/src/*.cuh"
-            "${repo_dir}/src/*.cpp" "${repo_dir}/src/*.cu" "${repo_dir}/src/*.c"
-            "${repo_dir}/cmake/*.cmake")
+        pos2_producer_sources("${repo_dir}" gpu_sources)
+        file(GLOB modules CONFIGURE_DEPENDS "${repo_dir}/cmake/*.cmake")
+        list(APPEND local_sources ${modules})
         list(APPEND local_sources ${gpu_sources}
             "${repo_dir}/contrib/pos2-solver-candidates.patch"
             "${repo_dir}/contrib/pos2-solver-thread-limit.patch")
@@ -82,7 +80,7 @@ function(pos2_grow_identity target upstream_dir)
             list(APPEND local_sources "${repo_dir}/contrib/cccl-arch-list.patch")
         endif()
         string(APPEND identity
-            "gpu:${ACPP_TARGETS}:${XCHPLOT2_BUILD_CUDA}:${CMAKE_CUDA_ARCHITECTURES}:${XCHPLOT2_INSTRUMENT_MATCH}\n")
+            "gpu:${XCHPLOT2_BACKEND}:${XCHPLOT2_AES_ROUND}:${ACPP_TARGETS}:${XCHPLOT2_BUILD_CUDA}:${CMAKE_CUDA_ARCHITECTURES}:${XCHPLOT2_INSTRUMENT_MATCH}\n")
     endif()
     foreach(source IN LISTS local_sources)
         file(SHA256 "${source}" digest)

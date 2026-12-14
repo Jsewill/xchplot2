@@ -107,6 +107,17 @@ inline void bind_replot_execution_resources(Arguments const& args, ReplotInputs&
                 "legacy destination has no prospective native owner for changed storage; restore its original mount before recovery");
         }
     }
+    if (inputs.resources.native.adaptive_remote_workers && args.compute_mode == "off")
+    {
+        // Drop the optional service reservations for this execution only.
+        // The original review still owns the keys, farming limits, proof
+        // schedule, and the broker identity if the user brings it back.
+        if (!inputs.execution_resources) inputs.execution_resources = inputs.resources;
+        auto& local = inputs.execution_resources->native;
+        local.adaptive_remote_workers = false;
+        local.compute_owner_identity.clear(); local.compute_broker_identity.clear(); local.compute_broker_host.clear();
+        local.compute_workers.clear(); local.compute_services.clear();
+    }
     if (inputs.execution_resources) resource_detail::validate(*inputs.execution_resources);
 }
 inline void check_replot_execution_resources(Arguments const& args, ReplotInputs const& inputs,
@@ -247,6 +258,187 @@ inline std::string replot_record_space_shortfall(std::string const& directory, u
         std::to_string(missing) + (missing == 1 ? " more byte" : " more bytes") + " on this filesystem and retry. "
         "The recovery records must be saved before an old plot can be deleted";
 }
+// Read only. Neither the one-member admission check nor a scratch grant
+// measured here reserves resources for a future migration.
+struct ReplotWorkingSet
+{
+    uint64_t member_ram = 0, scratch = 0;
+    void include(ReplotWorkingSet const& step)
+    {
+        member_ram = std::max(member_ram, step.member_ram);
+        scratch = std::max(scratch, step.scratch);
+    }
+    std::string describe(uint64_t construction_ram) const
+    {
+        return "RAM to admit one member: " + farming_size(member_ram) + " of " + farming_size(construction_ram) +
+            " for construction. Largest external scratch reservation for one group: " + farming_size(scratch) + ".";
+    }
+};
+
+struct ReplotProjection
+{
+    struct Handoff
+    {
+        uint64_t old_left = 0, ready_members = 0, early = 0, released_elsewhere = 0;
+        std::string describe() const
+        {
+            return std::to_string(ready_members) + " new members ready, " + std::to_string(old_left) +
+                " selected old files remaining. These replacements retire " + std::to_string(early) +
+                " old files early and cover " + std::to_string(released_elsewhere) + " files on other filesystems.";
+        }
+    };
+    std::vector<Handoff> handoffs;
+    struct Dependency
+    {
+        std::string directory;
+        uint64_t first = 0, last = 0, groups = 0, sources = 0;
+        uint64_t indirect = 0, first_shortage = 0, shortage_bytes = 0;
+        void include(uint64_t step, std::string const& path)
+        {
+            if (last == step) return; // Multiple old files or a shared destination in this group.
+            if (!groups) { first = step; directory = path; }
+            last = step;
+            ++groups;
+        }
+        std::string describe() const
+        {
+            auto detail = std::to_string(groups) + (groups == 1 ? " group needs" : " groups need") +
+                " this filesystem, first at step " + std::to_string(first) + ". " + std::to_string(sources) +
+                " selected old files here.";
+            if (indirect) detail += " Another " + std::to_string(indirect) +
+                (indirect == 1 ? " group would wait" : " groups would wait") + " for space or an earlier group.";
+            if (first_shortage) detail += " Step " + std::to_string(first_shortage) + " would be short by " +
+                farming_size(shortage_bytes) + " without the earlier releases.";
+            return detail;
+        }
+    };
+    std::map<std::string, Dependency> dependencies;
+    uint64_t early = 0, early_bytes = 0, cross_drive = 0, workspace = 0, peak_early_group = 0, peak_step = 0;
+    std::string exposure(uint64_t selected, uint64_t limit) const
+    {
+        std::string text = "With one group at a time, ";
+        if (peak_step) text += "up to " + farming_size(peak_early_group) + " would await replacement at step " +
+            std::to_string(peak_step) + ". At least " + farming_size(selected - peak_early_group) + " of " +
+            farming_size(selected) + " selected would remain in place or have a confirmed replacement.";
+        else text += "no allocated space would await replacement.";
+        if (limit) text += " Across all drives the policy allows up to " +
+            farming_size(std::min(limit, selected)) + " to await replacement at once.";
+        return text;
+    }
+    std::string summary(size_t files) const
+    {
+        return std::to_string(files - early) + " old files after replacement, " + std::to_string(early) +
+            " before replacement. " + std::to_string(cross_drive) + " mapped to another filesystem.";
+    }
+};
+
+inline ReplotProjection replot_projection(ReplotInputs const& inputs, std::span<std::vector<uint64_t> const> early,
+    std::span<uint64_t const> spare, ReplotFileCapacity const& storage)
+{
+    ReplotProjection result;
+    auto const& review = inputs.review;
+    require(early.size() == review.batches.size() && spare.size() == early.size(), "incomplete migration projection");
+    result.handoffs.resize(review.farm.directories.size());
+    // Replay one unavailable filesystem at a time against the same approved
+    // order and early retirements. Keep only differences from the successful
+    // capacity walk, and only for volumes with a later destination. A skipped
+    // group both withholds source credit and avoids a destination allocation.
+    using Dependency = ReplotProjection::Dependency;
+    struct Difference { uint64_t withheld = 0, unspent = 0; };
+    struct Volume
+    {
+        size_t last_lane;
+        std::map<Dependency*, Difference> changes;
+    };
+    std::map<std::string, Volume> later;
+    for (size_t lane = 0; lane < review.farm.directories.size(); ++lane)
+        later[replot_filesystem(inputs, review.farm.directories[lane])].last_lane = lane;
+    std::set<Dependency*> waiting;
+    uint64_t remaining = review.sources.size(), ready = 0;
+    for (size_t i = 0; i < review.batches.size(); ++i)
+    {
+        auto const& batch = review.batches[i];
+        auto const& directory = review.farm.directories.at(size_t(batch.lane));
+        auto const& target = replot_filesystem(inputs, directory);
+        auto& destination = result.dependencies[target];
+        destination.include(i + 1, directory.directory);
+        if (!batch.ordinal) waiting.clear();
+        waiting.insert(&destination);
+        std::map<Volume*, uint64_t> releases;
+        auto& handoff = result.handoffs.at(size_t(batch.lane));
+        result.workspace = std::max(result.workspace, batch.workspace_bound_bytes);
+        require(batch.sources <= remaining && early[i].size() <= batch.sources, "migration projection exceeds selected sources");
+        remaining -= batch.sources;
+        result.early = sum(result.early, early[i].size());
+        handoff.early = sum(handoff.early, early[i].size());
+        uint64_t group_bytes = 0;
+        for (auto source : early[i])
+            group_bytes = sum(group_bytes, inputs.inventory.plots.at(size_t(source)).identity.allocated_bytes);
+        result.early_bytes = sum(result.early_bytes, group_bytes);
+        if (group_bytes > result.peak_early_group)
+        {
+            result.peak_early_group = group_bytes;
+            result.peak_step = i + 1;
+        }
+        for (uint64_t n = 0; n < batch.sources; ++n)
+        {
+            auto const index = review.sources.at(size_t(batch.first_source + n));
+            auto const& plot = inputs.inventory.plots.at(size_t(index));
+            auto const& root = inputs.inventory.roots.at(plot.root);
+            auto const& filesystem = replot_filesystem(inputs, root);
+            auto& source = result.dependencies[filesystem];
+            source.include(i + 1, root.path);
+            waiting.insert(&source);
+            if (auto volume = later.find(filesystem); volume != later.end() && volume->second.last_lane > batch.lane)
+            {
+                auto& credit = releases[&volume->second];
+                credit = sum(credit, storage.reclaim.bytes(index, plot.identity.allocated_bytes));
+            }
+            ++source.sources;
+            if (filesystem != target)
+            { ++result.cross_drive; ++handoff.released_elsewhere; }
+        }
+        // A delayed ordinal holds the rest of its lane. Another directory
+        // on the same filesystem can still use any unspent allowance.
+        auto& volume = later.at(target);
+        for (auto const& [offline, delta] : volume.changes)
+            if (!waiting.contains(offline) && delta.withheld > delta.unspent && delta.withheld - delta.unspent > spare[i])
+            {
+                waiting.insert(offline);
+                if (!offline->first_shortage)
+                {
+                    offline->first_shortage = i + 1;
+                    offline->shortage_bytes = delta.withheld - delta.unspent - spare[i];
+                }
+            }
+        for (auto* offline : waiting)
+        {
+            if (offline->last != i + 1) ++offline->indirect;
+            if (volume.last_lane > batch.lane && offline != &destination)
+            {
+                auto& unspent = volume.changes[offline].unspent;
+                unspent = sum(unspent, sum(batch.final_bound_bytes, batch.receipt_allowance_bytes));
+            }
+            for (auto const& [disk, bytes] : releases)
+            {
+                auto& withheld = disk->changes[offline].withheld;
+                withheld = sum(withheld, bytes);
+            }
+        }
+        // Lanes have contiguous output ordinals in a reviewed migration.
+        // Report the sequential checkpoints, never impute proof weight from
+        // the files' compressed byte sizes or assume a live service response.
+        if (i + 1 == review.batches.size() || review.batches[i + 1].lane != batch.lane)
+        {
+            ready = sum(ready, directory.layout.total_members);
+            handoff.old_left = remaining;
+            handoff.ready_members = ready;
+            if (volume.last_lane == batch.lane) later.erase(target);
+        }
+    }
+    return result;
+}
+
 struct ReplotRecordReservation
 {
     size_t lane;
@@ -268,13 +460,14 @@ inline std::map<std::string, ReplotRecordReservation> replot_record_reservations
 inline std::vector<std::string> replot_prefix_capacity(ReplotInputs const& inputs,
     ReplotStorageCapacity const& extra_capacity = {},
     std::set<std::string> const& construction_filesystems = {}, std::vector<std::vector<uint64_t>>* early_retirements = nullptr,
-    ReplotFileCapacity const& storage = {})
+    ReplotFileCapacity const& storage = {}, std::vector<uint64_t>* spare = nullptr)
 {
     auto const& review = inputs.review; auto const& state = review.farm;
     std::map<std::string, uint64_t> available; std::vector<std::string> reasons;
     FilePlacement const ordinary;
     FilePlacement::Credit reclaimed, published;
     if (early_retirements) early_retirements->assign(review.batches.size(), {});
+    if (spare) spare->clear();
     for (size_t lane = 0; lane < state.directories.size(); ++lane)
     {
         auto const& filesystem = replot_filesystem(inputs, state.directories[lane]);
@@ -403,6 +596,7 @@ inline std::vector<std::string> replot_prefix_capacity(ReplotInputs const& input
             early.push_back(source_index);
         }
         if (early_retirements) (*early_retirements)[index] = std::move(early);
+        if (spare) spare->push_back(available[filesystem] - needed);
         if (selected_disk) published[*selected_disk] = sum(published[*selected_disk], batch.final_bound_bytes);
         available[filesystem] -= sum(batch.final_bound_bytes, batch.receipt_allowance_bytes);
         // This credit becomes available only after this mapped replacement is

@@ -44,13 +44,13 @@ and the worker keeps its credentials for next time.
 
 The embedded broker stops when construction exits. The private host
 identity persists so returning workers can recognize the pool. For these
-automatically created pools, an ordinary fill keeps the same plot identities
+automatically created pools, a fill keeps the same plot identities
 as local-only execution with the same seed and keys. Explicitly enrolled
 hosts use the storage owner's namespace. An explicit `--compute-owner-id`
 also scopes the seed when running locally, including with `--compute off`.
 Existing jobs retain their saved owner and seed. Omit the owner option to
-resume a job saved with local seed scope. A pool created by
-an ordinary fill supplies workers to ordinary fills by default. To use it for
+resume a job saved with local seed scope. A pool created by a fill can also
+serve a [fresh automatic replot](replot.md#start-a-replot). To use it for
 `plot`, `batch`, or `grow`, run `xchplot2 compute plotting add-pool ID` on the
 plotting host. A previously local migration review keeps its local execution.
 Shared migrations use the broker and worker reservations in their review and
@@ -130,9 +130,10 @@ broker by address, press `i` for the command or run
 `xchplot2 compute plotting add-pool --broker HOST:PORT` on the plotting
 machine. If the fill uses `--compute-directory DIR`, pass
 `--directory DIR` to the compute command. During other plotting jobs, `s` can select
-a pool marked **ordinary fills only** for all plotting jobs. In the JSON
+a pool marked **fills only** for all plotting jobs. In the JSON
 output of `compute discover` and `compute status`, `plotting_scope` is
-`ordinary-fill`, `all`, or `none`. New enrollments follow the policies of both ends.
+`ordinary-fill` (fills and eligible automatic replots), `all`, or `none`.
+New enrollments follow the policies of both ends.
 
 ### Set enrollment policy
 
@@ -336,6 +337,13 @@ quota on the worker or its parent cgroup. For example,
 with `--offer-cpus 2`, raising a one-CPU quota to four CPUs lets an idle
 worker offer two. The worker rechecks available VRAM between assignments
 and while idle.
+
+On Linux, if the selected GPU reports thermal throttling or a critical or
+emergency temperature alarm, the worker stops offering it new tasks. CPU work and
+encoding can continue. The GPU can rejoin five seconds after the last
+alarm. A power cap alone doesn't pause it. If this happens repeatedly,
+check cooling and other workloads on that GPU.
+
 When another application takes or releases GPU memory, the same worker can
 change tiers, withdraw plot sizes or offer them again. Each tier includes the
 backend's safety allowance and its own host RAM requirement. The broker uses

@@ -46,6 +46,10 @@ void launch_xs_gen_range(
     uint32_t xor_const,
     sycl::queue& q);
 
+// Verification derives x from the matching positions after filtering.
+void launch_xs_hash_range(AesHashKeys keys, uint32_t* hashes, uint64_t begin,
+                          uint64_t end, int k, sycl::queue& q);
+
 void launch_xs_pack(
     uint32_t const* keys_in,
     uint32_t const* vals_in,

@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include <span>
+#include <string_view>
 
 namespace group_grow
 {
@@ -102,15 +103,16 @@ inline void validate_farming_controls(FarmingState const& state, FarmingControlS
         "farming control snapshot belongs to another job or newer policy");
     require(value.context.size() <= state.directories.size() && value.fields.size() <= state.directories.size() + 1,
         "farming control snapshot exceeds its member or field bound");
-    auto known = [&](std::string const& identity)
-    { return std::find(value.native_members.begin(), value.native_members.end(), identity) != value.native_members.end(); };
+    if (value.context.empty() && value.fields.empty()) return;
+    std::set<std::string_view> const known(value.native_members.begin(), value.native_members.end());
     for (auto const& [actor, sequence] : value.context)
-        require(sequence && known(actor), "farming control has a foreign actor or invalid sequence");
+        require(sequence && known.contains(actor), "farming control has a foreign actor or invalid sequence");
     for (auto const& [field, dots] : value.fields)
     {
-        require(field == "control" || (field.starts_with("control:") && known(field.substr(8))), "farming control has an unknown field");
+        require(field == "control" || (field.starts_with("control:") && known.contains(std::string_view(field).substr(8))),
+            "farming control has an unknown field");
         require(!dots.empty() && dots.size() <= state.directories.size(), "farming control values exceed their native actor bound");
-        std::set<std::string> actors;
+        std::set<std::string_view> actors;
         for (auto const& dot : dots)
         {
             auto const at = value.context.find(dot.actor);

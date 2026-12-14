@@ -33,7 +33,7 @@ struct PoolChoice
     {
         std::string text = access_label();
         if (worker_default) text += "  worker default";
-        if (fill_only) text += "  ordinary fills only";
+        if (fill_only) text += "  fills only";
         else if (plotting_source) text += "  used for plotting";
         return text;
     }

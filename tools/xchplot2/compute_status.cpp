@@ -796,6 +796,14 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
     if (auto_broker && dashboard) return watch_brokers(dashboard->terminal, brokers, tls, &*identity, limit, timeout);
     struct WorkerRoute { pool::Endpoint endpoint; pool::TlsOptions tls; std::string pool_id, identity, instance, local_node; };
     std::vector<WorkerRoute> worker_routes;
+    std::set<std::tuple<std::string, std::string, std::string, std::string>> seen_workers;
+    auto add_worker = [&](WorkerRoute route)
+    {
+        // The saved listener and a broker often name the same instance.
+        // Count each route once when sharing the deadline and the route cap.
+        if (seen_workers.emplace(route.pool_id, pool::endpoint_text(route.endpoint), route.identity, route.instance).second)
+            worker_routes.push_back(std::move(route));
+    };
     std::vector<pool::OwnerBrokerRoute> broker_routes;
     for (auto& endpoint : brokers) broker_routes.push_back({std::move(endpoint), tls, {}, identity->pool_id});
     if (additional)
@@ -823,7 +831,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 if (auto record = pool::LocalWorkerListener::read(member))
                 {
                     auto& [endpoint, instance] = *record; endpoint.server_name = member.server_name;
-                    worker_routes.push_back({std::move(endpoint), credentials, member.pool_id,
+                    add_worker({std::move(endpoint), credentials, member.pool_id,
                         pool::certificate_identity(credentials.cert_file), std::move(instance), member.node_id});
                 }
             }
@@ -839,7 +847,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         add_worker_routes(*identity);
         if (additional) for (auto const& member : additional->members()) add_worker_routes(member);
     }
-    for (auto& endpoint : workers) worker_routes.push_back({std::move(endpoint), tls, identity->pool_id, local_peer, {}, {}});
+    for (auto& endpoint : workers) add_worker({std::move(endpoint), tls, identity->pool_id, local_peer, {}, {}});
     std::set<std::pair<std::string, std::string>> addresses;
     std::erase_if(broker_routes, [&](auto const& route)
     { return !addresses.emplace(route.pool_id, pool::endpoint_text(route.endpoint)).second; });
@@ -896,13 +904,13 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         std::cout << "Machine: " << identity->name
             << "\nPool: " << (output.details() ? identity->pool_id : identity->pool_id.substr(0, 12))
             << (!identity->defaults.plotting_source ? "  saved enrollment" :
-                identity->defaults.fill_only ? "  plotting source (ordinary fills only)" : "  plotting source")
+                identity->defaults.fill_only ? "  plotting source (fills only)" : "  plotting source")
             << "\nBroker: " << (identity->defaults.broker.empty() ? automatic_broker : identity->defaults.broker)
             << "\nWorker pool: " << (worker_pool_id.empty() ? "not selected" : worker_pool_id) << " (" << pool::worker_lifetime_name(local.worker_lifetime) << ")\n";
         if (additional) for (auto const& member : additional->members())
             std::cout << (member.defaults.plotting_source ? "Plotting source " : "Saved enrollment ")
                 << (output.details() ? member.pool_id : member.pool_id.substr(0, 12))
-                << (member.defaults.plotting_source && member.defaults.fill_only ? " (ordinary fills only)" : "")
+                << (member.defaults.plotting_source && member.defaults.fill_only ? " (fills only)" : "")
                 << "  " << (member.defaults.broker.empty() ? "LAN discovery" : member.defaults.broker) << '\n';
         if (output.details())
         {
@@ -953,7 +961,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                 for (auto const& worker : value.workers) if (worker_routes.size() < 256 && (local_peer.empty() || worker.identity == local_peer))
                 {
                     auto worker_endpoint = worker.endpoint; worker_endpoint.server_name = endpoint.server_name;
-                    worker_routes.push_back({std::move(worker_endpoint), route.tls, route.pool_id, worker.identity, worker.instance, {}});
+                    add_worker({std::move(worker_endpoint), route.tls, route.pool_id, worker.identity, worker.instance, {}});
                 }
             if (json) { if (comma) std::cout << ','; comma = true; broker_json(value, route.pool_id); }
             else if (!dashboard)
@@ -965,7 +973,6 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         catch (std::exception const& error) { errors.push_back({pool::endpoint_text(endpoint), "broker", error.what()}); }
     }
     bool found_control_target = false;
-    std::set<std::tuple<std::string, std::string, std::string, std::string>> seen_workers;
     std::set<std::pair<std::string, std::string>> live_workers; comma = false;
     if (json) std::cout << "],\"workers\":[";
     for (size_t i = 0; i < worker_routes.size(); ++i)
@@ -973,8 +980,7 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
         if (dashboard && !observer_open(dashboard->terminal)) return 0;
         auto const& route = worker_routes[i];
         auto const& endpoint = route.endpoint;
-        if (live_workers.contains({route.identity, route.instance}) ||
-            !seen_workers.emplace(route.pool_id, pool::endpoint_text(endpoint), route.identity, route.instance).second) continue;
+        if (live_workers.contains({route.identity, route.instance})) continue;
         if (Clock::now() >= deadline) { errors.push_back({pool::endpoint_text(endpoint), "worker", "status time budget exhausted"}); continue; }
         try
         {
@@ -1002,6 +1008,10 @@ int pos2gpu::run_compute_status(int argc, char** argv) try
                     group_grow::WorkerControl::Drain : group_grow::WorkerControl::Resume;
                 // An authenticated worker saves the admission change before replying.
                 auto control_tls = bounded; control_tls.timeout_ms = timeout;
+                // Once the saved local instance is confirmed, let its durable
+                // acknowledgement use the remaining command budget. Other
+                // advertised endpoints were alternatives for finding it.
+                if (!route.local_node.empty()) control_tls.deadline = deadline;
                 try { value = group_grow::WorkerService::remote_control(endpoint, control_tls, action, value.identity); }
                 catch (pool::TransientTransport const& error)
                 {
