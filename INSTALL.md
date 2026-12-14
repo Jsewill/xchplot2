@@ -2,9 +2,14 @@
 
 <a name="installing-xchplot2-main"></a>
 
+> [!WARNING]
+> This format works on **testnet11**. Chia Network expects changes before
+> testnet12. These plots will not be valid on mainnet. Keep your existing
+> mainnet plots and use a separate test farm.
+
 [Download a release](https://github.com/Jsewill/xchplot2/releases) to start
 without a compiler. To build from source, jump to
-[Linux builds](#cmake) or [Windows builds](#windows).
+[Cargo on Linux](#cargo-install), [CMake](#cmake) or [Windows builds](#windows).
 
 ## Binary archives
 
@@ -88,6 +93,9 @@ its full path.
 <a name="upgrade-from-0150"></a>
 
 ### Upgrade an existing installation
+
+Check the job's network before resuming. If a replot targets mainnet plots,
+leave it stopped. The new plot format warning does not block deletion.
 
 1. Stop a running fill with Ctrl-C and wait for it to exit. Keep the old
    installation and [back up the job records](guides/fill.md#locate-and-back-up-job-records).
@@ -173,7 +181,7 @@ cd xchplot2
 | Installation path | Use it when |
 |---|---|
 | [CMake](#cmake) | Build either command, or install both in the same directory. |
-| [Cargo](#cargo-install) | Install one Linux executable with Cargo. |
+| [Cargo](#cargo-install) | Build or install either Linux command, or keep both side by side. |
 | [Container](#container) | You want the toolchain inside an image and GPU drivers on the host. |
 | [Native install](#native-install) | You want the installer to set up a Linux build environment. |
 | [Manual dependencies](#manual-dependencies) | You maintain your own compiler and GPU toolkit. |
@@ -315,7 +323,7 @@ sudo podman run --rm --privileged \
     -v "$PWD/plots:/out" xchplot2:rocm \
     test 22 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 2 0 0 -G -o /out
 
-# Plot for farming
+# Make k28 plots for a testnet farm
 sudo podman run --rm --privileged \
     --device /dev/kfd --device /dev/dri \
     -v "$PWD/plots:/out" xchplot2:rocm \
@@ -463,20 +471,42 @@ same binary keep their native code.
 
 ## Cargo install
 
-On Linux, choose **one** command from the checkout. The default builds
-SYCL. For native CUDA, use the [CUDA prerequisites](#cmake) and the
-`native-cuda` feature.
+On Linux, both packages use CMake and a stable Rust toolchain. Set up
+[dependencies](#native-install) first. For native CUDA alone, you can run
+`./scripts/install-deps.sh --gpu nvidia --no-acpp`. That build needs the
+CUDA Toolkit and works without AdaptiveCpp.
+
+**From the checkout**, pick the row for your GPU. The install command
+builds the executable too. You can skip the build-only step.
+
+| GPU | Build only | Install |
+|---|---|---|
+| AMD, Intel or NVIDIA (SYCL) | `cargo build --release --locked` | `cargo install --path . --locked` |
+| NVIDIA (native CUDA) | `cargo build --release --locked -p xchplot2-cuda` | `cargo install --path backends/cuda --locked` |
+
+`cargo build` puts the selected executable in `target/debug/`, or
+`target/release/` with `--release`. Each package uses its own CMake build
+directory. On a machine with limited RAM, add `-j 1` to build or install
+one target at a time. For example, `cargo build --workspace --release --locked -j 1`
+builds both packages in sequence.
+
+**From Git**, name the package after the repository URL. Run either line
+or both. Add `--tag v0.16.0` to select that release once available.
 
 ```bash
-cargo install --path . --locked
-# Or install native CUDA
-cargo install --path . --locked --features native-cuda
+cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2
+cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2-cuda
 ```
 
-Cargo names either executable `xchplot2`. Use different `--root` directories
-to keep both, or use [CMake](#cmake) for distinct names in the same directory.
+Cargo installs to `~/.cargo/bin` by default. Check the command you installed
+with `xchplot2 --version` or `xchplot2-cuda --version`. To remove just one,
+run `cargo uninstall xchplot2` or `cargo uninstall xchplot2-cuda`.
 
-Toolchain prerequisites for the NVIDIA build:
+**Upgrading from the old CUDA branch?** That package used the command
+`xchplot2`. Install `xchplot2-cuda` first and update scripts that should
+keep using native CUDA before installing the SYCL package.
+
+### NVIDIA prerequisites
 
 - **CUDA Toolkit 12.0+** — 12.0 is the floor (the `_v2` runtime ABI we
   link, plus C++20 CUDA dialect, both require 12.0).
@@ -515,7 +545,7 @@ Combinations that **don't** work on a stock install:
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 
-cargo install --git https://github.com/Jsewill/xchplot2 --locked
+cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2
 ```
 
 The application links the CUDA runtime statically. AdaptiveCpp still needs
@@ -532,18 +562,19 @@ If auto-detection fails (no `nvidia-smi` in `PATH`, or
 or on a headless build host that lacks the CUDA driver), the build
 falls back to `sm_89`. Hosts with a supported NVIDIA card build the CUDA sources by default.
 AMD and Intel hosts skip them. A headless build uses nvcc availability.
-Override this choice with `XCHPLOT2_BUILD_CUDA=ON` or `OFF` for Cargo or
-`-DXCHPLOT2_BUILD_CUDA=ON` or `OFF` for CMake.
+For the SYCL package, override this choice with `XCHPLOT2_BUILD_CUDA=ON` or
+`OFF` for Cargo or `-DXCHPLOT2_BUILD_CUDA=ON` or `OFF` for CMake. Native CUDA
+always builds the CUDA sources.
 
 For a cross-build, set the target list with `CUDA_ARCHITECTURES` for
 Cargo or `-DCMAKE_CUDA_ARCHITECTURES` for CMake.
 
 ```bash
 # Fat build for Ada (4090) and Blackwell (5090):
-CUDA_ARCHITECTURES="89;120" cargo install --git https://github.com/Jsewill/xchplot2 --locked
+CUDA_ARCHITECTURES="89;120" cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2
 
 # Single target (e.g. Turing 2080 Ti):
-CUDA_ARCHITECTURES=75 cargo install --git https://github.com/Jsewill/xchplot2 --locked
+CUDA_ARCHITECTURES=75 cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2-cuda
 ```
 
 Common values: `61` GTX 10-series, `70` Volta, `75` Turing, `80` A100,

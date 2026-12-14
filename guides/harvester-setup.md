@@ -1,5 +1,9 @@
 # Configure readers and farming resources
 
+> [!WARNING]
+> Use test readers and test plots only. This plot format will not be valid
+> on mainnet. Keep mainnet plot directories out of every replot profile.
+
 Use this guide for a replot with multiple readers, remote service hosts, or resources that automatic discovery cannot measure. A local Chia replot normally uses the installed services and conservative limits.
 
 [Start an ordinary replot](replot.md#start-a-replot) · [Measure harvester performance](farm-layout.md)
@@ -52,7 +56,7 @@ beside `farm_resources` in the local `--harvester` profile:
      "root": "/home/farmer/.chia/gigahorse", "executable": "/opt/gigahorse/chia",
      "source_roots": ["/disk-a/plots"]},
     {"id": "new-chia", "kind": "chia",
-     "root": "/home/farmer/.chia/mainnet", "executable": "/opt/chia/bin/chia",
+     "root": "/home/farmer/.chia/test-farm", "executable": "/opt/chia/bin/chia",
      "source_roots": []}
   ]
 }
@@ -150,7 +154,7 @@ declarations and explicitly selected local reader bindings:
 
 ```bash
 xchplot2 plan --inventory /disk-a/plots /disk-b/plots \
-  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  --chia-root /home/farmer/.chia/test-farm --chia-executable /opt/chia/bin/chia \
   --save-plan inventory.plan --save-profile farm-setup.json
 xchplot2 plan /disk-a/plots --replot inventory.plan --harvester farm-setup.json \
   --save-profile migration-setup.json
@@ -197,7 +201,7 @@ reentering the resource graph:
 
 ```bash
 xchplot2 plan --inventory /disk-a/plots /disk-b/plots \
-  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  --chia-root /home/farmer/.chia/test-farm --chia-executable /opt/chia/bin/chia \
   --harvester farm-resources.json --save-plan refreshed-inventory.plan --json
 ```
 

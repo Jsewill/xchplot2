@@ -42,9 +42,10 @@ existing CPU-safe plot/proof tests. It checks that the requested AdaptiveCpp
 backend exists and that Intel's SPIR-V translator runs. No installed
 toolchains are restored from cache in these jobs. Runtime checks select the
 OpenMP backend for SYCL because hosted runners have no GPU drivers or devices.
-The primary NVIDIA install also checks Cargo's `native-cuda` feature in a
-separate prefix. The native CUDA image builds without AdaptiveCpp and runs
-CPU proof checks.
+The primary NVIDIA job also installs `xchplot2-cuda` through Cargo into the
+same prefix. It checks that installing and removing native CUDA leave the
+SYCL executable unchanged. The native CUDA image builds without AdaptiveCpp
+and runs CPU proof checks.
 
 | Platform | NVIDIA | AMD | Intel |
 | --- | --- | --- | --- |

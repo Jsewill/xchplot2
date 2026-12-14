@@ -1,22 +1,19 @@
 [package]
-name        = "xchplot2"
-version     = "0.16.0"
-edition     = "2021"
-license     = "MIT"
+name = "xchplot2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "GPU plotter for Chia v2 proofs of space (CHIP-48)"
-repository  = "https://github.com/Jsewill/xchplot2"
-readme      = "README.md"
-build       = "build.rs"
+readme = "README.md"
+build = "build.rs"
 # Keep local CMake trees, downloaded toolchains and saved plot jobs out of
 # Cargo's source scan even in a checkout without usable Git metadata.
-exclude     = [
+exclude = [
     "/build/", "/build-*/", "/third_party/", "/tmp/", "__pycache__/",
     "/docs/", "/FEATURES.md", "*.log", "xchplot2-diag-*.txt",
     "*.gplot", "*.plot2", "xchplot2-job-*.tsv*",
 ]
-
-[features]
-native-cuda = []
 
 [[bin]]
 name = "xchplot2"
@@ -25,4 +22,12 @@ path = "src/main.rs"
 # Don't auto-include the nested keygen-rs package — it's built by CMake's
 # add_custom_command (via build.rs), not as a Rust workspace member.
 [workspace]
+members = ["backends/cuda"]
+default-members = ["."]
 exclude = ["keygen-rs"]
+
+[workspace.package]
+version = "0.16.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Jsewill/xchplot2"

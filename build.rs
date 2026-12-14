@@ -1,11 +1,10 @@
 // build.rs — drive the existing CMake build to produce the static libs
-// that the Rust `[[bin]] xchplot2` then links against.
+// linked by the xchplot2 and xchplot2-cuda Cargo packages.
 //
 // The CMake build is the authoritative one (CUDA, separable compilation,
 // pos2-chip FetchContent, the keygen-rs Rust shim). We just call it from
 // here so a `cargo install` works end-to-end on a machine with the build
-// dependencies listed in README.md (CMake ≥ 3.24, CUDA Toolkit, C++20
-// compiler, and a Rust toolchain — the last one cargo provides).
+// dependencies listed in INSTALL.md for the selected backend.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -291,7 +290,17 @@ fn preflight(build_cuda_on: bool) -> Vec<String> {
 }
 
 fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    // Give each backend its own install identity and CMake cache. Both
+    // manifests compile the same sources from the workspace root.
+    let native = env::var("CARGO_PKG_NAME").as_deref() == Ok("xchplot2-cuda");
+    let package_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest_dir = if native {
+        package_dir.parent().and_then(Path::parent).expect("backends/cuda package")
+    } else {
+        package_dir.as_path()
+    };
+    let install_args = if native { " --gpu nvidia --no-acpp" } else { "" };
+    let container_args = if native { " --backend cuda" } else { "" };
     let out_dir      = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cmake_build  = out_dir.join("cmake-build");
     std::fs::create_dir_all(&cmake_build).expect("create cmake-build dir");
@@ -300,14 +309,13 @@ fn main() {
     // resolves automatic targets against the selected nvcc, including PTX.
     let cuda_arch = env::var("CUDA_ARCHITECTURES").ok().filter(|v| !v.is_empty())
         .or_else(|| env::var("CUDAARCHS").ok().filter(|v| !v.is_empty()));
-    let native = cfg!(feature = "native-cuda");
     let amd_gpu = !native && amd_gpu_present();
     let intel_gpu = !native && detect_intel_gpu();
     let capabilities = cuda_capabilities();
     let selection = cmake_build.join("target-selection.txt");
     if !command_runs("cmake") {
-        let missing = preflight(false).join("\n  - ");
-        panic!("xchplot2: build prerequisites missing:\n  - {missing}\nInstall with {} or build with {}",
+        let missing = preflight(native).join("\n  - ");
+        panic!("xchplot2: build prerequisites missing:\n  - {missing}\nInstall with {}{install_args} or build with {}{container_args}",
             manifest_dir.join("scripts/install-deps.sh").display(),
             manifest_dir.join("scripts/build-container.sh").display());
     }
@@ -363,7 +371,9 @@ fn main() {
 
     // (prose label, matching service in compose.yaml). None = nothing
     // enumerable — headless CI, or a container without /sys/class/drm.
-    let vendor: Option<(&str, &str)> = if nvidia_gpu {
+    let vendor: Option<(&str, &str)> = if native {
+        Some(("NVIDIA", "native-cuda"))
+    } else if nvidia_gpu {
         Some(("NVIDIA", "cuda"))
     } else if amd_gpu {
         Some(("AMD", "rocm"))
@@ -392,15 +402,8 @@ fn main() {
         let install_deps    = scripts.join("install-deps.sh");
         let build_container = scripts.join("build-container.sh");
         let install_deps    = install_deps.display();
-        let build_container = build_container.display();
-
-        // install-deps.sh auto-detects the vendor when --gpu is omitted,
-        // using the same PCI precedence we do for all three vendors.
-        let host_install = format!(
-            "- Install those packages on the host — it auto-detects your GPU\n    \
-               vendor and builds AdaptiveCpp:\n      \
-                 {install_deps}"
-        );
+        let build_container = format!("{}{container_args}", build_container.display());
+        let host_install = format!("- Install the build dependencies on the host:\n      {install_deps}{install_args}");
 
         // Show which host dependencies the chosen non-NVIDIA backend uses.
         let vendor_note = match vendor {
@@ -496,7 +499,7 @@ fn main() {
         .status()
         .expect("failed to invoke cmake — is it installed?");
     if !status.success() {
-        panic!("cmake configure failed; see the diagnostics above. For native build dependencies, run {}", manifest_dir.join("scripts/install-deps.sh").display());
+        panic!("cmake configure failed. For build dependencies, run {}{install_args}", manifest_dir.join("scripts/install-deps.sh").display());
     }
 
     // ---- build only the static libs we need; skip the cmake-built
@@ -675,7 +678,7 @@ fn main() {
 
     // ---- rebuild triggers ----
     if native {
-        println!("cargo:rerun-if-changed=backends/cuda");
+        println!("cargo:rerun-if-changed={}", package_dir.display());
     }
     for p in &[
         "src", "tools", "keygen-rs/src", "keygen-rs/include", "keygen-rs/Cargo.toml",
@@ -683,13 +686,13 @@ fn main() {
         "ci/release/adaptivecpp-level-zero-events.patch",
         "ci/release/adaptivecpp-level-zero-event-lifetime.patch",
     ] {
-        println!("cargo:rerun-if-changed={p}");
+        println!("cargo:rerun-if-changed={}", manifest_dir.join(p).display());
     }
     // CMake refreshes the embedded revision on every build. Run it again when
     // a checkout advances even if no compiler input changed in that commit.
     if manifest_dir.join(".git").exists() {
         for name in ["HEAD", "index", "packed-refs", "refs"] {
-            if let Ok(output) = Command::new("git").current_dir(&manifest_dir)
+            if let Ok(output) = Command::new("git").current_dir(manifest_dir)
                 .args(["rev-parse", "--git-path", name]).output() {
                 if output.status.success() {
                     let path = String::from_utf8_lossy(&output.stdout);

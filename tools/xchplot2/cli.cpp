@@ -238,6 +238,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    Farming-layout preview, capacity-driven plotting, group growth and shared compute.\n"
         << "    A new ordinary fill needs supplied or discovered destinations, or a saved plan.\n"
         << "    Use COMMAND --help for its options. Previews write only requested plan or profile exports.\n"
+        << pos2gpu::plot_format_warning << pos2gpu::replot_warning
         << "  " << prog << " test <k> <group_id_hex> [strength] [plot_index] [collection] [verbose]\n"
         << "         [--raw] [-o|--out DIR] [-m|--memo HEX] [-N|--out-name NAME]\n"
         << "         [-G|--gpu-all] [-P|--profile]\n"
@@ -518,6 +519,8 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
     else if (command == "parity-check")
         out << " [OPTIONS]\nRun available parity and host tests; failures include their output.\n"
             "  --dir PATH          test binary directory, default ./build/tools/parity\n";
+    if (command == "plot" || command == "batch" || command == "test" || command == "bench")
+        out << pos2gpu::plot_format_warning;
     out << "  -v, --verbose       show diagnostics and detailed measurements\n"
         "  -q, --quiet         suppress informational output; keep results and errors\n";
     if (command == "plot" || command == "batch")
@@ -2012,7 +2015,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (a == "--quiet" || a == "-q") opts.quiet = true;
             else if (a == "--no-quiet") opts.quiet = false;
             else if (a == "--testnet" || a == "-T") {
-                std::cerr << "Error: PoS2 1.0 removes testnet-specific plots; omit --testnet\n";
+                std::cerr << "Error: Omit --testnet or -T. The current plot format already works on testnet11.\n";
                 return 1;
             }
             else if (a == "--no-testnet") testnet = false;
@@ -2096,6 +2099,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         opts.progress = resolve_progress(progress_tri, opts.quiet);
         opts.measure_stages = opts.verbose || json;
+        std::cerr << "[bench] " << pos2gpu::plot_format_warning;
 
         std::size_t worker_count;
         try {
@@ -2502,6 +2506,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             bool saved_plot_job = false;
             auto entries = pos2gpu::parse_manifest(manifest, &saved_plot_job);
             if (saved_plot_job) check_saved_plot_keys(entries);
+            std::cerr << "[batch] " << pos2gpu::plot_format_warning;
             if (!opts.quiet) {
                 std::cerr << "[batch] " << entries.size() << " plots queued\n";
             }
@@ -2877,7 +2882,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if ((a == "--seed"       || a == "-S") && need(1)) seed_hex        = argv[++i];
             else if  (a == "--manifest" && need(1)) manifest_path = argv[++i];
             else if (a == "--testnet" || a == "-T") {
-                std::cerr << "Error: PoS2 1.0 removes testnet-specific plots; omit --testnet\n";
+                std::cerr << "Error: Omit --testnet or -T. The current plot format already works on testnet11.\n";
                 return 1;
             }
             else if  (a == "--no-testnet")              testnet = false;
@@ -3097,6 +3102,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
 
         pos2gpu::BatchOptions opts{};
+        std::cerr << "[plot] " << pos2gpu::plot_format_warning;
         PlotJobRecovery recovery{argv[0], "plot", opts, recovery_devices, group_options, config_path, recovery_runtime};
         try {
             opts.verbose           = verbose;
@@ -4147,7 +4153,7 @@ complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh f
         if (a == "--quiet" || a == "-q") { quiet = true; continue; }
         if (a == "--no-quiet") { quiet = false; continue; }
         if (a == "--testnet" || a == "-T") {
-            std::cerr << "Error: PoS2 1.0 removes testnet-specific plots; omit --testnet\n";
+            std::cerr << "Error: Omit --testnet or -T. The current plot format already works on testnet11.\n";
             return 1;
         }
         else if (a == "--no-testnet") opts.testnet = false;
@@ -4214,6 +4220,7 @@ complete -c xchplot2 -n "__fish_seen_subcommand_from completions" -a 'bash zsh f
     opts.plot_id = pos2gpu::plot_id_for_group(opts.group_id, uint16_t(opts.plot_index), uint8_t(opts.collection));
 
     try {
+        std::cerr << "[test] " << pos2gpu::plot_format_warning;
         std::string out = pos2gpu::plot_to_file(opts, output_dir);
         std::cout << "Wrote: " << out << "\n";
     } catch (pos2gpu::PlotInterrupted const&) {

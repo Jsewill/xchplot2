@@ -1,5 +1,13 @@
 # Plot files and resume jobs
 
+> [!WARNING]
+> The current format works on **testnet11**. These plots will not be valid
+> on Chia mainnet, regardless of plot size, Plot NFT version or pool choice.
+> Chia Network expects changes before testnet12.
+
+Use the normal plotting commands for testnet11. Omit `--testnet` and `-T`.
+Select the network in Chia.
+
 Create a fixed number of plot files, recover an interrupted batch, or add members to a published group.
 
 | Goal | Command or option |

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """GPU-free checks for Cargo's script mode and standalone CMake's include mode."""
+import json
 import os
 import shutil
 from pathlib import Path
@@ -254,6 +255,18 @@ with tempfile.TemporaryDirectory() as tmp:
         # Capture the real Cargo build script's CMake configure arguments
         # before it tries to compile dependencies.
         if shutil.which("rustc"):
+            if shutil.which("cargo"):
+                metadata = json.loads(subprocess.check_output(
+                    ["cargo", "metadata", "--format-version=1", "--locked", "--offline", "--no-deps"],
+                    cwd=ROOT, text=True))
+                packages = {p["name"]: p for p in metadata["packages"]}
+                assert set(packages) == {"xchplot2", "xchplot2-cuda"}
+                assert metadata["workspace_default_members"] == [packages["xchplot2"]["id"]]
+                for name, package in packages.items():
+                    assert package["version"] == packages["xchplot2"]["version"]
+                    binary, = (t for t in package["targets"] if t["kind"] == ["bin"])
+                    assert binary["name"] == name
+                    assert Path(binary["src_path"]).resolve() == ROOT / "src/main.rs"
             build_script = work / "cargo-build-script"
             subprocess.run(["rustc", "--edition=2021", ROOT / "build.rs", "-o", build_script], check=True)
             configure_args = probes / "configure-args"
@@ -263,7 +276,8 @@ with tempfile.TemporaryDirectory() as tmp:
                              f'exec "{shutil.which("cmake")}" "$@"\n')
             cmake.chmod(0o755)
             (probes / "nvcc").symlink_to(nvcc)
-            cargo_env = dict(container_env, CARGO_MANIFEST_DIR=str(ROOT), OUT_DIR=str(work / "cargo-out"))
+            cargo_env = dict(container_env, CARGO_PKG_NAME="xchplot2",
+                             CARGO_MANIFEST_DIR=str(ROOT), OUT_DIR=str(work / "cargo-out"))
             for name in ("CUDAToolkit_ROOT", "CUDA_HOME", "CUDA_PATH", "CUDA_ARCHITECTURES", "CUDAARCHS", "XCHPLOT2_BUILD_CUDA"):
                 cargo_env.pop(name, None)
             for major, expected in ((12, "61;86"), (13, "86")):
@@ -279,9 +293,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
             # Native CUDA shares the architecture policy but must not pick up
             # SYCL settings (even when inherited from a previous build).
-            subprocess.run(["rustc", "--edition=2021", "--cfg", 'feature="native-cuda"',
-                            ROOT / "build.rs", "-o", build_script], check=True)
-            cargo_env.update(ACPP_TARGETS="hip:gfx1100", XCHPLOT2_BUILD_CUDA="OFF")
+            cargo_env.update(CARGO_PKG_NAME="xchplot2-cuda", CARGO_MANIFEST_DIR=str(ROOT / "backends/cuda"),
+                             ACPP_TARGETS="hip:gfx1100", XCHPLOT2_BUILD_CUDA="OFF")
             for devices, override, expected in [("6.1\n8.6\n", "", "86"), ("6.1\n", "", None),
                                                 ("6.1\n", "90", "90")]:
                 (probes / "cuda-caps").write_text(devices)
@@ -293,6 +306,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     assert "No detected NVIDIA GPU" in attempt.stderr and not configure_args.exists()
                     continue
                 args = configure_args.read_text().splitlines()
+                assert args[:2] == ["-S", str(ROOT)]
                 assert "-DXCHPLOT2_BACKEND=cuda" in args and f"-DCMAKE_CUDA_ARCHITECTURES={expected}" in args
                 assert not any(arg.startswith(("-DACPP_", "-DXCHPLOT2_BUILD_CUDA=")) for arg in args)
 

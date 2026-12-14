@@ -93,7 +93,7 @@ Pass `--config` directly on the command line, not inside an argument file.
 
 ## Shell completions
 
-If you installed both commands with CMake, run each command to generate its
+If you installed both commands with Cargo or CMake, run each command to generate its
 own completions. For example, add `source <(xchplot2-cuda completions bash)`
 alongside the Bash line below. Use `_xchplot2-cuda` for zsh or
 `xchplot2-cuda.fish` for fish.

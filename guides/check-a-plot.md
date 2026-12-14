@@ -16,6 +16,9 @@ After the proof count, look for this final line.
 [verify] OK (full proof validation)
 ```
 
+This checks proofs against the current format. **Plots made by this version
+will not be valid on Chia mainnet**, even when every sampled proof passes.
+
 The count can differ between runs. One challenge can yield several proofs or none. Success confirms that the sampled proofs in this file were valid. To check that a **copy** contains exactly the same bytes as its original, compare their checksums.
 
 `verify` cannot confirm your Plot NFT version or pool membership. For v2

@@ -74,13 +74,13 @@ sec "1. BINARY PROVENANCE  (is the build actually current?)"
 cat <<'EOM'
 The most common cause of "I rebuilt and nothing changed":
 
-    cargo install --path .   ->  ~/.cargo/bin/xchplot2
-    cargo build --release    ->  ./target/release/xchplot2
+    cargo install --path . --locked  ->  ~/.cargo/bin/xchplot2
+    cargo build --release --locked   ->  ./target/release/xchplot2
 
 Those are DIFFERENT FILES. A rebuild does not update an installed copy, and a
 bare `xchplot2` runs whichever one is on PATH. To update an installed copy:
 
-    cargo install --path . --force
+    cargo install --path . --locked
 
 EOM
 
@@ -133,7 +133,7 @@ if [ -d "$REPO/.git" ]; then
             git -C "$REPO" log --oneline "HEAD..$upstream" 2>/dev/null | sed 's/^/  >>>     /'
             echo "  >>> If you are testing a fix, it is NOT in this build. Update both"
             echo "  >>> copies -- an installed binary and a build dir are separate files:"
-            echo "  >>>     git pull && cargo install --path . --force"
+            echo "  >>>     git pull && cargo install --path . --locked"
             echo "  >>>     rm -rf $BUILD_DIR   # force the parity build to reconfigure"
         fi
     fi

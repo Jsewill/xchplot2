@@ -6,6 +6,11 @@
 #include <optional>
 
 namespace pos2gpu {
+inline constexpr std::string_view plot_format_warning =
+    "WARNING: This format works on testnet11. These plots will not be valid on Chia mainnet.\n";
+inline constexpr std::string_view replot_warning =
+    "Replotting can permanently delete old plots. Keep mainnet plots out of replot jobs.\n";
+
 // chia plotnft inspect prints p2_singleton_puzzle_hash with a 0x prefix.
 // Keep other hex options (keys, seeds and IDs) on their existing syntax.
 inline std::string_view pool_puzzle_hash_hex(std::string_view value)

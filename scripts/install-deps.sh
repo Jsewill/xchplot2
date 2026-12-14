@@ -7,7 +7,7 @@
 # newer), AdaptiveCpp 25.10, and a Rust toolchain via rustup. After this
 # completes,
 # you can build with either:
-#   cargo install --git https://github.com/Jsewill/xchplot2
+#   cargo install --git https://github.com/Jsewill/xchplot2 --locked xchplot2
 #   # or:
 #   cmake -B build -S . && cmake --build build -j
 #
@@ -597,7 +597,10 @@ fi
 # ── AdaptiveCpp ─────────────────────────────────────────────────────────────
 if [[ $SKIP_ACPP -eq 1 ]]; then
     echo "[install-deps] Skipping AdaptiveCpp build per --no-acpp."
-    echo "[install-deps] CMakeLists will FetchContent it automatically (slow first build)."
+    echo "[install-deps] A SYCL build will fetch AdaptiveCpp on first use."
+    if [[ "$GPU" == nvidia ]]; then
+        echo "[install-deps] For native CUDA without AdaptiveCpp, run cargo install --path backends/cuda --locked."
+    fi
     exit 0
 fi
 
@@ -847,5 +850,5 @@ if [[ -n "${CUDA_ROOT:-}" ]]; then
     # shellcheck disable=SC2016
     printf '    export PATH=%q:$PATH        # nvcc (new login shells get this on their own)\n' "$CUDA_ROOT/bin"
 fi
-echo "    cargo install --path .                  # or:"
+echo "    cargo install --path . --locked         # or:"
 echo "    cmake -B build -S . && cmake --build build -j"

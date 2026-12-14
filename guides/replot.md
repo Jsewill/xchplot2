@@ -1,19 +1,29 @@
 # Replot a full PoS1 farm
 
-Replace eligible PoS1 plots with k28 group files while the farm is running. Start on the harvester that sees the plot files and has access to its Chia services.
+> [!WARNING]
+> **Use a separate testnet11 farm.** Chia Network expects format changes
+> before testnet12. These plots will not be valid on mainnet. Replotting can
+> permanently delete PoS1 plots. Keep mainnet drives out of the test harvester's
+> configuration, even if you pass a destination on the command line.
+
+Replace eligible PoS1 plots with k28 group files while the test farm is
+running. Start on the harvester that sees the plot files and has access
+to its Chia services.
 
 [Resume](#resume-a-replot) · [Pause](#monitor-or-pause-a-migration) · [Check replacements](#validate-replacement-files) · [Restore a backup](#restore-a-replacement-from-backup) · [Update a review](#revise-or-revalidate-a-stopped-migration) · [Other readers](harvester-setup.md)
 
 ## Start a replot
 
-Before starting, check that your full node is synced, PoS2 is active on your
+Before starting, confirm the selected network and plot directories in Chia.
+Check that your full node is synced, PoS2 is active on your
 network, the farmer and compatible harvester are connected, and the solver
 is running. Use the account that can read the Chia configuration and access
 the drives.
 
 **Check the replacement contract before starting.** For `-c`, use the
 [Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft).
-The old plots can belong to a different NFT. A keyless preview cannot
+The old plots can belong to a different NFT. Changing the NFT does not
+make the plot format mainnet-compatible. A keyless preview cannot
 check your choice, and resuming a job keeps its original contract.
 
 **The default can delete old plots before replacements are ready.** Decide
@@ -316,7 +326,7 @@ observations from the existing services:
 
 ```bash
 xchplot2 plan --inventory /disk-a/plots /disk-b/plots \
-  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  --chia-root /home/farmer/.chia/test-farm --chia-executable /opt/chia/bin/chia \
   --save-plan inventory.plan --json
 ```
 
@@ -360,7 +370,7 @@ explicit job-wide limit. This example caps early deletion at 200 GiB.
 ```bash
 xchplot2 plan /disk-a/plots /disk-b/plots --replot-inventory inventory.plan \
   --harvester mixed-farm.json --compute off --devices cpu \
-  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  --chia-root /home/farmer/.chia/test-farm --chia-executable /opt/chia/bin/chia \
   --replot-delete-ahead 200G --destination-temp on \
   --save-plan migration.plan --json
 ```
@@ -371,7 +381,7 @@ you intend to replace. To start that reviewed migration, run this separately.
 ```bash
 xchplot2 fill migration.plan --compute off --devices cpu \
   --harvester mixed-farm.json \
-  --chia-root /home/farmer/.chia/mainnet --chia-executable /opt/chia/bin/chia \
+  --chia-root /home/farmer/.chia/test-farm --chia-executable /opt/chia/bin/chia \
   -f FARMER_KEY -c POOL_ADDRESS
 ```
 

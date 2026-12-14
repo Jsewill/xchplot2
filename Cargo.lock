@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "xchplot2"
 version = "0.16.0"
+
+[[package]]
+name = "xchplot2-cuda"
+version = "0.16.0"

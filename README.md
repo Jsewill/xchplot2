@@ -1,8 +1,14 @@
 # xchplot2
 
-Create Chia v2 plots, fill free space across drives or replace a PoS1 farm.
-A `.gplot` file can hold many plots, called **members**. Only k28 is intended
-for farming.
+Create Chia v2 plots, fill drives and rehearse a PoS1 replot.
+A `.gplot` file can hold many plots, called **members**. Use k28 for
+farming on testnet11.
+
+> [!WARNING]
+> **Keep your mainnet plots.** Chia Network says the current PoS2 format
+> works on **testnet11** and will **not be valid on mainnet**. Expect
+> changes before testnet12. This applies to k28, both Plot NFT versions
+> and OG plots. A successful proof check does not change compatibility.
 
 Choose **SYCL** for AMD, Intel, NVIDIA or a mix of GPUs. **Native CUDA**
 is the NVIDIA-only GPU option. Both include CPU plotting, farm planning,
@@ -65,7 +71,8 @@ members once their file reaches disk. [Read progress](guides/dashboard.md) · [M
 
 ### Replot a full PoS1 farm
 
-Run this on a compatible harvester. Your network must have active PoS2,
+**Use a separate test farm.** Replotting can permanently delete old plots.
+Run this on your testnet11 harvester. Your network must have active PoS2,
 with a synced full node, connected farmer and running solver. A new replot
 includes the harvester's configured plot directories. For `-c`, use the
 [Plot NFT](guides/plot.md#choose-the-right-plot-nft) for the replacements.
@@ -85,7 +92,8 @@ every replacement group. Use `--compute off` to stay local.
 [When workers can join](guides/replot.md#start-a-replot)
 
 xchplot2 looks for `chia` on `PATH` and in common install locations. It uses
-`CHIA_ROOT` or `~/.chia/mainnet`. [Change Chia settings](guides/replot.md#chia-settings-and-defaults) · [Replot and recover a farm](guides/replot.md)
+`CHIA_ROOT` or `~/.chia/mainnet`. If you use a separate test installation,
+select it with `--chia-root DIR`. [Change Chia settings](guides/replot.md#chia-settings-and-defaults) · [Replot and recover a farm](guides/replot.md)
 
 To spread the work over Chia’s PoS1 phase-out, add `--pace transition`.
 You can also [set a rate or finish date](guides/fill.md#pace-a-fill).
@@ -158,9 +166,13 @@ same storage, [benchmark ten synthetic plots](guides/verify-and-bench.md#benchma
 ## Build
 
 [Download a binary archive](INSTALL.md#binary-archives) or
-[build either version from the same checkout](INSTALL.md#cmake).
-A local CMake install gives you `xchplot2` for SYCL and `xchplot2-cuda`
-for native CUDA. Each can be installed on its own.
+build from one checkout with [Cargo on Linux](INSTALL.md#cargo-install) or
+[CMake](INSTALL.md#cmake). Install either command or both side by side.
+
+| Linux build | Build only | Install |
+|---|---|---|
+| SYCL · `xchplot2` | `cargo build --release --locked` | `cargo install --path . --locked` |
+| Native CUDA · `xchplot2-cuda` | `cargo build --release --locked -p xchplot2-cuda` | `cargo install --path backends/cuda --locked` |
 
 ## Documentation
 

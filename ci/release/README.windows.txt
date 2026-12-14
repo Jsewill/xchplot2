@@ -1,10 +1,15 @@
 xchplot2 for Windows — SYCL
 
+WARNING: Keep your mainnet plots.
+Chia Network says this plot format works on testnet11 and expects changes
+before testnet12. These plots will not be valid on mainnet. Replotting can
+permanently delete old plots. Only use a separate test farm.
+
 Open a PowerShell window in the extracted directory containing bin. Run
 .\bin\xchplot2.exe devices -v to see the supported adapters and available memory.
 Keep the extracted tree together. Use --version to identify the build.
 
-Replot a full PoS1 farm
+Replot a testnet11 farm
 
 For v2 pooling, use a v2 Plot NFT. A v1 Plot NFT still works with xchplot2
 when your wallet or pool uses v1, including on testnet. On the wallet

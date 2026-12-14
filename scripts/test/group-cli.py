@@ -535,6 +535,8 @@ def check_dashboard(binary, root):
         assert process.poll() is not None, "fixed dashboard did not finish"
         stdout, _ = process.communicate(timeout=15)
         assert process.returncode == 0 and b"\x1b" not in stdout, stdout
+        assert b"NOT FOR MAINNET" in fixed
+        assert fixed.index(b"will not be valid on Chia mainnet") < fixed.index(b"\x1b[?1049h")
         assert b"% complete" in fixed and b"% of member limit" not in fixed and b"up to 8" not in fixed, fixed
         assert fixed.count(b"\x1b[?1049h") == fixed.count(b"\x1b[?1049l") == 1
         written = set(exact.glob("*.gplot"))
@@ -789,6 +791,7 @@ def check_web_status(command, log, *selectors, parent=None):
                 assert page.parent.parent.resolve() == parent.resolve()
             html = page.read_text(encoding="utf-8")
             assert "Read-only" in html and 'http-equiv="refresh"' in html and "Page updated" in html
+            assert "will not be valid on Chia mainnet" in html
             assert "default-src 'none'" in html and "<script" not in html and "<form" not in html
             if os.name != "nt":
                 assert page.parent.stat().st_mode & 0o077 == 0
@@ -3039,13 +3042,17 @@ def check_plot_nft_inputs(run, verify, root):
         for option in ("--help", "--help-all"):
             help_text = run(command, option).stdout
             assert "v1 or v2" in help_text and "For v2 pooling" in help_text and "chia plotnft inspect -i" in help_text
+            assert "testnet11" in help_text and "will not be valid on Chia mainnet" in help_text
     options = ["-k", 18, "-f", FARMER, "--seed", SEED, "--devices", "cpu", "--compute", "off",
                "--workers", 2, "--max-host-ram", "512M", "--quiet"]
     plots = []
     for flag, value in (("-c", address), ("--pool-contract-address", testnet),
                         ("--pool-ph", puzzle), ("--pool-ph", "0x" + puzzle)):
         output = root / f"plot nft {len(plots)}"
-        plot = Path(run("plot", *options, flag, value, "-o", output).stdout.strip())
+        result = run("plot", *options, flag, value, "-o", output)
+        assert result.stderr.count("will not be valid on Chia mainnet") == 1
+        assert "testnet11" in result.stderr and "WARNING" not in result.stdout
+        plot = Path(result.stdout.strip())
         assert header(plot)[-1].startswith(puzzle)
         plots.append(digest(plot))
     assert len(set(plots)) == 1
@@ -6608,11 +6615,14 @@ def check_replot(binary, root, reference=None):
     foreign = queue_dirs[0] / "grow-replot.plan"
     foreign.write_bytes(b"foreign legacy metadata")
     status = run("status", queue_review, "--json", code=2)
+    assert "will not be valid on Chia mainnet" not in status.stderr
     assert status.stdout, ("unavailable migration status returned no JSON", status.stderr)
     unavailable = json.loads(status.stdout)
     assert unavailable["controller_authority"]["available"] and not unavailable["replicas"][0]["available"]
     assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
-    run(*queue_execute, point="replot-queue-admitted", code=86)
+    started = run(*queue_execute, point="replot-queue-admitted", code=86)
+    assert started.stderr.count("will not be valid on Chia mainnet") == 1
+    assert "permanently delete old plots" in started.stderr and "WARNING" not in started.stdout
     admitted, = json.loads(run("status", queue_review, "--json", code=2).stdout)["queued_outputs"]
     assert admitted["path"] is None and admitted["current_native_observation"] == "construction-reserved"
     assert Path(queue_plan["batches"][admitted["batch"]]["destination"]) == queue_dirs[1]
@@ -7108,6 +7118,7 @@ def check_replot(binary, root, reference=None):
         "--replot-verification", "sampled", "--replot-proof-first-groups", 0, "--replot-proof-every-groups", 0, code=2)
     assert snapshot(farm) == before
     public_only = run("fill", "--from-plan", review_file, *options, *keys, code=2, environment=available_chia)
+    assert "permanently delete old plots" in public_only.stderr
     assert "original local reader" in public_only.stderr and "--chia-executable" in public_only.stderr, public_only.stderr
     assert snapshot(farm) == before
     for failure in ("farmer_unavailable", "solver_unavailable", "farmer_disconnected", "solver_stopped", "node_mismatch"):

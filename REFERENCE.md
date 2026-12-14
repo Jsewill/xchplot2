@@ -2,6 +2,10 @@
 
 <a name="xchplot2-reference-main"></a>
 
+> [!WARNING]
+> This format works on testnet11. These plots will not be valid on Chia
+> mainnet. Replotting can permanently delete existing plots.
+
 This is a lookup guide to common **xchplot2 0.16.0** commands and defaults.
 Run `xchplot2 COMMAND --help` for syntax. Where offered, `--help-all` lists
 the full option set. In usage lines, `[ ]` marks optional arguments, `|`
@@ -9,8 +13,9 @@ separates alternatives and `...` means the argument can repeat. Replace `DIR`
 with a directory, `FILE` with a file path and `ID` with the identifier
 shown by xchplot2.
 
-The examples use the archive command `xchplot2`. With a native CUDA
-[CMake install](INSTALL.md#build-native-cuda), substitute `xchplot2-cuda`.
+The examples use the archive command `xchplot2`. For native CUDA installed
+via [Cargo](INSTALL.md#cargo-install) or [CMake](INSTALL.md#build-native-cuda),
+substitute `xchplot2-cuda`.
 
 [Plot or resume a batch](#plotting-and-recovery) · [Plan and fill](#grouped-plotting-and-drive-filling) · [Job controls](#revising-a-running-fill) · [Compute](#shared-compute) · [Device and RAM limits](#devices-and-cpu-workers) · [Verify](#verification) · [Bench](#benchmarking)
 

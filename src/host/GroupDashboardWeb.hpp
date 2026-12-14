@@ -134,7 +134,8 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
         if (localtime_r(&when, &local))
 #endif
             out << " · Page updated " << std::put_time(&local, "%Y-%m-%d %H:%M:%S");
-        out << "</small><h1>" << text(frame.state) << "</h1><p>" << text(frame.summary) << "</p><small>" << text(frame.title) << "</small>";
+        out << "</small><p class=\"warning\">Testing only. This plot format will not be valid on Chia mainnet.</p>"
+            << "<h1>" << text(frame.state) << "</h1><p>" << text(frame.summary) << "</p><small>" << text(frame.title) << "</small>";
         if (auto const& progress = frame.progress ? frame.progress : frame.member_limit_progress; progress && progress->second)
             out << "<p>" << progress->first << " of " << progress->second
                 << (frame.progress ? " members complete" : " member limit") << "</p>"

@@ -80,7 +80,7 @@ if(_xchplot2_nvcc)
                 "Cargo equivalents (use the same install source/options as before):\n"
                 "  CUDA_PATH=/usr/local/cuda-12.9 cargo install --path . --locked\n"
                 "  CUDA_ARCHITECTURES=75 cargo install --path . --locked\n"
-                "For cargo install --git, keep --git in place of --path .\n")
+                "For a Git install, replace --path . with --git https://github.com/Jsewill/xchplot2 xchplot2.\n")
             message(FATAL_ERROR
                 "xchplot2: CUDA Toolkit ${_nvcc_major}.x dropped codegen for "
                 "sm_${_min_arch} (Pascal / Volta / pre-Turing).\n"

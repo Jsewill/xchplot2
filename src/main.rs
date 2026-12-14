@@ -1,8 +1,6 @@
 // xchplot2 — Rust entry that marshals argv into a NUL-terminated C-style
 // array and delegates to `xchplot2_main` (defined in tools/xchplot2/cli.cpp,
-// linked statically via build.rs). This indirection only exists so that
-// `cargo install --git ...` produces a working binary; everything of substance
-// lives in the C++ / CUDA half of the project.
+// linked statically via build.rs). Both Cargo packages use this entry point.
 
 use std::ffi::{CString, OsString};
 use std::os::raw::{c_char, c_int};

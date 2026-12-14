@@ -40,12 +40,17 @@ rm -rf build-native-install/cargo-target
 export ACPP_VISIBILITY_MASK=omp
 "$cargo_binary" --help
 if [[ "$gpu" == nvidia && "$full_binary" == "$cargo_binary" ]]; then
-    # The primary NVIDIA lane checks the second Cargo feature set once.
-    cargo install --path . --locked --features native-cuda \
-        --root "$PWD/build-native-install/native-cuda" \
-        --target-dir "$PWD/build-native-install/native-cuda-target"
-    rm -rf build-native-install/native-cuda-target
-    build-native-install/native-cuda/bin/xchplot2 --version
+    # Installing or removing native CUDA must leave the SYCL command intact.
+    prefix="$PWD/build-native-install/cargo"
+    sycl_hash=$(sha256sum "$cargo_binary")
+    cargo install --path backends/cuda --locked --root "$prefix" \
+        --target-dir "$PWD/build-native-install/cargo-target"
+    rm -rf build-native-install/cargo-target
+    "$prefix/bin/xchplot2-cuda" --version
+    sha256sum --check <<< "$sycl_hash"
+    cargo uninstall --root "$prefix" xchplot2-cuda
+    test ! -e "$prefix/bin/xchplot2-cuda"
+    sha256sum --check <<< "$sycl_hash"
     "$cargo_binary" --version
 fi
 

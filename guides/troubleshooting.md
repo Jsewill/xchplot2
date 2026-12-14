@@ -264,7 +264,7 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
   finds a GPU: pre-`762fde2` symptoms of CUB-only sort being
   dispatched against an AMD/Intel device (or being filtered out of
   the device list). The runtime sort dispatcher fixes both — `git
-  pull && cargo install --path . --force` to upgrade.
+  pull && cargo install --path . --locked` to upgrade the SYCL package.
 
 - **Deep-pipeline diagnostics**: set `--gpu-trace on` for verbose
   per-stage dumps (Xs gen / sort intermediates, T1 match input/output

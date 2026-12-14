@@ -3015,7 +3015,9 @@ class DashboardTerminal
             wrap_lines(text, inside, details_ ? 4096 : 256, overlay);
             overlay_tones.resize(overlay.size(), tone);
         };
-        auto title = "xchplot2  " + frame.title;
+        std::string title = "xchplot2  ";
+        if (fill_controls()) title += width >= 60 ? "NOT FOR MAINNET  " : "TEST ONLY  ";
+        title += frame.title;
         auto state = excerpt(frame.state, width / 2);
         if (state.empty() || width < 30) cells({{pad, title, banner}}, banner);
         else

@@ -562,6 +562,9 @@ int main(int argc, char** argv)
         int const calls_before_help = batch_calls;
         auto const [code, help] = capture({command, "--help", "--config", config.string()});
         assert(code == 0 && help.starts_with("Usage:") && help.find(command) != std::string::npos);
+        std::string_view const name = command;
+        bool const plots = name == "plot" || name == "batch" || name == "bench" || name == "test";
+        assert((help.find("will not be valid on Chia mainnet") != help.npos) == plots);
         assert(batch_calls == calls_before_help);
         assert(capture({command, "-h", "--config", config.string()}).second == help);
     }
@@ -723,7 +726,8 @@ int main(int argc, char** argv)
             assert(script.find(option) != std::string::npos);
     }
     put(config, "[batch]\ndevices=\"0\"\nquiet=0\nprogress=false\ncpu=false\nauto-spill=false\n");
-    assert(cli({"batch", manifest.string(), "--config", config.string(), "--temp-dir", dir.string()}) == 0);
+    assert(capture({"batch", manifest.string(), "--config", config.string(), "--temp-dir", dir.string(), "--quiet"}, &detail).first == 0);
+    assert(detail.find("will not be valid on Chia mainnet") != detail.npos);
     assert(cli({"batch", manifest.string(), "--config", config.string(), "--offer-ram", "0G",
                 "--offer-cpus", "0", "--offer-backend", "auto", "--compute-local", "on",
                 "--temp-dir", dir.string(), "--phase-timing", "on", "--max-vram", "1.5G"}) == 0);
@@ -752,7 +756,8 @@ int main(int argc, char** argv)
     assert(cli({"bench", "--config", config.string(), "--out", dir.string(), "-v", "--no-progress"}) == 0);
     assert(last_options.verbose && !last_options.progress);
     assert(cli({"bench", "--config", config.string(), "--out", dir.string(), "-q", "-v"}) != 0);
-    auto const [json_code, json_report] = capture({"bench", "--config", config.string(), "--out", dir.string(), "--json"});
+    auto const [json_code, json_report] = capture({"bench", "--config", config.string(), "--out", dir.string(), "--json"}, &detail);
+    assert(detail.find("will not be valid on Chia mainnet") != detail.npos && json_report.find("WARNING") == json_report.npos);
     assert(json_code == 0 && json_report.starts_with("{\"version\":"));
     assert(json_report.find("\"queue_plots\":1") != std::string::npos);
     assert(json_report.find("\"s_per_plot\":1") != std::string::npos);

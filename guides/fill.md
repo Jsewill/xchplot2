@@ -1,5 +1,9 @@
 # Fill drives
 
+> [!WARNING]
+> Use separate test drives for testnet11. These plots will not be valid on Chia mainnet.
+> Keep your mainnet plots and avoid resuming a replot that targets them.
+
 Use `fill` to put new plots on one directory, a tree of mounted drives, or a list of destinations. It keeps existing plots and stops at the job’s available capacity and farming limits.
 
 | What you want to fill | What to pass to `fill` or the optional `plan` |

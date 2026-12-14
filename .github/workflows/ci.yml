@@ -83,9 +83,9 @@ jobs:
               - 'tools/parity/pipeline_control_test/**'
             python:
               - '.github/workflows/ci.yml'
-              - '{CMakeLists.txt,Cargo.toml,build.rs}'
+              - '{CMakeLists.txt,Cargo.toml,Cargo.lock,build.rs,src/main.rs}'
               - 'cmake/{TargetSelection,CudaArchitectures,AdaptiveCppDependencies,Install}.cmake'
-              - 'backends/cuda/CudaArchitectures.cmake'
+              - 'backends/cuda/{Cargo.toml,CudaArchitectures.cmake}'
               - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
               - 'scripts/build-container.sh'
               - 'scripts/install-deps.sh'

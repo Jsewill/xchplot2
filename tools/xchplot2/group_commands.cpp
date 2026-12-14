@@ -66,6 +66,7 @@ void command_usage(std::string_view command)
     if (command == "pause" || command == "drain" || command == "resume" || command == "retire")
     {
         std::cout << "Usage: xchplot2 " << command << " [DIR | --manifest FILE] [--destination DIR]...\n";
+        if (command == "resume") std::cout << pos2gpu::plot_format_warning << pos2gpu::replot_warning;
         return;
     }
     if (command == "fill")
@@ -87,6 +88,8 @@ void command_usage(std::string_view command)
         "       xchplot2 plan --replot [DIR...] [--save-plan migration.plan]\n"
         "       xchplot2 plan --revalidate --from-plan migration.plan --harvester UPDATED_PROFILE --save-plan NEW\n";
     if (command == "plan" || command == "fill") std::cout << "       xchplot2 " << command << " --status [DIR | PLAN | --manifest FILE]\n";
+    std::cout << pos2gpu::plot_format_warning;
+    if (command != "grow") std::cout << pos2gpu::replot_warning;
 }
 
 void command_help_all(std::string_view command)
@@ -444,6 +447,14 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
     try
     {
         auto args = command_arguments(command, tokens, configured_delete_ahead);
+        // A saved replot can be selected by a destination or plan alone.
+        // Warn before starting the dashboard or opening the job for writing.
+        if ((command == "plan" || command == "fill" || command == "grow" || command == "resume") &&
+            !args.replot_status && !args.inventory && !args.metadata_only && !args.assess_jobs && !args.calibrate)
+        {
+            std::cerr << '[' << command << "] " << plot_format_warning;
+            if (command != "grow") std::cerr << replot_warning;
+        }
         args.program = program;
         args.command_started = started;
         return run_group(args);
