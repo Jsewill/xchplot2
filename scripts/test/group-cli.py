@@ -1428,9 +1428,12 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     run("resume", controlled, "--policy-only", "-M", "512M", "--quiet")
     assert list(controlled.glob("*.gplot")) == [existing] and digest(existing) == existing_hash
     run("pause", controlled, "--quiet")
+    # AdaptiveCpp loads plugins before applying its mask. Keep runtime errors
+    # but exclude optional driver warnings from both exact stderr checks.
+    control_environment = dict(CPU_ENVIRONMENT, ACPP_DEBUG_LEVEL="1")
     # Resume starts the default construction workspace; the earlier fill's
     # small window/checkpoint overrides are not saved execution settings.
-    resumed = run("resume", controlled, "-M", "2G", "--quiet", environment=CPU_ENVIRONMENT)
+    resumed = run("resume", controlled, "-M", "2G", "--quiet", environment=control_environment)
     check_quiet_plot_warning(resumed, "resume")
     paths = sorted(controlled.glob("*.gplot"))
     assert sum(header(path)[3] for path in paths) == 2 and digest(existing) == existing_hash
@@ -1444,7 +1447,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
         "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet", point="published", code=86)
     assert not list(partial.glob("*.gplot")) and list(partial.glob("*.gplot.partial"))
-    retired = run("retire", partial, "-M", "2G", "--quiet", environment=CPU_ENVIRONMENT)
+    retired = run("retire", partial, "-M", "2G", "--quiet", environment=control_environment)
     check_quiet_plot_warning(retired, "retire")
     completed, = partial.glob("*.gplot")
     assert header(completed)[3] == 3
