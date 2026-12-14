@@ -450,7 +450,8 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
         // A saved replot can be selected by a destination or plan alone.
         // Warn before starting the dashboard or opening the job for writing.
         if ((command == "plan" || command == "fill" || command == "grow" || command == "resume") &&
-            !args.replot_status && !args.inventory && !args.metadata_only && !args.assess_jobs && !args.calibrate)
+            !args.replot_status && !args.inventory && !args.metadata_only && !args.assess_jobs && !args.calibrate &&
+            !(args.plan_only && args.quiet))
         {
             std::cerr << '[' << command << "] " << plot_format_warning;
             if (command != "grow") std::cerr << replot_warning;

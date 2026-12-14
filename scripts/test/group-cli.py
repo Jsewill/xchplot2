@@ -32,6 +32,15 @@ private_record = fixtures["private_record"]
 replot_rpc_fixture = fixtures["replot_rpc_fixture"]
 
 
+def check_quiet_plot_warning(result, command):
+    # Quiet previews stay silent. Plotting keeps only the compatibility warning
+    # and, for fills that can resume a saved replot, the deletion warning.
+    expected = [f"[{command}] WARNING: This format works on testnet11. These plots will not be valid on Chia mainnet."]
+    if command == "fill":
+        expected.append("Replotting can permanently delete old plots. Keep mainnet plots out of replot jobs.")
+    assert result.stderr.splitlines() == expected, result.stderr
+
+
 def available_cpu_node(devices):
     nodes = re.findall(r"\[(cpu\d+)\]", devices)
     if len(nodes) > 1 and hasattr(os, "sched_getaffinity"):
@@ -3050,8 +3059,8 @@ def check_plot_nft_inputs(run, verify, root):
                         ("--pool-ph", puzzle), ("--pool-ph", "0x" + puzzle)):
         output = root / f"plot nft {len(plots)}"
         result = run("plot", *options, flag, value, "-o", output)
-        assert result.stderr.count("will not be valid on Chia mainnet") == 1
-        assert "testnet11" in result.stderr and "WARNING" not in result.stdout
+        check_quiet_plot_warning(result, "plot")
+        assert "WARNING" not in result.stdout
         plot = Path(result.stdout.strip())
         assert header(plot)[-1].startswith(puzzle)
         plots.append(digest(plot))
@@ -3067,7 +3076,8 @@ def check_plot_nft_inputs(run, verify, root):
     config.write_text(f'[fill]\npool-ph = "0x{puzzle}"\n', encoding="utf-8")
     job = root / "plot nft fill"
     job.mkdir()
-    run("fill", job, *options, "--config", config, "--max-total-members", 1)
+    filled = run("fill", job, *options, "--config", config, "--max-total-members", 1)
+    check_quiet_plot_warning(filled, "fill")
     published, = job.glob("*.gplot")
     assert header(published)[-1].startswith(puzzle)
     before = digest(published)
@@ -3871,7 +3881,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     made = run(*plot)
     paths = [Path(line) for line in made.stdout.splitlines()]
     assert len(paths) == 2 and all(header(p)[3] == 3 for p in paths), made
-    assert not made.stderr, made.stderr
+    check_quiet_plot_warning(made, "plot")
     assert header(paths[0])[0] != header(paths[1])[0]
     job, = output.glob("xchplot2-job-*.tsv")
     saved = job.read_bytes()
@@ -3941,7 +3951,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     ordinary_result = run("plot", "-k", 18, *keys, "-S", SEED, "-o", single,
                           "--devices", "cpu", "--cpu-workers", 1, "--quiet")
     ordinary_one = Path(ordinary_result.stdout.strip())
-    assert not ordinary_result.stderr
+    check_quiet_plot_warning(ordinary_result, "plot")
     assert digest(grouped_one) == digest(ordinary_one)
     ordinary_job, = single.glob("xchplot2-job-*.tsv")
     blocked_output = root / "reserved manifest output"
@@ -5646,7 +5656,7 @@ def check_positional_mounts(binary, directory):
         original = area / "saved parent"
         original.mkdir()
         quiet = run("fill", original, *limits, *keys, "--quiet")
-        assert not quiet.stderr, quiet.stderr
+        check_quiet_plot_warning(quiet, "fill")
         later = original / "later drive"
         later.mkdir()
         bind(later)
@@ -8980,6 +8990,7 @@ def check_automatic_compute(binary, root, worker_binary=None):
         plan = run("first", "plan", *plan_options)
         dry_fill = run("first", "fill", *plan_options, "--plan-only")
         assert json.loads(plan.stdout) == json.loads(dry_fill.stdout)
+        assert not plan.stderr and not dry_fill.stderr
         assert not list(preview.iterdir()) and all(snapshot(states[name]) == saved for name, saved in before.items())
         automatic_review = directory / "automatic.plan"
         run("first", "plan", *plan_options, "--save-plan", automatic_review)
@@ -8990,7 +9001,8 @@ def check_automatic_compute(binary, root, worker_binary=None):
         made = run("first", *plot, "--max-host-ram", "512M", "--checkpoint-bytes", "auto",
                    "-S", SEED, "-o", directory / "local")
         output = Path(made.stdout.strip())
-        assert output.is_file() and header(output)[3] == 1 and not made.stderr
+        assert output.is_file() and header(output)[3] == 1
+        check_quiet_plot_warning(made, "plot")
         profile = (states["first"] / "xchplot2/compute/profile").read_text(encoding="utf-8").splitlines()
         node = shlex.split(profile[1])[1]
         scoped = hashlib.sha256(b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(SEED) + node.encode()).hexdigest()
