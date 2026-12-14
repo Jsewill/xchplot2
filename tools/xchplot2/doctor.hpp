@@ -318,7 +318,7 @@ inline void check_contract(Report& report, group_grow::ChiaDetectionOptions cons
     try
     {
         auto const document = JsonReader(result.output, options.max_memory_bytes).read();
-        if (!boolean(required_field(document, "success")))
+        if (!group_grow::profile_detail::boolean(required_field(document, "success")))
         {
             report.add("Plot NFT", "error", "The farmer could not list its Plot NFTs. Check the farmer service and selected Chia root.");
             return;

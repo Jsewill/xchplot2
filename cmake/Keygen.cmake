@@ -32,7 +32,7 @@ if(NOT POS2_CARGO_EXECUTABLE)
 endif()
 
 set(_pos2_keygen_env "CARGO_TARGET_DIR=${POS2_KEYGEN_TARGET_DIR}")
-if(MSVC)
+if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded")
     list(APPEND _pos2_keygen_env "RUSTFLAGS=$ENV{RUSTFLAGS} -C target-feature=+crt-static")
 endif()
 

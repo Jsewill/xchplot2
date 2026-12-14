@@ -21,7 +21,7 @@ message(STATUS "pos2-chip: ${POS2_CHIP_DIR}")
 # pos2-chip vendors FSE under lib/fse with its own CMakeLists.txt.
 # Bring it in so we can link against the same static lib pos2-chip uses.
 add_subdirectory("${POS2_CHIP_DIR}/lib/fse" "${CMAKE_BINARY_DIR}/fse" EXCLUDE_FROM_ALL)
-if(MSVC)
+if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     # Upstream's MSVC list has argumentless /wd, /we, and /D options.
     # CMake already supplies the optimization and debug flags per configuration.
     set_property(TARGET fse PROPERTY COMPILE_OPTIONS /W4)
