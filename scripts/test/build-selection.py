@@ -310,6 +310,20 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert "-DXCHPLOT2_BACKEND=cuda" in args and f"-DCMAKE_CUDA_ARCHITECTURES={expected}" in args
                 assert not any(arg.startswith(("-DACPP_", "-DXCHPLOT2_BUILD_CUDA=")) for arg in args)
 
+            # A Git upgrade can reuse OUT_DIR with a different checkout.
+            # Only a moved source or build directory needs a fresh cache.
+            build = Path(args[args.index("-B") + 1])
+            for source, target, moved in ((work / "previous checkout", build, True),
+                                          (ROOT, work / "previous target", True),
+                                          (ROOT, build, False)):
+                (build / "CMakeCache.txt").write_text(
+                    f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\nCMAKE_CACHEFILE_DIR:INTERNAL={target}\n")
+                configure_args.unlink()
+                attempt = subprocess.run([build_script], env=dict(cargo_env, CUDA_ARCHITECTURES="90"),
+                                         text=True, capture_output=True)
+                assert attempt.returncode != 0 and configure_args.is_file(), attempt.stderr
+                assert ("--fresh" in configure_args.read_text().splitlines()) == moved
+
     # Exercise the dependency bootstrap without downloading AdaptiveCpp or
     # installing packages. A loader without headers must not select Intel on
     # a mixed host, while an explicit Intel request must explain the failure.

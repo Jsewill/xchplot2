@@ -461,6 +461,19 @@ fn main() {
             "-B", cmake_build.to_str().unwrap(),
             "-DCMAKE_BUILD_TYPE=Release",
         ]);
+    // A shared Cargo target directory can outlive a Git checkout. CMake
+    // binds its cache to absolute paths, even across same-version installs.
+    if let Ok(cache) = std::fs::read_to_string(cmake_build.join("CMakeCache.txt")) {
+        let moved = cache.lines().any(|line| {
+            line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL=")
+                .is_some_and(|source| Path::new(source) != manifest_dir)
+                || line.strip_prefix("CMAKE_CACHEFILE_DIR:INTERNAL=")
+                    .is_some_and(|build| Path::new(build) != cmake_build)
+        });
+        if moved {
+            configure.arg("--fresh");
+        }
+    }
     if native {
         configure.arg("-DXCHPLOT2_BACKEND=cuda");
     } else {
