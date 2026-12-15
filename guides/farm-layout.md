@@ -5,7 +5,7 @@ Choose how many members to put in each file and how to number files across your 
 | Setting | Default for a new `plan` or `fill` | When to change it |
 |---|---|---|
 | `--group-members` | `auto` sizes files using the destination and the harvester | Supply a maximum when your harvester or drive needs a specific group size. |
-| `--collection` | The planner spreads numbers across the farming filter | Set a starting number for consecutive files on each drive. |
+| `--collection` | New k28 jobs count up from 0 on each drive | Choose a different starting number. |
 | `--max-groups` | Capacity and farming limits determine the file count | Set a maximum number of files **per directory**. |
 
 [Select destinations](fill.md#select-destinations) · [How plot groups and collections fit together](plot-groups.md) · [Check a file’s collection](plot.md#plot-indices-and-collections)
@@ -15,12 +15,22 @@ Choose how many members to put in each file and how to number files across your 
 ## Size groups for your harvester
 
 For a new k28 farm, `plan` and `fill` aim for **72 members per file** on an
-uncalibrated HDD or an unidentified drive. They can use 71 or 73 to fit the
-drive. On a detected SSD, including NVMe, automatic sizing compares group
+uncalibrated HDD or an unidentified drive. They prefer 71–73 members. If
+the drive would run out of distinct collections first, the planner can
+use larger groups within the harvester's lookup and memory limits.
+On a detected SSD, including NVMe, automatic sizing compares group
 sizes using the storage and harvester estimates. A short final group, a tight
 replot opening, or a storage or farming limit can call for fewer members.
 The preview tells you when the file count or eligible-group limit leaves space
 unused. To choose a different maximum yourself, use `--group-members N`.
+
+If the lookup limit leaves space unused on a large HDD, compare
+`xchplot2 plan DIR -s 2 --verbose` and `xchplot2 plan DIR -s 3 --verbose`
+before starting a new job. Check the member count and response estimate
+for the whole harvester. A higher strength can allow more distinct
+collections when the filter is narrow, at the cost of
+[more plotting work](plot-groups.md#reduce-hdd-activity). The planner
+keeps your chosen strength.
 
 To tune the size for your harvester, measure plots at two or more different
 group sizes. HDDs and unidentified drives use the sampled range in place of
@@ -75,7 +85,8 @@ each directory**. Each independent HDD gets its own group-ID family and can
 use `m001` through `m050`.
 
 To begin at `m007`, use `--collection 7`. Numbering wraps from `m255` to
-`m000`. Omit `--collection` for automatic ordering across the farming filter.
+`m000`. New k28 jobs count up from `m000` by default. Saved jobs keep their
+original order. Smaller test sizes retain the original automatic ordering.
 For strength 3 and up to 128 members per file, add `-s 3 --group-members 128`.
 Use your chosen settings for both the preview and the fill.
 
@@ -233,11 +244,14 @@ Defaults are deliberately independent of the plotting host:
 | Per-member CPU time | 4 ms for decoding, chaining and reader work | `--farming-chain-us-per-member N` |
 | Index/open CPU allowance | 50 ns per expanded entry | `--farming-index-ns-per-entry N` |
 | Hard modeled quality-response deadline | 8 seconds | `--farming-deadline-ms N` |
-| Filter horizon | Base bits 9 and 8, adjusted for strength and capped at 13 | `--farming-filter-bits N`, `--farming-future-filter-bits N` set effective bits directly |
+| Filter horizon | New k28 jobs use a recent synced Chia node when available. Otherwise the model uses base bits 9 and 8, adjusted for strength and capped at 13. | `--farming-filter-bits N` and `--farming-future-filter-bits N` set effective bits directly. |
 
 The response deadline is an operational latency limit, not a consensus deadline.
-The future profile models one scheduled filter reduction without assigning a
-calendar activation date. The default cadence is 75/8 seconds. The default CPU
+The live forecast covers the current filter and its next scheduled reduction.
+The plan keeps that snapshot on resume. An offline estimate can understate
+the load on testnet11. Check the filter widths with `plan DIR --verbose`.
+If you know the widths for your network and strength, pass both overrides.
+The default cadence is 75/8 seconds. The default CPU
 coefficients are assumed service envelopes, not measurements of the user's
 harvester. Deadline admission is conditional on those envelopes covering the
 reader and storage's actual service costs.

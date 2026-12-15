@@ -41,7 +41,7 @@ void require(bool condition, std::string const& message)
 { if (!condition) throw std::invalid_argument(message); }
 constexpr char farm_collection_help[] =
     "  -g, --collection N        start at N (0..255) on each drive and count up once per plot file\n"
-    "                           omit for automatic collection order\n";
+    "                           new k28 jobs start at 0, saved jobs keep their order\n";
 pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<std::string> tokens,
     std::optional<uint64_t> configured_delete_ahead = {})
 {

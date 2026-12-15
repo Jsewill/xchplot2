@@ -207,6 +207,7 @@ struct GroupOptions : GroupComputeOptions
     std::optional<uint64_t> farming_cpu_work_weight, farming_io_work_weight, farming_max_eligible_groups;
     std::filesystem::path farming_profile_path, chia_root, chia_executable;
     bool farming_detect_local = false, farming_observation_off = false;
+    std::optional<std::pair<uint8_t, uint8_t>> farming_observed_filter;
     std::shared_ptr<group_grow::FarmingProfile const> farming_profile;
     std::shared_ptr<std::string const> replot_local_profile;
     std::string replot_local_destination_temp;

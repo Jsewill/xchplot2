@@ -3513,6 +3513,9 @@ printf '%s\n' "${COMPREPLY[@]}"
     sizing_options = [sizing_destination, *sizing_runtime, "-k", 28, "-s", 2, "--max-groups", 1,
                       "--capacity-bytes", "2G", "--headroom-bytes", 0, "--json"]
     cold_sizing = json.loads(run("plan", *sizing_options).stdout)
+    assert cold_sizing["collection_order"] == "consecutive" and cold_sizing["collection_start"] == 0
+    numbered = json.loads(run("fill", "--plan-only", *sizing_options, "--collection", 17).stdout)
+    assert numbered["collection_order"] == "consecutive" and numbered["collection_start"] == 17
     cold_policy = cold_sizing["group_sizing"]
     destination = cold_sizing["destinations"][0]
     solid_state = destination["known_device"] and destination["nonrotating"]

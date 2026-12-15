@@ -415,6 +415,43 @@ void test_layout_and_limits()
 void test_k28_automatic_members()
 {
     FarmingConfig config;
+    for (auto const [tb, expected] : {std::pair{20, 80}, {24, 95}, {32, 127}})
+    {
+        auto large = hdd(tb * 1000000000000ull);
+        auto automatic = config;
+        automatic.collection_order = FarmingCollectionOrder::consecutive;
+        auto const plan = farming_plan(automatic, {large});
+        auto const& layout = plan.destinations.at(0);
+        check(plan.feasible && !plan.group_count_limited && layout.group_members == expected &&
+            layout.families == 1 && layout.files <= 256 && layout.collection(1) == 1 &&
+            layout.total_members * farming_detail::member_bytes(automatic) > large.capacity_bytes * 0.999L,
+            "a large HDD lost capacity or admitted concurrent lookups instead of widening its groups");
+        auto const sampled = farming_plan(automatic, {large}, 64ull << 20, {}, {}, FarmingMemberRange{71, 73});
+        check(sampled.group_count_limited && sampled.destinations.at(0).group_members == 73,
+            "the large-drive exception overrode the reader's sampled range");
+        automatic.group_members_override = 72;
+        auto const fixed = farming_plan(automatic, {large});
+        check(fixed.destinations.at(0).group_members == 72, "a large HDD changed an explicit width");
+    }
+    {
+        auto const large = hdd(32000000000000ull);
+        auto narrow = config;
+        narrow.collection_order = FarmingCollectionOrder::consecutive;
+        narrow.filter_bits = 5;
+        narrow.future_filter_bits = 4;
+        auto const limited = farming_plan(narrow, {large});
+        check(limited.feasible && limited.group_count_limited && limited.destinations.at(0).files == 16 &&
+            limited.response_bound_seconds <= narrow.deadline_seconds,
+            "the narrower forecast admitted too many files or exceeded the lookup deadline");
+        narrow.strength = 3;
+        narrow.filter_bits = 6;
+        narrow.future_filter_bits = 5;
+        auto const wider = farming_plan(narrow, {large});
+        check(wider.feasible && !wider.group_count_limited && wider.destinations.at(0).files == 32 &&
+            wider.destinations.at(0).total_members > limited.destinations.at(0).total_members &&
+            wider.response_bound_seconds < limited.response_bound_seconds,
+            "the planner did not use the extra distinct collections allowed by higher strength");
+    }
     auto drive = hdd(512ull << 30);
     drive.max_total_members = 190;
     auto const partial = farming_plan(config, {drive});

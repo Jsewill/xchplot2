@@ -500,6 +500,11 @@ inline void run(fs::path const& parent)
     auto const tail_body = farming_state_text(short_tail);
     check(farming_state_text(parse_farming_state(tail_body, 64 * 1024 * 1024)) == tail_body,
         "the automatic k28 grant ceiling changed on reload");
+    auto broad = tail;
+    broad.layout.group_members = 95;
+    broad.grant_config = short_tail.config;
+    limit_planned_farming_grant(broad, {});
+    check(broad.grant_config->group_members_override == 95, "the grant truncated a wide HDD group to the default range");
     auto measured = short_tail;
     auto& nominal = measured.directories.front();
     nominal.layout.group_members = 68; nominal.layout.total_members = 68; nominal.extents = {68};

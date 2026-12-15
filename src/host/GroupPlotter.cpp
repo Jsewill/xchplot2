@@ -11332,6 +11332,39 @@ void select_writable_farming_destinations(Arguments& args, std::vector<fs::path>
             ". Select the share or its individual drive directories and preview again");
 }
 
+group_grow::farm::HarvesterAdapterOptions replot_adapter(Arguments const& args);
+
+void new_farming_layout(Arguments& args, group_grow::farm::HarvesterAdapterOptions const* target = nullptr,
+    std::string_view genesis = {})
+{
+    // Use the existing, persisted consecutive schedule. Keeping the low
+    // collection bits distinct also balances partially filled families after
+    // a filter reduction. Saved jobs and standalone plots keep their order.
+    if ((args.command != "plan" && args.command != "fill") || args.k.value_or(28) != 28) return;
+    if (!args.collection) args.collection = 0;
+    if (args.farming_observation_off || args.farming_filter_bits || args.farming_future_filter_bits ||
+        args.farming_observed_filter || (!target && (args.replot || !args.farming_profile_path.empty())) ||
+        (args.farming_profile && (args.farming_profile->config.filter_bits != 255 ||
+            args.farming_profile->config.future_filter_bits != 255))) return;
+    try
+    {
+        auto options = target ? *target : replot_adapter(args);
+        if (options.limits.memory_bytes < 32 * mib || !fs::is_regular_file(options.root / "config/config.yaml")) return;
+        if (options.executable.empty()) options.executable = group_grow::profile_detail::find_chia_executable();
+        if (options.executable.empty()) return;
+        options.limits.timeout_ms = std::min<uint64_t>(options.limits.timeout_ms, 5000);
+        options.limits.cancelled = args.cancelled;
+        args.farming_observed_filter = group_grow::farm::adapter_detail::observe_farming_filters(
+            options, 28, unsigned(args.strength.value_or(2)), genesis);
+    }
+    catch (std::exception const&)
+    {
+        // The filter forecast is optional. Replot readiness and retirement
+        // still require their own live checks against the selected target.
+        if (args.cancelled && args.cancelled()) throw;
+    }
+}
+
 FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
 {
     FarmingJob job;
@@ -11766,7 +11799,11 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
         require(!args.resume && !args.extend && !args.update && args.relocations.empty(), "no saved farming job found. To continue an existing job, supply a member directory or --manifest FILE. "
             "For a new job, preview it with xchplot2 plan DIR, then run xchplot2 fill DIR -f FARMER_PK -c POOL_ADDRESS");
         for (auto const& directory : requested) group_grow::FarmingMetadataDirectory(directory, false).require_fresh();
-        if (!job.preview) select_writable_farming_destinations(args, requested);
+        if (!job.preview)
+        {
+            select_writable_farming_destinations(args, requested);
+            new_farming_layout(args);
+        }
         else if (!args.plan_only)
             for (auto const& directory : requested) group_grow::require_farming_write_access(directory);
         if (requested.size() > 1)
@@ -14682,15 +14719,17 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
     }
     require(result.inventory.complete, "replot requires a complete inventory of the selected farm");
     auto const adapters = replot_adapter_table(args);
+    std::optional<HarvesterAdapterOptions> target;
     if (!adapters.routes.empty())
     {
-        (void)resolve_target(adapters, result.inventory.network.target_route);
+        target = resolve_target(adapters, result.inventory.network.target_route);
         observe_harvester_inventory(result.inventory, adapters);
     }
     else if (!args.chia_executable.empty())
     {
-        observe_harvester_inventory(result.inventory, replot_adapter(args));
-        result.inventory.network = observe_network_projection(replot_adapter(args), &result.inventory);
+        target = replot_adapter(args);
+        observe_harvester_inventory(result.inventory, *target);
+        result.inventory.network = observe_network_projection(*target, &result.inventory);
     }
     if (!result.inventory.network.available && adapters.routes.empty() && args.chia_executable.empty())
         throw std::runtime_error(missing_replot_reader(args));
@@ -14707,6 +14746,7 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
     review.verification = requested_replot_verification(args);
     review.gplot_publications = review.batch_publications = review.canonical_publications = true;
     review.directory_confirmation = args.replot_confirmation != "file";
+    new_farming_layout(args, target ? &*target : nullptr, result.inventory.network.genesis_challenge);
     state.config = farming_configuration(args); state.fixed_extent = true; state.capacity_fill = false;
     state.capacity = args.capacity; state.headroom = args.headroom; state.max_groups = args.max_groups; state.max_total_members = args.max_total_members;
     require(state.config.k == result.inventory.network.plot_size && state.config.strength >= result.inventory.network.min_strength &&
@@ -15927,7 +15967,7 @@ FarmingGroupSizing farming_group_sizing(group_grow::FarmingState const& state, b
     auto const band = default_k28_member_range;
     auto text = "Automatic k28 group sizing targets " + std::to_string(default_k28_group_members) +
         " members per file and prefers " + std::to_string(band.minimum) + " to " + std::to_string(band.maximum) +
-        ". Smaller groups can fit the drive or satisfy a farming limit.";
+        ". Larger groups can fill a drive within its collection limit. Smaller groups can meet a farming limit.";
     if (sampled) text += " The reader was measured at one group size.";
     return {sampled ? "k28-default-single-width" : "k28-default", std::move(text), band, sampled,
         default_k28_group_members, state.estimate.group_count_limited, coverage, additional};
@@ -16039,6 +16079,18 @@ void attach_scratch_allowance(Arguments& args, std::string const& job, bool prev
     if (args.dashboard_job) args.dashboard_job->decision("Scratch writes", message);
     construction_notice(args, message);
 }
+std::string farming_filter_summary(group_grow::FarmingConfig const& config)
+{
+    auto const current = group_grow::farming_filter_bits(config);
+    auto const future = group_grow::farming_filter_bits(config, true);
+    auto text = std::to_string(current) + " bits at planning, " + std::to_string(future) +
+        " forecast. Up to " + std::to_string(1u << std::min({8u, current, future})) +
+        " distinct collections per group ID.";
+    if (config.filter_bits == 255 || config.future_filter_bits == 255)
+        text += " Includes generic estimates. Testnet11 may select more files together. Check the node or set both filter widths.";
+    return text;
+}
+
 int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -16169,6 +16221,8 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
         else if (!metadata && assessment.feasible) frame.add(Frame::overview, "Start a replot",
             "Use xchplot2 fill --replot with the same selection and limits. Supply your farmer and pool keys. Saving a plan is optional.");
         sizing.add_to(frame);
+        if (state.config.k == 28)
+            frame.add(Frame::farm, "Farming filter", farming_filter_summary(state.config), Frame::Section::farm_plan);
         for (auto const& dir : state.directories)
         {
             frame.add_destination(planned_dashboard_destination(dir, dir.directory, "reviewed"), state.directories.size());
@@ -16261,6 +16315,8 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             << ",\"verification_policy\":";
         write_replot_verification_json(std::cout, inputs);
         std::cout << ",\"group_sizing\":"; sizing.json(std::cout);
+        std::cout << ",\"filter_bits\":" << group_grow::farming_filter_bits(state.config)
+            << ",\"future_filter_bits\":" << group_grow::farming_filter_bits(state.config, true);
         std::cout << ",\"skipped_destinations\":"; write_skipped_farming_json(std::cout, args);
         std::cout << ",\"sources\":[";
         bool comma = false;
@@ -16350,6 +16406,7 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             }
         }
         print_farming_group_sizing(std::cout, sizing);
+        if (state.config.k == 28) std::cout << "Farming filter: " << farming_filter_summary(state.config) << '\n';
         for (auto const& directory : state.directories)
         {
             auto const& layout = directory.layout;
@@ -16429,6 +16486,7 @@ void print_farming_profile(std::ostream& out, group_grow::FarmingProfile const& 
         << "Estimate covers this job only and depends on CPU/storage assumptions.\n";
     if (profile.source == "assumed")
         out << "Select the intended harvester with --harvester local or --harvester FILE.\n";
+    if (c.k == 28) out << "Farming filter: " << farming_filter_summary(c) << '\n';
     if (profile.reader_calibration)
     {
         auto const& scope = *profile.reader_calibration;
@@ -18931,6 +18989,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             frame.add(Frame::overview, "Folders share a collection sequence", collection_summary +
                 (run.previous_destinations ? "" : " Check Resources for the first numbers in each folder."));
         if (!collection_summary.empty()) frame.add(Frame::farm, "Collection numbering", collection_summary, Frame::Section::farm_plan);
+        if (c.k == 28) frame.add(Frame::farm, "Farming filter", farming_filter_summary(c), Frame::Section::farm_plan);
         sizing.add_to(frame);
         frame.add(Frame::workers, "Compute during fill", args.compute_mode == "off" ?
             "Local only. This fill will not start a compute pool." : !args.automatic_local_compute ?
@@ -19111,8 +19170,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
                 << (run.admission ? "; current admission response bound: " : "; response bound: ") << json_estimate(assessment.response_bound_seconds)
                 << " s; deadline: " << json_estimate(c.deadline_seconds)
                 << " s\nModeled active work: " << json_estimate(assessment.dynamic_work_seconds_per_sp)
-                << " s per signage point; filter bits: " << group_grow::farming_filter_bits(c)
-                << " now, " << group_grow::farming_filter_bits(c, true) << " future\n";
+                << " s per signage point\n";
+        if (args.verbose && c.k != 28) out << "Farming filter: " << farming_filter_summary(c) << '\n';
         if (!run.feasible())
         {
             out << "Reason: " << run.infeasibility_reason() << '\n';

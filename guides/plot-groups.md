@@ -42,4 +42,19 @@ up all its members.
 A larger group shares the cost of opening the file and reading its index
 across more members, but each lookup takes more member processing.
 
+## Reduce HDD activity
+
+For a new k28 fill, start with the defaults. Each drive starts at collection
+0. Consecutive numbers can leave entire filter windows with no work for that
+drive. Using the same collection number on unrelated group IDs gives no
+such guarantee. xchplot2 does not put drives to sleep.
+
+To reduce how often the drive is read, compare strength 2 with strength 3
+before plotting. Up to the network's filter cap, each additional strength
+level halves the expected number of eligible files. It also costs roughly
+twice the plotting compute and can lengthen full-proof solving. It does
+not make an individual file smaller or its lookup faster. See
+[Chia's farming requirements](https://docs.chia.net/chia-blockchain/consensus/proof-of-space-2.0/new-proof-farming-requirements/)
+and [measure your harvester](farm-layout.md#measure-lookups-on-the-harvester).
+
 [Choose group sizes and collection order](farm-layout.md) · [Read the collection and member count from a file](plot.md#plot-indices-and-collections)

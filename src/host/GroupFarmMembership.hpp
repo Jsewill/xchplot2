@@ -87,7 +87,7 @@ inline void limit_planned_farming_grant(FarmingDirectory& directory, std::option
     // fill. Keep its future grant useful if actual files leave space.
     auto const width = directory.layout.group_members;
     if (!sampled && farming_hdd_sizing(directory.storage))
-        config.group_members_override = default_k28_member_range.maximum;
+        config.group_members_override = std::max(width, default_k28_member_range.maximum);
     else if (sampled && farming_hdd_sizing(directory.storage) && width < sampled->minimum)
         config.group_members_override = sampled->maximum;
     else

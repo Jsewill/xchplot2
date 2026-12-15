@@ -828,6 +828,20 @@ void adapters(fs::path const& directory)
     require(!initial.ready && initial.reason.find("active maximum 8 at last transaction height 101") != std::string::npos,
         "target-only retirement admitted a future k28 strength");
     auto const height_path = root / "last-transaction-height";
+    std::ofstream(root / "forecast") << '1';
+    auto filters = [&](unsigned strength) {
+        return adapter_detail::observe_farming_filters(options, 28, strength, projection.genesis_challenge);
+    };
+    require(filters(2) == std::pair<uint8_t, uint8_t>{9, 8} && filters(3) == std::pair<uint8_t, uint8_t>{10, 9},
+        "the planning filter lost the selected plot strength");
+    require(filters(7) == std::pair<uint8_t, uint8_t>{13, 13}, "a capped filter narrowed too early");
+    std::ofstream(height_path) << 150;
+    require(filters(2) == std::pair<uint8_t, uint8_t>{4, 3}, "filter reductions were not applied at the transaction height");
+    std::ofstream(height_path) << 190;
+    require(filters(3) == std::pair<uint8_t, uint8_t>{1, 1}, "the forecast invented a final filter reduction");
+    rejects([&] { (void)adapter_detail::observe_farming_filters(options, 28, 2, std::string(64, 'b')); },
+        "an unrelated node provided farming estimates");
+    std::filesystem::remove(root / "forecast");
     for (auto const [height, blocks] : {std::pair{99, 0}, {100, 40}, {139, 1}, {140, 0}, {141, 0}})
     {
         std::ofstream(height_path) << height;

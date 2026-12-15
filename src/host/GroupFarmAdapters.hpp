@@ -965,6 +965,26 @@ inline uint8_t base_plot_filter_bits(LiveNetworkProjection const& projection, ui
     auto const reached = std::find_if(heights.begin(), heights.end(), [&](uint32_t offset) { return relative_height >= offset; });
     return uint8_t(initial - std::min<size_t>(initial, size_t(heights.end() - reached)));
 }
+// The cap applies after the strength adjustment. A base-filter reduction
+// need not narrow a high-strength plot's effective filter.
+inline std::pair<uint8_t, uint8_t> farming_filter_horizon(LiveNetworkProjection const& projection,
+    uint64_t transaction, unsigned strength, uint64_t cap)
+{
+    auto const& reductions = projection.filter_reduction_heights;
+    require(projection.min_strength <= strength && strength <= projection.max_strength && cap && cap <= 32 &&
+        projection.initial_filter_bits && *projection.initial_filter_bits <= cap &&
+        std::adjacent_find(reductions.begin(), reductions.end(), std::less_equal<>()) == reductions.end(),
+        "unsupported farming filter schedule");
+    auto const base = base_plot_filter_bits(projection, transaction);
+    bool const pending = !reductions.empty() && (transaction <= projection.hard_fork2_height ||
+        transaction - projection.hard_fork2_height < reductions.front());
+    auto effective = [&](unsigned bits) {
+        // The service model supports up to 13 bits. Fewer bits conservatively
+        // overestimate the load if the node allows an even sparser filter.
+        return uint8_t(std::min<uint64_t>({13, cap, bits + strength - projection.min_strength}));
+    };
+    return {effective(base), effective(base && pending ? base - 1 : base)};
+}
 inline Json const& synced_peak(Json const& response, char const* reason)
 {
     auto const& state = inventory_detail::required_field(response, "blockchain_state");
@@ -1021,6 +1041,23 @@ inline long double observe_transition(HarvesterAdapterOptions const& options)
     (void)recent_transaction_time(session, options, peak, transaction);
     auto const constants = session.rpc(AdapterOperation::full_node_constants);
     return transition_remaining(inventory_detail::required_field(constants, "constants"), transaction);
+}
+inline std::pair<uint8_t, uint8_t> observe_farming_filters(HarvesterAdapterOptions const& options,
+    unsigned k, unsigned strength, std::string_view genesis)
+{
+    Session session(options);
+    auto const response = session.rpc(AdapterOperation::full_node_state);
+    auto const& peak = synced_peak(response, "farming filter observation requires a synced full node");
+    auto const transaction = transaction_height(peak, inventory_detail::integer(peak, "height"));
+    (void)recent_transaction_time(session, options, peak, transaction);
+    auto const reply = session.rpc(AdapterOperation::full_node_constants);
+    auto const& constants = inventory_detail::required_field(reply, "constants");
+    LiveNetworkProjection network;
+    read_v2_constants(constants, network);
+    session.unchanged();
+    require(k == network.plot_size && (genesis.empty() || network.genesis_challenge == genesis),
+        "farming filter observation differs from the target network");
+    return farming_filter_horizon(network, transaction, strength, inventory_detail::integer(constants, "MAX_EFFECTIVE_PLOT_FILTER_BITS"));
 }
 inline uint64_t active_network(Session& session, HarvesterAdapterOptions const& options, ReplacementExpectation const& expected, LiveNetworkProjection const& projection)
 {

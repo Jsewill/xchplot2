@@ -1309,7 +1309,19 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             if (publication(lane).max_members != UINT16_MAX && !config.group_members_override) destination.max_groups = maximum;
             auto const per_file = file_limit(lane);
             auto width_limit = auto_k28 ? std::min(per_file, range.maximum) : per_file;
-            if (auto_k28 && !farming_hdd_sizing(destination))
+            // A 20 TB HDD needs more than 256 files at 73 members. Widen
+            // only when the drive's non-aliasing schedule is the constraint.
+            // An explicit file count or calibrated range still limits the job.
+            bool const widen = auto_k28 && farming_hdd_sizing(destination) && !sampled &&
+                config.collection_order != FarmingCollectionOrder::fixed && maximum && maximum < destinations[lane].max_groups &&
+                maximum < ceiling(available, range.maximum);
+            if (widen)
+            {
+                auto const opening = maximum > 1 && publication(lane).first_members < ceiling(available, maximum);
+                auto const needed = ceiling(available - (opening ? publication(lane).first_members : 0), maximum - opening);
+                width_limit = uint16_t(std::min<uint64_t>(per_file, needed));
+            }
+            if (auto_k28 && (!farming_hdd_sizing(destination) || widen))
             {
                 // Even a fully cached group alone on an idle harvester pays
                 // the serial member-chain cost. Round outwards at the deadline.
@@ -1680,8 +1692,8 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         {
             auto const& layout = result.destinations[lane];
             auto const& storage = destinations[lane];
-            auto const width = std::min(file_limit(lane), farming_auto_member_range(storage, calibrated_members).maximum);
-            if (!layout.files || layout.group_members != width ||
+            auto const width = layout.group_members;
+            if (!layout.files || width < std::min(file_limit(lane), farming_auto_member_range(storage, calibrated_members).maximum) ||
                 layout.total_members != layout.files * width - (layout.opening_members ? width - layout.opening_members : 0) ||
                 layout.total_members >= storage.max_total_members) continue;
             bool const family_full = (layout.resource_lanes > slots ? layout.files : layout.family(layout.files)) >= config.max_eligible_families_per_resource;

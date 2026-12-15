@@ -31,6 +31,8 @@ inline FarmingConfig farming_configuration(Arguments const& args)
     if (args.farming_memory) config.memory_bytes = *args.farming_memory;
     if (args.farming_cores) config.harvester_cores = unsigned(*args.farming_cores);
     if (args.farming_index_cache) config.index_cache_bytes = *args.farming_index_cache;
+    if (args.farming_observed_filter && config.filter_bits == 255 && config.future_filter_bits == 255)
+        std::tie(config.filter_bits, config.future_filter_bits) = *args.farming_observed_filter;
     if (args.farming_filter_bits) config.filter_bits = uint8_t(*args.farming_filter_bits);
     if (args.farming_future_filter_bits) config.future_filter_bits = uint8_t(*args.farming_future_filter_bits);
     if (args.farming_chain_us) config.chain_seconds_per_member = static_cast<long double>(*args.farming_chain_us) / 1000000;
@@ -88,6 +90,10 @@ inline void farming_requested(Arguments const& args, FarmingConfig const& saved)
         requested.collection_slots_override = expected.collection_slots_override;
         requested.collection_order = expected.collection_order;
         requested.collection_override = expected.collection_override;
+        // A fresh reader snapshot with no filter inputs must not replace the
+        // horizon saved when the job was planned.
+        if (requested.filter_bits == 255) requested.filter_bits = expected.filter_bits;
+        if (requested.future_filter_bits == 255) requested.future_filter_bits = expected.future_filter_bits;
         requested.filter_bits = uint8_t(farming_filter_bits(requested));
         requested.future_filter_bits = uint8_t(farming_filter_bits(requested, true));
         expected.filter_bits = uint8_t(farming_filter_bits(expected));
@@ -101,6 +107,8 @@ inline FarmingProfile farming_profile(Arguments const& args, FarmingConfig const
 {
     auto profile = args.farming_profile ? *args.farming_profile : FarmingProfile{};
     profile.config = config;
+    if (args.farming_observed_filter)
+        profile.assumptions.emplace_back("The filter widths use the synced Chia node at planning time and its next scheduled reduction.");
     if (profile.source == "assumed" && (args.farming_reader || args.farming_objective || args.farming_cores ||
         args.farming_lookup_workers || args.farming_memory || args.farming_index_cache || args.farming_filter_bits ||
         args.farming_future_filter_bits || args.farming_deadline_ms || args.farming_chain_us || args.farming_index_ns ||

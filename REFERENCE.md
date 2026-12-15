@@ -110,7 +110,7 @@ suffixes such as `M` for MiB, `G` for GiB and `T` for TiB.
 |---|---|---|
 | `-k N`, `-s N` | `28` and `2` | Plot size and strength. Only k28 is for farming. |
 | `--group-members auto\|N` | `auto` | Maximum members per file. The last file can be smaller. |
-| `-g N`, `--collection N` | Automatic order | Starting number, 0–255, on each physical drive. |
+| `-g N`, `--collection N` | Start at 0 for new k28 jobs | Count up from N (0–255) on each physical drive. |
 | `--max-groups N` | No explicit cap | Files per destination directory. |
 | `--max-total-members N` | No explicit cap | Members across all files per destination directory. |
 | `--capacity-bytes SIZE` | Available capacity | Combined output budget per filesystem. |
@@ -230,7 +230,7 @@ to on without a temporary directory and off with one. Set
 | Command | `--collection N` | When omitted |
 |---|---|---|
 | `plot` | Same collection for every output file | Collection 0 |
-| `plan` or `fill` for a new job | Start at N on each drive and advance once per file | Automatic order |
+| `plan` or `fill` for a new job | Start at N on each drive and advance once per file | Start at 0 for k28. Smaller test sizes use the original automatic order. |
 | Resume | Existing files keep their recorded identities | Saved order |
 
 All members of a file share its collection. [Read member indices](guides/plot.md#plot-indices-and-collections) · [Number files on each drive](guides/farm-layout.md#start-a-collection-sequence-on-each-drive)
