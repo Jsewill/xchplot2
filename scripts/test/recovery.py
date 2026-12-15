@@ -1113,22 +1113,35 @@ def main(cancel_signal):
 
                 process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=log, text=True,
                     encoding="utf-8", creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if windows else 0)
-                first_line = queue.Queue()
-                threading.Thread(target=lambda: first_line.put(process.stdout.readline()), daemon=True).start()
+                published = queue.Queue()
+                paths = []
+
+                def read_paths():
+                    # A single read can buffer paths from both workers. Keep
+                    # draining the same text stream after cancellation.
+                    with process.stdout as stream:
+                        for line in stream:
+                            paths.append(line.rstrip("\n"))
+                            if len(paths) == 1:
+                                published.put(True)
+                    published.put(False)
+
+                reader = threading.Thread(target=read_paths)
+                reader.start()
                 try:
-                    first = first_line.get(timeout=90)
+                    first = published.get(timeout=90)
                     log.flush()
                     assert first, ("No output was published before exit",
                                    (out / "check.log").read_text(encoding="utf-8"))
                     process.send_signal(cancel_signal)
-                    rest = process.communicate(timeout=180)[0]
+                    process.wait(timeout=180)
                 finally:
                     if process.poll() is None:
                         process.kill()
                         process.wait()
-                paths = (first + rest).splitlines()
+                    reader.join()
                 assert process.returncode == 4 and 0 < len(paths) < 12, (process.returncode, paths)
-                assert {Path(p) for p in paths} == set(out.glob("*.gplot"))
+                assert {Path(p) for p in paths} == set(out.glob("*.gplot")), paths
                 job, = out.glob("xchplot2-job-*.tsv")
                 saved = job.read_bytes()
                 entries = [shlex.split(line) for line in saved.decode("utf-8").splitlines()
