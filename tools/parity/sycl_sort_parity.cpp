@@ -5,6 +5,7 @@
 #include "gpu/PipelineKernels.cuh"
 #include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"
+#include "gpu/T2Offsets.cuh"
 
 #include <sycl/sycl.hpp>
 
@@ -123,9 +124,11 @@ bool run_match_columns(uint32_t count, bool with_xbits)
     bool ok = true;
 #ifdef XCHPLOT2_HAVE_CUB
     auto const stride = count + 13;
+    uint64_t* offsets = nullptr;
     if (x && q.get_device().get_backend() == sycl::backend::cuda) {
         columns = sycl::malloc_device<uint32_t>(2 * stride, q);
         alternate = sycl::malloc_device<uint64_t>(stride, q);
+        offsets = sycl::malloc_device<uint64_t>(5, q);
     }
 #endif
     q.memcpy(k, keys.data(), sizeof(uint32_t) * count);
@@ -156,6 +159,18 @@ bool run_match_columns(uint32_t count, bool with_xbits)
     sort(nullptr);
     auto* scratch = sycl::malloc_device<unsigned char>(bytes, q);
     sort(scratch);
+#ifdef XCHPLOT2_HAVE_CUB
+    if (columns) {
+        // T3 reads the keys immediately on the same out-of-order queue.
+        // A queue wait here would hide an unfinished column unpack.
+        pos2gpu::launch_t2_compute_bucket_offsets(sorted_keys, count, 26, 4, offsets, q);
+        uint64_t boundaries[5];
+        q.memcpy(boundaries, offsets, sizeof(boundaries)).wait_and_throw();
+        for (uint32_t b = 0; b <= 4; ++b)
+            ok &= boundaries[b] == (count / 4) * b + std::min(count % 4, b);
+        sycl::free(offsets, q);
+    }
+#endif
     q.wait_and_throw();
     q.memcpy(keys.data(), sorted_keys, sizeof(uint32_t) * count);
     q.memcpy(meta.data(), sorted_meta, sizeof(uint64_t) * count);

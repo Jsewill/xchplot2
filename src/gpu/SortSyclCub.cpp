@@ -90,11 +90,13 @@ SortedMatchColumns launch_sort_match_columns_cub(
         packed, alternate, meta, meta_out, count, 32, 32 + k);
     if (!d_temp_storage) return {};
     if (sorted == packed) columns = reinterpret_cast<uint32_t*>(alternate);
+    // T3 reads these USM columns immediately on an out-of-order queue.
+    // CUB's stream synchronization only covers the preceding radix sort.
     q.parallel_for(sycl::range<1>{count}, [=](sycl::id<1> i) {
         auto const row = sorted[i];
         columns[i] = uint32_t(row >> 32);
         columns[stride + i[0]] = uint32_t(row);
-    });
+    }).wait_and_throw();
     return {columns, metadata, metadata == meta ? meta_out : meta};
 }
 
