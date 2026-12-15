@@ -111,6 +111,9 @@ suffixes such as `M` for MiB, `G` for GiB and `T` for TiB.
 | `-k N`, `-s N` | `28` and `2` | Plot size and strength. Only k28 is for farming. |
 | `--group-members auto\|N` | `auto` | Maximum members per file. The last file can be smaller. |
 | `-g N`, `--collection N` | Start at 0 for new k28 jobs | Count up from N (0–255) on each physical drive. |
+| `--farming-objective auto\|idle\|latency\|energy` | `auto` for new k28 plans | [Choose a farming policy](guides/farm-layout.md#choose-a-farming-policy) for group sizing. |
+| `--farming-standby-seconds N` | `900` | Assumed HDD idle timer for estimates. Use `0` to disable standby planning. |
+| `--farming-wake-ms N` | `0` | Time still needed to wake at lookup. Counts against the lookup budget. |
 | `--max-groups N` | No explicit cap | Files per destination directory. |
 | `--max-total-members N` | No explicit cap | Members across all files per destination directory. |
 | `--capacity-bytes SIZE` | Available capacity | Combined output budget per filesystem. |

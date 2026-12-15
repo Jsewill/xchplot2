@@ -183,8 +183,10 @@ void validate_harvester_options(pos2gpu::GroupOptions const& result)
 {
     require(!result.farming_reader || *result.farming_reader == "stateless" || *result.farming_reader == "cached",
         "--farming-reader requires stateless or cached");
-    require(!result.farming_objective || *result.farming_objective == "energy" || *result.farming_objective == "latency",
-        "--farming-objective requires energy or latency");
+    require(!result.farming_objective || group_grow::farming_objective(*result.farming_objective),
+        "--farming-objective requires auto, idle, latency or energy");
+    require(result.farming_standby_seconds.value_or(0) <= UINT32_MAX, "--farming-standby-seconds exceeds the supported range");
+    require(result.farming_wake_ms.value_or(0) <= UINT32_MAX, "--farming-wake-ms exceeds the supported range");
     require(!result.farming_cpu_work_weight || *result.farming_cpu_work_weight > 0, "--farming-cpu-work-weight must be greater than zero");
     require(!result.farming_io_work_weight || *result.farming_io_work_weight > 0, "--farming-io-work-weight must be greater than zero");
     require(!result.farming_max_eligible_groups || *result.farming_max_eligible_groups > 0,
@@ -214,7 +216,9 @@ void reference_help(char const* program)
         "  --group-members auto|N    maximum members per file (default auto, based on drive and harvester)\n"
         "  --plan-only               preview directory farming layout without writing files\n"
         "  --farming-reader stateless|cached  final farming reader profile\n"
-        "  --farming-objective energy|latency  expected dynamic work or response bound; default energy\n"
+        "  --farming-objective auto|idle|latency|energy  k28 plan and fill default to auto\n"
+        "  --farming-standby-seconds N  model an HDD idle timer (default 900, 0 disables)\n"
+        "  --farming-wake-ms N       HDD wake delay left at lookup (default 0)\n"
         "  --farming-cpu-work-weight N  positive relative CPU-active work weight; default 1\n"
         "  --farming-io-work-weight N  positive relative I/O-active work weight; default 1\n"
         "  --farming-max-eligible-groups N  maximum eligible file groups per physical resource; default 1\n"
@@ -823,6 +827,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             }
             else if (key == "--farming-reader") result.farming_reader = value;
             else if (key == "--farming-objective") result.farming_objective = value;
+            else if (key == "--farming-standby-seconds") result.farming_standby_seconds = number(value.c_str(), argv[i - 1]);
+            else if (key == "--farming-wake-ms") result.farming_wake_ms = number(value.c_str(), argv[i - 1]);
             else if (key == "--farming-cpu-work-weight") result.farming_cpu_work_weight = number(value.c_str(), argv[i - 1]);
             else if (key == "--farming-io-work-weight") result.farming_io_work_weight = number(value.c_str(), argv[i - 1]);
             else if (key == "--farming-max-eligible-groups") result.farming_max_eligible_groups = number(value.c_str(), argv[i - 1]);
@@ -1091,7 +1097,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     bool const farming_options = result.farming_reader || result.farming_objective || result.farming_cpu_work_weight ||
         result.farming_io_work_weight || result.farming_max_eligible_groups || result.farming_cores || result.farming_lookup_workers ||
         result.farming_memory || result.farming_index_cache || result.farming_filter_bits || result.farming_future_filter_bits ||
-        result.farming_deadline_ms || result.farming_chain_us || result.farming_index_ns;
+        result.farming_deadline_ms || result.farming_chain_us || result.farming_index_ns ||
+        result.farming_standby_seconds || result.farming_wake_ms;
     bool const directory_target = fs::is_directory(result.target);
     if (command == "grow")
         require(!directory_target && group_grow::publication::exists(result.target), "grow requires an existing group file; use plot to create files");

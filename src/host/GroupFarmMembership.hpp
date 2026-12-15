@@ -86,7 +86,12 @@ inline void limit_planned_farming_grant(FarmingDirectory& directory, std::option
     // A tail can be smaller than the nominal group the lane is allowed to
     // fill. Keep its future grant useful if actual files leave space.
     auto const width = directory.layout.group_members;
-    if (!sampled && farming_hdd_sizing(directory.storage))
+    // Only a short first file needs the old tail allowance. Growing an
+    // intentionally short lookup to 73 would undo the reviewed layout.
+    if (farming_known_hdd(directory.storage) && config.collection_order == FarmingCollectionOrder::consecutive &&
+        (config.objective == FarmingObjective::latency || (directory.layout.files > 1 && farming_idle_target(config, directory.storage))))
+        config.group_members_override = std::max<uint16_t>(1, width);
+    else if (!sampled && farming_hdd_sizing(directory.storage))
         config.group_members_override = std::max(width, default_k28_member_range.maximum);
     else if (sampled && farming_hdd_sizing(directory.storage) && width < sampled->minimum)
         config.group_members_override = sampled->maximum;

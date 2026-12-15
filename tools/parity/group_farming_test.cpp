@@ -412,6 +412,102 @@ void test_layout_and_limits()
         }
     }
 }
+void test_farming_idle()
+{
+    // Enumerate actual masked challenges, including wrap, a partial last
+    // family and indices that alias only under a later filter.
+    FarmingDrivePlan schedule;
+    schedule.consecutive_collections = true;
+    for (auto bits : {3u, 4u, 5u, 7u, 8u, 9u, 13u})
+        for (auto start : {0, 1, 15, 254})
+            for (auto slots : {7, 16, 31, 256})
+            {
+                schedule.collection_base = uint8_t(start);
+                schedule.collection_offset = 1;
+                schedule.collection_slots = uint16_t(slots);
+                auto const mask = (1u << bits) - 1;
+                long double expected = 1;
+                for (unsigned family = 0; family < 18; ++family)
+                {
+                    std::set<unsigned> hashes;
+                    unsigned const count = family == 17 ? slots / 2 : slots;
+                    for (unsigned file = 0; file < count; ++file)
+                        for (unsigned point = 0; point < 16; ++point)
+                            hashes.insert((schedule.collection(family * slots + file) ^ point) & mask);
+                    expected *= 1 - static_cast<long double>(hashes.size()) / (mask + 1);
+                    auto const actual = farming_quiet_fraction(schedule, family * slots + count, bits);
+                    check(std::abs(expected - actual) < 1e-14L, "idle forecast disagrees with the masked Chia filter");
+                }
+            }
+    FarmingConfig c;
+    c.collection_order = FarmingCollectionOrder::consecutive;
+    c.filter_bits = c.future_filter_bits = 8;
+    auto const timer = farming_idle_estimate(c, 0.5L);
+    check(timer.mean_quiet_seconds == 1200 && timer.standby == 0.1875L && timer.starts_per_day == 18,
+        "standby estimate treated correlated signage points as independent");
+    auto const disk = hdd(20000000000000ull);
+    auto choose = [&](FarmingObjective objective)
+    {
+        c.objective = objective;
+        auto result = farming_plan(c, {disk});
+        check(result.feasible && result.destinations.front().families == 1, "new policy exceeded the lookup limits");
+        return result;
+    };
+    auto const latency = choose(FarmingObjective::latency);
+    auto const energy = choose(FarmingObjective::energy);
+    auto const idle = choose(FarmingObjective::idle);
+    auto const automatic = choose(FarmingObjective::automatic);
+    auto const& layout = automatic.destinations.front();
+    check(layout.files == 32 && idle.destinations.front().files == 16 &&
+        farming_quiet_fraction(layout, layout.files, 8) == 0.875L &&
+        latency.response_bound_seconds < automatic.response_bound_seconds &&
+        automatic.response_bound_seconds < c.deadline_seconds / 2 &&
+        idle.response_bound_seconds > c.deadline_seconds / 2 &&
+        energy.dynamic_work_seconds_per_sp < idle.dynamic_work_seconds_per_sp,
+        "idle, automatic, latency and energy policies did not trade response time for quiet intervals or less work");
+    auto const larger = farming_plan(c, {hdd(24000000000000ull)});
+    check(larger.feasible && larger.response_bound_seconds < c.deadline_seconds / 2 &&
+        larger.destinations.front().total_members > 24280, "index rounding consumed the automatic lookup reserve");
+    auto const storage_limited = farming_plan(c, {disk}, 64ull << 20, {}, {}, FarmingMemberRange{71, 73});
+    check(storage_limited.group_count_limited && storage_limited.destinations.front().group_members == 73,
+        "idle policy exceeded the reader calibration");
+    c.standby_seconds = 0;
+    check(farming_plan(c, {disk}).destinations.front().group_members == 80, "disabled timer still optimized for standby");
+    c.wake_ms = 1500;
+    rejects([&]{ (void)farming_plan(c, {disk}); }, "accepted a wake penalty with standby disabled");
+    c.standby_seconds = 900;
+    auto const slower = farming_plan(c, {disk});
+    check(slower.feasible && slower.destinations.front().files > layout.files, "automatic policy ignored wake latency");
+    c.wake_ms = 0;
+    auto const fleet = farming_plan(c, std::vector<FarmingDestination>(8, disk));
+    check(fleet.feasible && fleet.response_bound_seconds <= c.deadline_seconds / 2 &&
+        fleet.destinations.front().files > layout.files, "automatic policy ignored simultaneous lookups on other drives");
+    c.wake_ms = 1500;
+    c.group_members_override = 128;
+    auto const explicit_plan = farming_plan(c, {disk});
+    auto const& fixed = explicit_plan.destinations.front();
+    check(explicit_plan.feasible && fixed.group_members == 128 && farming_quiet_fraction(fixed, fixed.files, 8) == 0.375L,
+        "idle planning changed an explicit width or its predicted activity");
+    c.wake_ms = 8000;
+    auto ssd = disk; ssd.nonrotating = true;
+    check(!farming_plan(c, {disk}).feasible && farming_plan(c, {ssd}).feasible, "wake admission charged the wrong media");
+    auto const counts = extents(explicit_plan.destinations);
+    check(!farming_assess(c, {disk}, explicit_plan.destinations, counts).feasible, "live admission lost the wake cost");
+    auto older = c; older.wake_ms = 0; older.index_seconds_per_entry *= 2;
+    farming_detail::PlanningMemory memory{64ull << 20};
+    auto const cohort = farming_detail::assess(c, {disk}, explicit_plan.destinations, &counts, memory, nullptr, std::span(&older, 1));
+    check(!cohort.feasible && cohort.reason.find("8000 ms") != cohort.reason.npos, "cohort lookup omitted wake latency");
+    c.wake_ms = 0; c.group_members_override = 0;
+    auto unknown = disk; unknown.known_device = false;
+    check(farming_plan(c, {unknown}).destinations.front().group_members == 80, "assumed standby for an unknown drive");
+    auto const solid = farming_plan(c, {ssd});
+    c.objective = FarmingObjective::idle;
+    check(farming_plan(c, {ssd}).destinations == solid.destinations, "idle changed a solid-state layout");
+    c.future_filter_bits = 4;
+    auto const reduced = farming_plan(c, {disk});
+    check(reduced.feasible && reduced.destinations.front().files == 16 &&
+        !farming_quiet_fraction(reduced.destinations.front(), 16, 4), "narrow filter invented an idle period");
+}
 void test_k28_automatic_members()
 {
     FarmingConfig config;
@@ -419,6 +515,7 @@ void test_k28_automatic_members()
     {
         auto large = hdd(tb * 1000000000000ull);
         auto automatic = config;
+        automatic.objective = FarmingObjective::latency;
         automatic.collection_order = FarmingCollectionOrder::consecutive;
         auto const plan = farming_plan(automatic, {large});
         auto const& layout = plan.destinations.at(0);
@@ -436,6 +533,7 @@ void test_k28_automatic_members()
     {
         auto const large = hdd(32000000000000ull);
         auto narrow = config;
+        narrow.objective = FarmingObjective::latency;
         narrow.collection_order = FarmingCollectionOrder::consecutive;
         narrow.filter_bits = 5;
         narrow.future_filter_bits = 4;
@@ -1850,6 +1948,7 @@ int main()
     try
     {
         test_layout_and_limits();
+        test_farming_idle();
         test_k28_automatic_members();
         test_adversarial_scheduler();
         test_filter_exclusion();

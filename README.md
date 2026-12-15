@@ -151,6 +151,7 @@ This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job mani
 | <a name="plotting-jobs"></a>Make one file or resume a batch | [Plot a fixed number of files](guides/plot.md) |
 | <a name="storage-planning-and-filling"></a>Fill one directory or several drives | [Choose destinations and limits](guides/fill.md) · [Size groups for your harvester](guides/farm-layout.md) |
 | Number files `m001` through `m050` on each drive | [Set a starting collection](guides/farm-layout.md#start-a-collection-sequence-on-each-drive) · [How members and collections work](guides/plot-groups.md) |
+| Give HDDs longer quiet periods or shorten peak lookups | [Choose a farming policy](guides/farm-layout.md#choose-a-farming-policy) |
 | Add storage, pause work or recover a drive | [Manage a saved fill](guides/manage-a-fill.md) |
 | <a name="shared-compute"></a>Use multiple pools or lend only when idle | [Manage compute](guides/compute.md) · [Network and firewall checks](guides/compute-network.md) |
 | Fit plotting around other work | [GPU and CPU limits](guides/hardware.md) · [RAM and temporary drives](guides/construction.md) |

@@ -171,8 +171,12 @@ If the plotting screen says there are more drives, run
 observer uses saved progress when the live update covers only part of
 the farm. Add `--inspect` to check the files on disk.
 
-Press `o` for **Farm observations**. With a
-harvester log connected, each source has its own 30-second window. **95%
+Press `o` for **Farm observations**. Under **Plan and limits**, open
+**Farming policy** to see how much quiet time the layout could give HDDs.
+The percentages and starts per day are [planning estimates](farm-layout.md#choose-a-farming-policy).
+The harvester log supplies the actual lookup times.
+
+With a harvester log connected, each source has its own 30-second window. **95%
 within** shows the time by which 95% of its recorded lookups finished.
 **Late** counts completions over their deadline. A dash means the reading
 is unavailable. A quiet log with no completions and a log with no recent

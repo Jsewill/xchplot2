@@ -200,7 +200,9 @@ void command_help_all(std::string_view command)
     if (command != "grow") std::cout <<
         "  --harvester local|FILE|off  select a reader or profile, or turn off automatic local lookup monitoring\n"
         << chia_path_help <<
-        "  --farming-objective energy|latency  choose layout objective\n"
+        "  --farming-objective auto|idle|latency|energy  choose layout (default auto for k28)\n"
+        "  --farming-standby-seconds N  model HDD idle time before standby (default 900, 0 disables)\n"
+        "  --farming-wake-ms N       remaining wake time at lookup (default 0)\n"
         "  --farming-reader stateless|cached  final harvester reader profile\n"
         "  --farming-cores N --farming-lookup-workers N  final harvester CPU/concurrency\n"
         "  --farming-memory-bytes N --farming-index-cache-bytes N\n"

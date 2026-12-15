@@ -133,6 +133,18 @@ struct FarmingState
 // A historical policy with ordinary storage keeps its original bytes.
 inline constexpr std::string_view farming_storage_schema_prefix = "ordinary-group-farming-v11-policy-";
 inline constexpr std::string_view farming_collection_schema_prefix = "ordinary-group-farming-v12-policy-";
+inline constexpr std::string_view farming_standby_schema_prefix = "ordinary-group-farming-v13-policy-";
+inline bool farming_standby_policy(FarmingState const& state)
+{
+    if (farming_standby_policy(state.config)) return true;
+    for (auto const& d : state.directories)
+    {
+        if (d.grant_config && farming_standby_policy(*d.grant_config)) return true;
+        for (auto const& cohort : d.cohorts)
+            if (farming_standby_policy(cohort.config)) return true;
+    }
+    return false;
+}
 inline bool farming_opaque_storage(FarmingState const& state)
 {
     return std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return d.storage.opaque_backing; });
@@ -149,9 +161,10 @@ inline bool farming_consecutive_collections(FarmingState const& state)
     return false;
 }
 inline unsigned farming_state_schema(FarmingState const& state)
-{ return farming_consecutive_collections(state) ? 12 : farming_opaque_storage(state) ? 11 : state.version; }
-inline char const* farming_state_model(unsigned policy, bool opaque, bool consecutive)
+{ return farming_standby_policy(state) ? 13 : farming_consecutive_collections(state) ? 12 : farming_opaque_storage(state) ? 11 : state.version; }
+inline char const* farming_state_model(unsigned policy, bool opaque, bool consecutive, bool standby = false)
 {
+    if (standby) return farming_standby_model_identity;
     if (consecutive) {
         if (opaque) return policy >= 8 ? "group-farming-6-consecutive" : policy >= 7 ? "group-farming-4-partial-consecutive" : "group-farming-3-partial-consecutive";
         return policy >= 8 ? "group-farming-5-consecutive" : policy >= 7 ? "group-farming-4-consecutive" : "group-farming-3-consecutive";
@@ -160,7 +173,7 @@ inline char const* farming_state_model(unsigned policy, bool opaque, bool consec
     return policy >= 8 ? farming_current_model_identity : policy >= 7 ? farming_cohort_model_identity : farming_model_identity;
 }
 inline char const* farming_state_model(FarmingState const& state)
-{ return farming_state_model(state.version, farming_opaque_storage(state), farming_consecutive_collections(state)); }
+{ return farming_state_model(state.version, farming_opaque_storage(state), farming_consecutive_collections(state), farming_standby_policy(state)); }
 inline bool farming_control_valid(std::string_view value)
 { return value == "active" || value == "paused" || value == "draining" || value == "retired"; }
 inline char const* farming_state_keys(unsigned policy, bool consecutive)
@@ -553,8 +566,9 @@ inline bool valid_farming_extent_revision(FarmingState const& before, FarmingSta
     }
     return true;
 }
-inline void farming_config_write(std::ostream& out, FarmingConfig const& c, bool allow_consecutive = true)
+inline void farming_config_write(std::ostream& out, FarmingConfig const& c, bool allow_consecutive, bool standby)
 {
+    require(standby || !farming_standby_policy(c), "unsupported saved farming standby policy");
     require(c.collection_order <= (allow_consecutive ? FarmingCollectionOrder::consecutive : FarmingCollectionOrder::fixed),
         "unsupported saved farming collection order");
     out << unsigned(c.k) << ' ' << unsigned(c.strength) << ' ' << unsigned(c.filter_bits) << ' '
@@ -564,9 +578,13 @@ inline void farming_config_write(std::ostream& out, FarmingConfig const& c, bool
         << c.challenge_seconds << ' ' << c.group_members_override << ' ' << c.collection_slots_override << ' '
         << unsigned(c.collection_override) << ' ' << unsigned(c.collection_order) << ' ' << c.chain_seconds_per_member << ' '
         << c.index_seconds_per_entry << ' ' << c.compressed_index_bytes_per_entry << ' ' << c.lookup_memory_per_member << ' '
-        << c.cpu_work_weight << ' ' << c.io_work_weight << ' ' << c.max_eligible_families_per_resource << '\n';
+        << c.cpu_work_weight << ' ' << c.io_work_weight << ' ' << c.max_eligible_families_per_resource;
+    if (standby) out << ' ' << c.standby_seconds << ' ' << c.wake_ms;
+    out << '\n';
 }
-inline FarmingConfig farming_config_read(std::istream& in, bool allow_consecutive = false)
+inline void farming_config_write(std::ostream& out, FarmingConfig const& c)
+{ farming_config_write(out, c, true, farming_standby_policy(c)); }
+inline FarmingConfig farming_config_read(std::istream& in, bool allow_consecutive = false, bool standby = false)
 {
     FarmingConfig c;
     unsigned k, strength, filter, future, reader, objective, members, slots, collection, order;
@@ -574,7 +592,9 @@ inline FarmingConfig farming_config_read(std::istream& in, bool allow_consecutiv
         c.memory_bytes >> c.deadline_seconds >> c.challenge_seconds >> members >> slots >> collection >> order >> c.chain_seconds_per_member >> c.index_seconds_per_entry >>
         c.compressed_index_bytes_per_entry >> c.lookup_memory_per_member >> c.cpu_work_weight >> c.io_work_weight >>
         c.max_eligible_families_per_resource;
-    require(in && k <= 255 && strength <= 255 && filter <= 255 && future <= 255 && reader <= 1 && objective <= 1 &&
+    if (standby) in >> c.standby_seconds >> c.wake_ms;
+    require(in && k <= 255 && strength <= 255 && filter <= 255 && future <= 255 && reader <= 1 &&
+        objective <= unsigned(standby ? FarmingObjective::idle : FarmingObjective::latency) && (c.standby_seconds || !c.wake_ms) &&
         members <= 65535 && slots <= 256 && collection <= 255 &&
         order <= unsigned(allow_consecutive ? FarmingCollectionOrder::consecutive : FarmingCollectionOrder::fixed) &&
         c.harvester_cores && c.lookup_workers && c.lookup_workers <= 1024 && c.memory_bytes &&
@@ -668,10 +688,13 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
         "a smaller first group requires an automatic, fixed migration assignment");
     bool const opaque = farming_opaque_storage(state);
     bool const consecutive = farming_consecutive_collections(state);
+    bool const standby = farming_standby_policy(state);
     require(!consecutive || state.version >= 6, "consecutive collection schedules require a compatible farming plan");
-    out << (consecutive ? farming_collection_schema_prefix : opaque ? farming_storage_schema_prefix : "ordinary-group-farming-v")
-        << state.version << (opening ? "-opening" : "") << (consecutive && opaque ? "-opaque" : "") << '\n'
-        << std::quoted(state.producer_build) << '\n' << std::quoted(farming_state_model(state.version, opaque, consecutive)) << '\n';
+    out << (standby ? farming_standby_schema_prefix : consecutive ? farming_collection_schema_prefix :
+            opaque ? farming_storage_schema_prefix : "ordinary-group-farming-v")
+        << state.version << (opening ? "-opening" : "") << (standby && consecutive ? "-consecutive" : "")
+        << ((standby || consecutive) && opaque ? "-opaque" : "") << '\n'
+        << std::quoted(state.producer_build) << '\n' << std::quoted(farming_state_model(state.version, opaque, consecutive, standby)) << '\n';
     if (state.version >= 6) out << std::quoted(farming_state_keys(state.version, consecutive)) << ' '
         << std::numeric_limits<long double>::radix << ' ' << std::numeric_limits<long double>::digits << ' '
         << std::numeric_limits<long double>::max_exponent << '\n';
@@ -689,7 +712,7 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
         if (state.profile_metadata) out << farming_profile_metadata_text(*state.profile_metadata, state.version);
     }
     out << state.manifest_reserved_bytes << '\n';
-    farming_config_write(out, state.config);
+    farming_config_write(out, state.config, consecutive, standby);
     if (state.version >= 7) out << unsigned(state.identity_k) << ' ' << unsigned(state.identity_strength) << ' '
         << std::quoted(state.applied_update) << ' ' << state.policy_revision << '\n';
     if (state.version >= 8) out << std::quoted(state.control) << ' ' << state.request_floor << ' '
@@ -751,7 +774,7 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
             {
                 out << cohort.first_file << ' ' << cohort.identity_resources << ' ' << cohort.identity_resource << ' '
                     << cohort.identity_epoch << '\n';
-                farming_config_write(out, cohort.config);
+                farming_config_write(out, cohort.config, consecutive, standby);
                 auto const& p = cohort.layout;
                 out << p.schedule << ' ' << p.total_members << ' ' << p.files << ' ' << p.families << ' ' << p.group_bytes << ' '
                     << p.group_members << ' ' << p.collection_slots << ' ' << unsigned(p.collection_bits) << ' ' << unsigned(p.collection_base) << ' '
@@ -766,7 +789,7 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
             out << std::quoted(d.membership) << ' ' << d.detached_at << ' ' << d.detached_source_revision << ' '
                 << std::quoted(d.detached_source_digest) << ' ' << d.detached_acknowledged << ' ' << d.detached_reclaimed << ' '
                 << d.grant_config.has_value() << '\n';
-            if (d.grant_config) farming_config_write(out, *d.grant_config);
+            if (d.grant_config) farming_config_write(out, *d.grant_config, consecutive, standby);
             size_t runs = 0;
             for (size_t file = 0; file < d.grant_extents.size(); ++file)
                 if (!file || d.grant_extents[file] != d.grant_extents[file - 1]) ++runs;
@@ -842,12 +865,17 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     std::istringstream in(body);
     std::string version, build, model;
     std::getline(in, version); in >> std::quoted(build);
-    bool const consecutive = version.starts_with(farming_collection_schema_prefix);
+    bool const standby = version.starts_with(farming_standby_schema_prefix);
+    bool const collection_schema = version.starts_with(farming_collection_schema_prefix);
     constexpr std::string_view opaque_suffix = "-opaque";
-    bool const opaque = consecutive ? version.ends_with(opaque_suffix) : version.starts_with(farming_storage_schema_prefix);
-    if (consecutive && opaque) version.resize(version.size() - opaque_suffix.size());
-    if (consecutive || opaque)
-        version.replace(0, (consecutive ? farming_collection_schema_prefix : farming_storage_schema_prefix).size(), "ordinary-group-farming-v");
+    bool const opaque = (standby || collection_schema) ? version.ends_with(opaque_suffix) : version.starts_with(farming_storage_schema_prefix);
+    if ((standby || collection_schema) && opaque) version.resize(version.size() - opaque_suffix.size());
+    constexpr std::string_view consecutive_suffix = "-consecutive";
+    bool const consecutive = standby ? version.ends_with(consecutive_suffix) : collection_schema;
+    if (standby && consecutive) version.resize(version.size() - consecutive_suffix.size());
+    if (standby || consecutive || opaque)
+        version.replace(0, (standby ? farming_standby_schema_prefix : consecutive ? farming_collection_schema_prefix :
+            farming_storage_schema_prefix).size(), "ordinary-group-farming-v");
     bool const opening = version == "ordinary-group-farming-v6-opening";
     require(version == "ordinary-group-farming-v3" || version == "ordinary-group-farming-v4" ||
         version == "ordinary-group-farming-v5" || version == "ordinary-group-farming-v6" || version == "ordinary-group-farming-v7" ||
@@ -863,7 +891,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     if (state.version < 6 && mode != FarmingStateLoad::metadata_only && build != GROW_IDENTITY)
         throw LegacyFarmingPlanBuildError(build);
     state.producer_build = std::move(build);
-    in >> std::quoted(model); require(model == farming_state_model(state.version, opaque, consecutive), "saved farming model differs from this build");
+    in >> std::quoted(model); require(model == farming_state_model(state.version, opaque, consecutive, standby), "saved farming model differs from this build");
     if (state.version >= 6)
     {
         std::string keys; int radix = 0, digits = 0, exponent = 0;
@@ -896,7 +924,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
         encoded(state.seed, 32) && encoded(state.farmer, 48) && encoded(state.pool, state.pool_public_key ? 48 : 32) &&
         state.seed_owner.size() <= 128 && state.max_groups && state.max_total_members && (!state.capacity_fill || state.fixed_extent),
         "invalid saved farming identity or limits");
-    state.config = farming_config_read(in, consecutive);
+    state.config = farming_config_read(in, consecutive, standby);
     state.identity_k = state.config.k; state.identity_strength = state.config.strength;
     if (state.version >= 7)
     {
@@ -1062,7 +1090,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
             {
                 FarmingCohort cohort;
                 in >> cohort.first_file >> cohort.identity_resources >> cohort.identity_resource >> cohort.identity_epoch;
-                cohort.config = farming_config_read(in, consecutive);
+                cohort.config = farming_config_read(in, consecutive, standby);
                 auto& p = cohort.layout;
                 in >> p.schedule >> p.total_members >> p.files >> p.families >> p.group_bytes >> members >> slots >> bits >> collection
                     >> p.fixed_members >> rank >> lanes;
@@ -1099,7 +1127,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
             require(!d.detached_reclaimed || d.detached_acknowledged, "saved farming reclamation lacks its retirement acknowledgement");
             require(!farming_member(d) || !d.fill_stop.empty() || farming_layout_files(d) <= d.extents.size(),
                 "saved farming extent omitted an initial assignment");
-            d.grant_config = farming_config_read(in, consecutive); farming_detail::validate(*d.grant_config, {});
+            d.grant_config = farming_config_read(in, consecutive, standby); farming_detail::validate(*d.grant_config, {});
             size_t files = 0, runs = 0; in >> files >> runs;
             require(in && runs <= uint64_t(in.rdbuf()->in_avail()) && files >= d.extents.size() && runs <= files &&
                 bool(files) == bool(runs), "invalid saved farming allocation grants");
@@ -1139,6 +1167,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
         "saved first-group layout omitted its first assignment");
     require(opaque == farming_opaque_storage(state), "saved farming storage schema differs from its directory profiles");
     require(consecutive == farming_consecutive_collections(state), "saved farming schema differs from its collection schedules");
+    require(standby == farming_standby_policy(state), "saved farming schema differs from its standby policy");
     in >> std::ws; require(in.eof(), "unexpected saved farming plan data");
     return state;
 }

@@ -9370,6 +9370,7 @@ std::string dashboard_directory_name(std::string const& directory)
     auto name = file_io::path_text(file_io::native_path(directory).filename());
     return name.empty() ? directory : name;
 }
+std::string farming_policy_summary(group_grow::FarmingState const& state);
 group_grow::DashboardFrame::Ledger planned_dashboard_destination(group_grow::FarmingDirectory const& directory,
     std::string path, std::string state)
 {
@@ -9606,6 +9607,7 @@ struct FarmingRun
     {
         group_grow::DashboardFrame frame;
         group_grow::DashboardJob::Farm farm;
+        farm.farming_policy = farming_policy_summary(state);
         std::optional<uint64_t> limit = 0;
         bool fully_observed = true;
         for (size_t i = 0; i < state.directories.size(); ++i)
@@ -11210,6 +11212,7 @@ void farming_preview_arguments(Arguments& args, group_grow::FarmingPreview const
     require(args.target.empty() && args.destinations.empty() && args.manifest.empty() && args.relocations.empty() && !args.extend,
         "--from-plan supplies its saved destinations, source job and relocations");
     auto const& state = preview.state;
+    restore_observed_farming_policy(args, state.config);
     farming_requested(args, state.config);
     auto limit = [](bool specified, uint64_t& value, uint64_t saved, char const* name)
     {
@@ -11663,6 +11666,7 @@ FarmingJob farming_arguments(Arguments& args, bool revise_scratch = true)
             "or choose a new empty directory for an independent job");
         if (automatic) args.resume = true;
         bool const revisable = saved.capacity_fill && (args.update || args.extend || args.plan_only || automatic || !args.farm_action.empty());
+        restore_observed_farming_policy(args, saved.config);
         if (!revisable)
         {
             require(!args.update, "this job has immutable migration assignments; finish its migration before adding a separate ordinary fill job");
@@ -13721,6 +13725,7 @@ void farming_update_arguments(Arguments& args, group_grow::FarmingUpdate const& 
     args.farming_reader.reset(); args.farming_objective.reset(); args.farming_cores.reset(); args.farming_lookup_workers.reset();
     args.farming_memory.reset(); args.farming_index_cache.reset(); args.farming_filter_bits.reset(); args.farming_future_filter_bits.reset();
     args.farming_deadline_ms.reset(); args.farming_chain_us.reset(); args.farming_index_ns.reset();
+    args.farming_standby_seconds.reset(); args.farming_wake_ms.reset();
     args.farming_cpu_work_weight.reset(); args.farming_io_work_weight.reset(); args.farming_max_eligible_groups.reset();
     auto profile = std::make_shared<group_grow::FarmingProfile>();
     if (update.profile) static_cast<group_grow::FarmingProfileMetadata&>(*profile) = *update.profile;
@@ -13807,6 +13812,8 @@ std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
     explicit_field(args.farming_memory.has_value(), "farming-memory-bytes"); explicit_field(args.farming_index_cache.has_value(), "farming-index-cache-bytes");
     explicit_field(args.farming_filter_bits.has_value(), "farming-filter-bits"); explicit_field(args.farming_future_filter_bits.has_value(), "farming-future-filter-bits");
     explicit_field(args.farming_deadline_ms.has_value(), "farming-deadline-ms"); explicit_field(args.farming_chain_us.has_value(), "farming-chain-us-per-member");
+    explicit_field(args.farming_standby_seconds.has_value(), "farming-standby-seconds");
+    explicit_field(args.farming_wake_ms.has_value(), "farming-wake-ms");
     explicit_field(args.farming_index_ns.has_value(), "farming-index-ns-per-entry"); explicit_field(args.farming_cpu_work_weight.has_value(), "farming-cpu-work-weight");
     explicit_field(args.farming_io_work_weight.has_value(), "farming-io-work-weight");
     explicit_field(args.farming_max_eligible_groups.has_value(), "farming-max-eligible-groups");
@@ -14154,6 +14161,9 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
     if (auto setting = args.scratch_write_setting(); !setting.empty()) command.insert(command.end(), {"--scratch-write-limit", setting});
     limit("--max-groups", args.max_groups, UINT64_MAX); limit("--max-total-members", args.max_total_members, UINT64_MAX);
     limit("--group-members", args.group_members, 0);
+    if (args.farming_objective) command.insert(command.end(), {"--farming-objective", *args.farming_objective});
+    if (args.farming_standby_seconds) command.insert(command.end(), {"--farming-standby-seconds", std::to_string(*args.farming_standby_seconds)});
+    if (args.farming_wake_ms) command.insert(command.end(), {"--farming-wake-ms", std::to_string(*args.farming_wake_ms)});
     if (args.collection) command.insert(command.end(), {"-g", std::to_string(*args.collection)});
     append_farming_compute(command, args);
     for (auto const& path : args.temporary) command.insert(command.end(), {"--temp-dir", file_io::path_text(path)});
@@ -15949,6 +15959,27 @@ FarmingGroupSizing farming_group_sizing(group_grow::FarmingState const& state, b
     if (state.config.k != 28) return {"farming-model", "The farming model selected the automatic group widths.", {}, {}, 0, false, coverage};
     auto const sampled = sampled_farming_member_range(state);
     bool const multi_width = sampled && sampled->minimum < sampled->maximum;
+    auto const& config = state.config;
+    if (!multi_width && config.collection_order == FarmingCollectionOrder::consecutive &&
+        std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return farming_known_hdd(d.storage); }))
+    {
+        std::string text;
+        if (config.objective == FarmingObjective::latency)
+            text = "HDD groups favor the shortest modeled lookup bound.";
+        else if (config.objective == FarmingObjective::energy)
+            text = "HDD groups favor less CPU and disk work per signage point.";
+        else if (!config.standby_seconds || std::max(farming_filter_bits(config), farming_filter_bits(config, true)) <= 4)
+            text = "HDDs target 72 members where capacity and farming limits allow.";
+        else if (config.objective == FarmingObjective::idle)
+            text = "HDD groups favor long idle periods within the full lookup budget.";
+        else
+            text = "HDD groups favor long idle periods with half the lookup budget held in reserve when possible.";
+        if (std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return d.storage.nonrotating; }))
+            text += " SSDs use their own read model.";
+        if (std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return !d.storage.known_device; }))
+            text += " Unidentified storage targets 72 members.";
+        return {"hdd-policy", std::move(text), {}, sampled, 0, state.estimate.group_count_limited, coverage, additional};
+    }
     auto const solid_state = std::count_if(state.directories.begin(), state.directories.end(),
         [](auto const& d) { return !farming_hdd_sizing(d.storage); });
     if (solid_state)
@@ -16091,6 +16122,149 @@ std::string farming_filter_summary(group_grow::FarmingConfig const& config)
     return text;
 }
 
+struct FarmingStandbyReport
+{
+    struct Disk
+    {
+        group_grow::FarmingDrivePlan const* layout = nullptr;
+        uint64_t positions = 0, files = 0;
+        bool mixed = false;
+        group_grow::FarmingIdleEstimate current, forecast;
+    };
+    group_grow::FarmingConfig const& config;
+    std::map<uint64_t, Disk> disks;
+    bool solid_state = false;
+    long double response;
+    explicit FarmingStandbyReport(group_grow::FarmingState const& state) : config(state.config), response(state.estimate.response_bound_seconds)
+    {
+        using namespace group_grow;
+        if (config.k != 28 || !config.standby_seconds || config.collection_order != FarmingCollectionOrder::consecutive) return;
+        solid_state = !state.directories.empty() && std::all_of(state.directories.begin(), state.directories.end(),
+            [](auto const& d) { return d.storage.known_device && d.storage.nonrotating && !d.storage.opaque_backing; });
+        if (solid_state) return;
+        for (auto const& d : state.directories)
+        {
+            if (!farming_member(d) || !farming_layout_files(d)) continue;
+            auto& disk = disks[d.resource];
+            auto const& layout = d.layout;
+            // A moved or revised disk can have multiple independent identity
+            // schedules. Don't present a single-schedule forecast for it.
+            if (!farming_known_hdd(d.storage) ||
+                d.layout_first || !layout.consecutive_collections || !layout.files ||
+                (disk.layout && disk.layout->schedule != layout.schedule))
+            { disk.mixed = true; continue; }
+            disk.layout = &layout;
+            disk.positions = std::max(disk.positions, layout.resource_file(layout.files - 1) + 1);
+            disk.files += layout.files;
+        }
+        std::erase_if(disks, [](auto const& item) { return item.second.mixed; });
+        for (auto& [resource, disk] : disks)
+        {
+            auto estimate = [&](bool future)
+            { return farming_idle_estimate(config, farming_quiet_fraction(*disk.layout, disk.positions, farming_filter_bits(config, future))); };
+            disk.current = estimate(false); disk.forecast = estimate(true);
+        }
+    }
+    std::string summary() const
+    {
+        using namespace group_grow;
+        std::string text = std::string(farming_objective_name(config.objective)) + ", strength " + std::to_string(config.strength) + ". ";
+        if (response > 0) text += "Modeled lookup bound " + dashboard_number(double(response)) + " s. ";
+        if (!config.standby_seconds) return text + "HDD standby estimates disabled.";
+        if (solid_state) return text + "Solid-state storage has no spin-up delay.";
+        if (disks.empty()) return text + "Standby estimates need an identified HDD with one consecutive collection schedule.";
+        long double now = 0, later = 0, asleep = 0, starts = 0;
+        bool sparse = false;
+        for (auto const& [resource, disk] : disks)
+        {
+            now += disk.current.quiet; later += disk.forecast.quiet;
+            asleep += disk.current.standby; starts += disk.current.starts_per_day;
+            sparse |= disk.positions != disk.files;
+        }
+        auto average = [&](long double value) { return dashboard_number(double(value / disks.size()), 1); };
+        text += "Estimated quiet windows per HDD " + average(100 * now) + "% now, " + average(100 * later) +
+            "% at the forecast filter. With a " + std::to_string(config.standby_seconds) + " s idle timer, about " +
+            average(100 * asleep) + "% in standby and " + average(starts) + " starts/day now. ";
+        if (sparse) text += "Counts gaps between shared folders as occupied. ";
+        text += config.wake_ms ? "Lookup includes " + std::to_string(config.wake_ms) + " ms wake time." :
+            "Assumes the drive is ready at lookup. Set --farming-wake-ms for any delay.";
+        return text;
+    }
+    // Hold the group IDs, collections and widths fixed. This shows the
+    // filter benefit alone, without assuming a calibrated reader or that
+    // another strength would be allowed on the same saved job.
+    std::string strength_comparison() const
+    {
+        using namespace group_grow;
+        if (disks.empty() || !pos2gpu::supported_plot_strength(config.k, config.strength + 1)) return {};
+        auto const now = farming_filter_bits(config), later = farming_filter_bits(config, true);
+        if (now == 13 && later == 13) return "Both modeled filters are at the 13-bit cap. A higher strength gives no extra quiet windows.";
+        auto fraction = [&](unsigned bits)
+        {
+            long double total = 0;
+            for (auto const& [resource, disk] : disks)
+                total += farming_quiet_fraction(*disk.layout, disk.positions, std::min(13u, bits + 1));
+            return dashboard_number(double(100 * total / disks.size()), 1) + "%";
+        };
+        return "At strength " + std::to_string(config.strength + 1) + " with one extra filter bit up to the cap, this layout would have " +
+            fraction(now) + " quiet windows now and " + fraction(later) +
+            " at the forecast filter. Expect roughly twice the plotting work. Compare a new plan with -s " +
+            std::to_string(config.strength + 1) + " before changing strength.";
+    }
+    void add_to(group_grow::DashboardFrame& frame, bool compare = false) const
+    {
+        using Frame = group_grow::DashboardFrame;
+        if (config.k == 28) frame.add(Frame::farm, "Farming policy", summary(), Frame::Section::farm_plan);
+        if (compare)
+            if (auto text = strength_comparison(); !text.empty())
+                frame.add(Frame::farm, "Higher strength", std::move(text), Frame::Section::farm_plan);
+    }
+    void print(std::ostream& out, bool verbose, bool compare = false) const
+    {
+        if (config.k != 28) return;
+        out << "Farming policy: " << summary() << '\n';
+        if (compare)
+            if (auto text = strength_comparison(); !text.empty()) out << text << '\n';
+        if (!verbose) return;
+        for (auto const& [resource, disk] : disks)
+        {
+            auto show = [&](auto const& estimate)
+            {
+                out << group_grow::dashboard_number(double(estimate.quiet * 100), 1) << "% quiet, "
+                    << group_grow::dashboard_number(double(estimate.mean_quiet_seconds / 60), 1) << " min per quiet run, "
+                    << group_grow::dashboard_number(double(estimate.starts_per_day), 1) << " starts/day";
+            };
+            out << "  HDD resource " << resource << " now: "; show(disk.current);
+            out << ". Forecast: "; show(disk.forecast); out << ".\n";
+        }
+    }
+    void json(std::ostream& out) const
+    {
+        out << ",\"k\":" << unsigned(config.k) << ",\"strength\":" << unsigned(config.strength)
+            << ",\"standby_seconds\":" << config.standby_seconds << ",\"wake_ms\":" << config.wake_ms
+            << ",\"hdd_idle_estimates\":[";
+        auto write = [&](auto const& estimate)
+        {
+            out << "{\"quiet_fraction\":" << json_estimate(estimate.quiet)
+                << ",\"mean_quiet_seconds\":" << json_estimate(estimate.mean_quiet_seconds)
+                << ",\"standby_fraction\":" << json_estimate(estimate.standby)
+                << ",\"starts_per_day\":" << json_estimate(estimate.starts_per_day) << '}';
+        };
+        bool comma = false;
+        for (auto const& [resource, disk] : disks)
+        {
+            if (comma) out << ',';
+            comma = true;
+            out << "{\"resource\":" << resource << ",\"padded_interleave\":" << (disk.positions != disk.files ? "true" : "false")
+                << ",\"current\":"; write(disk.current);
+            out << ",\"forecast\":"; write(disk.forecast); out << '}';
+        }
+        out << ']';
+    }
+};
+std::string farming_policy_summary(group_grow::FarmingState const& state)
+{ return state.config.k == 28 ? FarmingStandbyReport(state).summary() : std::string{}; }
+
 int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -16146,6 +16320,7 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
     }
     auto const& review = inputs.review; auto const& state = review.farm;
     auto const sizing = farming_group_sizing(state, !saved);
+    FarmingStandbyReport const standby(state);
     uint64_t selected_bytes = 0, inventory_bytes = 0;
     for (auto index : review.sources)
     { auto const& plot = inputs.inventory.plots.at(size_t(index)); if (!plot.alias_of) selected_bytes = sum(selected_bytes, plot.identity.allocated_bytes); }
@@ -16221,6 +16396,7 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
         else if (!metadata && assessment.feasible) frame.add(Frame::overview, "Start a replot",
             "Use xchplot2 fill --replot with the same selection and limits. Supply your farmer and pool keys. Saving a plan is optional.");
         sizing.add_to(frame);
+        standby.add_to(frame, !saved);
         if (state.config.k == 28)
             frame.add(Frame::farm, "Farming filter", farming_filter_summary(state.config), Frame::Section::farm_plan);
         for (auto const& dir : state.directories)
@@ -16315,6 +16491,8 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             << ",\"verification_policy\":";
         write_replot_verification_json(std::cout, inputs);
         std::cout << ",\"group_sizing\":"; sizing.json(std::cout);
+        std::cout << ",\"objective\":" << json_string(farming_objective_name(state.config.objective));
+        standby.json(std::cout);
         std::cout << ",\"filter_bits\":" << group_grow::farming_filter_bits(state.config)
             << ",\"future_filter_bits\":" << group_grow::farming_filter_bits(state.config, true);
         std::cout << ",\"skipped_destinations\":"; write_skipped_farming_json(std::cout, args);
@@ -16406,6 +16584,7 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             }
         }
         print_farming_group_sizing(std::cout, sizing);
+        standby.print(std::cout, args.verbose, args.verbose && !saved);
         if (state.config.k == 28) std::cout << "Farming filter: " << farming_filter_summary(state.config) << '\n';
         for (auto const& directory : state.directories)
         {
@@ -16605,6 +16784,7 @@ FarmingJointAssessment farming_joint_assessment(Arguments const& args)
             auto service = state.config;
             service.group_members_override = result.config.group_members_override;
             service.objective = result.config.objective;
+            service.standby_seconds = result.config.standby_seconds;
             require(service == result.config,
                 "joint assessment requires matching saved harvester, plot and collection service configuration");
         }
@@ -18141,6 +18321,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             "Counts come from saved progress. Run xchplot2 status DIR --inspect to locate the files present now. Saved revision " + std::to_string(state.revision));
         frame.add(Frame::farm, "Configured lookup deadline", group_grow::dashboard_number(double(state.config.deadline_seconds)) +
             " s in the saved farming policy.", Frame::Section::farm_plan);
+        FarmingStandbyReport(state).add_to(frame);
         frame.add(Frame::farm, "Saved farm progress", "The saved job contains file and member counts. Recent harvester lookups are unavailable.",
             Frame::Section::farm_status);
         std::set<uint64_t> checked_owners;
@@ -18837,6 +19018,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             (layout.files > 2 ? ", ..." : "");
     };
     auto const sizing = farming_group_sizing(run.state, run.planned_group_sizes);
+    FarmingStandbyReport const standby(run.state);
     auto const& assessment = run.admission ? *run.admission : static_cast<group_grow::FarmingAssessment const&>(e);
     auto const requirements = group_grow::farming_requirements(c, assessment);
     auto const feasible = run.feasible() && !run.construction_blocked();
@@ -18990,6 +19172,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
                 (run.previous_destinations ? "" : " Check Resources for the first numbers in each folder."));
         if (!collection_summary.empty()) frame.add(Frame::farm, "Collection numbering", collection_summary, Frame::Section::farm_plan);
         if (c.k == 28) frame.add(Frame::farm, "Farming filter", farming_filter_summary(c), Frame::Section::farm_plan);
+        standby.add_to(frame, args.compare);
         sizing.add_to(frame);
         frame.add(Frame::workers, "Compute during fill", args.compute_mode == "off" ?
             "Local only. This fill will not start a compute pool." : !args.automatic_local_compute ?
@@ -19162,11 +19345,12 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
                     << farming_count(d.extents.size(), "admitted file", "admitted files") << '\n';
         }
         print_farming_group_sizing(out, sizing);
+        standby.print(out, args.verbose, args.compare);
         print_farming_profile(out, profile, args.verbose, profile_input);
         if (args.verbose && run.admission)
             out << "Recorded layout response bound: " << json_estimate(e.response_bound_seconds) << " s\n";
         if (args.verbose)
-            out << "Objective: " << (c.objective == group_grow::FarmingObjective::latency ? "latency" : "energy")
+            out << "Objective: " << group_grow::farming_objective_name(c.objective)
                 << (run.admission ? "; current admission response bound: " : "; response bound: ") << json_estimate(assessment.response_bound_seconds)
                 << " s; deadline: " << json_estimate(c.deadline_seconds)
                 << " s\nModeled active work: " << json_estimate(assessment.dynamic_work_seconds_per_sp)
@@ -19225,12 +19409,13 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     }
     std::cout << "],\"skipped_destinations\":"; write_skipped_farming_json(std::cout, args);
     write_scratch_allowance_json(std::cout, args);
+    standby.json(std::cout);
     std::cout << ",\"model\":" << json_string(group_grow::farming_state_model(run.state))
         << ",\"collection_order\":" << json_string(collection_order)
         << ",\"collection_start\":" << (c.collection_order == Order::consecutive ? std::to_string(c.collection_override) : "null")
         << ",\"required_destinations\":" << group_grow::farming_member_count(run.state)
         << ",\"reader\":" << json_string(c.reader == group_grow::FarmingReader::cached ? "cached" : "stateless")
-        << ",\"objective\":" << json_string(c.objective == group_grow::FarmingObjective::latency ? "latency" : "energy")
+        << ",\"objective\":" << json_string(group_grow::farming_objective_name(c.objective))
         << ",\"energy_model\":\"expected_dynamic_work\""
         << ",\"cpu_work_weight\":" << json_estimate(c.cpu_work_weight)
         << ",\"io_work_weight\":" << json_estimate(c.io_work_weight)
@@ -19275,6 +19460,8 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     run.performance.forecast.json(std::cout);
     if (args.compare)
     {
+        if (auto text = standby.strength_comparison(); !text.empty())
+            std::cout << ",\"strength_comparison\":" << json_string(text);
         std::cout << ",\"hardware_comparison\":";
         auto const& forecast = run.performance.forecast;
         forecast.service.json(std::cout, forecast.members.expected);
@@ -26032,6 +26219,7 @@ group_grow::DashboardJob::Replot replot_dashboard(group_grow::ReplotReview const
 {
     using namespace group_grow;
     DashboardJob::Replot snapshot;
+    snapshot.farming_policy = farming_policy_summary(review.farm);
     snapshot.planned = review.batches.size();
     snapshot.early_limit = review.reclaim_before_bytes;
     snapshot.early_bytes = pending.early_bytes;

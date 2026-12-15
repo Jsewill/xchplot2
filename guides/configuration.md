@@ -135,7 +135,10 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 
 | Option | Effect | Former environment setting |
 |---|---|---|
-| `--compare` | On `plan`, [compare faster hardware](fill.md#compare-hardware) using earlier fills. Off by default. | — |
+| `--compare` | On `plan`, [compare faster hardware](fill.md#compare-hardware) using earlier fills. Where the planner can estimate HDD idle time, it also shows the effect of increasing strength by one. Off by default. | — |
+| `--farming-objective MODE` | [Choose a farming policy](farm-layout.md#choose-a-farming-policy) for new groups. New k28 jobs default to `auto`. Use `idle` for longer quiet periods, `latency` for faster peak lookups or `energy` for less reader work. | — |
+| `--farming-standby-seconds N` | Model an HDD standby timer. Defaults to 900 seconds. Use `0` to disable standby estimates. The drive’s power settings stay unchanged. | — |
+| `--farming-wake-ms N` | Allow for the wake time remaining when an HDD lookup starts. Defaults to `0` ms, which assumes the drive is ready. A positive delay requires a nonzero standby timer. | — |
 | `--replot-objective MODE` | In a new replot, choose `balanced` (default), `continuity`, `fastest` or `efficient`. See [replotting](replot.md). | — |
 | `--scratch-write-limit SIZE` | Use `2TiB` for one run or `2TiB/day` for a rolling 24 hours. New jobs default to `unlimited`. [Saved fills remember a daily limit](fill.md#group-construction-on-your-filesystem). | — |
 | `--web` | On `status`, [watch in a browser](dashboard.md#watch-in-a-browser) on this machine. Off by default. | — |

@@ -112,6 +112,9 @@ struct FarmingProfileMetadata
 struct FarmingProfile : FarmingProfileMetadata
 {
     FarmingConfig config;
+    // Only a fresh local observation lacks a chosen layout policy. Saved
+    // jobs and exported profiles always carry their resolved settings.
+    bool observation_only = false;
 };
 inline void validate_reader_calibration_scope(FarmingProfileMetadata const& profile, FarmingConfig const& config)
 {
@@ -421,7 +424,8 @@ inline FarmingProfile parse_farming_profile(Json const& document)
     auto const* schema = field(object, "schema_version");
     profile_require(schema && integer(*schema) >= 1 && integer(*schema) <= 4, "unsupported or missing farming profile schema_version");
     auto const* model = field(object, "model");
-    profile_require(model && text(*model) == farming_model_identity, "farming profile model differs from this build");
+    profile_require(model && (text(*model) == farming_model_identity || text(*model) == farming_standby_model_identity),
+        "farming profile model differs from this build");
     auto set_integer = [&](char const* name, auto& target)
     {
         if (auto p = field(object, name))
@@ -436,7 +440,12 @@ inline FarmingProfile parse_farming_profile(Json const& document)
     if (auto p = field(object, "reader"))
     { auto const value = text(*p); profile_require(value == "stateless" || value == "cached", "invalid farming profile reader"); c.reader = value == "cached" ? FarmingReader::cached : FarmingReader::stateless; }
     if (auto p = field(object, "objective"))
-    { auto const value = text(*p); profile_require(value == "energy" || value == "latency", "invalid farming profile objective"); c.objective = value == "latency" ? FarmingObjective::latency : FarmingObjective::energy; }
+    {
+        auto const objective = farming_objective(text(*p));
+        profile_require(objective.has_value(), "invalid farming profile objective");
+        c.objective = *objective;
+    }
+    set_integer("standby_seconds", c.standby_seconds); set_integer("wake_ms", c.wake_ms);
     set_integer("harvester_cores", c.harvester_cores); set_integer("lookup_workers", c.lookup_workers);
     set_integer("memory_bytes", c.memory_bytes); set_integer("index_cache_bytes", c.index_cache_bytes);
     set_integer("filter_bits", c.filter_bits); set_integer("future_filter_bits", c.future_filter_bits);
@@ -552,9 +561,10 @@ inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& 
     auto const schema = !value.reader_calibration ? 1 : !value.reader_calibration->storage.empty() ? 4 :
         value.reader_calibration->sampled_min_members ? 3 : 2;
     text << "{\"schema_version\":" << schema
-        << ",\"model\":"; quote(text, farming_model_identity);
+        << ",\"model\":"; quote(text, farming_standby_policy(c) ? farming_standby_model_identity : farming_model_identity);
     text << ",\"reader\":"; quote(text, c.reader == FarmingReader::cached ? "cached" : "stateless");
-    text << ",\"objective\":"; quote(text, c.objective == FarmingObjective::latency ? "latency" : "energy");
+    text << ",\"objective\":"; quote(text, farming_objective_name(c.objective));
+    if (farming_standby_policy(c)) text << ",\"standby_seconds\":" << c.standby_seconds << ",\"wake_ms\":" << c.wake_ms;
     text << ",\"harvester_cores\":" << c.harvester_cores << ",\"lookup_workers\":" << c.lookup_workers
         << ",\"memory_bytes\":" << c.memory_bytes << ",\"index_cache_bytes\":" << c.index_cache_bytes
         << ",\"filter_bits\":" << unsigned(c.filter_bits) << ",\"future_filter_bits\":" << unsigned(c.future_filter_bits)
@@ -1286,7 +1296,7 @@ inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options
     if (loaded) loaded->clear();
     profile_require(options.timeout.count() > 0 && options.max_output_bytes && options.max_output_bytes <= 64 * 1024 * 1024 && options.max_memory_bytes,
         "invalid Chia detection timeout, output limit or parsing memory budget");
-    FarmingProfile result; result.source = "local-detection";
+    FarmingProfile result; result.source = "local-detection"; result.observation_only = true;
     result.assumptions.push_back("Local observations describe the plotting process's usable CPUs and available RAM, including Linux cgroup limits. The running harvester's resource grant must be established separately.");
     auto now = std::time(nullptr); std::tm utc{};
 #ifdef _WIN32

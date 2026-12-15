@@ -22,8 +22,12 @@ inline FarmingConfig farming_configuration(Arguments const& args)
     config.collection_override = uint8_t(args.collection.value_or(0));
     if (args.farming_reader) config.reader = *args.farming_reader == "cached" ?
         FarmingReader::cached : FarmingReader::stateless;
-    if (args.farming_objective) config.objective = *args.farming_objective == "latency" ?
-        FarmingObjective::latency : FarmingObjective::energy;
+    if (args.farming_objective) config.objective = farming_objective(*args.farming_objective).value();
+    else if (config.k == 28 && (!args.farming_profile || args.farming_profile->observation_only) &&
+        (args.command == "plan" || args.command == "fill"))
+        config.objective = FarmingObjective::automatic;
+    if (args.farming_standby_seconds) config.standby_seconds = uint32_t(*args.farming_standby_seconds);
+    if (args.farming_wake_ms) config.wake_ms = uint32_t(*args.farming_wake_ms);
     if (args.farming_cpu_work_weight) config.cpu_work_weight = static_cast<long double>(*args.farming_cpu_work_weight);
     if (args.farming_io_work_weight) config.io_work_weight = static_cast<long double>(*args.farming_io_work_weight);
     if (args.farming_max_eligible_groups) config.max_eligible_families_per_resource = *args.farming_max_eligible_groups;
@@ -42,14 +46,34 @@ inline FarmingConfig farming_configuration(Arguments const& args)
     return config;
 }
 
+inline void restore_observed_farming_policy(Arguments& args, FarmingConfig const& saved)
+{
+    if (!args.farming_profile || !args.farming_profile->observation_only) return;
+    // Local detection measures the reader. Refreshing it cannot establish
+    // the user's standby settings or replace the reviewed filter horizon.
+    auto profile = std::make_shared<FarmingProfile>(*args.farming_profile);
+    profile->observation_only = false;
+    auto& config = profile->config;
+    config.objective = saved.objective;
+    config.standby_seconds = saved.standby_seconds;
+    config.wake_ms = saved.wake_ms;
+    if (config.filter_bits == 255) config.filter_bits = saved.filter_bits;
+    if (config.future_filter_bits == 255) config.future_filter_bits = saved.future_filter_bits;
+    args.farming_profile = std::move(profile);
+}
+
 inline void farming_requested(Arguments const& args, FarmingConfig const& saved)
 {
     require(!args.k || *args.k == saved.k, "--k differs from the saved farming plan");
     require(!args.strength || *args.strength == saved.strength, "--strength differs from the saved farming plan");
     require(!args.farming_reader || (*args.farming_reader == "cached") == (saved.reader == FarmingReader::cached),
         "--farming-reader differs from the saved farming plan");
-    require(!args.farming_objective || (*args.farming_objective == "latency") == (saved.objective == FarmingObjective::latency),
+    require(!args.farming_objective || *args.farming_objective == farming_objective_name(saved.objective),
         "--farming-objective differs from the saved farming plan");
+    require(!args.farming_standby_seconds || *args.farming_standby_seconds == saved.standby_seconds,
+        "--farming-standby-seconds differs from the saved farming plan");
+    require(!args.farming_wake_ms || *args.farming_wake_ms == saved.wake_ms,
+        "--farming-wake-ms differs from the saved farming plan");
     require(!args.farming_cpu_work_weight || static_cast<long double>(*args.farming_cpu_work_weight) == saved.cpu_work_weight,
         "--farming-cpu-work-weight differs from the saved farming plan");
     require(!args.farming_io_work_weight || static_cast<long double>(*args.farming_io_work_weight) == saved.io_work_weight,
@@ -106,13 +130,15 @@ inline void farming_requested(Arguments const& args, FarmingConfig const& saved)
 inline FarmingProfile farming_profile(Arguments const& args, FarmingConfig const& config)
 {
     auto profile = args.farming_profile ? *args.farming_profile : FarmingProfile{};
+    profile.observation_only = false;
     profile.config = config;
     if (args.farming_observed_filter)
         profile.assumptions.emplace_back("The filter widths use the synced Chia node at planning time and its next scheduled reduction.");
     if (profile.source == "assumed" && (args.farming_reader || args.farming_objective || args.farming_cores ||
         args.farming_lookup_workers || args.farming_memory || args.farming_index_cache || args.farming_filter_bits ||
         args.farming_future_filter_bits || args.farming_deadline_ms || args.farming_chain_us || args.farming_index_ns ||
-        args.farming_cpu_work_weight || args.farming_io_work_weight || args.farming_max_eligible_groups))
+        args.farming_cpu_work_weight || args.farming_io_work_weight || args.farming_max_eligible_groups ||
+        args.farming_standby_seconds || args.farming_wake_ms))
         profile.source = "explicit inputs with model assumptions";
     return profile;
 }

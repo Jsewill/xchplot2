@@ -203,6 +203,7 @@ struct GroupOptions : GroupComputeOptions
     std::filesystem::path repair_damaged;
     bool capacity_set = false, headroom_set = false, group_members_set = false, max_groups_set = false, max_total_members_set = false;
     std::optional<std::string> farming_reader, farming_objective;
+    std::optional<uint64_t> farming_standby_seconds, farming_wake_ms;
     std::optional<uint64_t> farming_cores, farming_lookup_workers, farming_memory, farming_index_cache, farming_filter_bits, farming_future_filter_bits, farming_deadline_ms, farming_chain_us, farming_index_ns;
     std::optional<uint64_t> farming_cpu_work_weight, farming_io_work_weight, farming_max_eligible_groups;
     std::filesystem::path farming_profile_path, chia_root, chia_executable;

@@ -561,6 +561,7 @@ class DashboardJob
         uint64_t observed_files = 0, observed_members = 0;
         // An unfinished group can already have a verified, publicly readable prefix.
         std::map<size_t, std::pair<uint64_t, uint64_t>> visible_prefixes;
+        std::string farming_policy;
     };
     // Publication is a throughput metric. Replot completion additionally
     // requires farming confirmation and retirement of the assigned sources.
@@ -570,6 +571,7 @@ class DashboardJob
         uint64_t early_bytes = 0, early_limit = 0;
         std::vector<DashboardFrame::Ledger> destinations;
         size_t omitted = 0;
+        std::string farming_policy;
         void describe(DashboardFrame& frame) const
         {
             auto const files = std::to_string(completed) + " / " + std::to_string(planned);
@@ -578,6 +580,8 @@ class DashboardJob
             auto const allowance = early_limit ? dashboard_bytes(early_bytes) + " / " + dashboard_bytes(early_limit) : "Off";
             frame.ledger = destinations;
             frame.omitted_destinations = omitted;
+            if (!farming_policy.empty())
+                frame.add(DashboardFrame::farm, "Farming policy", farming_policy, DashboardFrame::Section::farm_plan);
             frame.summary = files + " replacements completed";
             if (frame.role == DashboardFrame::Role::fill)
             {
@@ -1529,6 +1533,8 @@ class DashboardJob
             }
         }
         if (replot_) replot_->describe(frame);
+        else if (!farm_.farming_policy.empty())
+            frame.add(DashboardFrame::farm, "Farming policy", farm_.farming_policy, DashboardFrame::Section::farm_plan);
         if (!pacing_.empty())
         {
             frame.state = waiting_for_scratch_ ? "Waiting" : "Pacing";

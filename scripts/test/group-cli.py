@@ -2712,6 +2712,52 @@ def check_configured_destinations(run, root):
     print("PASS configured drive discovery, explicit recovery choices and retained offline reservations", flush=True)
 
 
+def check_farming_policies(run, root):
+    destination = root / "policy preview"
+    destination.mkdir()
+    runtime = ["--backend", "cpu", "--compute", "auto", "--compute-directory", root / "policy pool", "-M", "512M", "-j", 1]
+    options = [destination, *runtime, "-k", 28, "--max-groups", 1, "--capacity-bytes", "2G",
+               "--leave-free", 0, "--harvester", "off", "--collection", 255]
+    default = json.loads(run("plan", *options, "--json").stdout)
+    assert (default["objective"], default["standby_seconds"], default["wake_ms"]) == ("auto", 900, 0)
+    assert "Farming policy: auto" in run("plan", *options).stdout
+    for policy in ("auto", "idle", "latency", "energy"):
+        args = [*options, "--farming-objective", policy, "--farming-standby-seconds", 1800, "--farming-wake-ms", 250]
+        plan = root / f"{policy}.plan"
+        fresh = json.loads(run("plan", *args, "--save-plan", plan, "--json").stdout)
+        original = plan.read_bytes()
+        for command in (("plan",), ("fill", "--plan-only")):
+            loaded = json.loads(run(*command, "--from-plan", plan, *runtime, "--json").stdout)
+            for result in (fresh, loaded):
+                assert result["objective"] == result["farming_profile"]["objective"] == policy
+                assert result["standby_seconds"] == 1800 and result["wake_ms"] == 250
+                assert result["collection_start"] == 255 and result["strength"] == 2
+            assert loaded["hdd_idle_estimates"] == fresh["hdd_idle_estimates"]
+        assert original == plan.read_bytes()
+    disabled = json.loads(run("plan", *options, "--farming-standby-seconds", 0, "--json").stdout)
+    assert disabled["hdd_idle_estimates"] == []
+    assert "auto, idle, latency or energy" in run("plan", *options, "--farming-objective", "other", code=2).stderr
+    rejected = run("plan", *options, "--farming-standby-seconds", 0, "--farming-wake-ms", 1, code=2)
+    assert "--farming-wake-ms" in rejected.stderr
+    # A local reader can refresh hardware data, but cannot tell us which
+    # standby policy or filter horizon was chosen for a saved job.
+    chia = root / "policy reader"
+    (chia / "config").mkdir(parents=True)
+    (chia / "config/config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 2\n", encoding="utf-8")
+    local = ["--harvester", "local", "--chia-root", chia, "--chia-executable", root / "missing-chia"]
+    plan = root / "local policy.plan"
+    observed = [destination, *runtime, *local, "--leave-free", 0, "--capacity-bytes", "2G", "--max-groups", 1, "--json"]
+    assert json.loads(run("plan", *observed).stdout)["objective"] == "auto"
+    run("plan", *observed, "--farming-objective", "idle", "--farming-wake-ms", 750,
+        "--farming-standby-seconds", 600, "--farming-filter-bits", 6, "--save-plan", plan)
+    replay = ["--from-plan", plan, *runtime, *local, "--json"]
+    result = json.loads(run("fill", "--plan-only", *replay).stdout)
+    assert (result["objective"], result["standby_seconds"], result["wake_ms"], result["filter_bits"]) == ("idle", 600, 750, 6)
+    for flag, value in (("--farming-objective", "auto"), ("--farming-wake-ms", 0), ("--farming-standby-seconds", 900)):
+        assert flag in run("plan", *replay, flag, value, code=2).stderr
+    assert not list(destination.iterdir()) and not (root / "policy pool").exists()
+
+
 def check_collection_sequence(run, root):
     destination = root / "numbered collections"
     destination.mkdir()
@@ -3506,6 +3552,7 @@ printf '%s\n' "${COMPREPLY[@]}"
 
     # The public previews must distinguish a cold sizing preference from a
     # measured scope and keep a saved tail and its grant across exact replay.
+    check_farming_policies(run, root)
     sizing_destination = root / "k28 sizing"
     sizing_destination.mkdir()
     sizing_pool = root / "sizing compute pool"
@@ -3519,9 +3566,13 @@ printf '%s\n' "${COMPREPLY[@]}"
     cold_policy = cold_sizing["group_sizing"]
     destination = cold_sizing["destinations"][0]
     solid_state = destination["known_device"] and destination["nonrotating"]
+    known_hdd = destination["known_device"] and not solid_state and not destination["unresolved_backing"]
     if solid_state:
         assert cold_policy["reason"] == "solid-state-model" and "target_members" not in cold_policy
         cold_limit = destination["group_members"]
+    elif known_hdd:
+        assert cold_policy["reason"] == "hdd-policy" and "target_members" not in cold_policy
+        cold_limit = 73
     else:
         assert cold_policy["reason"] == "k28-default" and cold_policy["target_members"] == 72
         assert cold_policy["preferred_members"] == {"min": 71, "max": 73}
@@ -3539,7 +3590,7 @@ printf '%s\n' "${COMPREPLY[@]}"
                         method="pos2-group-reference-reader-gsz-1", margin=2,
                         host_name="fixture", captured_at="2026-11-03T00:00:00Z")
     multi_width = (cold_policy["reason"], cold_limit) if solid_state else ("reader-calibrated", 96)
-    single_width = cold_policy["reason"] if solid_state else "k28-default-single-width"
+    single_width = cold_policy["reason"] if solid_state or known_hdd else "k28-default-single-width"
     for coverage, reason, limit in (({"min": 60, "max": 96}, *multi_width),
                                     ({"min": 1, "max": 1}, single_width, cold_limit),
                                     (None, cold_policy["reason"], cold_limit)):
@@ -6371,7 +6422,16 @@ def check_replot(binary, root, reference=None):
     assert "No room for a replacement" in exact.stderr and (snapshot(farm), snapshot(automatic)) == before
     automatic_preview = json.loads(run("plan", *automatic_args, "--json").stdout)
     assert automatic_preview["feasible"] and automatic_preview["resource_policy"] == "adaptive", automatic_preview
-    continuity = json.loads(run("plan", *automatic_args, "--replot-objective", "continuity", "--json").stdout)
+    review = directory / "idle farming with continuous replacement.plan"
+    continuity = json.loads(run("plan", *automatic_args, "--replot-objective", "continuity",
+                                "--farming-objective", "idle", "--farming-standby-seconds", 720,
+                                "--farming-wake-ms", 500, "--save-plan", review, "--json").stdout)
+    reviewed = review.read_bytes()
+    replay = json.loads(run("fill", "--plan-only", "--from-plan", review, "--chia-root", automatic_reader,
+                            "--chia-executable", executable, "-M", ram, "--json").stdout)
+    for layout in (continuity, replay):
+        assert (layout["objective"], layout["standby_seconds"], layout["wake_ms"]) == ("idle", 720, 500)
+    assert review.read_bytes() == reviewed
     projection = continuity["projection"]
     assert continuity["feasible"] and continuity["reclaim_before_bytes"] == projection["early_files"] == 0
     assert projection["first_destination"] == str(automatic) and "Only destination" in projection["opening_reason"], projection

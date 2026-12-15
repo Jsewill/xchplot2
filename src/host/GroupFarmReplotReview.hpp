@@ -343,7 +343,9 @@ inline void check_saved_replot_request(Arguments const& args, ReplotInputs const
 
 inline Arguments replot_review_options(Arguments const& supplied, ReplotReview const& review)
 {
-    auto args = supplied; farming_requested(args, review.farm.config);
+    auto args = supplied;
+    restore_observed_farming_policy(args, review.farm.config);
+    farming_requested(args, review.farm.config);
     args.max_ram = std::min(args.max_ram, review.memory_limit_bytes);
     if (!args.max_ram_set)
     {

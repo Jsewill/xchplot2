@@ -12,7 +12,7 @@ namespace group_grow
 {
 struct FarmingUpdate
 {
-    static constexpr unsigned current_version = 5;
+    static constexpr unsigned current_version = 6;
     unsigned version = current_version;
     std::string id, job_id, source_policy;
     uint64_t source_revision = 0, generation = 0;
@@ -54,7 +54,7 @@ inline std::string farming_update_text(FarmingUpdate const& update)
     out << std::setprecision(std::numeric_limits<long double>::max_digits10)
         << "ordinary-group-farming-update-v" << update.version << '\n' << std::quoted(update.id) << ' ' << std::quoted(update.job_id) << ' '
         << std::quoted(update.source_policy) << '\n';
-    farming_config_write(out, update.config, update.version >= 5);
+    farming_config_write(out, update.config, update.version >= 5, update.version >= 6);
     out << update.profile.has_value() << '\n';
     if (update.profile) out << farming_profile_metadata_text(*update.profile, 7);
     out << update.capacity << ' ' << update.headroom << ' ' << update.max_groups << ' ' << update.max_total_members << '\n'
@@ -104,6 +104,11 @@ template<class Visitor> inline void farming_update_fields_visit(FarmingUpdate& t
     GROW_UPDATE_FIELD("farming-max-eligible-groups", config.max_eligible_families_per_resource);
     GROW_UPDATE_FIELD("farming-cpu-work-weight", config.cpu_work_weight); GROW_UPDATE_FIELD("farming-io-work-weight", config.io_work_weight);
     GROW_UPDATE_FIELD("farming-deadline-ms", config.deadline_seconds); GROW_UPDATE_FIELD("farming-challenge-period", config.challenge_seconds);
+    if (source.version >= 6)
+    {
+        GROW_UPDATE_FIELD("farming-standby-seconds", config.standby_seconds);
+        GROW_UPDATE_FIELD("farming-wake-ms", config.wake_ms);
+    }
     GROW_UPDATE_FIELD("group-members", config.group_members_override); GROW_UPDATE_FIELD("collection-slots", config.collection_slots_override);
     GROW_UPDATE_FIELD("collection", config.collection_override); GROW_UPDATE_FIELD("collection-order", config.collection_order);
     GROW_UPDATE_FIELD("farming-chain-us-per-member", config.chain_seconds_per_member); GROW_UPDATE_FIELD("farming-index-ns-per-entry", config.index_seconds_per_entry);
@@ -250,14 +255,15 @@ inline FarmingUpdate parse_farming_update(std::string const& body)
 {
     std::istringstream in(body); std::string magic; std::getline(in, magic);
     require(magic == "ordinary-group-farming-update-v1" || magic == "ordinary-group-farming-update-v2" ||
-        magic == "ordinary-group-farming-update-v3" || magic == "ordinary-group-farming-update-v4" || magic == "ordinary-group-farming-update-v5",
+        magic == "ordinary-group-farming-update-v3" || magic == "ordinary-group-farming-update-v4" ||
+        magic == "ordinary-group-farming-update-v5" || magic == "ordinary-group-farming-update-v6",
         "unsupported farming update request");
     FarmingUpdate result;
     result.version = unsigned(magic.back() - '0');
     in >> std::quoted(result.id) >> std::quoted(result.job_id) >> std::quoted(result.source_policy);
     require(in && farming_update_digest(result.id) && farming_update_digest(result.job_id) && farming_update_digest(result.source_policy),
         "invalid farming update identity");
-    result.config = farming_config_read(in, result.version >= 5); farming_detail::validate(result.config, {});
+    result.config = farming_config_read(in, result.version >= 5, result.version >= 6); farming_detail::validate(result.config, {});
     bool profile = false; in >> profile;
     if (profile)
     {

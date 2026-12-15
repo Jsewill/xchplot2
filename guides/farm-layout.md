@@ -6,6 +6,7 @@ Choose how many members to put in each file and how to number files across your 
 |---|---|---|
 | `--group-members` | `auto` sizes files using the destination and the harvester | Supply a maximum when your harvester or drive needs a specific group size. |
 | `--collection` | New k28 jobs count up from 0 on each drive | Choose a different starting number. |
+| `--farming-objective` | `auto` on new k28 jobs | [Choose a policy](#choose-a-farming-policy) for longer HDD idle periods, faster lookups or less reader work. |
 | `--max-groups` | Capacity and farming limits determine the file count | Set a maximum number of files **per directory**. |
 
 [Select destinations](fill.md#select-destinations) · [How plot groups and collections fit together](plot-groups.md) · [Check a file’s collection](plot.md#plot-indices-and-collections)
@@ -14,13 +15,16 @@ Choose how many members to put in each file and how to number files across your 
 
 ## Size groups for your harvester
 
-For a new k28 farm, `plan` and `fill` aim for **72 members per file** on an
-uncalibrated HDD or an unidentified drive. They prefer 71–73 members. If
-the drive would run out of distinct collections first, the planner can
-use larger groups within the harvester's lookup and memory limits.
-On a detected SSD, including NVMe, automatic sizing compares group
-sizes using the storage and harvester estimates. A short final group, a tight
-replot opening, or a storage or farming limit can call for fewer members.
+For a new k28 farm, start with `xchplot2 plan /mnt/farm --verbose` to see
+how many groups fit and how long the harvester could take to read them.
+This preview is optional. `fill` and `fill --replot` do the planning for you.
+
+On an identified HDD, the default favors long gaps between bursts of reads.
+On SSDs and NVMe drives the planner uses the drive's read model. If the
+storage type is unknown, it targets 72 members per file and prefers 71–73.
+Groups can be larger if the drive would run out of distinct collections first.
+A short final group, a tight replot opening or a storage or farming limit
+can call for fewer members.
 The preview tells you when the file count or eligible-group limit leaves space
 unused. To choose a different maximum yourself, use `--group-members N`.
 
@@ -32,9 +36,14 @@ collections when the filter is narrow, at the cost of
 [more plotting work](plot-groups.md#reduce-hdd-activity). The planner
 keeps your chosen strength.
 
+For a quick estimate, `xchplot2 plan /mnt/farm --compare` shows what one
+more strength level could do for quiet HDD windows with the same files.
+It assumes one additional filter bit up to the planner’s 13-bit cap. To see
+how the group sizes themselves would change, run the second plan with `-s 3`.
+
 To tune the size for your harvester, measure plots at two or more different
-group sizes. HDDs and unidentified drives use the sampled range in place of
-the 71–73 preference. Solid-state drives compare widths against the modeled
+group sizes. HDDs and unidentified drives then use the sampled range.
+Solid-state drives compare widths against the modeled
 farming limits and objective, including widths outside the sample. The preview
 shows when it extrapolates. Even a sample at a single size can inform lookup
 costs. A saved job keeps its recorded layout when you resume it.
@@ -54,6 +63,61 @@ whether one more whole member fits. Filling
 checks actual storage use before admitting more work. Temporary construction
 and recovery space is a separate allowance, so it can limit filling even when
 the final files would fit.
+
+### Choose a farming policy
+
+Start with `auto`. If you choose another policy, use it on the preview and
+the new fill, or run the saved plan. Resuming a job keeps its reviewed
+settings, even with `--harvester local`. These options never change the
+power settings on a drive.
+
+For an ordinary fill already in progress, [review a policy change](manage-a-fill.md#change-a-saved-plan)
+against a destination directory. Existing plots keep their assignments.
+For a replot, `--replot-objective` controls the order of replacement.
+`--farming-objective` controls how the new plots will be read once farmed.
+
+| If you want to… | Use | What changes |
+|---|---|---|
+| Leave room for other work | `auto` | Favors long HDD idle periods while trying to keep the modeled response under half the lookup budget. |
+| Give HDDs longer opportunities to sleep | `idle` | Allows larger groups up to the full lookup budget. Check the wake time first. |
+| Finish the busiest lookup quickly | `latency` | Favors a shorter response bound. More files can mean more frequent reads. |
+| Reduce CPU and disk work | `energy` | Favors less active reader time per signage point. |
+
+For example, compare a drive that enters standby after 15 minutes and
+needs 1.5 seconds to finish waking with one you keep spinning.
+
+```sh
+xchplot2 plan /mnt/farm --farming-objective idle --farming-standby-seconds 900 --farming-wake-ms 1500 --verbose
+xchplot2 plan /mnt/farm --farming-objective latency --farming-standby-seconds 0 --verbose
+```
+
+Set `--farming-wake-ms` to the delay **remaining when the lookup starts**.
+If your harvester doesn't wake drives in advance, include the whole spin-up
+time. The default assumes the drive is ready. If spin-up alone exceeds
+the deadline, changing the collection number won't help. Keep the drive
+awake or verify that the harvester wakes it early enough. Use a zero
+timer and zero delay to skip standby planning on a busy disk.
+
+Read **Farming policy** for the estimated share of quiet windows now and
+at the forecast filter. The standby percentage accounts for the idle timer.
+Check the projected starts per day and the response bound before choosing a
+layout. Other readers, drive firmware and the harvester can change both
+sleep time and wake frequency. [How the estimates work](plot-groups.md#reduce-hdd-activity)
+
+For example, these are **model estimates** for a single 20 TB HDD at
+strength 2 with an eight-bit filter at both horizons, a cold reader and
+no wake delay. The same disk on a busy harvester can need smaller groups.
+
+| Policy | Files | Largest group | Quiet windows | Lookup bound |
+|---|---:|---:|---:|---:|
+| `auto` | 32 | 633 members | 87.5% | 2.94 s |
+| `idle` | 16 | 1,265 members | 93.75% | 5.47 s |
+| `latency` | 253 | 80 members | 0% | 0.72 s |
+| `energy` | 11 | 1,840 members | 93.75% | 7.77 s |
+
+Large groups take longer to finish and need more space per file. To limit
+the size, set `--group-members` explicitly. For example, 128 members per
+file in this model gives 159 files and 37.5% quiet windows.
 
 ### Start a collection sequence on each drive
 
@@ -233,8 +297,10 @@ Defaults are deliberately independent of the plotting host:
 
 | Farming input | Default | Override |
 | --- | --- | --- |
-| Members per file on a new k28 farm | HDDs and unidentified drives target 72 or use the reader's measured size range. SSDs and NVMe drives use their respective storage models. | `--group-members auto\|N` |
-| Objective | Minimize recurring dynamic work within the hard response deadline; latency breaks ties | `--farming-objective energy\|latency` |
+| Members per file on a new k28 farm | Automatic, subject to harvester and storage limits | `--group-members auto\|N` |
+| Farming policy | `auto` for new k28 jobs. An imported profile can supply its own policy. | `--farming-objective auto\|idle\|latency\|energy` |
+| Assumed HDD standby timer | 900 seconds | `--farming-standby-seconds N` (0 disables) |
+| Remaining HDD wake time | 0 ms | `--farming-wake-ms N` |
 | Eligible groups per physical storage resource | At most 1 per filter check | `--farming-max-eligible-groups N` |
 | Relative CPU and I/O work weights | 1 and 1 | `--farming-cpu-work-weight N`, `--farming-io-work-weight N` |
 | Concurrent CPU work | 4 cores | `--farming-cores N` |
@@ -350,14 +416,28 @@ this admission check.
 
 ### Read the planner’s objective and result
 
-`--farming-objective energy`, the default, minimizes an expected dynamic-work
-proxy: weighted CPU-active seconds plus I/O-active seconds per signage point.
+All four policies respect the same response, memory and eligibility limits.
+When comparing layouts that fill a drive, the planner discounts small differences
+in estimated capacity due to the number of file indexes. The actual member
+counts and file sizes are still shown. For a replot the available space for
+the first replacement and the publication workspace also matter.
+
+`auto` and `idle` compare the share of time an HDD could spend in standby at
+both filter widths. Fewer expected starts break ties. On solid-state storage
+there is no spin-up benefit. The planner can still reduce active reader work.
+
+`energy` minimizes weighted CPU-active seconds plus I/O-active seconds per signage point.
 The positive `--farming-cpu-work-weight` and `--farming-io-work-weight` values
 express their relative costs. The defaults compare active time with equal
-weights. This proxy does not measure joules or account for idle power, spin-down
-policies or memory power. `--farming-objective latency` instead minimizes the
-response bound, with work as a tie-break. Both modes must satisfy the same hard
-deadline and eligibility limits.
+weights. This estimate excludes idle power, spin-up power and memory power.
+Use a power meter to compare actual energy use. `latency` minimizes the
+response bound, with work as a tie-break.
+
+`plan --json` reports `objective`, `standby_seconds` and `wake_ms`.
+Each entry in `hdd_idle_estimates` identifies a physical `resource` and
+gives `current` and `forecast` values. A padded interleave counts gaps
+between folders as occupied. The list is empty when the planner lacks
+a suitable HDD schedule or standby estimates are disabled.
 
 In the JSON report, `response_bound_seconds`, `reader_memory_bytes` and
 `dynamic_work_seconds_per_sp` describe the recorded layout forecast. When

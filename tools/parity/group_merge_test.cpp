@@ -6715,6 +6715,35 @@ void farming_saved_reads(fs::path const& root)
 void farming_compatibility_format(fs::path const& root)
 {
     using namespace grow_controller_test;
+    {
+        FarmingState farm;
+        auto& c = farm.config;
+        c.filter_bits = 8; c.future_filter_bits = 7;
+        c.collection_order = FarmingCollectionOrder::consecutive;
+        c.objective = FarmingObjective::automatic;
+        auto& d = farm.directories.emplace_back();
+        d.storage.known_device = true;
+        d.storage.capacity_bytes = 20000000000000ull;
+        farm.estimate = farming_plan(c, {d.storage});
+        d.layout = farm.estimate.destinations.front();
+        auto report = FarmingStandbyReport(farm);
+        auto const& disk = report.disks.at(0);
+        require(disk.current.quiet == 0.875L && disk.forecast.quiet == 0.75L &&
+            report.strength_comparison().find("strength 3") != std::string::npos && c.strength == 2,
+            "standby report lost the forecast filter or changed the requested strength");
+        DashboardFrame frame;
+        report.add_to(frame, true);
+        require(frame.rows[DashboardFrame::farm].size() == 2 &&
+            frame.rows[DashboardFrame::farm][0].detail == report.summary(),
+            "farm view omitted the policy or requested strength comparison");
+        d.storage.capacity_bytes = 2000000000000ull;
+        c.objective = FarmingObjective::latency;
+        d.layout = farming_plan(c, {d.storage}).destinations.front();
+        d.grant_config = c;
+        limit_planned_farming_grant(d, {});
+        require(d.layout.group_members < 71 && d.grant_config->group_members_override == d.layout.group_members,
+            "live fill expanded latency-sized groups to the old HDD target");
+    }
     auto reject = [](auto operation, char const* message)
     {
         bool rejected = false;
@@ -6825,6 +6854,23 @@ void farming_compatibility_format(fs::path const& root)
             restored.directories.front().layout.collection(0) == 255 && restored.directories.front().layout.collection(1) == 0 &&
             std::string_view(farming_state_keys(restored)) != farming_state_keys(state),
             "saved starting collection lost its offset, wrapping, or identity on reload");
+        for (auto objective : {FarmingObjective::automatic, FarmingObjective::idle, FarmingObjective::latency})
+        {
+            auto policy = numbered;
+            policy.config.objective = objective;
+            policy.config.standby_seconds = 1200;
+            policy.config.wake_ms = 350;
+            auto const text = farming_state_text(policy);
+            auto const saved = parse_farming_state(text);
+            require(farming_state_schema(saved) == 13 && farming_state_text(saved) == text &&
+                saved.config == policy.config && saved.directories.front().layout == restored.directories.front().layout &&
+                std::string_view(farming_state_keys(saved)) == farming_state_keys(restored),
+                "standby settings changed a saved collection assignment or failed to round-trip");
+            auto unsupported = text;
+            unsupported.replace(unsupported.find(farming_standby_model_identity),
+                std::string_view(farming_standby_model_identity).size(), farming_state_model(restored));
+            reject([&] { (void)parse_farming_state(unsupported); }, "a standby policy accepted an old farming model");
+        }
         auto wrong = numbered;
         wrong.directories.front().layout.consecutive_collections = false;
         wrong.directories.front().layout.collection_offset = 0;
@@ -9124,10 +9170,16 @@ void farming_update_protocol(fs::path const& root, FarmingState state, uint64_t 
         farming_update_preconditions(update, state); return update;
     };
     auto changed = propose(state.capacity + mib, state.headroom);
-    for (unsigned version : {3u, 4u, FarmingUpdate::current_version})
+    for (unsigned version : {3u, 4u, 5u, FarmingUpdate::current_version})
     {
         auto update = farming_update_snapshot(state); update.version = version; update.generation = 1;
         auto const order = version >= 5 ? FarmingCollectionOrder::consecutive : FarmingCollectionOrder::fixed;
+        if (version >= 6)
+        {
+            update.config.objective = FarmingObjective::idle;
+            update.config.standby_seconds = 300;
+            update.config.wake_ms = 250;
+        }
         update.config.collection_order = order; update.config.collection_override = 255; update.config.collection_slots_override = 1;
         farming_update_preconditions(update, state, {"collection", "collection-slots", "collection-order"});
         update.id = farming_update_id(update);
@@ -9138,7 +9190,7 @@ void farming_update_protocol(fs::path const& root, FarmingState state, uint64_t 
             body.find(version == 3 ? "\"meta-slots\"" : "\"collection-slots\"") != body.npos &&
             body.find(version == 3 ? "\"fixed-meta\"" : version == 4 ? "\"fixed-collection\"" : "\"collection-order\"") != body.npos &&
             read.expected == update.expected && farming_update_text(read) == body && farming_update_id(read) == update.id &&
-            rebased.config.collection_order == order && rebased.config.collection_override == 255 && rebased.config.collection_slots_override == 1,
+            rebased.config == update.config,
             "collection update lost its saved identity or failed to apply to the current plan");
     }
     auto legacy = changed; legacy.version = 2; legacy.id = std::string(64, 'f');

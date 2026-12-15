@@ -45,9 +45,28 @@ across more members, but each lookup takes more member processing.
 ## Reduce HDD activity
 
 For a new k28 fill, start with the defaults. Each drive starts at collection
-0. Consecutive numbers can leave entire filter windows with no work for that
-drive. Using the same collection number on unrelated group IDs gives no
-such guarantee. xchplot2 does not put drives to sleep.
+0. Files share a group ID and use consecutive collection numbers so the
+drive can have long gaps between reads. Giving every file the same number
+would require separate group IDs. As [Chia’s PoS2 FAQ](https://docs.chia.net/chia-blockchain/consensus/proof-of-space-2.0/new-proof-faq/)
+explains, those files pass the filter independently and several can need
+the drive at once. xchplot2 leaves the drive’s power settings alone.
+
+For example, take one group ID and an eight-bit filter. A window selects
+one of 16 sets of collection numbers. Collections 0–15 occupy one set.
+Collections 0–31 occupy two, leaving 14 of 16 sets empty. With those
+32 files the drive can therefore have **87.5% quiet windows**.
+With all 256 collections in use, every window has work. A four-bit filter
+reaches every collection in a window, even if the drive has only one file.
+The useful layout depends on which filters the farm will encounter.
+
+The [Chia filter](https://github.com/Chia-Network/chia-blockchain/blob/main/chia/types/blockchain_format/proof_of_space.py)
+compares 16 signage points per window.
+[Four consecutive windows share a challenge](https://github.com/Chia-Network/chia-blockchain/blob/main/chia/full_node/full_node_store.py).
+At the default cadence that spans about ten minutes. The estimate counts
+each such interval as entirely busy if it has any eligible file. It assumes
+independent challenges and group IDs, and counts a start when a busy interval
+follows a quiet run longer than the standby timer. A quiet window can be too
+short for a drive to sleep. [Compare the farming policies](farm-layout.md#choose-a-farming-policy)
 
 To reduce how often the drive is read, compare strength 2 with strength 3
 before plotting. Up to the network's filter cap, each additional strength
