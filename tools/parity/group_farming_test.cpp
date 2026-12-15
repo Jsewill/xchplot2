@@ -458,9 +458,9 @@ void test_farming_idle()
     auto const idle = choose(FarmingObjective::idle);
     auto const automatic = choose(FarmingObjective::automatic);
     auto const& layout = automatic.destinations.front();
-    check(layout.files == 32 && idle.destinations.front().files == 16 &&
-        farming_quiet_fraction(layout, layout.files, 8) == 0.875L &&
-        latency.response_bound_seconds < automatic.response_bound_seconds &&
+    check(layout.group_members == 80 && layout.files == 256 && idle.destinations.front().files == 16 &&
+        farming_quiet_fraction(layout, layout.files, 8) == 0 &&
+        latency.response_bound_seconds <= automatic.response_bound_seconds &&
         automatic.response_bound_seconds < c.deadline_seconds / 2 &&
         idle.response_bound_seconds > c.deadline_seconds / 2 &&
         energy.dynamic_work_seconds_per_sp < idle.dynamic_work_seconds_per_sp,
@@ -471,17 +471,48 @@ void test_farming_idle()
     auto const storage_limited = farming_plan(c, {disk}, 64ull << 20, {}, {}, FarmingMemberRange{71, 73});
     check(storage_limited.group_count_limited && storage_limited.destinations.front().group_members == 73,
         "idle policy exceeded the reader calibration");
+    {
+        auto adaptive = c;
+        auto const measured = plan_farming_lookups(adaptive, {disk}, true, 64ull << 20, {}, {}, FarmingMemberRange{71, 73});
+        check(measured.feasible && !measured.group_count_limited && adaptive.max_eligible_families_per_resource == 2 &&
+            measured.destinations.front().group_members == 72 && measured.destinations.front().total_members > 20230,
+            "calibrated widths lost capacity when two lookups fit");
+        for (unsigned bits : {8u, 7u})
+        {
+            auto fixed = c;
+            fixed.future_filter_bits = uint8_t(bits);
+            fixed.group_members_override = 72;
+            auto const peak = bits == 8 ? 2 : 3;
+            auto const strict = plan_farming_lookups(fixed, {disk}, false, 64ull << 20);
+            check(!strict.feasible && fixed.max_eligible_families_per_resource == 1,
+                "changed an explicit lookup cap");
+            auto const admitted = plan_farming_lookups(fixed, {disk}, true, 64ull << 20);
+            check(admitted.feasible && fixed.max_eligible_families_per_resource == unsigned(peak) &&
+                admitted.destinations.front().files == 282 && admitted.destinations.front().group_members == 72 &&
+                admitted.max_eligible_families_per_resource == unsigned(peak), "automatic lookup budget did not match the filter");
+            auto const& plan = admitted.destinations.front();
+            auto const slots = 1u << bits;
+            check(plan.family(slots - 1) != plan.family(slots) && plan.collection(slots) % slots == plan.collection(0),
+                "reused a masked collection index with the same group ID");
+            fixed.max_eligible_families_per_resource = 1;
+            fixed.deadline_seconds = admitted.response_bound_seconds / 2;
+            auto const too_slow = plan_farming_lookups(fixed, {disk}, true, 64ull << 20);
+            check(!too_slow.feasible && too_slow.reason.find("deadline") != std::string::npos &&
+                fixed.max_eligible_families_per_resource == 1, "relaxed an infeasible lookup budget");
+        }
+    }
     c.standby_seconds = 0;
     check(farming_plan(c, {disk}).destinations.front().group_members == 80, "disabled timer still optimized for standby");
     c.wake_ms = 1500;
     rejects([&]{ (void)farming_plan(c, {disk}); }, "accepted a wake penalty with standby disabled");
     c.standby_seconds = 900;
     auto const slower = farming_plan(c, {disk});
-    check(slower.feasible && slower.destinations.front().files > layout.files, "automatic policy ignored wake latency");
+    check(slower.feasible && slower.response_bound_seconds >= automatic.response_bound_seconds + 1.499L,
+        "automatic policy ignored wake latency");
     c.wake_ms = 0;
     auto const fleet = farming_plan(c, std::vector<FarmingDestination>(8, disk));
     check(fleet.feasible && fleet.response_bound_seconds <= c.deadline_seconds / 2 &&
-        fleet.destinations.front().files > layout.files, "automatic policy ignored simultaneous lookups on other drives");
+        fleet.response_bound_seconds > automatic.response_bound_seconds, "automatic policy ignored simultaneous lookups on other drives");
     c.wake_ms = 1500;
     c.group_members_override = 128;
     auto const explicit_plan = farming_plan(c, {disk});

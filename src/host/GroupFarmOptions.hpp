@@ -5,6 +5,12 @@
 
 namespace group_grow::controller
 {
+inline bool automatic_farming_lookups(Arguments const& args)
+{
+    return !args.farming_max_eligible_groups && args.farming_profile_path.empty() &&
+        (!args.farming_profile || args.farming_profile->observation_only);
+}
+
 inline void restore_farming_collection(Arguments& args, FarmingConfig const& config)
 {
     args.fixed_collection = config.collection_order == FarmingCollectionOrder::fixed;
@@ -55,6 +61,7 @@ inline void restore_observed_farming_policy(Arguments& args, FarmingConfig const
     profile->observation_only = false;
     auto& config = profile->config;
     config.objective = saved.objective;
+    config.max_eligible_families_per_resource = saved.max_eligible_families_per_resource;
     config.standby_seconds = saved.standby_seconds;
     config.wake_ms = saved.wake_ms;
     if (config.filter_bits == 255) config.filter_bits = saved.filter_bits;

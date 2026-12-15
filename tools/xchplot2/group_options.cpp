@@ -221,7 +221,7 @@ void reference_help(char const* program)
         "  --farming-wake-ms N       HDD wake delay left at lookup (default 0)\n"
         "  --farming-cpu-work-weight N  positive relative CPU-active work weight; default 1\n"
         "  --farming-io-work-weight N  positive relative I/O-active work weight; default 1\n"
-        "  --farming-max-eligible-groups N  maximum eligible file groups per physical resource; default 1\n"
+        "  --farming-max-eligible-groups N  cap groups per drive per signage point (k28 prefers one)\n"
         "  --farming-cores N         final harvester CPU budget; independent of plotting host\n"
         "  --farming-lookup-workers N  final synchronous reader concurrency\n"
         "  --farming-memory-bytes N  final reader working-memory budget\n"

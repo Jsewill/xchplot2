@@ -313,10 +313,19 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
 // Automatic discovery ignores other users' private manifests.
 std::filesystem::path private_plot_job_directory(std::filesystem::path const& destination, bool create);
 std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::optional<std::string>& seed_owner);
+// Each set reservation is an ordinary, immutable batch manifest. The next
+// writer claims a new record exclusively before starting any generation.
+struct PlotCollectionSet {
+    std::filesystem::path manifest;
+    std::optional<BatchEntry> anchor;
+    std::array<bool, 256> used{};
+    int next = 0;
+};
+PlotCollectionSet open_plot_collection_set(std::string const& name, bool resume);
 // Publish a job manifest before plotting (owner-only on POSIX). Never replaces a
 // different job; an identical existing manifest is safe to reuse.
 void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries,
-    std::optional<std::string> const& seed_owner = {});
+    std::optional<std::string> const& seed_owner = {}, bool exclusive = false);
 
 // Run the staggered pipeline. Producer/consumer share a queue of depth 1.
 // The first plot pays the full GPU+FSE cost; subsequent plots overlap.

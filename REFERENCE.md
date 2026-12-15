@@ -111,6 +111,7 @@ suffixes such as `M` for MiB, `G` for GiB and `T` for TiB.
 | `-k N`, `-s N` | `28` and `2` | Plot size and strength. Only k28 is for farming. |
 | `--group-members auto\|N` | `auto` | Maximum members per file. The last file can be smaller. |
 | `-g N`, `--collection N` | Start at 0 for new k28 jobs | Count up from N (0–255) on each physical drive. |
+| `--farming-max-eligible-groups N` | New k28 jobs try one first | Hard cap on groups eligible per physical resource per signage point. A supplied profile or saved job keeps its limit. |
 | `--farming-objective auto\|idle\|latency\|energy` | `auto` for new k28 plans | [Choose a farming policy](guides/farm-layout.md#choose-a-farming-policy) for group sizing. |
 | `--farming-standby-seconds N` | `900` | Assumed HDD idle timer for estimates. Use `0` to disable standby planning. |
 | `--farming-wake-ms N` | `0` | Time still needed to wake at lookup. Counts against the lookup budget. |
@@ -232,11 +233,17 @@ to on without a temporary directory and off with one. Set
 
 | Command | `--collection N` | When omitted |
 |---|---|---|
-| `plot` | Same collection for every output file | Collection 0 |
+| `plot` | Same index for every file, separate group IDs | Index 0 |
+| `plot --collection-set NAME` | Start a consecutive run at N, rejecting reserved indices | Start at 0, then find the next free run |
 | `plan` or `fill` for a new job | Start at N on each drive and advance once per file | Start at 0 for k28. Smaller test sizes use the original automatic order. |
 | Resume | Existing files keep their recorded identities | Saved order |
 
-All members of a file share its collection. [Read member indices](guides/plot.md#plot-indices-and-collections) · [Number files on each drive](guides/farm-layout.md#start-a-collection-sequence-on-each-drive)
+The optional [`--collection-set NAME`](guides/plot.md#coordinate-separate-plot-runs)
+shares one group ID across up to 256 files on the same plotting account.
+Names use 1–64 ASCII letters, digits, hyphens or underscores and ignore case.
+Omit `--seed` and `--manifest`. With a set, `--resume` selects its last job.
+
+All members of a file share its collection index. [Read member indices](guides/plot.md#plot-indices-and-collections) · [Number files on each drive](guides/farm-layout.md#start-a-collection-sequence-on-each-drive)
 
 ## Shared compute
 

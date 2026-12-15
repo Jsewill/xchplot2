@@ -19,14 +19,21 @@ For a new k28 farm, start with `xchplot2 plan /mnt/farm --verbose` to see
 how many groups fit and how long the harvester could take to read them.
 This preview is optional. `fill` and `fill --replot` do the planning for you.
 
-On an identified HDD, the default favors long gaps between bursts of reads.
-On SSDs and NVMe drives the planner uses the drive's read model. If the
-storage type is unknown, it targets 72 members per file and prefers 71–73.
-Groups can be larger if the drive would run out of distinct collections first.
-A short final group, a tight replot opening or a storage or farming limit
-can call for fewer members.
-The preview tells you when the file count or eligible-group limit leaves space
-unused. To choose a different maximum yourself, use `--group-members N`.
+For a new k28 fill, the planner first tries to keep each drive to **one
+group lookup per signage point**. Files on that drive share a group ID
+and use different collection indices. [Why both matter](plot-groups.md#what-the-harvester-looks-up)
+
+Without measurements, HDDs and unknown drives target 72 members per file
+and prefer 71–73. The planner can choose larger groups to fit the available
+indices. SSDs and NVMe drives use their own read models. A short final
+group or a tight replot opening can call for fewer members.
+
+If the layout still needs more files, the planner can try additional group
+IDs. It checks the resulting peak against the harvester’s memory, timing
+and throughput limits. To require at most one lookup, add
+`--farming-max-eligible-groups 1`. A strict limit can leave space unused
+or make a fixed group size infeasible. Saved jobs and supplied profiles
+keep their limits.
 
 If the lookup limit leaves space unused on a large HDD, compare
 `xchplot2 plan DIR -s 2 --verbose` and `xchplot2 plan DIR -s 3 --verbose`
@@ -78,7 +85,7 @@ For a replot, `--replot-objective` controls the order of replacement.
 
 | If you want to… | Use | What changes |
 |---|---|---|
-| Leave room for other work | `auto` | Favors long HDD idle periods while trying to keep the modeled response under half the lookup budget. |
+| Balance group size and lookup load | `auto` | Favors fewer simultaneous lookups and tries to keep half the HDD lookup budget free. Longer idle periods break ties. |
 | Give HDDs longer opportunities to sleep | `idle` | Allows larger groups up to the full lookup budget. Check the wake time first. |
 | Finish the busiest lookup quickly | `latency` | Favors a shorter response bound. More files can mean more frequent reads. |
 | Reduce CPU and disk work | `energy` | Favors less active reader time per signage point. |
@@ -110,14 +117,16 @@ no wake delay. The same disk on a busy harvester can need smaller groups.
 
 | Policy | Files | Largest group | Quiet windows | Lookup bound |
 |---|---:|---:|---:|---:|
-| `auto` | 32 | 633 members | 87.5% | 2.94 s |
+| `auto` | 256 | 80 members | 0% | 0.72 s |
 | `idle` | 16 | 1,265 members | 93.75% | 5.47 s |
 | `latency` | 253 | 80 members | 0% | 0.72 s |
 | `energy` | 11 | 1,840 members | 93.75% | 7.77 s |
 
-Large groups take longer to finish and need more space per file. To limit
-the size, set `--group-members` explicitly. For example, 128 members per
-file in this model gives 159 files and 37.5% quiet windows.
+All four layouts need at most one group lookup on this drive at a signage
+point. Only some give the drive entire windows with no lookups. Setting
+`--group-members 72` here would take 282 files and two group IDs. Both
+could pass together, with a combined lookup bound of 0.89 s. At 128
+members per file the same model gives 159 files and 37.5% quiet windows.
 
 ### Start a collection sequence on each drive
 
@@ -301,7 +310,7 @@ Defaults are deliberately independent of the plotting host:
 | Farming policy | `auto` for new k28 jobs. An imported profile can supply its own policy. | `--farming-objective auto\|idle\|latency\|energy` |
 | Assumed HDD standby timer | 900 seconds | `--farming-standby-seconds N` (0 disables) |
 | Remaining HDD wake time | 0 ms | `--farming-wake-ms N` |
-| Eligible groups per physical storage resource | At most 1 per filter check | `--farming-max-eligible-groups N` |
+| Eligible groups per physical storage resource | New k28 jobs try one first. Set a number for a hard limit. | `--farming-max-eligible-groups N` |
 | Relative CPU and I/O work weights | 1 and 1 | `--farming-cpu-work-weight N`, `--farming-io-work-weight N` |
 | Concurrent CPU work | 4 cores | `--farming-cores N` |
 | Synchronous lookups | 4 workers | `--farming-lookup-workers N` |
@@ -422,8 +431,9 @@ in estimated capacity due to the number of file indexes. The actual member
 counts and file sizes are still shown. For a replot the available space for
 the first replacement and the publication workspace also matter.
 
-`auto` and `idle` compare the share of time an HDD could spend in standby at
-both filter widths. Fewer expected starts break ties. On solid-state storage
+`idle` compares the share of time an HDD could spend in standby at
+both filter widths. Fewer expected starts break ties. `auto` uses these
+estimates after comparing peak lookups, timing headroom and group sizing. On solid-state storage
 there is no spin-up benefit. The planner can still reduce active reader work.
 
 `energy` minimizes weighted CPU-active seconds plus I/O-active seconds per signage point.

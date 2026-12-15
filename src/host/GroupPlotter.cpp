@@ -13181,8 +13181,8 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             }
             run->planned_group_sizes = previous < directories.size();
             auto const sampled = farming_member_range(run->state);
-            run->state.estimate = group_grow::farming_plan(run->state.config, destinations,
-                args.max_ram - run->metadata, frozen, {}, sampled);
+            run->state.estimate = group_grow::plan_farming_lookups(run->state.config, destinations,
+                !job.saved && !job.preview && automatic_farming_lookups(args), args.max_ram - run->metadata, frozen, {}, sampled);
             run->planning_peak = std::max(run->planning_peak, sum(run->metadata, run->state.estimate.planning_memory_bytes));
             require(run->planning_peak <= args.max_ram, "farming planner exceeds --max-host-ram");
             for (size_t i = 0; i < directories.size(); ++i) run->state.directories[i].layout = run->state.estimate.destinations[i];
@@ -15061,7 +15061,7 @@ ReplotInputs make_replot_review(Arguments& args, std::function<void(ReplotInputs
             destinations.push_back(directory.storage);
             review.space[lane] = {free.at(filesystem), reclaimable[filesystem], 0, workspace, metadata_reserve};
         }
-        state.estimate = farming_plan(state.config, destinations, args.max_ram / 4, {}, {publication,
+        state.estimate = plan_farming_lookups(state.config, destinations, automatic_farming_lookups(args), args.max_ram / 4, {}, {publication,
             [&](uint16_t members) { return canonical_bound(bound_identity, members); },
             result.resources.native.engine == "staged" || result.resources.native.engine == "merged"}, farming_member_range(state));
         require(state.estimate.feasible, "replacement farming forecast is infeasible: " + state.estimate.reason);
@@ -15973,7 +15973,7 @@ FarmingGroupSizing farming_group_sizing(group_grow::FarmingState const& state, b
         else if (config.objective == FarmingObjective::idle)
             text = "HDD groups favor long idle periods within the full lookup budget.";
         else
-            text = "HDD groups favor long idle periods with half the lookup budget held in reserve when possible.";
+            text = "HDDs target 72 members and one lookup per drive. Groups can grow to fit the available collection indices. Idle time breaks ties.";
         if (std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return d.storage.nonrotating; }))
             text += " SSDs use their own read model.";
         if (std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return !d.storage.known_device; }))
@@ -16134,8 +16134,10 @@ struct FarmingStandbyReport
     group_grow::FarmingConfig const& config;
     std::map<uint64_t, Disk> disks;
     bool solid_state = false;
+    uint64_t peak_lookups;
     long double response;
-    explicit FarmingStandbyReport(group_grow::FarmingState const& state) : config(state.config), response(state.estimate.response_bound_seconds)
+    explicit FarmingStandbyReport(group_grow::FarmingState const& state) : config(state.config),
+        peak_lookups(state.estimate.max_eligible_families_per_resource), response(state.estimate.response_bound_seconds)
     {
         using namespace group_grow;
         if (config.k != 28 || !config.standby_seconds || config.collection_order != FarmingCollectionOrder::consecutive) return;
@@ -16169,7 +16171,11 @@ struct FarmingStandbyReport
     {
         using namespace group_grow;
         std::string text = std::string(farming_objective_name(config.objective)) + ", strength " + std::to_string(config.strength) + ". ";
+        text += "Up to " + farming_count(peak_lookups, "group lookup", "group lookups") +
+            " per storage resource at one signage point. ";
         if (response > 0) text += "Modeled lookup bound " + dashboard_number(double(response)) + " s. ";
+        if (peak_lookups > 1)
+            text += "Independent group IDs can pass together. To require one, preview --farming-max-eligible-groups 1. ";
         if (!config.standby_seconds) return text + "HDD standby estimates disabled.";
         if (solid_state) return text + "Solid-state storage has no spin-up delay.";
         if (disks.empty()) return text + "Standby estimates need an identified HDD with one consecutive collection schedule.";
@@ -16591,7 +16597,7 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             auto const& layout = directory.layout;
             std::cout << directory.directory << ": " << layout.total_members << " replacement members across " << layout.files
                 << " groups. First group " << layout.file_members(0) << " members, largest " << layout.file_members(bool(layout.opening_members))
-                << ". Reader limit " << state.config.max_eligible_families_per_resource << " eligible families per resource.\n";
+                << ". Reader limit " << state.config.max_eligible_families_per_resource << " simultaneous group lookups per storage resource.\n";
         }
         std::cout << "Farming/reward value change: unknown.\n"
             << "No live farming readiness is implied. Physical release requires fresh free-space probes.\n";

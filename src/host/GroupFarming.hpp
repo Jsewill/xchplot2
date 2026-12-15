@@ -620,9 +620,10 @@ inline void certify(FarmingConfig const& config, std::vector<Resource> const& re
             [](Resource const& a, Resource const& b) { return a.families < b.families; });
         auto const identity = resource->storage.resource == UINT64_MAX ?
             "unidentified storage resource" : "storage resource " + std::to_string(resource->storage.resource);
-        result.reason = "farming " + (resource->families == result.max_eligible_families_per_resource ? identity :
-            "storage with potentially shared backing") + " requires " + std::to_string(result.max_eligible_families_per_resource) +
-            " simultaneous eligible families; declared limit is " + std::to_string(config.max_eligible_families_per_resource);
+        result.reason = (resource->families == result.max_eligible_families_per_resource ? identity :
+            "storage with potentially shared backing") + " could need " + std::to_string(result.max_eligible_families_per_resource) +
+            " group lookups at one signage point. The configured limit is " + std::to_string(config.max_eligible_families_per_resource) +
+            ". Preview larger groups or review --farming-max-eligible-groups";
     }
     else if (result.reader_memory_bytes > config.memory_bytes)
         result.reason = "farming readers require " + std::to_string(result.reader_memory_bytes) +
@@ -1568,7 +1569,8 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     using SizingCost = std::tuple<uint64_t, uint64_t, uint64_t>;
     auto const lane_sizing_cost = [&](size_t lane, FarmingDrivePlan const& layout) -> SizingCost
     {
-        if (!farming_hdd_sizing(destinations[lane]) || policy_sizing(lane)) return {};
+        if (!farming_hdd_sizing(destinations[lane]) ||
+            (policy_sizing(lane) && config.objective != FarmingObjective::automatic)) return {};
         auto const range = farming_auto_member_range(destinations[lane], calibrated_members);
         uint64_t smaller = 0, distance = 0;
         bool in_range = false, short_tail = false;
@@ -1625,22 +1627,28 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             if (first != second) return first > second;
             if (auto_k28)
             {
-                if (!idle_lanes.empty())
+                if (config.objective == FarmingObjective::automatic)
                 {
-                    // Prefer headroom for unobserved contention in auto.
-                    // Explicit idle can use the full certified service budget.
-                    if (config.objective == FarmingObjective::automatic)
+                    // Use a second independent ID only if one cannot serve
+                    // the same capacity. A shared ID with distinct masked
+                    // indices needs at most one lookup per signage point.
+                    if (a.max_eligible_families_per_resource != b.max_eligible_families_per_resource)
+                        return a.max_eligible_families_per_resource < b.max_eligible_families_per_resource;
+                    if (!idle_lanes.empty())
                     {
                         auto const reserve = std::min(config.deadline_seconds, config.challenge_seconds) / 2;
                         if ((a.response_bound_seconds > reserve || b.response_bound_seconds > reserve) &&
                             a.response_bound_seconds != b.response_bound_seconds)
                             return a.response_bound_seconds < b.response_bound_seconds;
                     }
-                    auto const first_score = idle_score(left), second_score = idle_score(right);
-                    if (first_score != second_score) return first_score > second_score;
                 }
                 auto const x = sizing_cost(left), y = sizing_cost(right);
                 if (x != y) return x < y;
+                if (!idle_lanes.empty())
+                {
+                    auto const first_score = idle_score(left), second_score = idle_score(right);
+                    if (first_score != second_score) return first_score > second_score;
+                }
                 if (!idle_lanes.empty() && a.response_bound_seconds != b.response_bound_seconds)
                     return a.response_bound_seconds < b.response_bound_seconds;
             }
@@ -1667,7 +1675,8 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                 if (best.feasible && (construction.file_bytes || auto_k28))
                 {
                     if (capacity_score(lane, option) < capacity_score(lane, current)) continue;
-                    if (auto_k28 && idle_lanes.empty() && capacity_score(lane, option) == capacity_score(lane, current) &&
+                    if (auto_k28 && idle_lanes.empty() && config.objective != FarmingObjective::automatic &&
+                        capacity_score(lane, option) == capacity_score(lane, current) &&
                         lane_sizing_cost(lane, option) > lane_sizing_cost(lane, current)) continue;
                 }
                 selected[lane] = option;
@@ -1767,7 +1776,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     struct LaneBound { uint64_t members = 0; SizingCost sizing{}; };
     std::vector<LaneBound> bounds(tables.size());
     bool const rank_capacity = best.feasible && (construction.file_bytes || auto_k28);
-    bool minimum_sizing = auto_k28 && rank_capacity && idle_lanes.empty();
+    bool minimum_sizing = auto_k28 && rank_capacity && idle_lanes.empty() && config.objective != FarmingObjective::automatic;
     uint64_t allowed_loss = 0;
     for (size_t lane = frozen.size(); lane < tables.size() && rank_capacity; ++lane)
     {
@@ -1863,7 +1872,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
                     "-byte file-size limit is too small for one k" + std::to_string(config.k) + " member";
                 break;
             }
-            result.reason = "no encodable farming layout fits the file/family constraints";
+            result.reason = "no plot group fits the file size and simultaneous lookup limits. Check --group-members and --farming-max-eligible-groups";
         }
     if (auto_k28 && result.feasible)
         for (size_t lane = frozen.size(); lane < destinations.size(); ++lane)
@@ -1881,5 +1890,53 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
             { result.group_count_limited = true; break; }
         }
     return result;
+}
+
+// A new job without a declared reader limit starts with one lookup per
+// resource. Preserve explicit budgets and saved grants. A wider search may
+// recover capacity when the group size, file system or filter limits it.
+inline FarmingPlan plan_farming_lookups(FarmingConfig& config, std::vector<FarmingDestination> const& destinations,
+    bool automatic, uint64_t memory_limit, std::span<FarmingDrivePlan const> frozen = {},
+    FarmingConstruction const& construction = {}, std::optional<FarmingMemberRange> sampled = {})
+{
+    auto best = farming_plan(config, destinations, memory_limit, frozen, construction, sampled);
+    if (!automatic || config.k != 28 || !frozen.empty() || config.collection_order != FarmingCollectionOrder::consecutive)
+        return best;
+    auto members = [](FarmingPlan const& plan)
+    {
+        uint64_t count = 0;
+        for (auto const& layout : plan.destinations) farming_detail::add(count, layout.total_members);
+        return count;
+    };
+    auto trial = config;
+    while (best.max_eligible_families_per_resource > trial.max_eligible_families_per_resource ||
+           (best.feasible && best.group_count_limited &&
+            best.max_eligible_families_per_resource == trial.max_eligible_families_per_resource))
+    {
+        // Fixed widths already tell us exactly how many lookups can coincide.
+        // For flexible widths expand only while each step fits more members.
+        auto& limit = trial.max_eligible_families_per_resource;
+        if (best.max_eligible_families_per_resource > limit) limit = best.max_eligible_families_per_resource;
+        else if (limit <= UINT64_MAX / 2) limit *= 2;
+        else break;
+        auto const retained = farming_detail::product(best.destinations.capacity(), sizeof(FarmingDrivePlan));
+        if (retained >= memory_limit) break;
+        FarmingPlan next;
+        try { next = farming_plan(trial, destinations, memory_limit - retained, frozen, construction, sampled); }
+        catch (FarmingResourceError const&) { if (best.feasible) break; throw; }
+        if (!next.feasible)
+        {
+            if (!best.feasible && !next.reason.empty())
+                best.reason = "Allowing up to " + std::to_string(limit) +
+                    " group lookups per storage resource would still exceed the farming limits. " + next.reason;
+            break;
+        }
+        if (best.feasible && members(next) <= members(best)) break;
+        next.planning_memory_bytes = std::max(best.planning_memory_bytes, next.planning_memory_bytes + retained);
+        farming_detail::add(next.candidates_evaluated, best.candidates_evaluated);
+        best = std::move(next);
+        config.max_eligible_families_per_resource = std::max<uint64_t>(1, best.max_eligible_families_per_resource);
+    }
+    return best;
 }
 }

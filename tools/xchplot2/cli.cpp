@@ -279,7 +279,11 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    --manifest FILE                 : save/reuse this job manifest (default: unique\n"
         << "                                      xchplot2-job-*.tsv in the output directory).\n"
         << "    -i, --plot-index N              : member index (must be 0 for single-member groups).\n"
-        << "    -g, --collection N              : v2 PoS collection number (default 0).\n"
+        << "    -g, --collection N              : index 0..255 (default 0). Separate group IDs can pass together.\n"
+        << "    --collection-set NAME           : coordinate files on one drive across plot runs. Reuse the\n"
+        << "                                      name for one shared group ID and consecutive free indices.\n"
+        << "                                      Up to 256 files. --resume retries the last job in the set.\n"
+        << "                                      Uses private job manifests. Omit --manifest and --seed.\n"
         << "    -S, --seed HEX                  : optional 64 hex chars of master-SK\n"
         << "                                      entropy. Per-plot seed = SHA256(seed || i).\n"
         << "                                      Reproducible across runs. Defaults to\n"
@@ -2811,6 +2815,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         std::string single_member_tuning;
         int plot_index_base = 0;
         int collection = 0;
+        bool collection_given = false;
+        std::optional<std::string> collection_set;
         bool testnet = false;
         bool verbose = false;
         bool skip_existing = false;
@@ -2878,7 +2884,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if  (a == "--pool-ph"                  && need(1)) pool_ph_hex   = pos2gpu::pool_puzzle_hash_hex(argv[++i]);
             else if ((a == "--pool-contract-address" || a == "-c") && need(1)) pool_addr = argv[++i];
             else if ((a == "--plot-index" || a == "-i") && need(1)) { if (!parse_integer_arg(argv[++i], plot_index_base, a)) return 1; }
-            else if ((a == "--collection" || a == "-g") && need(1)) { if (!parse_integer_arg(argv[++i], collection, a)) return 1; }
+            else if ((a == "--collection" || a == "-g") && need(1)) {
+                if (!parse_integer_arg(argv[++i], collection, a)) return 1;
+                collection_given = true;
+            }
+            else if (a == "--collection-set" && need(1)) collection_set = argv[++i];
             else if ((a == "--seed"       || a == "-S") && need(1)) seed_hex        = argv[++i];
             else if  (a == "--manifest" && need(1)) manifest_path = argv[++i];
             else if (a == "--testnet" || a == "-T") {
@@ -3056,6 +3066,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::cerr << "Error: --collection must be in [0, 255]\n";
             return 1;
         }
+        if (collection_set && (num > 256 || !manifest_path.empty() || !seed_hex.empty())) {
+            std::cerr << "Error: --collection-set manages its own keys and manifests. Omit --seed and --manifest and request at most 256 files.\n";
+            return 1;
+        }
 
         std::vector<uint8_t> farmer_pk;
         if (!parse_hex_bytes(farmer_pk_hex, farmer_pk) || farmer_pk.size() != 48) {
@@ -3143,9 +3157,54 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (!manifest_path.empty())
                 pos2gpu::check_group_output_path(io::absolute_path(io::native_path(manifest_path)));
 #endif
+            auto memo_prefix = pool_key;
+            memo_prefix.insert(memo_prefix.end(), farmer_pk.begin(), farmer_pk.end());
+            std::optional<pos2gpu::PlotCollectionSet> series;
+            if (collection_set) {
+                series = pos2gpu::open_plot_collection_set(*collection_set, skip_existing);
+                if (auto const& anchor = series->anchor) {
+                    check_saved_plot_keys({*anchor});
+                    if (anchor->k != k || anchor->strength != strength || anchor->memo.size() != memo_prefix.size() + 32 ||
+                        !std::equal(memo_prefix.begin(), memo_prefix.end(), anchor->memo.begin()))
+                        throw std::invalid_argument("this collection set already uses different keys, k or strength. Use the original settings or another --collection-set name");
+                }
+                if (!collection_given) collection = series->next;
+                if (!skip_existing) {
+                    auto free_range = [&] {
+                        for (int i = 0; i < num; ++i) if (series->used[(collection + i) % 256]) return false;
+                        return true;
+                    };
+                    if (!collection_given)
+                        for (int i = 0; i < 256 && !free_range(); ++i) collection = (collection + 1) % 256;
+                    if (!free_range())
+                        throw std::invalid_argument("collection indices already reserved. Use --resume for the last job, omit --collection to find free indices, or choose a new --collection-set name");
+                }
+                manifest_path = io::path_text(series->manifest);
+                if (!plot_quiet)
+                    std::cerr << "[plot] Collection set " << *collection_set << " shares one group ID. Starting index " << collection
+                              << ", " << num << " file(s). Filters below 8 bits can match multiple indices.\n";
+            } else if (!plot_quiet && (collection_given || num > 1)) {
+                std::cerr << "[plot] Independent group IDs can pass together. For one drive, use fill or plot --collection-set NAME.\n";
+            }
             auto const publication_time = std::time(nullptr);
+            auto index_for = [&](int i) { return series ? (collection + i) % 256 : collection; };
+            auto set_output = [&](pos2gpu::BatchEntry& e, int i) {
+                e.collection = index_for(i);
+                e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, uint8_t(e.collection));
+                e.out_dir = out_dir;
+                e.out_name = e.grouped || e.collection
+                    ? pos2gpu::group_plot_basename(e.group_id, e.strength, e.collection, e.group_members, publication_time)
+                    : pos2gpu::singleton_plot_basename(e.group_id, e.k, e.plot_index);
+            };
             auto derive_entry = [&](int i, std::array<uint8_t, 32> const& base) {
                 pos2gpu::check_plot_cancelled();
+                if (series && series->anchor) {
+                    auto e = *series->anchor;
+                    e.grouped = group_requested;
+                    e.group_members = group_members;
+                    set_output(e, i);
+                    return e;
+                }
                 uint8_t seed[32];
                 if (have_base_seed) {
                     int rc = pos2_keygen_derive_subseed(
@@ -3172,15 +3231,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 e.plot_index = 0;
                 e.grouped = group_requested;
                 e.group_members = group_members;
-                e.collection = collection;
                 e.testnet    = testnet;
                 std::copy(group_id, group_id + 32, e.group_id.begin());
-                e.plot_id = pos2gpu::plot_id_for_group(e.group_id, 0, uint8_t(collection));
                 e.memo       = std::move(memo);
-                e.out_dir    = out_dir;
-                e.out_name = e.grouped || e.collection
-                    ? pos2gpu::group_plot_basename(e.group_id, e.strength, e.collection, e.group_members, publication_time)
-                    : pos2gpu::singleton_plot_basename(e.group_id, e.k, e.plot_index);
+                set_output(e, i);
+                if (series) series->anchor = e;
                 return e;
             };
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -3192,16 +3247,16 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 return *has_plotting_pool;
             };
 #endif
-            auto memo_prefix = pool_key;
-            memo_prefix.insert(memo_prefix.end(), farmer_pk.begin(), farmer_pk.end());
             auto const destination = io::resolved_path(output_directory);
             bool unknown_seed_owner = false;
             auto matches_request = [&](std::vector<pos2gpu::BatchEntry> const& job, std::optional<std::string> const& saved_owner) {
                 if (job.size() != static_cast<size_t>(num) || (grouped_manifest_requested && !job.front().grouped)) return false;
+                int index = 0;
                 for (auto const& e : job) {
                     pos2gpu::check_plot_cancelled();
                     if (e.k != k || e.strength != strength || e.testnet != testnet || e.raw || e.plot_index != 0 ||
-                        e.grouped != job.front().grouped || e.group_members != group_members || e.collection != collection ||
+                        e.grouped != job.front().grouped || e.group_members != group_members || e.collection != index_for(index++) ||
+                        (series && e.group_id != series->anchor->group_id) ||
                         io::resolved_path(io::native_path(e.out_dir)) != destination || e.memo.size() != memo_prefix.size() + 32 ||
                         !std::equal(memo_prefix.begin(), memo_prefix.end(), e.memo.begin())) return false;
                 }
@@ -3322,7 +3377,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                         return expected == previous;
                     })) entries = std::move(saved);
                 }
-                pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner);
+                pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner, series && !recovered);
             };
             try { save_job(); }
             catch (pos2gpu::PrivateStorageUnavailable const&) {
@@ -3481,7 +3536,7 @@ _xchplot2() {
         --invitation|--manifest|--repair-damaged|--save-plan|-F|--from-plan|--replot-inventory|--save-profile|--chia-executable|--paths-from|--paths0-from|--config|--out-name|--dir|--ca|--cert|--key|--tls-ca|--tls-cert|--tls-key|--compute-ca|--compute-cert|--compute-key)
             while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
             return 0 ;;
-        -f|--farmer-pk|-p|--pool-pk|--pool-ph|-c|--seed|-S) return 0 ;;
+        -f|--farmer-pk|-p|--pool-pk|--pool-ph|-c|--seed|-S|--collection-set) return 0 ;;
         compute)           COMPREPLY=( $(compgen -W "create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker" -- "$cur") ); return 0 ;;
         plotting)          if [[ "${COMP_WORDS[1]}" == compute ]]; then COMPREPLY=( $(compgen -W "add-pool remove-pool" -- "$cur") ); return 0; fi ;;
         service)           if [[ "${COMP_WORDS[1]}" == compute ]]; then COMPREPLY=( $(compgen -W "install start stop restart status remove print" -- "$cur") ); return 0; fi ;;
@@ -3515,7 +3570,7 @@ _xchplot2() {
         local directory_flags=""
         case "${COMP_WORDS[1]}" in plan|fill) directory_flags="--directory-only --no-directory-only" ;; esac
         if [[ "${COMP_WORDS[1]}" == fill ]]; then directory_flags+=" --pace"; fi
-        COMPREPLY=( $(compgen -W "${directory_flags} -v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --tui-layout --tui-theme --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy)" << sycl_option << R"( --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --compare --no-compare --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --web --no-web --web-dir --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-objective --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --repair-only --repair-damaged --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --scratch-write-limit --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-standby-seconds --farming-wake-ms --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
+        COMPREPLY=( $(compgen -W "${directory_flags} -v --verbose --no-verbose -q --quiet --no-quiet --tui --no-tui --tui-layout --tui-theme --progress --no-progress --cpu --cpu-workers --tier --devices --shard-plot --pipeline-plot --host-bounce --skip-existing --resume --manifest --config --strategy --pipeline-depth --pipeline-stage-tiers --max-vram --vram-margin --phase-timing --gpu-trace --check-vram --reserve-ram --adaptive-cpu --host-guard --drain-slots --spill-io-threads --allow-ram-temp --pipeline-peer-copy)" << sycl_option << R"( --lend-when --max-host-ram --temp-dir --auto-spill --no-auto-spill --continue-on-error --warmup --keep --compute-only --target-size --json --trials --full --no-full --k --num --strength --plot-index --collection --collection-set --out --farmer-pk --pool-pk --pool-ph --pool-contract-address --seed --raw --no-raw --memo --out-name --profile --no-profile --gpu-all --no-gpu-all --dir --compute --compute-directory --compute-local --directory --invitation --pool --background --no-background --no-start --pairing --broker-policy --join-policy --name --interface --discovery --role --worker --limit --max-brokers --broker-port --worker-port --firewall --from --zone --ca --cert --key --generation-threads --max-task-bytes --max-window-chunks --max-batch-members --task-timeout-ms --tls-timeout-ms --group-members --plan-only --alternative --upgrade-job --no-upgrade-job --policy-only --no-policy-only --metadata-only --no-metadata-only --compare --no-compare --assess-jobs --no-assess-jobs --inventory --no-inventory --status --no-status --watch --no-watch --web --no-web --web-dir --inspect --no-inspect --live --no-live --destination --revalidate --no-revalidate --replot --no-replot --replot-inventory --replot-confirmation --discover-farm --no-discover-farm --farm-config --exclude-destination --temp-dirs --replot-verification --replot-proof-first-groups --replot-proof-every-groups --replot-source-root --replot-exclude-root --replot-max-source-files --replot-max-source-bytes --replot-objective --replot-delete-ahead --farm-adapter --farm-adapter-timeout-ms --calibrate --no-calibrate --calibration-samples --calibration-timeout-ms --calibration-memory-bytes --save-plan -F --from-plan --save-profile --resource-setting --harvester --harvester-log --chia-root --chia-executable --help-all --paths-from --paths0-from --discover-drives --mounts-under --extend --update --cancel-update --allow-missing --repair-only --repair-damaged --relocate --construction --backend --device --workers --batch-members --max-members --max-groups --max-total-members --capacity-bytes --leave-free --headroom-bytes --destination-temp --temp-capacity-bytes --scratch-write-limit --member-storage --window-bytes --checkpoint-bytes --io-overlap --generation-overlap --cache-release --farming-reader --farming-objective --farming-standby-seconds --farming-wake-ms --farming-cores --farming-lookup-workers --farming-memory-bytes --farming-index-cache-bytes --farming-filter-bits --farming-future-filter-bits --farming-deadline-ms --farming-chain-us-per-member --farming-index-ns-per-entry --farming-cpu-work-weight --farming-io-work-weight --farming-max-eligible-groups --compute-broker --compute-owner-id --compute-ca --compute-cert --compute-key --compute-inflight --compute-output --compute-writers --compute-codec-ram --compute-timeout-ms --compute-socket-timeout-ms --compute-frame-bytes --compute-listen --compute-advertise --offer-ram --offer-cpus --offer-vram --offer-slots --offer-backend --listen --advertise --broker --tls-ca --tls-cert --tls-key --timeout-ms --lease-ms --worker-ms --control-threads --max-connections --idle-ms --owner-share --max-workers --max-owners --max-tasks --max-frame-bytes -k -n -s -f -p -c -o -i -g -S -d -t -M -r -j --help" -- "$cur") )
         return 0
     fi
     if [[ "${COMP_WORDS[1]}" == plan || "${COMP_WORDS[1]}" == fill || "${COMP_WORDS[1]}" == status || "${COMP_WORDS[1]}" == pause || "${COMP_WORDS[1]}" == drain || "${COMP_WORDS[1]}" == resume || "${COMP_WORDS[1]}" == retire ]]; then
@@ -3791,6 +3846,7 @@ _xchplot2() {
         '--cpu-workers[CPU plots to run concurrently: auto|max|N|off (default auto, RAM-gated)]:count:(auto max off)' \
         '--shard-plot[Single-plot multi-GPU]' \
         '--pipeline-plot[Pipeline-parallel multi-stage]' \
+        '--collection-set[Coordinate files across plot runs]:name:' \
         '--manifest[Saved job]:file:_files' \
         '--config[Configuration file]:file:_files' \
         '--strategy[Batch strategy]:strategy:(auto work-queue pipeline shard)' \
@@ -4077,6 +4133,7 @@ complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s f -l 
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s p -l pool-pk -x -d 'Pool public key'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s c -l pool-contract-address -x -d 'Plot NFT pool contract address (v1 or v2)'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s i -l plot-index -x -d 'Plot index'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plot' -l collection-set -x -d 'Coordinate files across plot runs'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s g -l collection -x -d 'Collection number'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s S -l seed -x -d 'Seed'
 complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s n -l num -x -d 'Plot count'

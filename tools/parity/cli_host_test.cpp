@@ -1114,6 +1114,10 @@ int main(int argc, char** argv)
     std::thread same([&] { pos2gpu::write_manifest(saved.string(), {entry}); });
     pos2gpu::write_manifest(saved.string(), {entry});
     same.join();
+    bool reservation_refused = false;
+    try { pos2gpu::write_manifest(saved.string(), {entry}, {}, true); }
+    catch (std::runtime_error const&) { reservation_refused = true; }
+    assert(reservation_refused && pos2gpu::parse_manifest(saved.string()) == std::vector{entry});
     auto different = entry; different.group_id[0] = 1;
     different.plot_id = pos2gpu::plot_id_for_group(different.group_id, 0, 0);
     bool refused = false;

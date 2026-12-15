@@ -93,6 +93,7 @@ constexpr Rule rules[] = {
     {"trials", "verify", Value::integer, {}, 1, LONG_MAX}, {"target-size", "bench", Value::decimal},
     {"plot-index", "plot", Value::integer, {}, 0, 0}, {"collection", "plot plan fill grow", Value::integer, {}, 0, 255},
     {"out", "plot test bench", Value::text}, {"dir", "parity-check", Value::text}, {"out-name", "test", Value::filename},
+    {"collection-set", "plot", Value::text, {}, 1, 64},
     {"manifest", "plot plan fill status pause drain resume retire", Value::text},
     {"farmer-pk pool-pk", "plot plan fill grow", Value::hex, {}, 48, 48},
     {"pool-ph seed", "plot plan fill grow", Value::hex, {}, 32, 32},

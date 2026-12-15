@@ -32,6 +32,11 @@ section names, option names, and option values throughout the file before
 starting a job. It checks paths, available resources, and options that depend
 on one another when it runs the selected command.
 
+For a dedicated drive, `collection-set = "bay7"` in `[plot]` reuses the
+[same group ID](plot.md#coordinate-separate-plot-runs) on every run.
+If you plot for several drives, pass `--collection-set NAME` per run so
+each drive has its own set.
+
 Farm inspection and control commands apply the defaults their mode accepts.
 For example, `plan --metadata-only` and `plan --assess-jobs` read the saved
 harvester profile even when `[plan]` sets `harvester` for new plans.

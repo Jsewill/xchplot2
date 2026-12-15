@@ -172,7 +172,8 @@ observer uses saved progress when the live update covers only part of
 the farm. Add `--inspect` to check the files on disk.
 
 Press `o` for **Farm observations**. Under **Plan and limits**, open
-**Farming policy** to see how much quiet time the layout could give HDDs.
+**Farming policy** to see the peak group lookups per storage resource at
+one signage point, the modeled response time and estimated HDD quiet time.
 The percentages and starts per day are [planning estimates](farm-layout.md#choose-a-farming-policy).
 The harvester log supplies the actual lookup times.
 

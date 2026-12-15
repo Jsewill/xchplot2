@@ -29,16 +29,28 @@ Each HDD can use `m001` because its family has a different group ID. A drive
 can have several families as the planner uses up the collection slots in each.
 Numbering follows the physical storage resource behind each destination
 directory. If two directories share one HDD, their files take turns in its
-sequence. A standalone `plot` job gives every file its own group ID,
-so all its files can use the same collection.
+sequence. An ordinary `plot` job gives every file its own group ID.
+To coordinate separate runs, [reuse a named collection set](plot.md#coordinate-separate-plot-runs).
 
 ## What the harvester looks up
 
-The farming filter uses the group ID and collection to decide whether a file
-is eligible for a challenge. Two files in one family can pass the same check
-only if their collections agree in the bits the filter compares. Files with
-different group IDs can pass together. When a file passes, the reader looks
-up all its members.
+At each signage point the filter computes one target per group ID.
+It compares that target with the low bits of each file’s collection index.
+When a file passes, the reader checks all its members.
+
+| Group IDs | Collection indices | Can both files pass at the same signage point? |
+|---|---|---|
+| Same | Different in the bits being checked | No. At most one can match. |
+| Same | Equal in the bits being checked | Yes. They always pass together. |
+| Different | Any | Yes. The two decisions are independent. |
+
+There are 256 possible indices. At eight or more filter bits all 256
+are distinct. At seven bits only 128 are distinct. For example, 0 and
+128 both end in seven zero bits. A new fill uses the narrower of the two
+modeled filters to decide how many files can safely share an ID.
+Passing together means the harvester has both files to check for that
+signage point. Reader threads and the drive determine when each read runs.
+
 A larger group shares the cost of opening the file and reading its index
 across more members, but each lookup takes more member processing.
 

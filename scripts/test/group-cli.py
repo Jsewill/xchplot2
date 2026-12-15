@@ -2721,6 +2721,18 @@ def check_farming_policies(run, root):
     default = json.loads(run("plan", *options, "--json").stdout)
     assert (default["objective"], default["standby_seconds"], default["wake_ms"]) == ("auto", 900, 0)
     assert "Farming policy: auto" in run("plan", *options).stdout
+    # Three single-member files need two independent IDs at one filter bit.
+    limited = [destination, *runtime, "-k", 28, "--group-members", 1, "--max-total-members", 3,
+               "--leave-free", 0, "--capacity-bytes", "4G", "--harvester", "off",
+               "--farming-filter-bits", 8, "--farming-future-filter-bits", 1]
+    lookup_review = root / "two lookups.plan"
+    lookup = json.loads(run("plan", *limited, "--save-plan", lookup_review, "--json").stdout)
+    assert lookup["max_eligible_groups"] == lookup["certified_max_eligible_groups"] == 2, lookup
+    assert "2 group lookups" in run("plan", *limited).stdout
+    replay = json.loads(run("fill", "--plan-only", "--from-plan", lookup_review, *runtime, "--json").stdout)
+    assert replay["max_eligible_groups"] == replay["certified_max_eligible_groups"] == 2
+    strict = json.loads(run("plan", *limited, "--farming-max-eligible-groups", 1, "--json", code=2).stdout)
+    assert not strict["feasible"] and strict["max_eligible_groups"] == 1
     for policy in ("auto", "idle", "latency", "energy"):
         args = [*options, "--farming-objective", policy, "--farming-standby-seconds", 1800, "--farming-wake-ms", 250]
         plan = root / f"{policy}.plan"
@@ -3109,6 +3121,34 @@ def check_physical_plot_paths(run, root, keys):
     assert digest(group) == original
 
 
+def check_plot_collection_set(run, verify, root):
+    destination = root / "manual sets"
+    args = ["-k", 18, "-f", FARMER, "--pool-ph", POOL, "--devices", "cpu", "--compute", "off",
+            "--group-members", 2, "--workers", 2, "--max-host-ram", "512M", "-o", destination]
+    named = [*args, "--collection-set", "drive-A"]
+    first = run("plot", *named, "-n", 2, "--collection", 254)
+    second = run("plot", *named)
+    files = [Path(line) for line in (first.stdout + second.stdout).splitlines()]
+    rows = [header(path) for path in files]
+    assert len({row[0] for row in rows}) == len({row[-1] for row in rows}) == 1
+    assert [row[4] for row in rows] == [254, 255, 0]
+    for path in files:
+        verify(path)
+    before = [digest(path) for path in files]
+    run("plot", *named, "--resume")
+    assert "already reserved" in run("plot", *named, "--collection", 255, code=2).stderr
+    assert "different keys" in run("plot", *named, "-s", 3, code=2).stderr
+    run("plot", *named, "--seed", SEED, code=1)
+    run("plot", *named, "-n", 257, code=1)
+    run("plot", *args, "--collection-set", "../bad", code=2)
+    assert before == [digest(path) for path in files]
+    fourth = header(Path(run("plot", *args, "--collection-set", "drive-a").stdout.strip()))
+    assert fourth[0] == rows[0][0] and fourth[4] == 1
+    separate = header(Path(run("plot", *args, "--collection-set", "drive-B").stdout.strip()))
+    assert separate[0] != rows[0][0] and separate[4] == 0
+    print("PASS manual collection sets, wrap, distinct keys, collision refusal and resume", flush=True)
+
+
 def check_plot_nft_inputs(run, verify, root):
     # Chia RewardPuzzle for a synthetic launcher ID of 32 0x11 bytes, encoded by Chia's encode_puzzle_hash.
     puzzle = "c85791d51a3f0e0d8905f8157f6b2155378cdbad47946e58c51f45825a0745a2"
@@ -3186,6 +3226,7 @@ def check(binary, root, reference=None, suite="all"):
         check_farm(run, command, verify, root)
         return
 
+    check_plot_collection_set(run, verify, root)
     check_plot_nft_inputs(run, verify, root)
     check_farm_exports(run, root)
     keys = ["-f", FARMER, "--pool-ph", POOL]

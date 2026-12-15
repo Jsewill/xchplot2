@@ -67,8 +67,8 @@ Keep the private job manifest printed at startup. On success,
 Use `-n` for the file count and `--group-members` for the number of plots
 inside each file. For example, `-n 2 --group-members 128` makes two files
 with 256 members in total. `--collection 7` would give **both** files
-collection 7. For a sequence of collection numbers on each drive,
-[use `fill`](farm-layout.md#start-a-collection-sequence-on-each-drive).
+index 7 and independent group IDs. For one HDD, [coordinate separate runs](#coordinate-separate-plot-runs)
+or [use `fill`](farm-layout.md#start-a-collection-sequence-on-each-drive).
 
 | Option | Meaning |
 |---|---|
@@ -88,7 +88,8 @@ collection 7. For a sequence of collection numbers on each drive,
 | `-j`, `--workers N` | Shared plotting CPU budget for grouped construction |
 | `-r`, `--resume` | Recover the saved job and skip validated completed files |
 | `-i`, `--plot-index N` | Starting member index. Ordinary group files start at 0. |
-| `-g`, `--collection N` | Collection for every file in this `plot` command, from 0 through 255 (default 0). |
+| `-g`, `--collection N` | Index 0–255 for every file (default 0). With a named set, this is the starting index for this run. |
+| `--collection-set NAME` | Optional. Share a group ID across runs and reserve separate indices for the files. |
 | `-S`, `--seed HEX` | Optional 64 hex characters for reproducible identities |
 | `-v`, `--verbose` | Print additional worker and plotting details |
 
@@ -333,6 +334,36 @@ After growth, run `xchplot2 verify /plots/example.gplot --full` to check
 proofs in the updated file. Saved fills and `batch --resume` can locate a
 renamed group by its contents. A fresh `batch` uses the filename in each row.
 
+## Coordinate separate plot runs
+
+Use [`fill`](farm-layout.md) to plan an entire drive. If you make a few
+files at a time or move them to their final HDD yourself, pick a name for
+that HDD and reuse it on the same plotting machine and account.
+
+```bash
+xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots --collection-set bay7 -n 2 --group-members 128
+xchplot2 plot -f FARMER_KEY -c POOL_ADDRESS -o /mnt/plots --collection-set bay7 -n 1 --group-members 128
+```
+
+For a new set the first command reserves indices 0 and 1. The second
+reserves 2. All three files share a group ID. [Check their headers](#plot-indices-and-collections)
+to confirm this. Use the same keys, k and strength each time. A different
+name starts an independent set. Omit `--seed` and `--manifest`.
+
+**After an interruption**, repeat the last command with `--resume`.
+Without it, a new command reserves new indices. To resume an earlier job,
+run `xchplot2 batch FILE --resume` with the private manifest printed at
+startup. Keep the entire set directory private and intact, including
+manifests for files you moved. Copying it to two active controllers can
+produce duplicate plots.
+
+To choose the first index for a run, add `--collection N`. Numbering wraps
+from 255 to 0. A set holds up to 256 files. A narrower farming filter can
+make two indices pass together even earlier. For example, at seven bits,
+indices 0 and 128 match together. For large drives, preview the
+[lookup load](farm-layout.md#estimate-eligible-groups-per-challenge) with
+`plan` before choosing a group size.
+
 ## Plot indices and collections
 
 To create two independent files in collection 7, add `-n 2 --collection 7` to
@@ -340,7 +371,9 @@ your `plot` command. Each file gets its own group ID and keys. Within each file,
 member indices start at zero and `--group-members` selects the member count.
 A saved job preserves those identities. A fixed `--seed` can also reproduce
 them with the original storage owner and plotting options.
-For consecutive collections on each drive, use a [directory fill](farm-layout.md#start-a-collection-sequence-on-each-drive).
+Changing only `--collection` in a loop with fresh random keys gives each
+file an independent chance of passing. To coordinate their lookups, use
+a [named set](#coordinate-separate-plot-runs) or a [directory fill](farm-layout.md#start-a-collection-sequence-on-each-drive).
 
 To check the collection and member count of a finished file, inventory its
 directory. This also works after you rename the file.

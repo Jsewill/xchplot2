@@ -41,7 +41,7 @@ void require(bool condition, std::string const& message)
 { if (!condition) throw std::invalid_argument(message); }
 constexpr char farm_collection_help[] =
     "  -g, --collection N        start at N (0..255) on each drive and count up once per plot file\n"
-    "                           new k28 jobs start at 0, saved jobs keep their order\n";
+    "                           new k28 jobs share a group ID across distinct indices, starting at 0\n";
 pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<std::string> tokens,
     std::optional<uint64_t> configured_delete_ahead = {})
 {
@@ -206,7 +206,8 @@ void command_help_all(std::string_view command)
         "  --farming-reader stateless|cached  final harvester reader profile\n"
         "  --farming-cores N --farming-lookup-workers N  final harvester CPU/concurrency\n"
         "  --farming-memory-bytes N --farming-index-cache-bytes N\n"
-        "  --farming-deadline-ms N --farming-max-eligible-groups N\n"
+        "  --farming-deadline-ms N   modeled lookup deadline (default 8000)\n"
+        "  --farming-max-eligible-groups N  cap groups per drive per signage point (k28 prefers one)\n"
         "  --farming-filter-bits N --farming-future-filter-bits N\n"
         "  --farming-chain-us-per-member N --farming-index-ns-per-entry N\n"
         "  --farming-cpu-work-weight N --farming-io-work-weight N\n";
