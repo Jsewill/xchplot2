@@ -171,6 +171,13 @@ struct FreePinned
 };
 using PinnedU64 = std::unique_ptr<uint64_t, FreePinned>;
 
+// An overlapped generation reads its match count into the final pinned
+// word while the previous member is still using both transfer tiles.
+uint64_t payload_words(uint64_t window, bool overlapping)
+{
+    return overlapping && window ? window - 1 : window;
+}
+
 bool packed_window_fits(int k, uint64_t capacity, uint64_t window)
 {
     return capacity <= UINT32_MAX && detail::PackedTransferLayout(k, capacity).metadata_words <= window / 2;
@@ -181,7 +188,7 @@ unsigned device_modes(int k, uint64_t capacity, bool pool, uint64_t floor, uint6
 {
     uint64_t const output = capacity * sizeof(uint64_t);
     if (!pool || !overlap || room < floor || room - floor < output) return 0;
-    auto const window = std::min(capacity, transfer_window_bytes / sizeof(uint64_t));
+    auto const window = payload_words(std::min(capacity, transfer_window_bytes / sizeof(uint64_t)), true);
     if (compact && packed_window_fits(k, capacity, window) &&
         (window + 1) / 2 * sizeof(uint64_t) <= room - floor - output)
         return overlap_output | compact_output;
@@ -241,7 +248,7 @@ struct GpuProducer::Impl
                 device_output = static_cast<uint64_t*>(pool->d_frags_dedicated);
                 if (device_output && (initial_device_modes & compact_output))
                 {
-                    auto const words = (transfer_capacity() + 1) / 2;
+                    auto const words = (payload_words(transfer_capacity(), true) + 1) / 2;
                     auto const status = cudaMalloc(reinterpret_cast<void**>(&device_packed), words * sizeof(uint64_t));
                     if (status == cudaSuccess) packed_scratch_words = words;
                     else if (status == cudaErrorMemoryAllocation) (void)cudaGetLastError();
@@ -308,6 +315,11 @@ struct GpuProducer::Impl
         return std::min(capacity, transfer_window_bytes / sizeof(uint64_t));
     }
 
+    std::span<uint64_t> payload_window() const
+    {
+        return {transfer.get(), payload_words(transfer_capacity(), device_output != nullptr)};
+    }
+
     void drain_packed(std::span<uint64_t const> fragments, std::span<uint64_t> scratch,
                       std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed,
                       cudaStream_t stream, OutputWallTimings& wall)
@@ -318,7 +330,7 @@ struct GpuProducer::Impl
         {
             detail::PackedTransferLayout const layout(k, count);
             if (layout.metadata_words > scratch.size() ||
-                layout.metadata_words > transfer_capacity() / 2)
+                layout.metadata_words > payload_window().size() / 2)
                 throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
             detail::launch_validate_packed_fragments(k, fragments.data(), count,
                 scratch.data(), stream);
@@ -353,7 +365,7 @@ struct GpuProducer::Impl
                 OutputWallTimings& wall;
             } context{consume_packed, count, wall};
             pos2gpu::GpuFragmentSink sink;
-            sink.pinned_window = {transfer.get(), transfer_capacity()};
+            sink.pinned_window = payload_window();
             sink.context = &context;
             sink.consume = [](void* opaque, std::span<uint64_t const> words, uint64_t)
             {
@@ -562,10 +574,10 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
     auto peak = host_peak(impl_->k, impl_->strength, impl_->selected);
-    // Plain and Compact leave the final sort on the GPU. Replace their
-    // modeled raw output slot with this window, retaining all working tables.
-    if (impl_->selected == "plain" || impl_->selected == "compact")
-        peak -= impl_->capacity * sizeof(uint64_t);
+    // Plain and Compact sort on device. Minimal and Tiny drain h_meta
+    // after the last sort, using the retired T3 input for a fallback merge.
+    // None needs the raw output slot in addition to the transfer window.
+    peak -= impl_->capacity * sizeof(uint64_t);
     return std::max(peak, retained) + window;
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
@@ -787,7 +799,7 @@ std::shared_future<uint64_t> GpuProducer::generate_into_async(
 bool GpuProducer::compact_transfer_available() const
 {
     return impl_->options.compact_transfer && (impl_->pool || impl_->selected == "plain" || impl_->selected == "compact") &&
-        packed_window_fits(impl_->k, impl_->capacity, impl_->transfer_capacity());
+        packed_window_fits(impl_->k, impl_->capacity, payload_words(impl_->transfer_capacity(), member_overlap_available()));
 }
 bool GpuProducer::packed_overlap_available() const { return impl_->device_packed != nullptr; }
 std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(
@@ -817,6 +829,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         impl_->prepare_tiled_output();
     }
     pos2gpu::GpuDeviceFragmentOutput output;
+    output.pinned_count = impl_->transfer.get() + impl_->payload_window().size();
     struct Context { Impl& impl; OutputWallTimings& wall; decltype(release)& before_wait; } context{*impl_, wall, release};
     output.context = &context;
     output.acquire = [](void* opaque, uint64_t count)
@@ -851,7 +864,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
             using Consumer = std::function<void(std::span<uint64_t const>, uint64_t)>;
             struct Context { Consumer const& consume; OutputWallTimings& wall; } context{consume, wall};
             pos2gpu::GpuFragmentSink sink;
-            sink.pinned_window = {impl->transfer.get(), impl->transfer_capacity()};
+            sink.pinned_window = impl->payload_window();
             sink.context = &context;
             sink.consume = [](void* opaque, std::span<uint64_t const> tile, uint64_t total)
             {

@@ -100,7 +100,8 @@ struct GpuProducerOptions
     // Application host compute allowance. Runtime/driver threads are outside
     // this cap; zero preserves the ordinary producer's host merge policy.
     unsigned host_threads = 0;
-    std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
+    // The scheduler can reduce the requested lane count before work is split.
+    std::function<std::shared_ptr<void>(unsigned&)> reserve_host_threads;
     std::string tier = "auto";
     bool profile = false;
     // Internal opt-in from the growth command's generation-overlap policy.

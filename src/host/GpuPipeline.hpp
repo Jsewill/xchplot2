@@ -60,7 +60,8 @@ struct GpuPipelineConfig {
     // Zero uses the phase's default parallelism.
     unsigned host_threads = 0;
     // Group construction shares these permits with active destination writers.
-    std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
+    // The scheduler can reduce the requested lane count before work is split.
+    std::function<std::shared_ptr<void>(unsigned&)> reserve_host_threads;
 
     // Optional device memory for a direct target index or two-phase
     // candidates. The caller grants at most (free - peak - safety margin).

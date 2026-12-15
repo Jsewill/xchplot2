@@ -610,8 +610,10 @@ void host_merge_grants()
         std::vector<unsigned> grants;
         std::atomic<unsigned> live{0};
         cfg.host_threads = limit;
-        cfg.reserve_host_threads = [&](unsigned lanes) {
+        bool sharing = false;
+        cfg.reserve_host_threads = [&](unsigned& lanes) {
             require(lanes && lanes <= cfg.host_threads && live.load() == 0, "merge exceeded the host grant");
+            if (sharing) lanes = 1;
             grants.push_back(lanes);
             live = lanes;
             return std::shared_ptr<void>(nullptr, [&](void*) { live = 0; });
@@ -645,6 +647,15 @@ void host_merge_grants()
             require(input == expected, "final fragment merge changed or misplaced a row");
             auto const wanted = limit == 1 ? std::vector<unsigned>{1, 1} : std::vector<unsigned>{2};
             require(grants == wanted && !live, "final fragment merge did not share its bounded CPU grant");
+            if (limit == 2) {
+                auto copy = staged;
+                grants.clear();
+                sharing = true;
+                pos2gpu::detail::merge_fragment_runs(cfg, copy.data(), boundaries);
+                sharing = false;
+                require(copy == expected && !live && grants == std::vector<unsigned>{1},
+                        "single-lane fallback failed while sharing CPU with a digest");
+            }
             std::vector<uint64_t> workspace(staged.size());
             for (auto lanes : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 16u, 24u}) {
                 auto copy = staged;

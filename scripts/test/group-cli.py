@@ -4027,6 +4027,24 @@ printf '%s\n' "${COMPREPLY[@]}"
     repeated = run(*plot, "--resume")
     assert set(repeated.stdout.splitlines()) == set(map(str, paths))
     assert job.read_bytes() == saved and all(digest(p) == value for p, value in before.items())
+    gpu = re.search(r"^\s*\[(\d+)\].*MiB VRAM", devices, re.MULTILINE)
+    if gpu:
+        # A full RAM batch can start generating the next output while the
+        # writer commits this one. Neither the prefetched prefix nor its
+        # recovery hash may cross identities if publication is interrupted.
+        for case in ("complete", "interrupted"):
+            target = root / ("gpu full batch " + case)
+            target.mkdir()
+            manifest = target / "groups.tsv"
+            manifest.write_text("".join(" ".join([*row[:7], json.dumps(str(target), ensure_ascii=False),
+                                                  json.dumps(row[8]), row[9]]) + "\n" for row in rows), encoding="utf-8")
+            batch = ["batch", manifest, *construction, "--devices", "gpu" + gpu.group(1), "-M", "8G",
+                     "--compute", "off", "--batch-members", 3, "--construction", "incremental", "--quiet"]
+            if case == "interrupted":
+                run(*batch, point="publication-ready", code=86)
+                batch.append("--resume")
+            run(*batch)
+            assert all(digest(target / path.name) == value for path, value in before.items())
     # A batch can choose its final filename, including the suffix used by a
     # migration's private stage. Only the migration journal publishes a stage.
     requested = output / "custom.building"
@@ -4324,7 +4342,6 @@ printf '%s\n' "${COMPREPLY[@]}"
     # without changing plot identity or requiring enrollment/listeners.
     cpu = available_cpu_node(devices)
     selectors = [cpu]
-    gpu = re.search(r"^\s*\[(\d+)\].*MiB VRAM", devices, re.MULTILINE)
     if gpu:
         selectors.append("gpu" + gpu.group(1) + "," + cpu)
     for selector in selectors:

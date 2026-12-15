@@ -643,8 +643,8 @@ void buffered_parallel(fs::path const& root, std::vector<std::vector<uint64_t>> 
 
 int main() try
 {
-    char name[] = "/tmp/xchplot2-staging-XXXXXX";
-    require(::mkdtemp(name) != nullptr, "cannot create staging test directory"); fs::path root(name);
+    std::string name = (fs::temp_directory_path() / "xchplot2-staging-XXXXXX").string();
+    require(::mkdtemp(name.data()) != nullptr, "cannot create staging test directory"); fs::path root(name);
     struct Cleanup { fs::path root; ~Cleanup() { fs::remove_all(root); } } cleanup{root};
     auto input = members(); parity(root, input); capacity(root, input); recovery(root, input); gsz_admission(root); fse_boundaries(root); noncanonical_sources(root); buffered_parallel(root, input);
     std::cout << "same-file compressed staging parity, admission and recovery checks passed\n";

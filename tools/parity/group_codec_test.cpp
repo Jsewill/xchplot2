@@ -173,6 +173,17 @@ void synthetic()
             require(codec.scan(ordinal, encoded, 1) == encoded.size() &&
                     codec.encoded_size(ordinal, encoded, 1, {}) == encoded.size(),
                     "wide field decoding or sizing differs");
+            // Vary the previous member's final byte alignment. Each small
+            // delta adds k - 7 bits, an odd number for every supported k.
+            auto prior = first;
+            for (uint64_t i = 0; i < alignment; ++i) prior.push_back(prior.back() + 1);
+            std::span<uint64_t const> before = prior;
+            auto const saved = copy(codec.encode(ordinal, {}, 0, {&before, 1}));
+            std::array<std::span<uint64_t const>, 2> const combined{before, fields};
+            auto const expected = copy(codec.encode(ordinal, {}, 0, combined));
+            require(copy(codec.encode(ordinal, saved, 1, {&fields, 1})) == expected &&
+                    codec.encoded_size(ordinal, saved, 1, {&fields, 1}) == expected.size(),
+                    "appending wide deltas changed the previous low fields");
             rejects([&] { codec.scan(ordinal, std::span(encoded).first(encoded.size() - 1), 1); });
         }
 
@@ -296,12 +307,13 @@ void fresh_reservation_bounds()
         uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
         uint64_t const ordinal = PlotGroupFile::getChunkCountForK(k) - 1, start = ordinal * range;
         uint64_t const threshold = 178ull << (k - 8);
-        auto verify = [&](std::span<uint64_t const> fragments, bool generic_limit)
+        auto const limits = ChunkCodec::symbol_bit_range();
+        require(limits.first == 7 && limits.second == 8, "unexpected fixed FSE transition width");
+        auto verify = [&](std::span<uint64_t const> fragments)
         {
             auto const count = fragments.size();
-            uint64_t const fixed = (11 * (count - 2) + 23 + 7) / 8, generic = POS2_FSE_compressBound(count);
-            auto const ans = std::min(fixed, generic);
-            require((generic < fixed) == generic_limit && ans < 16384, "fresh FSE bound fixture missed its intended limit");
+            uint64_t const ans = (8 * (count - 2) + 23 + 7) / 8;
+            require(ans < 16384, "fresh FSE fixture exceeds the two-byte LEB limit");
             auto const prefix = ans < 128 ? 1 : 2;
             auto const low = (count * (k - 7) + (fragments.back() - start) / threshold + 7) / 8;
             auto const reserved = ChunkCodec::fresh_bound(k, ordinal, {&fragments, 1});
@@ -310,21 +322,20 @@ void fresh_reservation_bounds()
             require(encoded.size() <= reserved && codec.scan(ordinal, encoded, 1) == encoded.size(),
                     "canonical encoding exceeded its fresh reservation");
         };
-        // 92 and 93 symbols put the fixed ceiling on opposite sides of
+        // 126 and 127 symbols put the fixed ceiling on opposite sides of
         // the one-byte LEB length. Short inputs also exercise the FSE states.
-        for (uint64_t count : {3, 4, 92, 93, 94})
+        for (uint64_t count : {3, 4, 92, 93, 126, 127, 128})
         {
             uint64_t const step = count < 64 ? 1 : range / count;
             std::vector<uint64_t> values;
             for (uint64_t i = 0; i < count; ++i) values.push_back(start + i * step);
-            verify(values, false);
+            verify(values);
         }
-        // Counting duplicate fragments crosses to the generic bound while
-        // the actual encoder still receives a normal-sized chunk.
+        // The size bound counts duplicates even though the encoder skips them.
         std::vector<uint64_t> repeated;
         for (uint64_t i = 0; i < 64; ++i)
             repeated.insert(repeated.end(), 32, start + i * (range / 64));
-        verify(repeated, true);
+        verify(repeated);
     }
 }
 
@@ -658,6 +669,26 @@ void compact_regions()
                 "packed member exceeded its exact retained allocation model");
         rejects([&] { builder.finish(); });
         rejects([&] { builder.append({}); });
+        // Start and stop in the middle of packed words. Neighbouring
+        // tasks can share a chunk or span many entirely empty chunks.
+        CodecScheduler scheduler(4);
+        auto run = [&](size_t count, auto pack)
+        {
+            scheduler.run_ranges(count, 1, [&](size_t task, size_t, size_t) { pack(task); });
+        };
+        MemberBatchHash hash(1);
+        CompactMemberBuilder parallel(k, raw.size(), &hash);
+        parallel.append(std::span(raw).first(7));
+        parallel.append_parallel(std::span(raw).subspan(7, 501), 4, run);
+        parallel.append_parallel(std::span(raw).subspan(508), 4, run);
+        Member split = parallel.finish();
+        require(hash.digest_for(std::span<Member const>(&split, 1)) ==
+            std::optional(framed_digest(Members(&raw, 1))), "parallel compact tile changed canonical hashing");
+        auto disordered = raw;
+        disordered[1] = raw.back();
+        CompactMemberBuilder disorder(k, disordered.size());
+        rejects([&] { disorder.append_parallel(disordered, 4, run); });
+        rejects([&] { disorder.finish(); });
         Member borrowed = Member::borrowed(raw);
         require(borrowed.storage_bytes() == 0 && borrowed.view().raw().data() == raw.data(),
                 "borrowed member unexpectedly copied its payload");
@@ -686,6 +717,10 @@ void compact_regions()
             auto const expected = std::span<uint64_t const>(first, last);
             auto const region = packed.view().region(chunk);
             auto const converted = moved.view().region(chunk);
+            auto const divided = split.view().region(chunk);
+            require(divided.validated_deltas(k) && divided.size() == expected.size() &&
+                    std::equal(divided.begin(), divided.end(), expected.begin()),
+                    "parallel packing changed a chunk boundary or fragment");
             require(region.validated_deltas(k) && !FragmentRegion(expected).validated_deltas(k),
                     "compact construction did not preserve its trusted delta invariant");
             require(region.size() == expected.size() && std::equal(region.begin(), region.end(), expected.begin()) &&
@@ -1142,7 +1177,13 @@ void adaptive_overlap()
         require(fresh && fresh->accepted, "large valid chunk was not admitted");
         require(fresh->members_digest == framed_digest(first),
                 "engine member digest changed its original size-prefix framing");
-        engine.apply(*fresh, first);
+        if (overlap)
+        {
+            auto const appended = engine.append(first);
+            require(appended.accepted && engine.encoding_workers() == 1,
+                    "fresh append lost the reduced codec grant");
+        }
+        else engine.apply(*fresh, first);
         require(engine.stats().encode_chunks == chunks && !engine.stats().overlap_windows,
                 "large chunk did not use a single bounded serial encoding pass");
         auto const before = engine.stats();
@@ -1212,12 +1253,37 @@ void indexed_members()
         builder.append(members[member]);
         retained.push_back(builder.finish());
     }
+    {
+        auto cfg = config;
+        cfg.cpu_scheduler = std::make_shared<CodecScheduler>(cfg.workers);
+        cfg.capacity_bytes = 128 * 1024;
+        Engine probe(name + "/too-small.gplot", cfg, false, identity);
+        probe.confirm_identity();
+        auto const refused = probe.append({&retained[2], 1});
+        require(!refused.accepted && refused.attempted_final_bytes > cfg.capacity_bytes &&
+            !probe.stats().sized_chunks && !probe.stats().encode_chunks &&
+            std::filesystem::file_size(name + "/too-small.gplot") == 0,
+            "an impossible fresh group encoded data or mutated its destination");
+
+        // Repeated input has the same logical content as its deduplicated
+        // form. A raw-count estimate would incorrectly refuse this group.
+        std::vector<uint64_t> repeated;
+        for (auto value : members[0]) repeated.insert(repeated.end(), 4, value);
+        cfg.capacity_bytes = 1024 * 1024;
+        Engine fits(name + "/duplicates.gplot", cfg, false, identity);
+        fits.confirm_identity();
+        auto const added = fits.append({&repeated, 1});
+        require(added.accepted && added.result.final_bytes <= cfg.capacity_bytes,
+                "duplicate fragments caused a false capacity rejection");
+    }
     for (unsigned mode : {0u, 1u, 2u})
     {
         bool const staged = mode != 0;
-        config.io_overlap = mode != 1;
+        auto cfg = config;
+        cfg.io_overlap = mode != 1;
+        if (cfg.io_overlap) cfg.cpu_scheduler = std::make_shared<CodecScheduler>(cfg.workers);
         Engine engine(name + (mode == 0 ? "/fresh.gplot" : mode == 1 ? "/serial.gplot" : "/staged.gplot"),
-            config, false, identity);
+            cfg, false, identity);
         engine.confirm_identity();
         if (!staged)
         {
@@ -1265,6 +1331,16 @@ void indexed_members()
             else
             {
                 auto fresh = engine.plan_fresh(batch);
+                {
+                    Engine reference(name + "/reference.gplot", config, false, identity);
+                    reference.confirm_identity();
+                    auto expected = reference.plan_fresh(batch);
+                    require(fresh && expected && fresh->sizes == expected->sizes &&
+                        fresh->peak_file_bytes == expected->peak_file_bytes &&
+                        fresh->largest_chunk_bytes == expected->largest_chunk_bytes &&
+                        engine.encoding_workers() == reference.encoding_workers(),
+                        "parallel fresh sizing changed chunk bounds or admission");
+                }
                 auto plan = fresh ? std::move(*fresh) : engine.plan(batch);
                 require(plan.accepted, "indexed-member batch was not admitted");
                 require(plan.members_digest == framed_digest(members),
@@ -1747,6 +1823,7 @@ void shared_scheduler()
         require(thread_count() == before, "read-only scheduler started worker threads");
 #endif
         require(preview->workers() == 2, "read-only scheduler lost its modeled worker count");
+        require(!preview->idle_workers(), "read-only scheduler offered live workers");
         bool ran = false;
         rejects([&] { (void)preview->submit([&] { ran = true; }); });
         rejects([&] { CodecScheduler::Lease invalid(preview.get()); ran = true; });
@@ -1755,6 +1832,30 @@ void shared_scheduler()
         auto executing = modeled; executing.cpu_scheduler = std::make_shared<CodecScheduler>(2);
         require(Engine::memory_bytes(18, modeled, 1) == Engine::memory_bytes(18, executing, 1),
             "read-only scheduler changed the runtime memory admission model");
+    }
+    {
+        CodecScheduler scheduler(3);
+        using Lease = CodecScheduler::Lease;
+        require(scheduler.idle_workers() == 3, "new scheduler has no idle workers");
+        std::future<unsigned> sort;
+        {
+            Lease digest(&scheduler);
+            require(!scheduler.idle_workers(), "a nested operation advertised parallel lanes");
+            sort = std::async(std::launch::async, [&]
+            {
+                require(scheduler.idle_workers() == 2, "busy digest advertised as an idle worker");
+                unsigned lanes = scheduler.workers();
+                Lease grant(&scheduler, Lease::UpTo{lanes});
+                rejects([&] { Lease upgrade(&scheduler, scheduler.workers()); });
+                return lanes;
+            });
+            require(sort.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                    "host sort waited for an unrelated digest");
+        }
+        require(sort.get() == 2, "host sort exceeded or wasted the available CPU grant");
+        unsigned lanes = scheduler.workers();
+        Lease restored(&scheduler, Lease::UpTo{lanes});
+        require(lanes == scheduler.workers(), "host sort retained a CPU permit");
     }
     for (unsigned workers : {1u, 2u})
     {
@@ -1860,6 +1961,19 @@ void shared_scheduler()
         scheduler.submit([] {}).get();
     }
 
+    {
+        CodecScheduler scheduler(2);
+        std::array<size_t, 3> measured{};
+        rejects([&] {
+            scheduler.run_ranges(7, 3, [&](size_t task, size_t begin, size_t end)
+            {
+                if (!task) throw std::runtime_error("invalid chunk");
+                measured[task] = end - begin;
+            });
+        });
+        require(measured[1] == 3 && measured[2] == 1,
+                "failed range returned before draining its siblings");
+    }
     // Destruction drains queued operations even when their caller keeps only
     // the futures. A failed operation cannot abandon its following sibling.
     std::vector<std::future<void>> pending;

@@ -39,7 +39,7 @@ inline bool partition_fragments(GpuPipelineConfig const& cfg, uint64_t const* in
 {
     if (!count || !input || !output || input == output || (ends.size() != 3 && ends.size() != 5))
         return false;
-    auto const lanes = host_sort_lanes(cfg, count);
+    auto lanes = host_sort_lanes(cfg, count);
     auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
     auto const ranges = unsigned(ends.size() - 1);
     unsigned const shift = 2 * cfg.k - (ranges == 4 ? 2 : 1);
@@ -81,7 +81,7 @@ inline void merge_fragment_runs(GpuPipelineConfig const& cfg, uint64_t* output, 
 {
     auto const count = ends.back();
     if (!count) return;
-    auto const lanes = host_sort_lanes(cfg, metadata ? count : 2);
+    auto lanes = host_sort_lanes(cfg, metadata ? count : 2);
     auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
     auto const middle = ends[ends.size() / 2];
     if (!metadata) {
@@ -147,11 +147,11 @@ void merge_xs_tiles(GpuPipelineConfig const& cfg, std::array<uint64_t, Boundarie
     auto const sections = unsigned(section_starts.size() - 1);
     // k28 has four sections. Subdivide each by key so a larger CPU grant
     // can help without splitting equal-key runs or changing section offsets.
-    unsigned const lanes = host_sort_lanes(cfg, 4 * sections);
+    unsigned lanes = host_sort_lanes(cfg, 4 * sections);
+    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
     unsigned const parts = lanes > 2 * sections ? 4 : lanes > sections ? 2 : 1;
     unsigned const slices = parts * sections;
     uint32_t const slice_size = (uint32_t{1} << cfg.k) / slices;
-    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
     run_host_sort_lanes(lanes, [&](unsigned lane) {
         for (unsigned slice = lane; slice < slices; slice += lanes) {
             std::array<uint64_t, Boundaries - 1> next, stop;
@@ -195,13 +195,16 @@ void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_t const
         return;
     }
     auto bucket = [&](uint32_t key) { return (key >> shift) & (buckets - 1); };
-    unsigned const lanes = host_sort_lanes(cfg, tile_rows);
+    unsigned lanes = host_sort_lanes(cfg, tile_rows);
     auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
-    std::vector<uint32_t> cursors(size_t(lanes) * buckets);
+    // Adjacent lanes update their counters on every row. Keep them a
+    // cache line apart even when the allocation itself is unaligned.
+    size_t const stride = buckets + 64 / sizeof(uint32_t);
+    std::vector<uint32_t> cursors(lanes * stride);
     auto histogram = [&](uint64_t offset, uint64_t rows) {
         std::fill(cursors.begin(), cursors.end(), 0);
         run_host_sort_lanes(lanes, [&](unsigned lane) {
-            auto* counts = cursors.data() + lane * buckets;
+            auto* counts = cursors.data() + lane * stride;
             auto const end = offset + rows * (lane + 1) / lanes;
             for (auto row = offset + rows * lane / lanes; row < end; ++row)
                 ++counts[bucket(keys[row])];
@@ -211,7 +214,7 @@ void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_t const
     uint32_t total = 0;
     for (unsigned b = 0; b < buckets; ++b) {
         starts[b] = total;
-        for (unsigned lane = 0; lane < lanes; ++lane) total += cursors[lane * buckets + b];
+        for (unsigned lane = 0; lane < lanes; ++lane) total += cursors[lane * stride + b];
     }
     starts.back() = total;
     std::vector<uint32_t> next(starts.begin(), starts.end() - 1);
@@ -223,7 +226,7 @@ void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_t const
             if (tile_rows < keys.size()) histogram(offset, rows);
             for (unsigned lane = 0; lane < lanes; ++lane)
                 for (unsigned b = 0; b < buckets; ++b) {
-                    auto& cursor = cursors[lane * buckets + b];
+                    auto& cursor = cursors[lane * stride + b];
                     auto const count = cursor;
                     cursor = next[b];
                     next[b] += count;
@@ -231,7 +234,7 @@ void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_t const
         }
         auto const columns = load_tile(offset, rows);
         run_host_sort_lanes(lanes, [&](unsigned lane) {
-            auto* cursor = lanes == 1 ? next.data() : cursors.data() + lane * buckets;
+            auto* cursor = lanes == 1 ? next.data() : cursors.data() + lane * stride;
             auto const end = rows * (lane + 1) / lanes;
             for (auto i = rows * lane / lanes; i < end; ++i) {
                 uint32_t const key = keys[offset + i];

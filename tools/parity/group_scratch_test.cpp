@@ -1687,7 +1687,7 @@ int main() try
     }
     require(!directory.empty(), "cannot create unique scratch pool test directory");
 #else
-    std::string pattern = "/tmp/xchplot2-scratch-test-XXXXXX";
+    std::string pattern = (fs::temp_directory_path() / "xchplot2-scratch-test-XXXXXX").string();
     require(::mkdtemp(pattern.data()), "cannot create scratch pool test directory");
     fs::path const directory(pattern);
 #endif

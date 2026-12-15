@@ -2814,12 +2814,12 @@ inline uint64_t ExternalEngine::contribution_input_memory_bytes(Config const& co
 inline uint64_t ExternalEngine::contribution_payload_bound(uint8_t k, uint16_t members, uint64_t symbols, uint64_t chunks)
 {
     // The ordered deltas span at most one range per member in each chunk.
-    // The fixed FSE table consumes at most 11 bits per symbol, plus two
-    // 11-bit states and one end bit (as in ChunkCodec::size_bounds).
+    // Include every transition, both 11-bit states and one end bit.
+    // Allow the full count even for a partially populated scratch run.
     uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
     uint64_t const threshold = 178ull << (k - 8);
     uint64_t const unary = multiply(members, (range + threshold - 1) / threshold);
-    uint64_t const bits = grow_add(multiply(symbols, (k - 7) + 11), multiply(chunks, unary + 23));
+    uint64_t const bits = grow_add(multiply(symbols, (k - 7) + ChunkCodec::symbol_bit_range().second), multiply(chunks, unary + 23));
     // Round the two bitstreams independently and include the largest LEB prefix.
     return grow_add(bits / 8, multiply(chunks, 2 + 10));
 }

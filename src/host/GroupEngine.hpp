@@ -494,7 +494,8 @@ public:
     { return memory_bytes(identity_.header.k, config_, batch_members, wide_members, compact_members); }
     uint64_t memory_bytes(Members members) const;
     Plan plan(Members members, MemberBatchHash const* hash = nullptr);
-    std::optional<Plan> plan_fresh(Members members, MemberBatchHash const* hash = nullptr);
+    std::optional<Plan> plan_fresh(Members members, MemberBatchHash const* hash = nullptr,
+                                   uint64_t* rejected_minimum = nullptr);
     Result apply(Plan& plan, Members members);
     AppendResult append(Members members, MemberBatchHash const* hash = nullptr, bool reject_window = false);
     template <typename Receive>
@@ -1724,8 +1725,9 @@ inline Plan Engine::plan(Members members, MemberBatchHash const* hash)
     return result;
 }
 
-inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash const* hash)
+inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash const* hash, uint64_t* rejected_minimum)
 {
+    if (rejected_minimum) *rejected_minimum = 0;
     config_.check_running();
     require(confirmed_, "caller must confirm requested identity and budgets before planning");
     if (identity_.pending || identity_.old_members) return std::nullopt;
@@ -1740,36 +1742,84 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
     result.header = identity_.header;
     result.header.group_size = result.new_members;
     result.members_digest = digest_members(members, hash);
-    uint64_t const chunks = old_sizes_.size();
-    result.sizes.resize(size_t(chunks));
-    std::vector<FragmentRegion> regions(members.size());
+    size_t const chunks = old_sizes_.size();
+    result.sizes.resize(chunks);
+    ConstructionTiming sizing;
+    // The encoder is still idle. Use its admitted task space to measure
+    // disjoint chunk ranges and keep admission in original chunk order.
+    auto* const scheduler = config_.cpu_scheduler.get();
+    size_t const lanes = scheduler && scheduler->can_overlap()
+        ? std::min<size_t>({active_workers_, scheduler->workers(), chunks, max_tasks}) : 1;
+    // Bound cancellation latency to at most max_tasks member regions per lane.
+    size_t const window = std::min({chunks, max_tasks, lanes * std::max<size_t>(1, max_tasks / members.size())});
+    std::vector<FragmentRegion> regions(lanes * members.size());
+    std::vector<uint64_t> work(window);
     uint64_t offset = sizeof(Header) + identity_.memo.size();
-    // Size a window under one shared CPU permit, then yield to other producers and writers.
-    for (uint64_t chunk = 0; chunk < chunks;)
+
+    // A capacity probe may have much less than a member left. Raw counts
+    // only decide whether to inspect the deltas. Reject only on a proven
+    // lower bound after removing duplicates, just like a streamed contribution.
+    uint64_t minimum = offset;
+    std::vector<uint64_t> lower;
+    if (rejected_minimum)
     {
-        CodecScheduler::Lease compute(config_.cpu_scheduler.get(), 1, [&] { config_.check_running(); });
-        uint64_t const begin = offset;
-        do
+        uint64_t fragments = 0;
+        for (size_t i = 0; i < members.size(); ++i) fragments = grow_add(fragments, members[i].size());
+        unsigned const bits = identity_.header.k - 7 + ChunkCodec::symbol_bit_range().first;
+        if (fragments / 8 > config_.capacity_bytes / bits) lower.resize(window);
+    }
+    for (size_t first = 0; first < chunks; first += window)
+    {
+        config_.check_running();
+        size_t const count = std::min<size_t>(window, chunks - first);
+        auto measure = [&](size_t task, size_t begin, size_t end)
         {
-            config_.check_running();
-            uint64_t incoming = 0;
-            for (size_t member = 0; member < members.size(); ++member)
+            auto range = std::span(regions).subspan(task * members.size(), members.size());
+            for (size_t i = begin; i < end; ++i)
             {
-                auto const view = members[member];
-                auto const& boundaries = member_boundaries_[member];
-                regions[member] = view.compact() ? view.region(chunk) : view.region(chunk,
-                    boundaries[size_t(chunk)], boundaries[size_t(chunk + 1)] - boundaries[size_t(chunk)]);
-                incoming = grow_add(incoming, regions[member].size());
+                size_t const chunk = first + i;
+                uint64_t incoming = 0;
+                for (size_t member = 0; member < members.size(); ++member)
+                {
+                    auto const view = members[member];
+                    auto const& boundaries = member_boundaries_[member];
+                    range[member] = view.compact() ? view.region(chunk) : view.region(chunk,
+                        boundaries[chunk], boundaries[chunk + 1] - boundaries[chunk]);
+                    incoming = grow_add(incoming, range[member].size());
+                }
+                work[i] = ChunkCodec::estimate_work(identity_.header.k, 0, incoming);
+                if (lower.empty()) result.sizes[chunk] = ChunkCodec::fresh_bound(identity_.header.k, chunk, range);
+                else
+                {
+                    auto const summary = ChunkCodec::fresh_summary(identity_.header.k, chunk, range);
+                    auto const bounds = ChunkCodec::size_bounds(summary);
+                    lower[i] = bounds.first;
+                    result.sizes[chunk] = bounds.second;
+                }
             }
-            admit_chunk(ChunkCodec::estimate_work(identity_.header.k, 0, incoming));
-            uint64_t const bound = ChunkCodec::fresh_bound(identity_.header.k, chunk, regions);
+        };
+        if (lanes == 1)
+        {
+            CodecScheduler::Lease compute(scheduler, 1, [&] { config_.check_running(); });
+            measure(0, 0, count);
+        }
+        else scheduler->run_ranges(count, count / lanes + (count % lanes != 0), measure);
+        for (size_t i = 0; i < count; ++i)
+        {
+            admit_chunk(work[i]);
+            if (!lower.empty()) minimum = grow_add(minimum, lower[i]);
+            uint64_t const bound = result.sizes[first + i];
             if (bound > config_.window_bytes) return std::nullopt;
-            result.sizes[size_t(chunk)] = bound;
             result.largest_chunk_bytes = std::max(result.largest_chunk_bytes, bound);
             offset = grow_add(offset, bound);
-            ++chunk;
-        } while (chunk < chunks && offset - begin < config_.window_bytes);
+        }
+        if (!lower.empty() && minimum > config_.capacity_bytes)
+        {
+            *rejected_minimum = minimum;
+            return std::nullopt;
+        }
     }
+    sizing.finish("fresh_bound", identity_.header.group_id, identity_.header.meta_group, path_, 0, members.size());
     if (!admit_fresh_space(result, offset)) return std::nullopt;
     return result;
 }
@@ -1955,6 +2005,8 @@ inline Result Engine::apply(Plan& plan, Members members)
     require(plan.new_members == identity_.old_members + members.size() &&
         plan.members_digest == digest_members(members) && plan.sizes.size() == old_sizes_.size(),
         "incoming members changed after sizing");
+    // A caller may have changed the worker budget since sizing.
+    if (plan.fresh_single_pass) prepare_encoding(0, false, members);
     return apply_prepared(plan, members);
 }
 
@@ -1963,7 +2015,9 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
     std::optional<Plan> plan;
     try
     {
-        plan = plan_fresh(members, hash);
+        uint64_t minimum = 0;
+        plan = plan_fresh(members, hash, &minimum);
+        if (minimum) return {false, false, minimum, minimum, "final output exceeds capacity", {}};
         if (!plan) plan = this->plan(members, hash);
     }
     catch (WindowBudgetError const& error)
@@ -1975,8 +2029,9 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
     }
     AppendResult result{plan->accepted, plan->fresh_single_pass,
         plan->final_bytes, plan->peak_file_bytes, plan->reason, {}};
-    // No caller can change the input between these phases. Public plan/apply
-    // retains its revalidation when the caller owns that interval.
+    // plan_fresh already admitted every chunk before any encoder output
+    // was borrowed. No caller can change the workers or members between
+    // phases here. Public apply and resume repeat admission independently.
     if (plan->accepted) result.result = apply_prepared(*plan, members);
     return result;
 }
@@ -2102,9 +2157,6 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
     uint64_t const chunks = old_sizes_.size();
     ConstructionTiming::Payload writes{chunks - record.remaining, record.remaining, record.new_frontier};
     uint64_t const payload_bound = record.target.chunk_index_offset;
-    // Discover the minimum worker count before any output is borrowed. The
-    // count never changes while a previous codec block is being written.
-    prepare_encoding(chunks - record.remaining, false, members);
     std::future<std::unique_ptr<Window>> pending;
     auto worker = overlap_ ? std::make_unique<WindowWorker>(*this, members) : nullptr;
     auto next = record;
@@ -2887,6 +2939,7 @@ inline Result Engine::resume(Members members, MemberBatchHash const* hash)
         uint64_t const completed = chunks - record.remaining;
         scan_sizes(record.target, 0, completed, sizeof(Header) + identity_.memo.size(),
                    record.new_frontier, plan.sizes);
+        prepare_encoding(completed, false, members);
         return create(plan, members, record);
     }
     if (record.remaining)

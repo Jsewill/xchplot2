@@ -8,6 +8,8 @@ These are steady-state **seconds per completed plot**. Lower is faster.
 Each single-worker run measured ten plots after one warmup. For a farm
 `fill`, compare **seconds per newly published member** instead. That
 includes transfer, group assembly and the wait for the destination drive.
+See the [December 15 grouped plotting results](guides/measurements/gpus.md#december-15-grouped-plotting)
+for ten-member comparisons and multi-group `fill` timings.
 
 ## Single-GPU plotting
 

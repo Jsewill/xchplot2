@@ -48,8 +48,12 @@ has gaps, automatic selection can use repeated comparable whole fills with
 the same worker allocation. Plot activity shows the reason for an
 admission and the resources it holds. Use `--construction incremental`,
 `staged`, `merged` or `external` to select a specific method.
-A fresh `--construction external` job needs `--temp-dir PATH` or permission
-to use destination scratch. Both `plan` and `fill --plan-only` check that choice.
+A fresh `--construction external` job needs disk-backed scratch. Use
+`--temp-dir PATH` or allow destination scratch. Both `plan` and
+`fill --plan-only` check that choice. To let xchplot2 choose between RAM
+and available scratch, keep `--construction auto`. Set `--max-host-ram`
+to limit plotting memory.
+
 On filesystems without native preallocation, incremental growth and external
 construction reserve new space with sequential writes. These writes use storage
 bandwidth and respond to cancellation between blocks. On a network mount the
@@ -267,9 +271,16 @@ pinned allocation or protected farming resources keep the tiled path when
 the device output buffer is unavailable.
 
 With tiled transfers, xchplot2 can hash a completed member for recovery
-while the GPU generates the next one. This uses a CPU worker from the
-existing budget and needs no extra plot buffer. Use
-`--generation-overlap off` to run these steps in sequence.
+while the GPU generates the next one. At the end of a k28 batch, automatic
+overlap can use spare CPU workers to hash and compact incoming data together.
+This can transfer more bytes from the GPU but avoids unpacking a whole
+member again. The workers count toward `--workers`.
+
+When a full group fits in RAM, the GPU can start the next group while the
+writer finishes the current one. For a capacity fill, the next group must
+already have a space allocation. If there is too little memory for both,
+the next group waits. Use `--generation-overlap off` to run these steps
+in sequence.
 
 ### Recover from a checkpoint
 

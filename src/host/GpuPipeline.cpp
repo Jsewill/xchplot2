@@ -1419,12 +1419,15 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // T2's metadata slot is free until T2 matching. At that point both
     // slots are live, then T1's slot is free for the T2 partition, T3
     // output and final merge. Spilled layouts keep a separate workspace.
-    bool const separate_output = pageable_output || pinned_dst || acquire_output;
-    if (scratch.reuse_tiny_metadata && (!use_host_keys || !separate_output || !scratch.h_meta ||
-        !scratch.h_t2_meta || scratch.h_meta == scratch.h_t2_meta || scratch.spill.h_t3))
-        throw std::logic_error("Tiny metadata reuse needs distinct resident tables and a separate writer slot");
+    // A tiled group consumes the final runs in T1's table synchronously.
+    // T2's retired table holds the partition or merge in that case.
+    bool const writer = pageable_output || pinned_dst || acquire_output;
+    if (scratch.reuse_tiny_metadata && (!use_host_keys || (!writer && !sink) || !scratch.h_meta ||
+        !scratch.h_t2_meta || scratch.h_meta == scratch.h_t2_meta || scratch.spill.h_t3 || scratch.reuse_fragment_storage))
+        throw std::logic_error("Tiny metadata reuse needs distinct resident tables and a writer or fragment sink");
     auto* const t3_storage = scratch.reuse_tiny_metadata ? scratch.h_meta : scratch.h_t3;
-    auto* const tiny_workspace = use_host_keys && separate_output && !scratch.spill.h_t3 ? t3_storage : nullptr;
+    bool const borrow_t3 = writer || scratch.reuse_tiny_metadata;
+    auto* const tiny_workspace = use_host_keys && borrow_t3 && !scratch.spill.h_t3 ? t3_storage : nullptr;
     auto* const early_workspace = scratch.reuse_tiny_metadata ? scratch.h_t2_meta : tiny_workspace;
     // Minimal has a full, unused T3 table until T2 sort is complete.
     // Each half holds one match-info column, including on the tiled
@@ -1433,6 +1436,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (tier == StreamingTier::Minimal && scratch.h_t3 && !scratch.spill.h_t3)
             return reinterpret_cast<uint32_t*>(scratch.h_t3) + (table - 1) * cap;
         return scratch.pool->acquire_as<uint32_t>(table == 1 ? "h_t1_mi" : "h_t2_mi", cap, q);
+    };
+    // Like native CUDA, use sixteen contiguous k28 runs when the keys
+    // are already on the host. This keeps each scatter's active cache
+    // lines hot and amortizes GPU launches. Device partitions also hold
+    // a full key column, so keep their smaller per-bucket allocation.
+    auto partition_bits = [&](uint32_t const* host_keys) {
+        return host_keys && cfg.k == 28 ? 4 : std::clamp(cfg.k - 18, 4, 8);
     };
     // A staged caller can put T2 metadata and xbits in the consumer's
     // device memory. Check each live column after spill routing. The GPU
@@ -2472,29 +2482,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // each bucket on the GPU. T2 match reads the sorted keys and metadata
     // from the host or spill storage one section at a time.
     if (scratch.tiny_mode) {
-        // Pick partition geometry. num_top_bits must satisfy
-        //   begin_bit=0 + num_top_bits <= end_bit=cfg.k
-        // with at least 1 lower bit left to sort within each bucket
-        // (so num_top_bits <= cfg.k - 1).
-        //
-        // num_top_bits scales with k so the per-bucket entry count
-        // stays in CUB's efficient range without exploding the per-
-        // bucket launch count. The previous flat `min(8, k-1)` made
-        // smaller k pay 256 sequential per-bucket sort launches on
-        // tiny buckets — at k=24 (~5K entries/bucket × 256 launches
-        // × ~500 µs each) that was ~128 ms of pure launch overhead,
-        // a 50% wall regression vs Tiny.
-        //
-        // Heuristic:  max(4, min(8, k - 18))
-        //   k=18..22 →  4 → 16 buckets   (k=22: ~22K/bucket)
-        //   k=24     →  6 → 64 buckets   (~22K/bucket)
-        //   k=26     →  8 → 256 buckets  (~22K/bucket)
-        //   k=28+    →  8 → 256 buckets  (~1M/bucket at k=28)
-        //
-        // Target: ~20K-1M entries per bucket — small enough that the
-        // per-bucket CUB sort fits comfortably in scratch, large enough
-        // that launch overhead is a fraction of sort time.
-        int  const num_top_bits   = std::max(4, std::min(8, cfg.k - 18));
+        int  const num_top_bits   = partition_bits(h_t1_mi);
         int  const top_bit_offset = cfg.k - num_top_bits;
         size_t const num_buckets  = size_t{1} << num_top_bits;
 
@@ -3302,8 +3290,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // each bucket's keys on the GPU and gather both value columns with
     // the same permutation. T3 match consumes the sorted host/spill ranges.
     if (scratch.tiny_mode) {
-        int  const t2p_num_top_bits =
-            std::max(4, std::min(8, cfg.k - 18));
+        int  const t2p_num_top_bits = partition_bits(h_t2_mi);
         int  const t2p_top_bit_offset = cfg.k - t2p_num_top_bits;
         size_t const t2p_num_buckets  = size_t{1} << t2p_num_top_bits;
 

@@ -507,13 +507,15 @@ void streaming_host_sorts()
     cfg.k = 28;
     uint32_t const section = 1u << (cfg.k - 2);
     unsigned grant = 0;
-    cfg.reserve_host_threads = [&](unsigned lanes) {
+    unsigned available = 0;
+    cfg.reserve_host_threads = [&](unsigned& lanes) {
         require(!grant && lanes && lanes <= cfg.host_threads, "host sort exceeded its CPU grant");
-        grant = lanes;
+        grant = lanes = std::min(lanes, available);
         return std::shared_ptr<void>(nullptr, [&](void*) { grant = 0; });
     };
     for (unsigned limit : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 16u, 24u}) {
-        cfg.host_threads = limit;
+        available = limit;
+        cfg.host_threads = limit == 1 || limit == 3 ? 16 : limit;
         // The key boundaries split equal-valued runs at exactly the same
         // point in both halves. Exercise skew, empty runs and a partial tail.
         auto const max_key = (uint64_t{1} << 56) - 1;

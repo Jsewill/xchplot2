@@ -41,7 +41,8 @@ struct GpuPipelineConfig {
     bool testnet = false;
     bool profile = false;   // print per-phase cudaEvent timing breakdown to stderr
     unsigned host_threads = 0;
-    std::function<std::shared_ptr<void>(unsigned)> reserve_host_threads;
+    // The scheduler can reduce the requested lane count before work is split.
+    std::function<std::shared_ptr<void>(unsigned&)> reserve_host_threads;
 };
 
 namespace detail {
@@ -67,7 +68,7 @@ void parallel_merge_tree(GpuPipelineConfig const& cfg, int n_tiles, unsigned fin
         unsigned const runs = unsigned((n_tiles - 1 + width) / (2 * width));
         bool const final = 2 * width >= n_tiles;
         unsigned const wanted = final ? final_lanes : runs;
-        unsigned const lanes = cfg.host_threads ? std::min(cfg.host_threads, wanted) : wanted;
+        unsigned lanes = cfg.host_threads ? std::min(cfg.host_threads, wanted) : wanted;
         auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
         run_merge_jobs(runs, lanes, [&](unsigned i) {
             int const left = int(i) * 2 * width;
@@ -183,11 +184,13 @@ inline void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_
     uint32_t* part_xbits, std::span<uint32_t> starts, unsigned shift)
 {
     auto const buckets = unsigned(starts.size() - 1);
-    unsigned const lanes = host_sort_lanes(cfg, std::max<size_t>(1, keys.size()));
+    unsigned lanes = host_sort_lanes(cfg, std::max<size_t>(1, keys.size()));
     auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
-    std::vector<uint32_t> offsets(lanes * buckets);
+    // Keep each lane's hot counters a cache line away from its neighbors.
+    size_t const stride = buckets + 64 / sizeof(uint32_t);
+    std::vector<uint32_t> offsets(lanes * stride);
     auto range = [&](unsigned lane, auto visit) {
-        auto* cursor = offsets.data() + lane * buckets;
+        auto* cursor = offsets.data() + lane * stride;
         auto const end = keys.size() * (lane + 1) / lanes;
         for (size_t i = keys.size() * lane / lanes; i < end; ++i)
             visit(i, cursor[(keys[i] >> shift) & (buckets - 1)]++);
@@ -199,7 +202,7 @@ inline void partition_match_rows(GpuPipelineConfig const& cfg, std::span<uint32_
     for (unsigned b = 0; b < buckets; ++b) {
         starts[b] = total;
         for (unsigned lane = 0; lane < lanes; ++lane) {
-            auto& cursor = offsets[lane * buckets + b];
+            auto& cursor = offsets[lane * stride + b];
             auto const count = cursor;
             cursor = total;
             total += count;
@@ -223,7 +226,7 @@ inline bool partition_fragments(GpuPipelineConfig const& cfg, uint64_t const* in
 {
     if (!count || !input || !output || input == output || (ends.size() != 3 && ends.size() != 5))
         return false;
-    auto const lanes = host_sort_lanes(cfg, count);
+    auto lanes = host_sort_lanes(cfg, count);
     auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
     auto const ranges = unsigned(ends.size() - 1);
     unsigned const shift = 2 * cfg.k - (ranges == 4 ? 2 : 1);
@@ -268,11 +271,11 @@ void pack_xs_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t> const& en
     auto const sections = unsigned(section_starts.size() - 1);
     // k28 has four sections. Subdivide each by key so a larger CPU grant
     // can help without splitting equal-key runs or changing section offsets.
-    unsigned const lanes = host_sort_lanes(cfg, 4 * sections);
+    unsigned lanes = host_sort_lanes(cfg, 4 * sections);
+    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
     unsigned const parts = lanes > 2 * sections ? 4 : lanes > sections ? 2 : 1;
     unsigned const slices = parts * sections;
     uint32_t const slice_size = (uint32_t{1} << cfg.k) / slices;
-    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
     run_merge_jobs(lanes, lanes, [&](unsigned lane) {
         for (unsigned slice = lane; slice < slices; slice += lanes) {
             std::array<uint64_t, 4> next, stop;
@@ -339,7 +342,7 @@ inline void merge_fragment_runs(GpuPipelineConfig const& cfg, uint64_t* host_fra
     if (tiles == 4 && workspace && ends.back()) {
         auto const count = ends.back();
         auto const middle = ends[2];
-        auto const lanes = host_sort_lanes(cfg, count);
+        auto lanes = host_sort_lanes(cfg, count);
         auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
         // Split each pair at the same key boundaries. All granted lanes can
         // work on both passes, and equal fragments stay in the same lane.
@@ -374,7 +377,14 @@ inline void merge_fragment_runs(GpuPipelineConfig const& cfg, uint64_t* host_fra
     // The two disjoint first-level merges and the two pieces of the
     // final merge share one two-lane grant. Both final temporary buffers
     // together are at most the size of the serial merge's smaller run.
-    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(2) : nullptr;
+    unsigned lanes = 2;
+    auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
+    if (lanes == 1) {
+        merge(ends[0], ends[1], ends[2]);
+        merge(ends[2], ends[3], ends[4]);
+        merge(ends[0], ends[2], ends[4]);
+        return;
+    }
     auto pair = std::async(std::launch::async, merge, ends[0], ends[1], ends[2]);
     merge(ends[2], ends[3], ends[4]);
     pair.get();
@@ -602,6 +612,8 @@ struct GpuFragmentSink {
 struct GpuDeviceFragmentOutput {
     void* context = nullptr;
     std::span<uint64_t> (*acquire)(void* context, uint64_t count) = nullptr;
+    // Optional pinned word reserved for the generating thread alone.
+    uint64_t* pinned_count = nullptr;
 
     void validate() const
     {

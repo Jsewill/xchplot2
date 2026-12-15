@@ -340,10 +340,7 @@ class StagingEngine
         uint8_t const k = identity_.header.k;
         uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
         uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
-        // FSE_COMPRESSBOUND(n) is n + (n >> 7) + FSE_COMPRESSBOUND(0).
-        // Sum the fixed overhead per chunk and use floor(sum) >= sum(floor).
-        uint64_t const ans = grow_add(grow_add(symbols, symbols >> 7),
-            multiply(chunks, POS2_FSE_compressBound(0)));
+        uint64_t const ans = ChunkCodec::canonical_ans_bound(symbols, chunks);
         // Unary deltas telescope to less than members*range in each chunk.
         uint64_t const unary = (multiply(members, range) - 1) / (178ull << (k - 8));
         uint64_t const bits = grow_add(multiply(symbols, k - 7), multiply(chunks, unary));
@@ -359,7 +356,7 @@ class StagingEngine
         uint64_t const unary = (multiply(members, range) - 1) / (178ull << (k - 8));
         uint64_t const bits = grow_add(multiply(symbols, k - 7), unary);
         require(symbols <= SIZE_MAX, "staged chunk symbol count exceeds platform");
-        return grow_add(grow_add(POS2_FSE_compressBound(size_t(symbols)), bits / 8 + (bits % 8 != 0)), 10);
+        return grow_add(grow_add(ChunkCodec::canonical_ans_bound(symbols), bits / 8 + (bits % 8 != 0)), 10);
     }
     static std::pair<uint64_t, size_t> ans_bounds(std::span<uint8_t const> prefix, uint64_t bytes)
     {
@@ -737,15 +734,7 @@ inline AppendResult StagingEngine::append(Members members)
         symbols = grow_add(symbols, member.size());
     }
     ChunkCodec codec(k, config_.codec_bytes, config_.cpu_scheduler);
-    unsigned min_ans_bits = 11, max_ans_bits = 0;
-    auto const counts = group_tools::compression_counts();
-    for (size_t i = 0; i < 178; ++i)
-    {
-        require(counts[i] > 0 && counts[i] <= 1024, "unexpected staging FSE table");
-        auto const frequency = uint32_t(counts[i]);
-        min_ans_bits = std::min(min_ans_bits, 11u - std::bit_width(frequency - 1));
-        max_ans_bits = std::max(max_ans_bits, 11u - (std::bit_width(frequency) - 1));
-    }
+    auto const [min_ans_bits, max_ans_bits] = ChunkCodec::symbol_bit_range();
     // Canonical FSE initializes two symbols without emitting their bits. Both
     // 11-bit final states and the end bit bound the canonical target's size.
     uint64_t const ans_overhead = 2 * 11 + 1;

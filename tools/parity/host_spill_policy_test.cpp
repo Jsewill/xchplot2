@@ -115,7 +115,7 @@ void test_tier_gating()
 
     auto shared = minimal_at(0);
     shared.reuse_fragment_storage = true;
-    shared.host_required -= 2 * kTable8;
+    shared.host_required -= pos2gpu::streaming_table_reuse_bytes(kCap, false);
     auto const reuse = pos2gpu::plan_host_ram_spill(shared);
     check(!reuse.tables.h_frags && !reuse.reclaimable && !reuse.tables.h_t3 && reuse.tables.h_t2_xbits,
           "minimal: reused key and merge buffers cannot also be spilled");
@@ -135,7 +135,7 @@ void test_tier_gating()
 
     auto tiny = tiny_at(0);
     tiny.shared_t3 = true;
-    tiny.host_required -= 2 * kTable8 + kTable4;
+    tiny.host_required -= pos2gpu::streaming_table_reuse_bytes(kCap, true);
     auto const shared_tiny = pos2gpu::plan_host_ram_spill(tiny);
     check(shared_tiny.share_writer_slot && shared_tiny.tables.h_t2_xbits &&
           !shared_tiny.tables.h_t3 && !shared_tiny.tables.h_t1_meta && !shared_tiny.tables.h_t2_meta,

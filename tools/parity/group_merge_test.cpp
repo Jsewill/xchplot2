@@ -5900,18 +5900,30 @@ void replot_group_space()
     FarmingDestination drive; drive.known_device = true;
     // A nearly full k28 migration with no group or member-count overrides.
     // The input allocation and free bytes are measured independently of the
-    // writer's bound and leave only enough room for seven grouped members.
+    // writer's bound and leave only enough room for ten grouped members.
     drive.capacity_bytes = 25578545152ull + 100659200 - 64 * mib - 15111225344ull - 14757056;
     auto plan = [&](bool separate = false)
         { return farming_plan(config, {drive}, 64 * mib, {}, {publication, file_bytes, separate}); };
     auto actual = plan();
-    require(actual.feasible && actual.destinations.front().files == 1 && actual.destinations.front().total_members == 7 &&
-        file_bytes(7) + receipt + staging <= drive.capacity_bytes && file_bytes(8) + receipt + staging > drive.capacity_bytes,
+    require(actual.feasible && actual.destinations.front().files == 1 && actual.destinations.front().total_members == 10 &&
+        file_bytes(10) + receipt + staging <= drive.capacity_bytes && file_bytes(11) + receipt + staging > drive.capacity_bytes,
         "k28 capacity charged each shared group header once per member");
     drive.max_file_bytes = file_bytes(4);
     for (bool separate : {false, true})
     {
         drive.capacity_bytes = file_bytes(4) + file_bytes(3) + 2 * receipt + staging + (separate ? file_bytes(4) : 0);
+        if (separate)
+        {
+            // With no file-count constraint, smaller groups can free
+            // enough staging space for more members on the same drive.
+            config.group_members_override = 0;
+            auto const best = plan(true);
+            require(best.feasible && best.destinations.front().total_members == 9 &&
+                best.destinations.front().files == 9 &&
+                10 * file_bytes(1) + 9 * receipt + staging <= drive.capacity_bytes,
+                "separate output failed to reclaim staging space with smaller groups");
+        }
+        drive.max_groups = 2;
         for (auto fixed : {0, 4})
         {
             config.group_members_override = uint16_t(fixed); auto at = plan(separate);
@@ -5922,6 +5934,7 @@ void replot_group_space()
                 "a grouped layout exceeded its canonical file, receipt or staging bound");
             ++drive.capacity_bytes;
         }
+        drive.max_groups = UINT64_MAX;
     }
     drive.capacity_bytes = 32ull << 30; drive.max_total_members = 7;
     drive.max_file_bytes = file_bytes(4) - 1;

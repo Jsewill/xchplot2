@@ -124,6 +124,13 @@ struct HostRamSpillPlan {
     }
 };
 
+// Minimal parks the key columns in T3 and merges in retired metadata.
+// Tiny/Pinned reuse both metadata tables plus T1's retired key column.
+constexpr uint64_t streaming_table_reuse_bytes(uint64_t cap_entries, bool shared_t3)
+{
+    return cap_entries * (2 * sizeof(uint64_t) + (shared_t3 ? sizeof(uint32_t) : 0));
+}
+
 // Pure: same inputs, same plan, no environment, no allocation, no I/O.
 uint64_t host_bytes_with_drain_slots(uint64_t baseline_bytes, uint64_t cap_entries,
                                    int baseline_slots, int pinned_slots);

@@ -74,8 +74,17 @@ public:
     class Lease
     {
     public:
+        // A parallel host sort can divide its rows after admission. Keep
+        // FIFO order, but let it start alongside an active member digest.
+        struct UpTo { unsigned& lanes; };
+        Lease(CodecScheduler* owner, UpTo request)
+            : Lease(owner, request.lanes, {}, true)
+        { request.lanes = permits_; }
         explicit Lease(CodecScheduler* owner, unsigned permits = 1,
                        std::function<void()> wait_check = {})
+            : Lease(owner, permits, std::move(wait_check), false) {}
+    private:
+        Lease(CodecScheduler* owner, unsigned permits, std::function<void()> wait_check, bool flexible)
             : owner_(owner), previous_(current_), permits_(permits), previous_permits_(current_permits_)
         {
             if (wait_check) wait_check();
@@ -103,7 +112,7 @@ public:
                 else owner_->last_waiter_ = waiter.previous;
             };
             auto ready = [&]
-            { return owner_->first_waiter_ == &waiter && permits_ <= owner_->workers() - owner_->active_; };
+            { return owner_->first_waiter_ == &waiter && (flexible ? 1 : permits_) <= owner_->workers() - owner_->active_; };
             try
             {
                 if (wait_check)
@@ -119,11 +128,13 @@ public:
             }
             catch (...)
             { remove(); lock.unlock(); owner_->compute_.notify_all(); throw; }
+            if (flexible) permits_ = std::min(permits_, owner_->workers() - owner_->active_);
             remove(); owner_->active_ += permits_;
             current_ = owner_;
             current_permits_ = permits_;
             lock.unlock(); owner_->compute_.notify_all();
         }
+    public:
         // Optional preparation uses one idle permit, leaving another for
         // foreground work. A queued codec job or waiter always goes first.
         Lease(CodecScheduler& owner, std::try_to_lock_t, std::function<void()> const& wait_check = {})
@@ -131,7 +142,7 @@ public:
         {
             if (!owner.can_overlap() || owner.threads_.empty()) return;
             std::unique_lock lock(owner.mutex_);
-            auto ready = [&] { return !owner.first_waiter_ && !owner.queued_ && owner.workers() - owner.active_ >= 2; };
+            auto ready = [&] { return owner.idle_locked() >= 2; };
             // A bounded background reader may wait for idle capacity without
             // taking a place ahead of foreground work in the admission queue.
             while (!ready())
@@ -188,6 +199,13 @@ public:
     CodecScheduler& operator=(CodecScheduler const&) = delete;
     unsigned workers() const { return unsigned(jobs_.size()); }
     bool can_overlap() const { return workers() > 1 && !current_; }
+    // A scheduling hint only. The actual work still acquires permits.
+    unsigned idle_workers()
+    {
+        if (!can_overlap() || threads_.empty()) return 0;
+        std::lock_guard lock(mutex_);
+        return idle_locked();
+    }
 
     std::future<void> submit(std::function<void()> operation)
     {
@@ -205,7 +223,29 @@ public:
         jobs_[(first_ + queued_) % jobs_.size()] = std::move(invoke); ++queued_; ++serving_submit_ticket_;
         lock.unlock(); ready_.notify_one(); room_.notify_all(); return future;
     }
+
+    // Each operation borrows the caller's window. Drain all outstanding
+    // ranges on failure, including a failure to submit a later range.
+    template<class Operation>
+    void run_ranges(size_t count, size_t per_task, Operation operation)
+    {
+        group_tools::require(per_task, "invalid codec task size");
+        std::vector<std::future<void>> pending;
+        pending.reserve(count / per_task + (count % per_task != 0));
+        struct Drain
+        {
+            std::vector<std::future<void>>& pending;
+            ~Drain() { for (auto& future : pending) if (future.valid()) future.wait(); }
+        } drain{pending};
+        for (size_t task = 0, begin = 0; begin < count; ++task, begin += per_task)
+        {
+            size_t const end = begin + std::min(per_task, count - begin);
+            pending.push_back(submit([&, task, begin, end] { operation(task, begin, end); }));
+        }
+        for (auto& future : pending) future.get();
+    }
 private:
+    unsigned idle_locked() const { return first_waiter_ || queued_ ? 0 : workers() - active_; }
     void stop()
     {
         { std::lock_guard lock(mutex_); stopping_ = true; }
@@ -240,6 +280,37 @@ private:
     unsigned active_ = 0;
     bool stopping_ = false;
 };
+
+// Generate and transfer callbacks can deliver arbitrary tile lengths.
+// Use the same bounded CPU queue as group encoding, keeping small tiles
+// and nested callbacks on a single permit.
+inline void append_compact_tile(CompactMemberBuilder& builder, std::span<uint64_t const> values,
+    CodecScheduler* scheduler, unsigned threads, CpuTime* cpu = nullptr,
+    std::function<void()> const& check = {})
+{
+    size_t const lanes = scheduler && scheduler->can_overlap() ?
+        std::min<size_t>({scheduler->workers(), threads, values.size() / (256 * 1024)}) : 1;
+    if (lanes < 2)
+    {
+        CodecScheduler::Lease lease(scheduler, 1, check);
+        std::optional<ThreadCpuTimer> timer;
+        if (cpu) timer.emplace(*cpu);
+        builder.append(values);
+        return;
+    }
+    if (check) check();
+    builder.append_parallel(values, lanes, [&](size_t count, auto pack)
+    {
+        std::vector<CpuTime> elapsed(cpu ? count : 0);
+        scheduler->run_ranges(count, 1, [&](size_t task, size_t, size_t)
+        {
+            std::optional<ThreadCpuTimer> timer;
+            if (cpu) timer.emplace(elapsed[task]);
+            pack(task);
+        });
+        for (auto const& time : elapsed) cpu->add(time);
+    });
+}
 
 struct UnencodableChunkSize : std::runtime_error
 {
@@ -336,6 +407,37 @@ class ChunkCodec
 public:
     static uint64_t estimate_base() { return fixed_scratch_bytes(); }
 
+    static std::pair<unsigned, unsigned> symbol_bit_range()
+    {
+        static auto const range = []
+        {
+            std::pair<unsigned, unsigned> result{11, 0};
+            for (unsigned i = 0; i < 178; ++i)
+            {
+                auto const [low, high] = symbol_bit_bounds(uint8_t(i));
+                result.first = std::min(result.first, low);
+                result.second = std::max(result.second, high);
+            }
+            return result;
+        }();
+        return range;
+    }
+
+    // The two final states have 11 bits each. The actual normalized
+    // frequencies bound each transition more tightly than the state width.
+    // Two symbols initialize the states and one end bit closes each stream.
+    // This limits encoded output only. FSE still gets its full scratch bound.
+    static uint64_t canonical_ans_bound(uint64_t symbols, uint64_t chunks = 1)
+    {
+        auto const bits = symbol_bit_range().second;
+        group_tools::require(chunks && chunks <= UINT64_MAX / 30, "fresh group ANS bound overflow");
+        uint64_t const emitted = symbols > 2 * chunks ? symbols - 2 * chunks : 0;
+        // Valid streams each have at least two symbols. Allow seven bits
+        // of independent byte rounding for each chunk.
+        group_tools::require(emitted <= (UINT64_MAX - 30 * chunks) / bits, "fresh group ANS bound overflow");
+        return (emitted * bits + 30 * chunks) / 8;
+    }
+
     // A fresh group can reserve its destination before encoding. Deltas
     // telescope across the member regions, bounding their total unary bits
     // without calculating every quotient. Duplicates only reduce the symbol
@@ -379,14 +481,7 @@ public:
         uint64_t const unary = (previous - start) / threshold;
         group_tools::require(symbols <= (UINT64_MAX - unary) / (k - 7), "fresh group bound overflow");
         uint64_t const bits = symbols * (k - 7) + unary;
-        group_tools::require(symbols <= SIZE_MAX - (symbols >> 7) - 1024,
-                             "fresh group ANS bound overflow");
-        uint64_t ans = POS2_FSE_compressBound(size_t(symbols));
-        // The fixed table emits at most 11 bits per symbol after initializing
-        // two symbols in the states, then writes both states and the end bit.
-        auto const emitted = symbols > 2 ? symbols - 2 : 0;
-        if (emitted <= (UINT64_MAX - 23) / 11)
-            ans = std::min(ans, bytes_for_bits(emitted * 11 + 23));
+        uint64_t const ans = canonical_ans_bound(symbols);
         auto const low = bytes_for_bits(bits), prefix = leb_bytes(ans);
         group_tools::require(ans <= UINT64_MAX - prefix && low <= UINT64_MAX - ans - prefix,
                              "fresh group bound overflow");
@@ -745,17 +840,8 @@ private:
                 ++symbols; total_bits += width;
             });
         reserve(high_, symbols);
-        if (!size_only) grow_low(total_bits, bit_count);
-        previous = visit_deltas(k_, ordinal, old_members, new_members, previous, false,
-            [&](uint64_t delta)
-            {
-                if (size_only)
-                {
-                    high_.data[high_.size++] = uint8_t((delta >> (k_ - 8)) % 178);
-                    bit_count += delta_width(delta);
-                }
-                else append_delta(delta, bit_count);
-            });
+        if (!size_only) resize(low_, bytes_for_bits(total_bits));
+        previous = append_deltas(ordinal, old_members, new_members, previous, size_only, bit_count);
         group_tools::require(high_.size == symbols && bit_count == total_bits, "group codec count mismatch");
         return finish_encode(uint16_t(old_members + new_members.size()), bit_count, previous, size_only);
     }
@@ -806,24 +892,8 @@ private:
         }
         reserve(high_, symbols);
         size_t low_size = bytes_for_bits(total_bits);
-        if (!size_only)
-        {
-            resize(low_, low_size);
-            if (bit_count & 7)
-                low_.data[bit_count >> 3] &= uint8_t((1u << (bit_count & 7)) - 1);
-            for (size_t i = bytes_for_bits(bit_count); i < low_.size; ++i) low_.data[i] = 0;
-        }
-
-        previous = visit_deltas(k_, ordinal, old_members, new_members, previous, false,
-            [&](uint64_t delta)
-            {
-                if (size_only)
-                {
-                    high_.data[high_.size++] = uint8_t((delta >> (k_ - 8)) % 178);
-                    bit_count += delta_width(delta);
-                }
-                else append_delta(delta, bit_count);
-            });
+        if (!size_only) resize(low_, low_size);
+        previous = append_deltas(ordinal, old_members, new_members, previous, size_only, bit_count);
         if (bounded)
         {
             group_tools::require(high_.size <= symbols && bit_count <= total_bits,
@@ -965,16 +1035,16 @@ private:
             auto const fragments = members[i];
             if (validate) group_tools::require(!fragments.empty(), "group member chunk is empty");
             uint64_t prior = 0; bool first = true;
-            for (uint64_t fragment : fragments)
+            fragments.visit(0, fragments.size(), [&](uint64_t fragment)
             {
                 if (validate) group_tools::require(fragment >= start && fragment - start < range &&
                     (first || fragment >= prior), "unsorted or out-of-range group fragment");
                 bool const duplicate = !first && fragment == prior;
                 prior = fragment; first = false;
-                if (duplicate) continue;
+                if (duplicate) return;
                 uint64_t const value = fragment + uint64_t(old_members + i) * range;
                 visit(value - previous); previous = value;
-            }
+            });
         }
         return previous;
     }
@@ -994,10 +1064,45 @@ private:
         else std::memcpy(&word, bytes.data(), bytes.size());
         return word;
     }
-    void append_delta(uint64_t delta, size_t& bit_count)
+    // As in the single-plot writer, accumulate complete low-field words in
+    // registers. An existing chunk can end partway through a byte.
+    uint64_t append_deltas(uint64_t ordinal, uint16_t old_members, MemberRegions members,
+                           uint64_t previous, bool size_only, size_t& bit_count)
     {
-        high_.data[high_.size++] = uint8_t((delta >> (k_ - 8)) % 178);
-        append_low_delta(delta, bit_count);
+        unsigned const low_bits = k_ - 8;
+        uint64_t const mask = (1ull << low_bits) - 1;
+        auto* high = high_.data.get() + high_.size;
+        size_t byte = bit_count / 8;
+        unsigned bits = unsigned(bit_count % 8);
+        uint64_t word = bits && !size_only ? low_.data[byte] & ((1u << bits) - 1) : 0;
+        previous = visit_deltas(k_, ordinal, old_members, members, previous, false,
+            [&](uint64_t delta)
+            {
+                uint64_t const upper = delta >> low_bits;
+                uint64_t const quotient = upper / 178;
+                group_tools::require(quotient + 1 + low_bits <= 64, "unencodable group fragment delta");
+                unsigned const width = unsigned(quotient) + 1 + low_bits;
+                *high++ = uint8_t(upper % 178);
+                if (size_only) { bit_count += width; return; }
+                uint64_t const value = (((1ull << quotient) - 1) << low_bits) | (delta & mask);
+                word |= value << bits;
+                unsigned const remaining = 64 - bits;
+                if (width >= remaining)
+                {
+                    std::memcpy(low_.data.get() + byte, &word, sizeof(word));
+                    byte += sizeof(word);
+                    word = width > remaining ? value >> remaining : 0;
+                    bits = width - remaining;
+                }
+                else bits += width;
+            });
+        high_.size = size_t(high - high_.data.get());
+        if (!size_only)
+        {
+            if (bits) std::memcpy(low_.data.get() + byte, &word, bytes_for_bits(bits));
+            bit_count = byte * 8 + bits;
+        }
+        return previous;
     }
     void grow_low(size_t total_bits, size_t bit_count)
     {
@@ -1357,77 +1462,59 @@ private:
             if (!summary_only || estimate > ChunkCodec::estimate_base()) codecs_[task]->prepare(estimate);
             if (!summary_only) blocks_.push_back({begin, end, {}});
         }
-        std::vector<std::future<void>> pending;
-        pending.reserve(count);
-        struct Drain
+        scheduler_->run_ranges(chunks.size(), per_task, [&](size_t task, size_t begin, size_t end)
         {
-            std::vector<std::future<void>>& pending;
-            ~Drain() { for (auto& future : pending) if (future.valid()) future.wait(); }
-        } drain{pending};
-        for (size_t task = 0, begin = 0; begin < chunks.size(); ++task, begin += per_task)
-        {
-            size_t const end = begin + std::min(per_task, chunks.size() - begin);
-            pending.push_back(scheduler_->submit([&, task, begin, end]
+            CpuTime cpu;
+            struct Observe
             {
-                CpuTime cpu;
-                struct Observe
+                ParallelEncoder& owner; CpuTime& cpu;
+                ~Observe()
                 {
-                    ParallelEncoder& owner; CpuTime& cpu;
-                    ~Observe()
-                    {
-                        if (cpu.measured) owner.cpu_ns_.fetch_add(cpu.nanoseconds, std::memory_order_relaxed);
-                        else owner.cpu_measured_.store(false, std::memory_order_relaxed);
-                    }
-                } observe{*this, cpu};
-                ThreadCpuTimer timing(cpu);
-                auto& codec = *codecs_[task];
-                if (!summary_only) codec.clear_output();
-                for (size_t i = begin; i < end; ++i)
+                    if (cpu.measured) owner.cpu_ns_.fetch_add(cpu.nanoseconds, std::memory_order_relaxed);
+                    else owner.cpu_measured_.store(false, std::memory_order_relaxed);
+                }
+            } observe{*this, cpu};
+            ThreadCpuTimer timing(cpu);
+            auto& codec = *codecs_[task];
+            if (!summary_only) codec.clear_output();
+            for (size_t i = begin; i < end; ++i)
+            {
+                auto const& chunk = chunks[i];
+                if (summary_only)
                 {
-                    auto const& chunk = chunks[i];
-                    if (summary_only)
+                    if (!chunk.old_chunk.empty())
                     {
-                        if (!chunk.old_chunk.empty())
+                        group_tools::require(chunk.old_members && chunk.new_members.empty() && chunk.contributions.empty(),
+                            "invalid encoded summary input");
+                        if (!sizes.empty())
                         {
-                            group_tools::require(chunk.old_members && chunk.new_members.empty() && chunk.contributions.empty(),
-                                "invalid encoded summary input");
-                            if (!sizes.empty())
-                            {
-                                sizes[i] = codec.validate(chunk.ordinal, chunk.old_chunk, chunk.old_members);
-                                continue;
-                            }
-                            auto const result = codec.inspect(chunk.ordinal, chunk.old_chunk, chunk.old_members);
-                            if (inspected.empty()) summaries[i] = result.summary;
-                            else inspected[i] = result;
+                            sizes[i] = codec.validate(chunk.ordinal, chunk.old_chunk, chunk.old_members);
                             continue;
                         }
-                        group_tools::require(sizes.empty() && inspected.empty() && !chunk.old_members && chunk.contributions.empty(),
-                                             "fresh summary has old group input");
-                        summaries[i] = ChunkCodec::fresh_summary(k_, chunk.ordinal, chunk.new_members);
+                        auto const result = codec.inspect(chunk.ordinal, chunk.old_chunk, chunk.old_members);
+                        if (inspected.empty()) summaries[i] = result.summary;
+                        else inspected[i] = result;
                         continue;
                     }
-                    if (chunk.contributions.empty())
-                        sizes[i] = size_only
-                            ? codec.encoded_size(chunk.ordinal, chunk.old_chunk, chunk.old_members, chunk.new_members)
-                            : codec.append_encode(chunk.ordinal, chunk.old_chunk, chunk.old_members, chunk.new_members);
-                    else
-                        sizes[i] = size_only ? codec.joined_size(chunk.ordinal, chunk.contributions, chunk.new_members)
-                            : codec.append_join(chunk.ordinal, chunk.contributions, chunk.new_members);
-                    size_t members = chunk.old_members + chunk.new_members.size();
-                    for (auto const& contribution : chunk.contributions) members += contribution.members;
-                    if (!summaries.empty()) summaries[i] = codec.summary(chunk.ordinal,
-                        uint16_t(members));
+                    group_tools::require(sizes.empty() && inspected.empty() && !chunk.old_members && chunk.contributions.empty(),
+                                         "fresh summary has old group input");
+                    summaries[i] = ChunkCodec::fresh_summary(k_, chunk.ordinal, chunk.new_members);
+                    continue;
                 }
-                if (!summary_only) blocks_[task].bytes = codec.output();
-            }));
-        }
-        std::exception_ptr first;
-        for (auto& future : pending)
-        {
-            try { future.get(); }
-            catch (...) { if (!first) first = std::current_exception(); }
-        }
-        if (first) std::rethrow_exception(first);
+                if (chunk.contributions.empty())
+                    sizes[i] = size_only
+                        ? codec.encoded_size(chunk.ordinal, chunk.old_chunk, chunk.old_members, chunk.new_members)
+                        : codec.append_encode(chunk.ordinal, chunk.old_chunk, chunk.old_members, chunk.new_members);
+                else
+                    sizes[i] = size_only ? codec.joined_size(chunk.ordinal, chunk.contributions, chunk.new_members)
+                        : codec.append_join(chunk.ordinal, chunk.contributions, chunk.new_members);
+                size_t members = chunk.old_members + chunk.new_members.size();
+                for (auto const& contribution : chunk.contributions) members += contribution.members;
+                if (!summaries.empty()) summaries[i] = codec.summary(chunk.ordinal,
+                    uint16_t(members));
+            }
+            if (!summary_only) blocks_[task].bytes = codec.output();
+        });
         if (remote_ && !summary_only && !size_only)
         {
             // Compare the same bounded window, including CPU admission and

@@ -4,6 +4,52 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 15 grouped plotting
+
+For a grouped job, divide the time through the last publication by the
+number of new members. This includes assembly and writing. A group of
+five members produces one file.
+
+These Linux development builds ran the same k28 strength-2 `batch` jobs
+before and after the changes to GPU transfers, recovery hashing and group
+assembly. Each row covers ten members per build. Lower is faster.
+
+| GPU | Build | Groups × members | Before (s/member) | After (s/member) |
+|---|---|---:|---:|---:|
+| RTX 4090 | SYCL | 5 × 2 | 2.71 | 1.80 |
+| RTX 4090 | Native CUDA | 5 × 2 | 2.81 | 1.82 |
+| RTX 3070 | SYCL | 2 × 5 | 14.08 | 8.28 |
+| RX 6700 XT | SYCL | 2 × 5 | 5.04 | 4.62 |
+| Arc B580 | SYCL | 2 × 5 | 6.40 | 6.04 |
+
+Each run used one local GPU with `--tier auto`, compact member storage,
+phase timing and a RAM filesystem. Kernels were warm. CPU plotting,
+remote workers and disk spill were off. The files matched byte for byte
+within each comparison. The Arc repeated the same five-member job in
+two processes to fit the RAM filesystem. The other GPUs wrote all ten
+members in one process.
+
+Both NVIDIA GPUs shared resources with a running farm. The RTX 4090
+used 6 GiB of host RAM and 12 workers as limits. The RTX 3070 used
+26 GiB and 12 workers with a 384 MiB VRAM margin. The Radeon used
+14 GiB and 16 workers, and the Arc used 6 GiB and 10 workers. The Arc
+was idle before the comparison. Background load and group sizes differed.
+Compare builds within a row.
+
+On the RTX 4090, SYCL generation took 12.04 seconds before and 12.03
+seconds after. Time through publication fell from 27.08 to 17.97 seconds.
+The GPU could start the next group while the writer assembled the
+previous one. This is why a generation-only benchmark can miss the gain.
+
+### Multi-group fill
+
+With three groups of three members, `fill` improved from 14.55 to
+8.50 s/member on the RTX 3070 and from 5.55 to 4.79 s/member on the
+Radeon. These were separate fills with fresh identities and the same
+RAM destination limit. Including the final capacity check, total
+command time fell from 147 to 86 seconds and from 56 to 48 seconds,
+respectively. A physical drive can add substantial write and flush time.
+
 ## December 13 RTX 4090 tier comparison
 
 Automatic selection chose Pool. The table shows one SYCL GPU worker

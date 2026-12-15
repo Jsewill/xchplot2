@@ -216,12 +216,13 @@ struct StreamingStats {
 inline uint32_t* s_alloc_pinned_u32(StreamingStats& s, size_t count) { return s.pinned<uint32_t>(count); }
 inline uint64_t* s_alloc_pinned_u64(StreamingStats& s, size_t count) { return s.pinned<uint64_t>(count); }
 
-inline uint64_t read_match_count(uint64_t* device_count, cudaStream_t stream)
+inline uint64_t read_match_count(uint64_t* device_count, cudaStream_t stream, uint64_t* pinned = nullptr)
 {
-    uint64_t count = 0;
-    CHECK(cudaMemcpyAsync(&count, device_count, sizeof(count), cudaMemcpyDeviceToHost, stream));
+    uint64_t local = 0;
+    auto* const count = pinned ? pinned : &local;
+    CHECK(cudaMemcpyAsync(count, device_count, sizeof(*count), cudaMemcpyDeviceToHost, stream));
     CHECK(cudaStreamSynchronize(stream));
-    return count;
+    return *count;
 }
 
 inline void s_free_pinned(StreamingStats& s, void* p)
@@ -812,11 +813,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                           d_t1_index, &t1_temp_bytes, stream));
     end_phase(p_t1);
 
-    // No explicit sync: the next cudaMemcpy (non-async, default stream)
-    // implicitly drains prior stream work before the host reads t1_count.
-    uint64_t t1_count = 0;
-    CHECK(cudaMemcpy(&t1_count, d_count, sizeof(uint64_t),
-                     cudaMemcpyDeviceToHost));
+    // A pageable read can hold up launches on the output thread while
+    // it waits for the match. The count must be ready before the sort.
+    auto* const pinned_count = output ? output->pinned_count : nullptr;
+    auto const t1_count = read_match_count(d_count, stream, pinned_count);
     if (t1_count > cap) throw std::runtime_error("T1 overflow");
     validate_t1_count(t1_count, cfg.k);
 
@@ -871,9 +871,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                           d_sort_scratch, &t2_temp_bytes, stream));
     end_phase(p_t2);
 
-    uint64_t t2_count = 0;
-    CHECK(cudaMemcpy(&t2_count, d_count, sizeof(uint64_t),
-                     cudaMemcpyDeviceToHost));
+    auto const t2_count = read_match_count(d_count, stream, pinned_count);
     if (t2_count > cap) throw std::runtime_error("T2 overflow");
 
     int p_t2_sort = begin_phase("T2 sort");
@@ -957,9 +955,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                           d_sort_scratch, &t3_temp_bytes, stream));
     end_phase(p_t3);
 
-    uint64_t t3_count = 0;
-    CHECK(cudaMemcpy(&t3_count, d_count, sizeof(uint64_t),
-                     cudaMemcpyDeviceToHost));
+    auto const t3_count = read_match_count(d_count, stream, pinned_count);
     if (t3_count > cap) throw std::runtime_error("T3 overflow");
 
     // A dedicated destination enables D2H overlap; the existing evacuation

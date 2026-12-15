@@ -107,13 +107,13 @@ public:
         if (width > 64 - shift) value |= data_[word + 1] << (64 - shift);
         return (packed_base_ & ~uint64_t(8191)) + (value & ((1ull << width) - 1));
     }
-    void copy_to(size_t first, std::span<uint64_t> output) const
+    template<class Emit> void visit(size_t first, size_t count, Emit&& emit) const
     {
-        group_tools::require(first <= count_ && output.size() <= count_ - first, "fragment read outside region");
+        group_tools::require(first <= count_ && count <= count_ - first, "fragment read outside region");
         unsigned const width = unsigned(packed_base_ & 63);
         if (!width)
         {
-            if (!output.empty()) std::copy_n(data_ + first, output.size(), output.data());
+            for (size_t i = 0; i < count; ++i) emit(data_[first + i]);
             return;
         }
         // A word loaded at the first byte covers any 24..34-bit field.
@@ -124,13 +124,18 @@ public:
         uint64_t const mask = (1ull << width) - 1;
         size_t bit = size_t((packed_base_ >> 6) & 63) + first * width;
         size_t i = 0;
-        for (; i + 2 < output.size(); ++i, bit += width)
+        for (; i + 2 < count; ++i, bit += width)
         {
             uint64_t word;
             std::memcpy(&word, reinterpret_cast<uint8_t const*>(data_) + (bit >> 3), sizeof(word));
-            output[i] = prefix | ((word >> (bit & 7)) & mask);
+            emit(prefix | ((word >> (bit & 7)) & mask));
         }
-        for (; i < output.size(); ++i) output[i] = (*this)[first + i];
+        for (; i < count; ++i) emit((*this)[first + i]);
+    }
+    void copy_to(size_t first, std::span<uint64_t> output) const
+    {
+        auto* next = output.data();
+        visit(first, output.size(), [&](uint64_t value) { *next++ = value; });
     }
     // A bounded scratch reader owns these little-endian low-field words until
     // every codec task borrowing the region has joined.
@@ -670,7 +675,7 @@ public:
         // The accumulator writes complete words once and keeps the unwritten
         // tail zero-padded, so the payload needs no initial clearing pass.
         if (member_.packed_words_) member_.packed_.allocate(member_.packed_words_);
-        next_word_ = member_.packed_.get();
+        cursor_.next_word = member_.packed_.get();
         member_.boundaries_.reset(size_t(PlotGroupFile::getChunkCountForK(k)), count);
         member_.boundaries_.set(0, 0);
         if (hash)
@@ -686,66 +691,138 @@ public:
     CompactMemberBuilder& operator=(CompactMemberBuilder&&) = delete;
     void append(std::span<uint64_t const> values)
     {
-        group_tools::require(!finished_ && !failed_ && values.size() <= expected_ - written_,
-                             "packed member count exceeds declaration");
+        check_tile(values);
         try
         {
-            unsigned const width = member_.k_ + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
-            uint64_t const end = 1ull << (2 * member_.k_);
-            uint64_t const mask = (1ull << width) - 1;
-            uint64_t const maximum_delta = uint64_t(72 - member_.k_) * (178ull << (member_.k_ - 8));
-            for (uint64_t value : values)
+            cursor_ = pack(cursor_, values, 1ull << (2 * member_.k_));
+            if (hash_) update_hash(values);
+        }
+        catch (...) { failed_ = true; throw; }
+    }
+
+    // One lane can extend the canonical SHA prefix while the others
+    // pack independent whole words in the existing member allocation.
+    template<class Run>
+    void append_parallel(std::span<uint64_t const> values, size_t lanes, Run run)
+    {
+        if (lanes < 2 || values.empty()) return append(values);
+        check_tile(values);
+        try
+        {
+            size_t const workers = lanes - bool(hash_);
+            size_t const prefix = cursor_.written % 64;
+            size_t const blocks = (prefix + values.size() + 63) / 64;
+            size_t const stride = 64 * (blocks / workers + (blocks % workers != 0));
+            size_t const tasks = (prefix + values.size() - 1) / stride + 1;
+            auto stop = [&](size_t task) { return std::min(values.size(), (task + 1) * stride - prefix); };
+
+            // Check the cuts before writing. Each lane may set boundaries
+            // only above its predecessor's last chunk and through its own
+            // last chunk, even if a producer delivers an unsorted interior.
+            uint64_t const limit = 1ull << (2 * member_.k_);
+            uint64_t previous = cursor_.previous;
+            for (size_t task = 0; task < tasks; ++task)
             {
-                group_tools::require(value < end && (!written_ || value >= previous_),
-                                     "empty, unsorted or out-of-range incoming member");
-                size_t const chunk = size_t(value >> width);
-                if (written_ && chunk == chunk_ && value - previous_ >= maximum_delta)
-                    member_.validated_deltas_ = false;
-                while (chunk_ < chunk) member_.boundaries_.set(++chunk_, written_);
-                uint64_t const low = value & mask;
-                packed_word_ |= low << packed_bits_;
-                unsigned const remaining = 64 - packed_bits_;
-                if (width >= remaining)
+                uint64_t const last = values[stop(task) - 1];
+                group_tools::require(last >= previous && last < limit, "empty, unsorted or out-of-range incoming member");
+                previous = last;
+            }
+            Cursor tail;
+            std::atomic<bool> wide{cursor_.wide_delta};
+            run(tasks + bool(hash_), [&](size_t job)
+            {
+                if (hash_ && !job) return update_hash(values);
+                size_t const task = job - bool(hash_);
+                size_t const first = task ? stop(task - 1) : 0;
+                size_t const end = stop(task);
+                auto cursor = cursor_;
+                if (first)
                 {
-                    *next_word_++ = packed_word_;
-                    packed_word_ = width > remaining ? low >> remaining : 0;
-                    packed_bits_ = width - remaining;
+                    unsigned const width = member_.k_ + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
+                    cursor.written += first;
+                    cursor.previous = values[first - 1];
+                    cursor.chunk = size_t(cursor.previous >> width);
+                    cursor.next_word += (first * width + cursor.packed_bits) / 64;
+                    cursor.packed_bits = 0;
+                    cursor.packed_word = 0;
                 }
-                else packed_bits_ += width;
-                previous_ = value;
-                ++written_;
-            }
-            if (hash_)
-            {
-                group_tools::require(values.size() <= SIZE_MAX / sizeof(uint64_t) &&
-                    pos2_sha256_state_update(hash_state_.get(), reinterpret_cast<uint8_t const*>(values.data()),
-                        values.size_bytes()) == POS2_OK, "cannot hash incoming member fragments");
-            }
+                cursor = pack(cursor, values.subspan(first, end - first), values[end - 1] + 1);
+                if (cursor.wide_delta) wide.store(true, std::memory_order_relaxed);
+                if (end == values.size()) tail = cursor;
+            });
+            cursor_ = tail;
+            cursor_.wide_delta = wide.load(std::memory_order_relaxed);
         }
         catch (...) { failed_ = true; throw; }
     }
     Member finish()
     {
-        group_tools::require(!finished_ && !failed_ && written_ == expected_, "incomplete packed member");
+        group_tools::require(!finished_ && !failed_ && cursor_.written == expected_, "incomplete packed member");
         size_t const chunks = size_t(PlotGroupFile::getChunkCountForK(member_.k_));
-        while (chunk_ < chunks) member_.boundaries_.set(++chunk_, written_);
+        while (cursor_.chunk < chunks) member_.boundaries_.set(++cursor_.chunk, cursor_.written);
         member_.identify();
         if (hash_)
         {
             hash_->commit(member_.id_, std::move(hash_state_));
             hash_ = nullptr;
         }
-        if (packed_bits_) *next_word_ = packed_word_;
+        member_.validated_deltas_ = !cursor_.wide_delta;
+        if (cursor_.packed_bits) *cursor_.next_word = cursor_.packed_word;
         finished_ = true;
         return std::move(member_);
     }
 private:
     Member member_;
-    size_t expected_, written_ = 0, chunk_ = 0;
-    uint64_t previous_ = 0;
-    uint64_t* next_word_ = nullptr;
-    uint64_t packed_word_ = 0;
-    unsigned packed_bits_ = 0;
+    size_t expected_;
+    struct Cursor
+    {
+        size_t written = 0, chunk = 0;
+        uint64_t previous = 0;
+        uint64_t* next_word = nullptr;
+        uint64_t packed_word = 0;
+        unsigned packed_bits = 0;
+        bool wide_delta = false;
+    } cursor_;
+
+    void check_tile(std::span<uint64_t const> values) const
+    {
+        group_tools::require(!finished_ && !failed_ && values.size() <= expected_ - cursor_.written,
+                             "packed member count exceeds declaration");
+    }
+    void update_hash(std::span<uint64_t const> values)
+    {
+        group_tools::require(values.size() <= SIZE_MAX / sizeof(uint64_t) &&
+            pos2_sha256_state_update(hash_state_.get(), reinterpret_cast<uint8_t const*>(values.data()),
+                values.size_bytes()) == POS2_OK, "cannot hash incoming member fragments");
+    }
+    Cursor pack(Cursor cursor, std::span<uint64_t const> values, uint64_t end)
+    {
+        unsigned const width = member_.k_ + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
+        uint64_t const mask = (1ull << width) - 1;
+        uint64_t const maximum_delta = uint64_t(72 - member_.k_) * (178ull << (member_.k_ - 8));
+        for (uint64_t value : values)
+        {
+            group_tools::require(value < end && (!cursor.written || value >= cursor.previous),
+                                 "empty, unsorted or out-of-range incoming member");
+            size_t const chunk = size_t(value >> width);
+            if (cursor.written && chunk == cursor.chunk && value - cursor.previous >= maximum_delta)
+                cursor.wide_delta = true;
+            while (cursor.chunk < chunk) member_.boundaries_.set(++cursor.chunk, cursor.written);
+            uint64_t const low = value & mask;
+            cursor.packed_word |= low << cursor.packed_bits;
+            unsigned const remaining = 64 - cursor.packed_bits;
+            if (width >= remaining)
+            {
+                *cursor.next_word++ = cursor.packed_word;
+                cursor.packed_word = width > remaining ? low >> remaining : 0;
+                cursor.packed_bits = width - remaining;
+            }
+            else cursor.packed_bits += width;
+            cursor.previous = value;
+            ++cursor.written;
+        }
+        return cursor;
+    }
     bool finished_ = false, failed_ = false;
     MemberBatchHash* hash_ = nullptr;
     MemberBatchHash::State hash_state_;

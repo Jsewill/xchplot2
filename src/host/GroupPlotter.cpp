@@ -1518,28 +1518,45 @@ struct GpuCompactOutput
     uint64_t count_bound, storage_bound, received = 0;
     group_grow::MemberBatchHash* hash;
     std::shared_ptr<group_grow::CodecScheduler> cpu_scheduler;
+    unsigned threads;
     std::optional<group_grow::CompactMemberBuilder> builder;
     std::optional<group_grow::CompactMemberReceiver> receiver;
     uint64_t packed_received = 0, packed_count = 0;
     std::optional<group_grow::Member> member;
     std::shared_future<uint64_t> ready;
+    std::future<void> previous_hash;
     group_grow::CpuTime compact_cpu;
 
     GpuCompactOutput(Identity const& identity, uint16_t index_, bool profile_,
-                     group_grow::MemberBatchHash* hash_, std::shared_ptr<group_grow::CodecScheduler> scheduler)
+                     group_grow::MemberBatchHash* hash_, std::shared_ptr<group_grow::CodecScheduler> scheduler,
+                     unsigned threads_)
         : k(uint8_t(identity.params.get_k())), index(index_), profile(profile_),
           count_bound(fragment_bound(identity.params) / sizeof(uint64_t)),
           storage_bound(group_grow::Member::compact_bytes(k, size_t(count_bound))), hash(hash_),
-          cpu_scheduler(std::move(scheduler)) {}
-    ~GpuCompactOutput() { if (ready.valid()) ready.wait(); }
+          cpu_scheduler(std::move(scheduler)), threads(threads_) {}
+    ~GpuCompactOutput()
+    {
+        if (ready.valid()) ready.wait();
+        if (previous_hash.valid()) previous_hash.wait();
+    }
+    // On the critical path the recovery hash would unpack the entire
+    // member again. Give it one raw-input lane alongside the packers.
+    // Keep the narrower device transfer when another generation hides it.
+    static constexpr unsigned packing_lanes = 4;
+    static bool parallel_hash(Arguments const& args, unsigned k, unsigned threads)
+    {
+        return k == 28 && args.generation_overlap_auto && !args.protected_resources && threads >= packing_lanes;
+    }
+    bool prefer_host_packing(Arguments const& args) const
+    {
+        return hash && parallel_hash(args, k, threads) && cpu_scheduler && cpu_scheduler->idle_workers() >= packing_lanes;
+    }
     void consume(std::span<uint64_t const> tile, uint64_t total)
     {
-        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
-        std::optional<group_grow::ThreadCpuTimer> timing;
-        if (profile) timing.emplace(compact_cpu);
+        if (previous_hash.valid()) previous_hash.get();
         require(!member && !receiver && total <= count_bound, "GPU member count exceeds admitted compact bound");
         if (!builder) builder.emplace(k, size_t(total), hash);
-        builder->append(tile);
+        group_grow::append_compact_tile(*builder, tile, cpu_scheduler.get(), threads, profile ? &compact_cpu : nullptr);
         received = sum(received, tile.size());
         if (received == total)
         {
@@ -1549,8 +1566,9 @@ struct GpuCompactOutput
             builder.reset();
         }
     }
-    void consume_packed(group_grow::PackedFragmentTile const& tile, uint64_t total)
+    void consume(group_grow::PackedFragmentTile const& tile, uint64_t total)
     {
+        if (previous_hash.valid()) previous_hash.get();
         group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
         std::optional<group_grow::ThreadCpuTimer> timing;
         if (profile) timing.emplace(compact_cpu);
@@ -2473,8 +2491,11 @@ struct Backend
             options.tier = args.tier;
             options.max_vram_bytes = args.protected_gpu_bytes;
             options.host_threads = cpu_threads(args);
-            options.reserve_host_threads = [this](unsigned threads)
-            { return std::make_shared<group_grow::CodecScheduler::Lease>(cpu_scheduler.get(), threads); };
+            options.reserve_host_threads = [this](unsigned& threads)
+            {
+                using Lease = group_grow::CodecScheduler::Lease;
+                return std::make_shared<Lease>(cpu_scheduler.get(), Lease::UpTo{threads});
+            };
             options.member_overlap = args.generation_overlap && args.member_storage == "compact";
             options.preserve_match_scratch = args.generation_overlap_auto;
             options.compact_transfer = args.member_storage == "compact";
@@ -2604,7 +2625,8 @@ struct Backend
     }
     group_grow::Member generate(Identity const& identity, uint16_t index,
                                 Arguments const& args, MemberLease* lease,
-                                group_grow::MemberBatchHash* hash, unsigned lanes = 0)
+                                group_grow::MemberBatchHash* hash, unsigned lanes = 0,
+                                std::future<void>* previous_hash = nullptr)
     {
         check_cancel(args);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -2616,10 +2638,16 @@ struct Backend
             auto const plot_id = identity.params.get_plot_params_for_index(index).get_plot_id().data();
             if (args.member_storage == "compact")
             {
-                GpuCompactOutput output(identity, index, gpu->profile_enabled(), hash, cpu_scheduler);
-                auto const count = gpu->compact_transfer_available() ?
-                    gpu->generate_packed_into(plot_id, [&](auto const& tile, uint64_t total) { output.consume_packed(tile, total); }) :
-                    gpu->generate_into(plot_id, [&](auto tile, uint64_t total) { output.consume(tile, total); });
+                GpuCompactOutput output(identity, index, gpu->profile_enabled(), hash, cpu_scheduler, cpu_threads(args));
+                auto const consume = [&](auto const& tile, uint64_t total)
+                {
+                    // The prior prefix is needed only at the first tile.
+                    // Join before acquiring a codec permit or touching the hash.
+                    if (previous_hash && previous_hash->valid()) previous_hash->get();
+                    output.consume(tile, total);
+                };
+                auto const count = gpu->compact_transfer_available() && !output.prefer_host_packing(args) ?
+                    gpu->generate_packed_into(plot_id, consume) : gpu->generate_into(plot_id, consume);
                 auto member = output.take(count);
                 report_compact_cpu(index, output.compact_cpu, output.profile);
                 return member;
@@ -2633,6 +2661,7 @@ struct Backend
         }
 #else
         (void)lease;
+        (void)previous_hash;
 #endif
         return generate_cpu(identity, index, args, lanes, [&](auto& buckets, auto const& check, auto without_compute)
         {
@@ -2647,8 +2676,8 @@ struct Backend
                     {
                         without_compute([&]
                         {
-                            group_grow::CodecScheduler::Lease compute(cpu_scheduler.get(), 1, check);
-                            member.append(values);
+                            group_grow::append_compact_tile(member, values, cpu_scheduler.get(),
+                                lanes ? lanes : cpu_threads(args), nullptr, check);
                         });
                     });
                     return member.finish();
@@ -3388,18 +3417,20 @@ struct Producer
 
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     std::unique_ptr<GpuCompactOutput> generate_pending(uint16_t index, uint64_t retained,
-                                                   group_grow::MemberBatchHash* hash, bool borrowed_output)
+        group_grow::MemberBatchHash* hash, bool borrowed_output, bool last, std::future<void>& previous_hash)
     {
         require(fits(index, retained), "member producer exceeds --max-host-ram or available host memory");
-        auto pending = std::make_unique<GpuCompactOutput>(identity, index, backend.gpu->profile_enabled(), hash, backend.cpu_scheduler);
+        auto pending = std::make_unique<GpuCompactOutput>(identity, index, backend.gpu->profile_enabled(),
+            hash, backend.cpu_scheduler, backend.cpu_threads(args));
+        pending->previous_hash = std::move(previous_hash);
         auto const plot_id = identity.params.get_plot_params_for_index(index).get_plot_id().data();
         auto* const state = pending.get();
         if (borrowed_output)
             pending->ready = backend.gpu->generate_borrowed_into_async(plot_id,
                 [state](std::span<uint64_t const> fragments) { state->consume(fragments, fragments.size()); }, [] {});
-        else if (backend.gpu->packed_overlap_available())
+        else if (backend.gpu->packed_overlap_available() && !(last && pending->prefer_host_packing(args)))
             pending->ready = backend.gpu->generate_packed_into_async(plot_id,
-                [state](group_grow::PackedFragmentTile const& tile, uint64_t total) { state->consume_packed(tile, total); });
+                [state](group_grow::PackedFragmentTile const& tile, uint64_t total) { state->consume(tile, total); });
         else
             pending->ready = backend.gpu->generate_into_async(plot_id,
                 [state](std::span<uint64_t const> tile, uint64_t total) { state->consume(tile, total); });
@@ -3449,7 +3480,7 @@ struct Producer
     size_t fill(std::vector<group_grow::Member>& values, uint16_t first, size_t wanted,
                 uint64_t other_retained, group_grow::MemberBatchHash* hash, MemberLease* lease,
                 std::string const& progress, std::function<bool()> const& stop = {}, bool resident_input = false,
-                group_grow::WorkerGenerationWindow other_work = {})
+                group_grow::WorkerGenerationWindow other_work = {}, size_t hash_first = 0)
     {
         fill_stop = FillStop::full;
         size_t const before = values.size();
@@ -3491,6 +3522,16 @@ struct Producer
             void finish() { if (ready.valid()) ready.get(); }
             ~PendingHash() { if (ready.valid()) ready.wait(); }
         } digest;
+        auto hash_member = [&](uint16_t index)
+        {
+            digest.ready = backend.cpu_scheduler->submit([this, hash, index, member = values.back().view()]
+            {
+                group_grow::ConstructionTiming timing;
+                hash->append(member, [this] { check_cancel(args); });
+                timing.finish("member_hash", identity.params.get_plot_group_id(), identity.params.get_meta_group(),
+                              target, index, 1);
+            });
+        };
         bool considered_borrowed = false;
         auto admit_borrowed = [&](size_t remaining, uint64_t retained, uint64_t pending_allocation)
         {
@@ -3581,15 +3622,22 @@ struct Producer
                 continue;
             }
             bool const overlap_output = backend.gpu && (backend.gpu->member_overlap_available() || borrowed.gpu);
+            // An immutable first member may have been prefetched while the
+            // writer finished. Start its hash only once a successor fits.
+            // Short staging prefixes intentionally excluded from the hash
+            // must stay excluded.
+            if (count == before && before == 1 && !hash_first && hash && backend.gpu &&
+                !digest.ready.valid() && !hash->size() && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap())
+                hash_member(first);
             bool const overlap_hash = !overlap_output && backend.gpu && hash && args.member_storage == "compact" &&
                 backend.generation_overlap && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap() &&
-                wanted - before > 1;
-            if (!overlap_hash) digest.finish();
+                (wanted - before > 1 || digest.ready.valid());
+            if (!overlap_hash && !overlap_output) digest.finish();
             if (overlap_output)
             {
                 bool const overlaps = pending &&
                     pending->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-                auto next = generate_pending(index, retained, hash, borrowed.gpu != nullptr);
+                auto next = generate_pending(index, retained, hash, borrowed.gpu != nullptr, count + 1 == wanted, digest.ready);
                 finish_pending();
                 pending = std::move(next);
                 if (overlaps) ++overlap_members;
@@ -3598,17 +3646,17 @@ struct Producer
             {
                 bool const overlaps = digest.ready.valid() &&
                     digest.ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+                // No later generation can hide a separate digest. Hash the
+                // last member as it arrives, alongside the compact writers.
+                bool const inline_hash = count + 1 == wanted &&
+                    GpuCompactOutput::parallel_hash(args, identity.params.get_k(), backend.cpu_threads(args));
                 group_grow::Member next;
-                if (!generate_at_current_tier(index, [&] { next = generate(index, retained); })) continue;
+                if (!generate_at_current_tier(index, [&] {
+                    next = generate(index, retained, nullptr, inline_hash ? hash : nullptr, inline_hash ? &digest.ready : nullptr);
+                })) continue;
                 digest.finish();
                 values.push_back(std::move(next));
-                digest.ready = backend.cpu_scheduler->submit([this, hash, index, member = values.back().view()]
-                {
-                    group_grow::ConstructionTiming timing;
-                    hash->append(member, [this] { check_cancel(args); });
-                    timing.finish("member_hash", identity.params.get_plot_group_id(), identity.params.get_meta_group(),
-                                  target, index, 1);
-                });
+                if (!inline_hash) hash_member(index);
                 if (overlaps) ++overlap_members;
             }
             else
@@ -3826,7 +3874,7 @@ struct Producer
         return true;
     }
     group_grow::Member generate(uint16_t index, uint64_t retained, MemberLease* lease = nullptr,
-                                group_grow::MemberBatchHash* hash = nullptr)
+                                group_grow::MemberBatchHash* hash = nullptr, std::future<void>* previous_hash = nullptr)
     {
         backend.initialize(args, identity, fixed, fixture != nullptr);
         group_grow::Member values;
@@ -3850,7 +3898,7 @@ struct Producer
             uint64_t const already_resident = backend.retained();
             require(!available || predicted <= already_resident || predicted - already_resident <= *available,
                     "available host memory is below the producer generation model");
-            values = backend.generate(identity, index, args, lease, hash, cpu_lanes);
+            values = backend.generate(identity, index, args, lease, hash, cpu_lanes, previous_hash);
         }
         generation_peak = std::max(generation_peak, predicted);
         if (args.member_storage == "compact" && !values.compact())
@@ -3982,8 +4030,18 @@ size_t prefetch_group(GroupPrefetch& batch, Producer& producer, Identity const& 
     size_t added = 0;
     if (batch.members.size() < batch.hash_first)
         added = producer.fill(batch.members, 0, batch.hash_first, retained, nullptr, nullptr, progress, stop);
+    else if (batch.members.empty() && capacity > 1 && batch.hash && producer.backend.mode == "gpu" &&
+             producer.args.generation_overlap_auto && !producer.args.protected_resources &&
+             producer.backend.cpu_scheduler && producer.backend.cpu_scheduler->can_overlap())
+    {
+        // A short write often finishes during the first generation.
+        // Hand the sealed member back immediately. The next generation
+        // can hide its digest, or the engine can hash a singleton itself.
+        added = producer.fill(batch.members, 0, 1, retained, nullptr, nullptr, progress, stop);
+    }
     if (batch.members.size() >= batch.hash_first)
-        added += producer.fill(batch.members, 0, capacity, retained, batch.hash.get(), nullptr, progress, stop);
+        added += producer.fill(batch.members, 0, capacity, retained, batch.hash.get(), nullptr, progress, stop,
+                               false, {}, batch.hash_first);
     if (batch.members.empty()) batch.clear();
     return added;
 }
@@ -5985,9 +6043,8 @@ uint16_t external_batch_size(ExternalBatchHistory& history,
     return history.selected;
 }
 
-// Sum the existing fresh-chunk bound before any members are generated. The
-// pinned FSE bound is n + floor(n/128) plus a fixed per-chunk overhead. Summing
-// its variable part once is conservative; low-bit rounding is per chunk.
+// Sum the fresh-chunk bounds before generation. Allow independent byte
+// rounding for each chunk in both the FSE and low-bit streams.
 uint64_t canonical_bound(Identity const& identity, uint16_t members)
 {
     require(members, "canonical bound requires a member");
@@ -5997,7 +6054,7 @@ uint64_t canonical_bound(Identity const& identity, uint16_t members)
     uint64_t const unary = (product(members, 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS)) - 1) /
         (178ull << (k - 8));
     uint64_t const bits = sum(product(symbols, k - 7), product(chunks, unary));
-    uint64_t const ans = sum(sum(symbols, symbols / 128), product(chunks, POS2_FSE_compressBound(0)));
+    uint64_t const ans = group_grow::ChunkCodec::canonical_ans_bound(symbols, chunks);
     return sum(sizeof(group_grow::Header) + identity.memo.size(),
         sum(sum(bits / 8 + chunks, ans), product(chunks, 18)));
 }
@@ -20402,6 +20459,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool select_merged = false;
         bool recycle_members = false;
         bool finish_with_members = false;
+        bool writing_full_batch = false;
         std::atomic<bool> resident_packing{false};
         bool packing() const
         { return work == Work::finish || resident_packing.load(std::memory_order_acquire); }
@@ -23381,6 +23439,13 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 group_prefetch_enabled(args, *backend) && backend->mode == "gpu")) &&
             std::all_of(task->members.begin(), task->members.end(), [](auto const& member) { return member.compact(); });
         bool const forward = d.engine->is_staging();
+        // A fixed output already owns every member. It cannot request more
+        // generation while the writer sizes, encodes and commits the file.
+        // Record this before submission so prefetch never reads mutable
+        // writer state. Capacity fills need a confirmed extent below.
+        task->writing_full_batch = !farm && backend->mode == "gpu" && args.io_overlap &&
+            !args.protected_resources && d.engine->incremental && task->work == Work::append &&
+            !d.metrics.members && !d.needs_resume && task->members.size() == d.maximum;
         bool const complete_batch = terminal && d.metrics.members + task->members.size() == d.maximum;
         d.engine->consumed(task->recycle_members ? std::function<void(uint64_t)>([task, &wake, forward, complete_batch](uint64_t first)
             {
@@ -23393,7 +23458,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 wake.notify();
             }) : std::function<void(uint64_t)>{});
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
-        if (farm && farm->state.capacity_fill && backend->mode == "pool" && d.engine->incremental &&
+        if (farm && farm->state.capacity_fill && d.engine->incremental &&
+            (backend->mode == "pool" || (backend->mode == "gpu" && !args.protected_resources && !args.replot)) &&
             (!scratch_pool || (d.output_reserved && !d.scratch && !d.engine->external && farm->all_replicas &&
                 !args.replot && !args.protected_resources && !can_lend_output(d.owner))) &&
             !d.guard && !d.metrics.members && !d.metrics.recovered && !d.needs_resume && task->work == Work::append &&
@@ -23567,6 +23633,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 // quota is shared by both files, including this accepted peak.
                 auto const room = successor_room(d, predecessor_bytes);
                 if (rollover_output_bytes > std::min(room, d.capacity_limit)) return false;
+            }
+            if (ram_rollover && backend->mode == "pool")
+            {
                 auto client = backend->acquire_pool_client();
                 auto const k = identity.params.get_k(), strength = identity.params.get_strength();
                 immediate_remote = bool(backend->private_schedule);
@@ -23634,7 +23703,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto const packing = std::find_if(destinations.begin(), destinations.end(), [&](auto const& other)
         {
             return other->writer == d.writer && other->ready.valid() && other->pending &&
-                ((ram_rollover && other.get() == &d) || other->pending->packing());
+                ((ram_rollover && other.get() == &d) || other->pending->packing() || other->pending->writing_full_batch);
         });
         if (packing == destinations.end() || backend->different_gpu_shape(identity)) return false;
         if (std::any_of(destinations.begin(), destinations.end(), [](auto const& other)
@@ -23687,7 +23756,15 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             auto const writing_ram = devices[d.owner].ram_backed ? predecessor_bytes : 0;
             auto const host_ram = available.value_or(UINT64_MAX);
             auto const receiver_room = host_ram - std::min(host_ram, writing_ram);
-            if (cap != maximum || (writing_ram && !available) || pool_receive > receiver_room) return false;
+            if (cap != maximum || (writing_ram && !available)) return false;
+            if (backend->mode == "gpu")
+            {
+                // The current file and a local producer can grow together.
+                // Include the last generation and all preceding compact slots.
+                auto const growth = generation - backend->retained();
+                if (sum(growth, product(cap - 1, member_storage_bound(args, identity))) > receiver_room) return false;
+            }
+            else if (pool_receive > receiver_room) return false;
             if (scratch_pool)
             {
                 // The receiver holds RAM only. Count the current file's
@@ -23697,7 +23774,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             }
             // The mixed receive may be stopped by publication itself. Its
             // validated prefix can go straight to the ordinary writer hash.
-            if (!immediate_remote && cpu_scheduler->can_overlap())
+            if (backend->mode == "pool" && !immediate_remote && cpu_scheduler->can_overlap())
             {
                 auto const bytes = producer.pool_hash_bytes(cap, pool_receive, held);
                 if (bytes <= receiver_room - pool_receive) hash_bytes = bytes;
@@ -23807,6 +23884,14 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             return false;
         }
         if (initial) { prefetched.metadata_bytes = batch_metadata(cap); fixed = sum(fixed, prefetched.metadata_bytes); }
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+        if (ram_rollover)
+        {
+            prefetched.ram_rollover = true;
+            prefetched.rollover_output_bytes = rollover_output_bytes;
+            d.pending->admitted_write_due = d.pending->write_due.exchange(0, std::memory_order_relaxed);
+        }
+#endif
         (*packing)->prefetch_wait_reason = fill_wait_reason(producer.fill_stop);
         d.metrics.generated_members = sum(d.metrics.generated_members, generated);
         ++total.drive_overlap_batches; ++total.generation_overlap_batches;
@@ -25687,7 +25772,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         }
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
         if (!progress && !metadata_waiting && farm && farm->state.capacity_fill &&
-            backend->mode == "pool" && prefetched.members.empty() && !pool_prefetch.ready.valid())
+            (backend->mode == "pool" || backend->mode == "gpu") && prefetched.members.empty() && !pool_prefetch.ready.valid())
         {
             // Every foreground receiver and ordinary prefetch has had its turn.
             // A writer without an admissible next input leaves its slots free.

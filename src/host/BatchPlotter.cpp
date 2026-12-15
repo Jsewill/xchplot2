@@ -1303,8 +1303,7 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
         // and the retired T1 key buffer for the X-bits partition.
         inputs.shared_t3 = inputs.tier_tiny;
         inputs.reuse_fragment_storage = !inputs.tier_tiny;
-        inputs.host_required -= inputs.cap_entries * 2 * sizeof(uint64_t);
-        if (inputs.shared_t3) inputs.host_required -= inputs.cap_entries * sizeof(uint32_t);
+        inputs.host_required -= streaming_table_reuse_bytes(inputs.cap_entries, inputs.shared_t3);
     }
     auto const slots = plot_runtime_options().drain_slots;
     inputs.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
