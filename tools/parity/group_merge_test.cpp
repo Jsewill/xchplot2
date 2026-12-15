@@ -6728,7 +6728,10 @@ void farming_compatibility_format(fs::path const& root)
         d.layout = farm.estimate.destinations.front();
         auto report = FarmingStandbyReport(farm);
         auto const& disk = report.disks.at(0);
-        require(disk.current.quiet == 0.875L && disk.forecast.quiet == 0.75L &&
+        // The seven-bit forecast leaves 128 mutually exclusive indices.
+        // They occupy eight of sixteen windows now, and all eight later.
+        require(d.layout.files == 128 && disk.current.quiet == 0.5L && disk.forecast.quiet == 0 &&
+            report.summary().find("1 group lookup per storage resource") != std::string::npos &&
             report.strength_comparison().find("strength 3") != std::string::npos && c.strength == 2,
             "standby report lost the forecast filter or changed the requested strength");
         DashboardFrame frame;
@@ -6736,6 +6739,13 @@ void farming_compatibility_format(fs::path const& root)
         require(frame.rows[DashboardFrame::farm].size() == 2 &&
             frame.rows[DashboardFrame::farm][0].detail == report.summary(),
             "farm view omitted the policy or requested strength comparison");
+        c.group_members_override = 633;
+        farm.estimate = farming_plan(c, {d.storage});
+        d.layout = farm.estimate.destinations.front();
+        auto const fixed = FarmingStandbyReport(farm).disks.at(0);
+        require(d.layout.files == 32 && fixed.current.quiet == 0.875L && fixed.forecast.quiet == 0.75L,
+            "standby report ignored a fixed group size");
+        c.group_members_override = 0;
         d.storage.capacity_bytes = 2000000000000ull;
         c.objective = FarmingObjective::latency;
         d.layout = farming_plan(c, {d.storage}).destinations.front();
