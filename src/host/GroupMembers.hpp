@@ -4,6 +4,7 @@
 #include "host/GroupPacked.hpp"
 #include "pos2_keygen.h"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -874,6 +875,13 @@ public:
     }
     void append(PackedFragmentTile const& tile)
     {
+        append_parallel(tile, 1, [](size_t, auto copy) { copy(0); });
+    }
+    // The transfer buffer is borrowed until run returns. Validate the tile
+    // before splitting it, and advance the digest only after every copy joins.
+    template<class Run>
+    void append_parallel(PackedFragmentTile const& tile, size_t lanes, Run run)
+    {
         group_tools::require(!finished_ && !failed_, "packed transfer is already finished or failed");
         try
         {
@@ -904,7 +912,17 @@ public:
             group_tools::require(tile.boundaries.empty() && !tile.validation.checked_count && !tile.validation.flags &&
                 tile.words.size() <= member_.packed_words_ - written_, "invalid packed transfer payload tile");
             if (!tile.words.empty())
-                std::copy(tile.words.begin(), tile.words.end(), member_.packed_.get() + written_);
+            {
+                size_t const count = std::clamp(lanes, size_t(1), tile.words.size());
+                size_t const stride = tile.words.size() / count;
+                run(count, [&](size_t task)
+                {
+                    size_t const first = task * stride;
+                    size_t const end = task + 1 == count ? tile.words.size() : first + stride;
+                    auto const words = tile.words.subspan(first, end - first);
+                    std::copy(words.begin(), words.end(), member_.packed_.get() + written_ + first);
+                });
+            }
             written_ += tile.words.size();
             if (hash_)
             {

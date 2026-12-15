@@ -816,6 +816,21 @@ inline int inspect_publication_fd(int fd, Stat* out, FileUse use = FileUse::grou
 #endif
 }
 
+// Only advise away complete pages after the checkpoint is durable. A page
+// spanning a boundary can still contain input or the next append.
+inline void release_clean(int fd, uint64_t begin, uint64_t end, uint64_t alignment)
+{
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (!alignment || begin >= end) return;
+    uint64_t const remainder = begin % alignment;
+    if (remainder) begin += std::min(end - begin, alignment - remainder);
+    end -= end % alignment;
+    if (begin < end) (void)::posix_fadvise(fd, Offset(begin), Offset(end - begin), POSIX_FADV_DONTNEED);
+#else
+    (void)fd; (void)begin; (void)end; (void)alignment;
+#endif
+}
+
 // Own the descriptor through both operations. A failed close can also report
 // delayed I/O errors, and must never be retried on a possibly reused fd.
 inline void sync_and_close(int fd, fs::path const& path, char const* description, FileUse use = FileUse::group)

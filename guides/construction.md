@@ -116,7 +116,7 @@ When you request external construction for a new job, `plan` and `fill` check
 that the scratch directories exist and that any destination used for scratch
 matches the selected media policy.
 
-### Read and write across independent drives
+### Overlap scratch reads and output writes
 
 With I/O overlap enabled, external construction can use several independent
 HDDs for one plot. The planner leaves drives available for other simultaneous
@@ -138,13 +138,20 @@ an intermediate scratch read and rewrite.
 Partitions and alternate paths to one drive share its bandwidth. Resuming a
 plot uses the scratch locations and capacities saved in its checkpoint.
 
-The external packer copies adjacent encoded chunks together and appends their
-lengths to the group index in batches. On Linux, an independent output HDD
-can start writing completed ranges while the plotter prepares the next chunks.
-The packer aligns these writes to page boundaries so appending the next chunk
-can proceed while the disk is busy.
-The packing checkpoint synchronizes the output and index before releasing
-consumed scratch.
+If scratch and output share a single NVMe drive, xchplot2 can write one
+completed window while it reads and packs the next. Both operations still
+share the drive's bandwidth. This requires a known, non-zoned NVMe device
+and no active I/O limit. When the read cache can hold the queue and at
+least 2 MiB per run, the plotter also reads ahead on that drive. A shared
+HDD keeps reads and writes in order to avoid extra seeks. Use
+`--io-overlap off` to disable overlap.
+
+The packer writes adjacent chunks together and adds their lengths to the
+group index in batches. On Linux, an independent output HDD can start
+writing complete pages while the plotter prepares the next chunks. Each
+packing checkpoint synchronizes the output and index before releasing
+consumed scratch. With `--cache-release on`, xchplot2 also asks Linux to
+drop completed output pages from the cache after the checkpoint is durable.
 
 ### Budget worker results in flight
 
@@ -269,6 +276,12 @@ of additional host memory over tiled transfers. The plotter checks the batch
 budget and live headroom before allocating it. Tight memory, an unavailable
 pinned allocation or protected farming resources keep the tiled path when
 the device output buffer is unavailable.
+
+Intermediate scratch batches already have their own checkpoints. The plotter
+can skip hashing those members and still record a recovery digest for the
+last batch it packs directly from RAM. For large transfers of packed GPU
+data, spare CPU workers can copy different parts of a tile in parallel
+within the existing `--workers` budget.
 
 With tiled transfers, xchplot2 can hash a completed member for recovery
 while the GPU generates the next one. At the end of a k28 batch, automatic

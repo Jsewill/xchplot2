@@ -1137,17 +1137,7 @@ inline void Engine::sync() const
 }
 inline void Engine::release_clean(uint64_t begin, uint64_t end) const
 {
-#ifdef __linux__
-    if (!config_.release_cache || begin >= end) return;
-    // Called only after data and its advanced checkpoint are durable. Keep
-    // partial pages at both edges; they may still contain unread source bytes.
-    uint64_t const remainder = begin % record_alignment_;
-    if (remainder) begin += std::min(end - begin, record_alignment_ - remainder);
-    end -= end % record_alignment_;
-    if (begin < end) (void)::posix_fadvise(fd_, file_io::Offset(begin), file_io::Offset(end - begin), POSIX_FADV_DONTNEED);
-#else
-    (void)begin; (void)end;
-#endif
+    if (config_.release_cache) file_io::release_clean(fd_, begin, end, record_alignment_);
 }
 inline uint64_t Engine::memory_bytes(uint8_t k, Config const& config, uint16_t batch_members,
                                      uint16_t wide_members, uint16_t compact_members)

@@ -422,7 +422,7 @@ private:
     {
         return grow_add(multiply(descriptor_limit(external), 4 * sizeof(size_t)),
             multiply(external.scratch.size(), sizeof(OrderedWriter) + sizeof(Stats) + 1024 +
-                2 * max_runs * (sizeof(ExecutionIO) + sizeof(std::future<void>) + 256)));
+                2 * max_runs * (sizeof(ExecutionIO) + sizeof(CpuTime) + sizeof(std::future<void>) + 256)));
     }
     void start_disk_workers(std::vector<size_t> groups, size_t lanes)
     {
@@ -567,6 +567,17 @@ inline bool independent_packing_io(StorageDevice const& target, std::span<Storag
 {
     if (target.drives.empty() && target.remote_endpoint.empty()) return false;
     return std::none_of(sources.begin(), sources.end(), [&](auto const& source) { return storage_may_overlap(source, target); });
+}
+// One in-flight output window can share an NVMe queue with the scratch
+// reader. This is still one device for bandwidth, leases and farm protection.
+inline bool shared_packing_nvme(StorageDevice const& target, StorageDevice const& source)
+{
+    return target.nvme && source.nvme && !target.zoned && !source.zoned &&
+        target.drives.size() == 1 && target.drives == source.drives;
+}
+inline bool packing_io_overlap(StorageDevice const& target, StorageDevice const& source, bool governed)
+{
+    return independent_packing_io(target, {&source, 1}) || (!governed && shared_packing_nvme(target, source));
 }
 struct Descriptor
 {
@@ -2189,10 +2200,19 @@ public:
         require(result.first == first && result.count && result.count <= uint32_t(run_.first) + run_.count - first &&
             result.bytes > 1 && result.bytes <= remaining(), "invalid external packet member coverage or length"); return result;
     }
+    // Callers bound the packet by the remaining window. A read fills the
+    // whole slice or throws, so the codec never sees uninitialized bytes.
+    EncodedChunk read_part(Packet const& packet, std::span<uint8_t>& window)
+    {
+        auto const bytes = window.first(packet.bytes);
+        read(bytes);
+        window = window.subspan(packet.bytes);
+        return {bytes, packet.count};
+    }
 private:
     struct Pending
     {
-        struct Read { size_t bytes = 0; ExecutionIO io; std::future<void> done; };
+        struct Read { size_t bytes = 0; ExecutionIO io; CpuTime cpu; std::future<void> done; };
         std::vector<Read> reads;
         ~Pending() { for (auto& read : reads) if (read.done.valid()) read.done.wait(); }
     };
@@ -2209,6 +2229,7 @@ private:
             auto slice = std::span(buffer_).subspan(slot * block_, read.bytes);
             read.done = worker.submit([this, &segment, offset = offset_, slice, &read]
             {
+                ThreadCpuTimer cpu(read.cpu);
                 engine_.config_.check_running();
                 auto file = open(segment);
                 transfer(file->fd, segment.root, offset, slice, nullptr, &read.io);
@@ -2220,7 +2241,12 @@ private:
     {
         if (!read.done.valid()) return;
         read.done.get(); add_io(engine_.stats_, read.io); add_io(engine_.execution_scratch_, read.io);
-        read.io = {};
+        // A queued read runs outside the owner's CPU clock. Like the output
+        // writer, its cost does not scale with the number of codec lanes.
+        bool const packing = engine_.phase_ == Phase::pack;
+        (packing ? engine_.packing_cpu_ : engine_.contribution_cpu_).add(read.cpu);
+        (packing ? engine_.packing_driver_cpu_ : engine_.contribution_driver_cpu_).add(read.cpu);
+        read.io = {}; read.cpu = {};
     }
     std::unique_ptr<external_detail::Descriptor> open(Segment const& segment) const
     {
@@ -3168,7 +3194,8 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
     }
     auto summaries = cached ? std::move(input.candidate_) : take_summary();
     auto codec = std::make_unique<ChunkCodec>(identity_.header.k, config_.codec_bytes, config_.cpu_scheduler);
-    std::vector<uint8_t> payload; payload.reserve(size_t(config_.window_bytes));
+    std::unique_ptr<uint8_t[]> payload(new uint8_t[size_t(config_.window_bytes)]);
+    size_t payload_bytes = 0;
     std::vector<EncodedChunk> parts; parts.reserve(UINT16_MAX);
     std::vector<Run const*> sources;
     std::vector<std::unique_ptr<Reader>> readers;
@@ -3191,7 +3218,8 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
     };
     auto read_chunk = [&](uint64_t chunk)
     {
-        payload.clear(); parts.clear();
+        std::span window(payload.get(), size_t(config_.window_bytes));
+        parts.clear();
         for (size_t source = 0; source < sources.size(); ++source)
         {
             auto const& run = *sources[source];
@@ -3199,13 +3227,12 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
             for (uint32_t member = run.first; member < uint32_t(run.first) + run.count;)
             {
                 auto const packet = readers[source]->packet(uint16_t(member));
-                if (packet.bytes > config_.window_bytes - payload.size()) return false;
+                if (packet.bytes > window.size()) return false;
                 require(parts.size() < parts.capacity(), "contribution append descriptor budget exceeded");
-                size_t const offset = payload.size(); payload.resize(offset + packet.bytes);
-                auto const bytes = std::span(payload).subspan(offset, packet.bytes); readers[source]->read(bytes);
-                parts.push_back({bytes, packet.count}); member += packet.count;
+                parts.push_back(readers[source]->read_part(packet, window)); member += packet.count;
             }
         }
+        payload_bytes = size_t(config_.window_bytes) - window.size();
         return true;
     };
     uint64_t final_bound = sizeof(Header) + identity_.memo.size();
@@ -3246,7 +3273,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
         {
             config_.check_running();
             if (!read_chunk(chunk)) { fits = false; break; }
-            uint64_t const work = ChunkCodec::estimate_work(identity_.header.k, payload.size(), 0);
+            uint64_t const work = ChunkCodec::estimate_work(identity_.header.k, payload_bytes, 0);
             if (work > config_.codec_bytes) { fits = false; break; }
             codec->prepare(work);
             uint64_t bytes = 0;
@@ -3254,7 +3281,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
             catch (UnencodableChunkSize const&) { fits = false; break; }
             ++stats_.sized_chunks;
             if (bytes > config_.window_bytes) { fits = false; break; }
-            summaries[size_t(chunk)] = {codec->summary(chunk, after), payload.size()};
+            summaries[size_t(chunk)] = {codec->summary(chunk, after), payload_bytes};
             final_bound = grow_add(final_bound, bytes);
         }
         final_bound = grow_add(final_bound, grow_add(index_bits, 7) / 8);
@@ -3269,7 +3296,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
     }
     for (auto const& reader : readers) require(!reader->remaining(), "contribution input has trailing packets");
     readers.clear(); sources.clear(); codec.reset();
-    std::vector<uint8_t>().swap(payload); std::vector<EncodedChunk>().swap(parts);
+    payload.reset(); std::vector<EncodedChunk>().swap(parts);
     return commit(summaries, final_bound, peak);
 }
 inline AppendResult ExternalEngine::append_source(Members members, PreparedInput* input, uint16_t count,
@@ -3401,7 +3428,7 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
         ChunkCodec codec(identity_.header.k, config_.codec_bytes, config_.cpu_scheduler);
         std::vector<std::unique_ptr<Reader>> readers;
         if (final) for (auto const& run : runs_) readers.push_back(std::make_unique<Reader>(*this, run));
-        std::vector<uint8_t> payload; payload.reserve(size_t(config_.window_bytes));
+        std::unique_ptr<uint8_t[]> payload(new uint8_t[size_t(config_.window_bytes)]);
         std::vector<EncodedChunk> contributions; contributions.reserve(UINT16_MAX);
         uint64_t final_bytes = sizeof(Header) + identity_.memo.size(), index_bits = 0;
         contribution_bound = 0; bool buffers = true, encodable = true;
@@ -3410,20 +3437,19 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
             config_.check_running();
             input_words.clear(); read_regions(chunk, regions, input_words);
             uint64_t symbols = 0; for (auto const& region : regions) symbols = grow_add(symbols, region.size());
-            payload.clear(); contributions.clear();
+            std::span window(payload.get(), size_t(config_.window_bytes));
+            contributions.clear();
             if (final) for (size_t i = 0; i < runs_.size(); ++i)
             {
                 auto const& run = runs_[i];
                 for (uint32_t member = run.first; member < uint32_t(run.first) + run.count;)
                 {
                     auto const packet = readers[i]->packet(uint16_t(member));
-                    require(packet.bytes <= config_.window_bytes - payload.size(), "external sizing source exceeds window budget");
-                    size_t const first = payload.size(); payload.resize(first + packet.bytes);
-                    auto const part = std::span(payload).subspan(first, packet.bytes); readers[i]->read(part);
-                    contributions.push_back({part, packet.count}); member += packet.count;
+                    require(packet.bytes <= window.size(), "external sizing source exceeds window budget");
+                    contributions.push_back(readers[i]->read_part(packet, window)); member += packet.count;
                 }
             }
-            uint64_t const work = ChunkCodec::estimate_work(identity_.header.k, payload.size(), symbols);
+            uint64_t const work = ChunkCodec::estimate_work(identity_.header.k, config_.window_bytes - window.size(), symbols);
             if (work > config_.codec_bytes) { buffers = false; break; }
             codec.prepare(work); auto const begin = std::chrono::steady_clock::now();
             uint64_t final_size = 0, bytes = 0;
@@ -3761,6 +3787,7 @@ inline void ExternalEngine::pack(Members members)
     }
     bool const overlap = config_.io_overlap && packing_work_ <= config_.codec_bytes / 2;
     bool output_overlap = overlap;
+    auto const page = file_io::page_size();
     size_t writeback_window = 0;
     if (output_overlap)
     {
@@ -3768,11 +3795,11 @@ inline void ExternalEngine::pack(Members members)
         for (auto const& root : roots_)
         {
             auto const source = storage_device(file_io::native_path(root.path));
-            if (!external_detail::independent_packing_io(target, {&source, 1})) { output_overlap = false; break; }
-            // One scratch spindle can refill its readers while the codec and
-            // independent output run. Fund its queue from the shared cache.
+            if (!external_detail::packing_io_overlap(target, source, io_limit() != nullptr)) { output_overlap = false; break; }
+            // Refill the single scratch device while the codec and output
+            // run. Pay for the queue out of the existing read cache.
             if (roots_.size() == 1 && runs_.size() > 1 && disk_workers_.empty() &&
-                source.rotating && target.rotating && !io_limit())
+                !io_limit() && ((source.rotating && target.rotating) || external_detail::shared_packing_nvme(target, source)))
             {
                 auto const queues = scratch_queue_bytes(external_);
                 if (queues <= config_.window_bytes / 2 &&
@@ -3783,7 +3810,6 @@ inline void ExternalEngine::pack(Members members)
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
         if (output_overlap && target.rotating && !io_limit())
         {
-            auto const page = file_io::page_size();
             if (page > 0) writeback_window = size_t(config_.window_bytes) / size_t(page) * size_t(page);
         }
 #endif
@@ -3806,15 +3832,16 @@ inline void ExternalEngine::pack(Members members)
     struct Window
     {
         uint64_t first = 0, next = 0, codec_ns = 0;
-        std::vector<uint8_t> payload;
+        std::unique_ptr<uint8_t[]> payload;
         std::vector<EncodedChunk> contributions;
         std::vector<FragmentRegion> regions;
         std::vector<ChunkInput> tasks;
         std::vector<uint64_t> lengths, frontiers;
         std::vector<EncodedBlock> blocks;
         Window(size_t bytes, size_t chunks, size_t runs, size_t workers, size_t members)
+            : payload(new uint8_t[bytes])
         {
-            payload.reserve(bytes); contributions.reserve(UINT16_MAX); tasks.reserve(chunks);
+            contributions.reserve(UINT16_MAX); tasks.reserve(chunks);
             lengths.reserve(chunks); frontiers.reserve(chunks * runs); blocks.reserve(workers);
             regions.reserve(chunks * members);
         }
@@ -3908,6 +3935,9 @@ inline void ExternalEngine::pack(Members members)
             index_carry_value_ = index_carry_bits_ ? index_bits.asBytes()[0] : 0;
             for (size_t i = 0; i < runs_.size(); ++i) runs_[i].consumed = cursors[i];
             save_progress("external-pack");
+            // The packed prefix is durable and will not be read again during
+            // construction. Keep the partial page for the next append.
+            if (config_.release_cache && page > 0) file_io::release_clean(fd_, committed, output_bytes_, uint64_t(page));
         }
         for (size_t i = 0; i < readers.size(); ++i) readers[i]->checkpoint(cursors[i]);
         // Reclaim each segment once. The durable emitted frontier can trail
@@ -3951,12 +3981,13 @@ inline void ExternalEngine::pack(Members members)
     auto prepare = [&](Window& window, uint64_t first)
     {
         config_.check_running();
-        auto& payload = window.payload; auto& contributions = window.contributions;
+        std::span available(window.payload.get(), size_t(config_.window_bytes));
+        auto& contributions = window.contributions;
         auto& tasks = window.tasks; auto& frontiers = window.frontiers;
         // A busy spindle can defer a preread. Retry while gathering the next
         // window, before its reader exhausts the data already in memory.
         if (!disk_workers_.empty()) for (auto& reader : readers) reader->read_ahead();
-        payload.clear(); contributions.clear(); tasks.clear(); frontiers.clear(); window.regions.clear();
+        contributions.clear(); tasks.clear(); frontiers.clear(); window.regions.clear();
         window.first = first;
         uint64_t const count = std::min<uint64_t>(window_chunks, chunks - first);
         for (uint64_t i = 0; i < count; ++i)
@@ -3968,11 +3999,10 @@ inline void ExternalEngine::pack(Members members)
                 for (uint32_t member = run.first; member < uint32_t(run.first) + run.count;)
                 {
                     auto const packet = readers[r]->packet(uint16_t(member));
-                    require(packet.bytes <= config_.window_bytes - payload.size() && contributions.size() < contributions.capacity(),
+                    require(packet.bytes <= available.size() && contributions.size() < contributions.capacity(),
                         "external packing source/descriptor window exceeds admission");
-                    size_t const offset = payload.size(); payload.resize(offset + packet.bytes);
-                    auto const part = std::span(payload).subspan(offset, packet.bytes); readers[r]->read(part);
-                    contributions.push_back({part, packet.count}); member += packet.count; covered += packet.count;
+                    contributions.push_back(readers[r]->read_part(packet, available));
+                    member += packet.count; covered += packet.count;
                 }
                 frontiers.push_back(readers[r]->position());
             }
@@ -4061,14 +4091,14 @@ inline void ExternalEngine::pack(Members members)
     for (auto const& reader : readers) require(!reader->remaining(), "external packed input has trailing data");
     Header header = identity_.header; header.group_size = members_; header.chunk_index_offset = output_bytes_;
     flush_index(true); sync_index();
-    auto& payload = current->payload; payload.resize(size_t(config_.window_bytes));
+    std::span payload(current->payload.get(), size_t(config_.window_bytes));
     for (uint64_t position = 0; position < index_bytes_;)
     {
         config_.check_running();
         size_t const n = size_t(std::min<uint64_t>(payload.size(), index_bytes_ - position));
         { auto target_guard = target_lock();
-          external_detail::read(index.fd, segment_header_bytes + position, std::span(payload).first(n), &stats_, io_context("index", &execution_destination_)); }
-        write_target(output_bytes_, std::span(payload).first(n)); output_bytes_ += n; position += n;
+          external_detail::read(index.fd, segment_header_bytes + position, payload.first(n), &stats_, io_context("index", &execution_destination_)); }
+        write_target(output_bytes_, payload.first(n)); output_bytes_ += n; position += n;
     }
     require(output_bytes_ <= final_bound_, "external ordinary output exceeded its admitted bound");
     auto target_guard = target_lock();

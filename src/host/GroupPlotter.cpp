@@ -1518,7 +1518,7 @@ struct GpuCompactOutput
     uint64_t count_bound, storage_bound, received = 0;
     group_grow::MemberBatchHash* hash;
     std::shared_ptr<group_grow::CodecScheduler> cpu_scheduler;
-    unsigned threads;
+    unsigned threads, copy_workers;
     std::optional<group_grow::CompactMemberBuilder> builder;
     std::optional<group_grow::CompactMemberReceiver> receiver;
     uint64_t packed_received = 0, packed_count = 0;
@@ -1529,11 +1529,12 @@ struct GpuCompactOutput
 
     GpuCompactOutput(Identity const& identity, uint16_t index_, bool profile_,
                      group_grow::MemberBatchHash* hash_, std::shared_ptr<group_grow::CodecScheduler> scheduler,
-                     unsigned threads_)
+                     unsigned threads_, bool protected_resources)
         : k(uint8_t(identity.params.get_k())), index(index_), profile(profile_),
           count_bound(fragment_bound(identity.params) / sizeof(uint64_t)),
           storage_bound(group_grow::Member::compact_bytes(k, size_t(count_bound))), hash(hash_),
-          cpu_scheduler(std::move(scheduler)), threads(threads_) {}
+          cpu_scheduler(std::move(scheduler)), threads(threads_),
+          copy_workers(protected_resources ? 1 : std::min(threads_, packing_lanes)) {}
     ~GpuCompactOutput()
     {
         if (ready.valid()) ready.wait();
@@ -1569,7 +1570,13 @@ struct GpuCompactOutput
     void consume(group_grow::PackedFragmentTile const& tile, uint64_t total)
     {
         if (previous_hash.valid()) previous_hash.get();
-        group_grow::CodecScheduler::Lease compute(cpu_scheduler.get());
+        // Use idle codec workers only for large payloads. The prelude,
+        // recovery hash and final checks each stay on a single permit.
+        size_t const chunks = tile.words.size() / group_grow::compact_words_per_lane;
+        size_t const lanes = receiver && cpu_scheduler && copy_workers > 1 && chunks > 1 ?
+            std::min<size_t>({copy_workers, cpu_scheduler->idle_workers(), chunks}) : 1;
+        std::optional<group_grow::CodecScheduler::Lease> compute;
+        if (lanes < 2) compute.emplace(cpu_scheduler.get());
         std::optional<group_grow::ThreadCpuTimer> timing;
         if (profile) timing.emplace(compact_cpu);
         require(!builder && !member && total <= count_bound,
@@ -1580,7 +1587,12 @@ struct GpuCompactOutput
             packed_count = total;
         }
         require(total == packed_count, "GPU packed member count changed during transfer");
-        receiver->append(tile);
+        if (lanes < 2) receiver->append(tile);
+        else receiver->append_parallel(tile, lanes, [&](size_t count, auto copy)
+        {
+            group_grow::run_compact_lanes(*cpu_scheduler, count, profile ? &compact_cpu : nullptr, copy);
+            compute.emplace(cpu_scheduler.get());
+        });
         packed_received = sum(packed_received, tile.words.size());
         uint64_t const words = (total * (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS) + 63) / 64;
         if (packed_received == words)
@@ -2638,7 +2650,8 @@ struct Backend
             auto const plot_id = identity.params.get_plot_params_for_index(index).get_plot_id().data();
             if (args.member_storage == "compact")
             {
-                GpuCompactOutput output(identity, index, gpu->profile_enabled(), hash, cpu_scheduler, cpu_threads(args));
+                GpuCompactOutput output(identity, index, gpu->profile_enabled(), hash, cpu_scheduler,
+                    cpu_threads(args), args.protected_resources);
                 auto const consume = [&](auto const& tile, uint64_t total)
                 {
                     // The prior prefix is needed only at the first tile.
@@ -3421,7 +3434,7 @@ struct Producer
     {
         require(fits(index, retained), "member producer exceeds --max-host-ram or available host memory");
         auto pending = std::make_unique<GpuCompactOutput>(identity, index, backend.gpu->profile_enabled(),
-            hash, backend.cpu_scheduler, backend.cpu_threads(args));
+            hash, backend.cpu_scheduler, backend.cpu_threads(args), args.protected_resources);
         pending->previous_hash = std::move(previous_hash);
         auto const plot_id = identity.params.get_plot_params_for_index(index).get_plot_id().data();
         auto* const state = pending.get();
@@ -7394,7 +7407,8 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         std::vector<group_grow::Member> incoming;
         std::unique_ptr<group_grow::MemberBatchHash> hash;
         prefetched.take(incoming, hash, size_t(wanted), batch_cap);
-        if (hash_members && !hash && incoming.empty() && (!engine.is_staging() || metrics.members + wanted == maximum))
+        if (hash_members && !hash && incoming.empty() && (!engine.is_staging() ||
+            (engine.external && engine.external->can_finish_with_members() && metrics.members + wanted == maximum)))
             hash = std::make_unique<group_grow::MemberBatchHash>(batch_cap);
         MemberLease borrowed;
         std::unique_ptr<group_grow::ExternalEngine::ContributionInput> contribution_input;
@@ -7595,11 +7609,13 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             // Observe its completed phases only after the consumer has joined.
             auto const external_before = engine.external ?
                 std::optional(engine.external->stats()) : std::optional<group_grow::Stats>{};
-            bool const need_prefetch_hash = compact && !has_compute(args) && !engine.is_staging();
             size_t prefetch_count = size_t(std::min({args.batch, uint64_t(batch_cap), uint64_t(maximum - next),
                 selected_batch ? selected_batch : uint64_t(batch_cap)}));
-            if (engine.external && engine.external->can_finish_with_members() && maximum != UINT16_MAX)
+            bool const resident_finish = engine.external && engine.external->can_finish_with_members();
+            if (resident_finish && maximum != UINT16_MAX)
                 prefetch_count = group_grow::construction_initial_batch(uint16_t(maximum - next), uint16_t(prefetch_count));
+            bool const need_prefetch_hash = compact && !has_compute(args) &&
+                (!engine.is_staging() || (resident_finish && next + prefetch_count == maximum));
             uint64_t received = resident(incoming);
             accepted_member_storage = received;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -7607,7 +7623,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             if (prepared_input && has_compute(args)) received = producer.packed_input_bytes(engine.config, prepared_input->size());
 #endif
             bool const forward = engine.is_staging();
-            bool const terminal = next == maximum && engine.external && engine.external->can_finish_with_members();
+            bool const terminal = next == maximum && resident_finish;
             bool const recycle = !incoming.empty() && (terminal ||
                 (next < maximum && producer.overlap_enabled() && backend->mode == "gpu")) &&
                 std::all_of(incoming.begin(), incoming.end(), [](auto const& member) { return member.compact(); });
@@ -20458,6 +20474,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         Work work = Work::append;
         bool select_merged = false;
         bool recycle_members = false;
+        bool staging = false;
         bool finish_with_members = false;
         bool writing_full_batch = false;
         std::atomic<bool> resident_packing{false};
@@ -23349,6 +23366,14 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         (void)d; return 0;
 #endif
     };
+    // A capacity fill can extend a provisional limit. Only a fixed group, the
+    // format limit or the cohort's explicit size can seal a resident batch.
+    auto at_group_limit = [&](Destination const& d, uint64_t end)
+    {
+        return end == d.maximum && (!farm || !farm->state.capacity_fill || d.maximum == UINT16_MAX ||
+            group_grow::farming_cohort(farm->state, farm->state.directories[d.owner],
+                farm->lanes[d.owner].ordinal).config.group_members_override == d.maximum);
+    };
     auto submit = [&](Destination& d)
     {
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -23421,15 +23446,12 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         task->fresh_writing.store(false, std::memory_order_release);
 #endif
         task->original_member_bytes = resident(task->members);
+        task->staging = d.engine->is_staging();
         task->finish_with_members = d.engine->external && d.engine->external->can_finish_with_members();
         bool const streamed = task->contribution_input || task->prepared_input;
         size_t const incoming = streamed ? task->prepared_members : task->members.size();
-        // Capacity fill can extend a provisional limit. The format and
-        // the cohort's saved group limit remain hard limits across restarts.
-        bool const final_batch = d.engine->external && task->work == Work::append && incoming && d.metrics.members + incoming == d.maximum &&
-            (!farm || !farm->state.capacity_fill || d.maximum == UINT16_MAX ||
-                group_grow::farming_cohort(farm->state, farm->state.directories[d.owner],
-                    farm->lanes[d.owner].ordinal).config.group_members_override == d.maximum);
+        bool const final_batch = d.engine->external && task->work == Work::append && incoming &&
+            at_group_limit(d, d.metrics.members + incoming);
         bool const terminal = d.engine->external &&
             ((task->work == Work::recover && d.engine->needs_regeneration()) ||
                 (final_batch && !streamed && task->finish_with_members));
@@ -23438,7 +23460,6 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 d.metrics.members + task->members.size() < d.maximum &&
                 group_prefetch_enabled(args, *backend) && backend->mode == "gpu")) &&
             std::all_of(task->members.begin(), task->members.end(), [](auto const& member) { return member.compact(); });
-        bool const forward = d.engine->is_staging();
         // A fixed output already owns every member. It cannot request more
         // generation while the writer sizes, encodes and commits the file.
         // Record this before submission so prefetch never reads mutable
@@ -23447,10 +23468,10 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             !args.protected_resources && d.engine->incremental && task->work == Work::append &&
             !d.metrics.members && !d.needs_resume && task->members.size() == d.maximum;
         bool const complete_batch = terminal && d.metrics.members + task->members.size() == d.maximum;
-        d.engine->consumed(task->recycle_members ? std::function<void(uint64_t)>([task, &wake, forward, complete_batch](uint64_t first)
+        d.engine->consumed(task->recycle_members ? std::function<void(uint64_t)>([task, &wake, complete_batch](uint64_t first)
             {
                 for (auto& member : task->members)
-                    if (forward) member.release_before(first); else member.release_after(first);
+                    if (task->staging) member.release_before(first); else member.release_after(first);
                 // The initial packing checkpoint is durable before consumed
                 // input is released. Publish that phase without sharing the
                 // worker's mutable engine state with the controller.
@@ -24224,7 +24245,11 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         if (prefetched.members.empty())
         {
             prefetched.owner = d.owner; prefetched.identity = d.requested; prefetched.first = first;
-            if (!has_compute(args)) prefetched.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
+            // Intermediate scratch runs never use a recovery digest. Consult
+            // the pre-submit snapshot, not the engine owned by the writer.
+            if (!has_compute(args) && (!d.pending->staging ||
+                (d.pending->finish_with_members && at_group_limit(d, first + wanted))))
+                prefetched.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
         }
         else if (prefetched.hash) prefetched.hash->reserve(d.batch_cap);
         prefetched.members.reserve(wanted);
@@ -25739,8 +25764,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 { d.pending.reset(); blocked(ControllerWait::producer_memory); continue; }
             }
             if (args.member_storage == "compact" && !has_compute(args) &&
-                (!d.engine->is_staging() || ((!farm || !farm->state.capacity_fill) && first + wanted == d.maximum) ||
-                    d.needs_resume) && !task.select_merged &&
+                (!d.engine->is_staging() || d.needs_resume || (d.engine->external &&
+                    d.engine->external->can_finish_with_members() && at_group_limit(d, first + wanted))) && !task.select_merged &&
                 !task.hash && task.members.empty())
                 task.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
             task.members.reserve(wanted);

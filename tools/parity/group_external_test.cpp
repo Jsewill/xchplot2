@@ -97,13 +97,14 @@ struct SummaryGateObserver
         }
     }
 } summary_gate_observer;
-struct SummaryReadObserver
+struct ScratchReadObserver
 {
     std::mutex mutex;
     std::string prefix;
+    std::thread::id reader;
     uint64_t bytes = 0, maximum = 0;
     bool armed = false, fail = false;
-} summary_read_observer;
+} scratch_read_observer;
 struct SegmentSyncFailure
 {
     std::mutex mutex;
@@ -180,7 +181,7 @@ extern "C" ssize_t __real_pread(int, void*, size_t, off_t);
 extern "C" ssize_t __wrap_pread(int fd, void* bytes, size_t count, off_t offset)
 {
     {
-        std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+        std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
         if (state.armed && offset >= 64)
         {
             std::array<char, PATH_MAX> path{}; auto const descriptor = "/proc/self/fd/" + std::to_string(fd);
@@ -188,6 +189,7 @@ extern "C" ssize_t __wrap_pread(int fd, void* bytes, size_t count, off_t offset)
             std::string_view const name(path.data(), n > 0 ? size_t(n) : 0);
             if (name.find(state.prefix) != std::string_view::npos)
             {
+                state.reader = std::this_thread::get_id();
                 state.bytes += count; state.maximum = std::max<uint64_t>(state.maximum, count);
                 if (state.fail) { state.fail = false; errno = EIO; return -1; }
             }
@@ -494,6 +496,21 @@ void packing_io_policy()
     require(!external_detail::independent_packing_io(hdd, {&shared, 1}), "partially shared packing drives admitted competing I/O");
     require(!external_detail::independent_packing_io(unknown, {&ssd, 1}) &&
         !external_detail::independent_packing_io(ssd, {&unknown, 1}), "unknown packing topology admitted competing I/O");
+
+    auto nvme = ssd; nvme.nvme = true;
+    auto partition = nvme; partition.filesystem = "second-partition";
+    auto array = ssd_alias; array.nvme = true;
+    auto zoned = nvme; zoned.zoned = true;
+    require(!external_detail::independent_packing_io(nvme, {&partition, 1}) &&
+        external_detail::packing_io_overlap(nvme, nvme, false) &&
+        external_detail::packing_io_overlap(nvme, partition, false),
+        "NVMe packing must share a single device without serializing its output window");
+    require(!external_detail::packing_io_overlap(nvme, partition, true) &&
+        external_detail::packing_io_overlap(hdd, nvme, true), "packing changed governed device independence");
+    for (auto const& source : {ssd, array, shared, zoned, unknown})
+        require(!external_detail::packing_io_overlap(nvme, source, false) &&
+            !external_detail::packing_io_overlap(source, nvme, false),
+            "uncertain or unsuitable shared media admitted concurrent packing");
 }
 
 Identity initial_identity(uint8_t k = 18)
@@ -580,7 +597,7 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
         require(rejected, "small manifest inspection omitted its summary hashing buffer admission");
 #ifdef GROW_TEST_WRAP_PWRITE
         {
-            std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+            std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
             state.prefix = ".xchplot2-external-" + ownership_token(path) + "/run-1-";
             state.bytes = state.maximum = 0; state.armed = true;
         }
@@ -588,7 +605,7 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
         require(engine.append(input.subspan(1, 1)).accepted, "bulk summary replacement rejected");
 #ifdef GROW_TEST_WRAP_PWRITE
         {
-            std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+            std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
             state.armed = false;
             require(!state.bytes, "live staging reread its retained summary");
         }
@@ -706,14 +723,14 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
         auto const reserved = engine.scratch_reserved_bytes();
 #ifdef GROW_TEST_WRAP_PWRITE
         {
-            std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+            std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
             state.prefix = ".xchplot2-external-" + ownership_token(retry_path) + "/run-1-";
             state.bytes = state.maximum = 0; state.armed = state.fail = true;
         }
         bool failed = false;
         try { (void)engine.append(retry_input.subspan(1, 1)); } catch (std::runtime_error const&) { failed = true; }
         {
-            std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+            std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
             state.armed = false;
             require(failed && !state.fail && state.bytes && state.maximum <= 65536,
                 "candidate summary read did not fail within its bounded buffer");
@@ -730,7 +747,7 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
             engine.scratch_reserved_bytes() == reserved, "late candidate planning failure changed its committed prefix");
 #ifdef GROW_TEST_WRAP_PWRITE
         {
-            std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+            std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
             state.bytes = state.maximum = 0; state.armed = true;
         }
 #endif
@@ -740,7 +757,7 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
             "candidate summary retry did not preserve exact prior source sizes");
 #ifdef GROW_TEST_WRAP_PWRITE
         {
-            std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+            std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
             state.armed = false;
             require(state.bytes == table_bytes && state.maximum <= 65536,
                 "candidate summary was not reloaded through one bounded authenticated pass");
@@ -1519,15 +1536,15 @@ void worker_retuning(fs::path const& root, Members input, ExternalConfig const& 
         "external packing retune changed bytes or retained the previous worker share");
 }
 #ifdef GROW_TEST_WRAP_PWRITE
-void independent_io_barriers(fs::path const& root, ExternalConfig const& ext, Members input,
-                             Config cfg, std::vector<uint8_t> const& expected)
+void packing_io_barriers(fs::path const& root, ExternalConfig const& ext, Members input,
+                         Config cfg, std::vector<uint8_t> const& expected)
 {
     auto const target = storage_device(root);
     for (auto const& grant : ext.scratch)
     {
         auto const source = storage_device(grant.directory);
-        if (!external_detail::independent_packing_io(target, {&source, 1}))
-        { std::cout << "independent packing I/O barriers require admitted storage topology\n"; return; }
+        if (!external_detail::packing_io_overlap(target, source, false))
+        { std::cout << "packing I/O barriers require admitted storage topology\n"; return; }
     }
     for (unsigned failure : {0u, 1u, 2u})
     {
@@ -1598,7 +1615,7 @@ void pipeline_barriers(fs::path const& root, ExternalConfig const& ext)
     auto const expected = contents(root / "barrier-reference");
     auto cfg = config(); cfg.workers = 1; cfg.io_overlap = true;
     {
-        auto odd = cfg; ++odd.window_bytes; odd.checkpoint_bytes = odd.window_bytes + 73;
+        auto odd = cfg; ++odd.window_bytes; odd.checkpoint_bytes = odd.window_bytes + 73; odd.release_cache = true;
         auto const path = root / "partial-writeback-window";
         complete(path, input, ext, false, odd);
         require(expected.size() > 2 * odd.checkpoint_bytes && contents(path) == expected,
@@ -1607,7 +1624,8 @@ void pipeline_barriers(fs::path const& root, ExternalConfig const& ext)
     {
         auto single = ext; single.scratch.resize(1);
         auto const source = storage_device(single.scratch.front().directory), target = storage_device(root);
-        bool const independent = source.rotating && target.rotating && external_detail::independent_packing_io(target, {&source, 1});
+        bool const read_ahead = (source.rotating && target.rotating &&
+            external_detail::independent_packing_io(target, {&source, 1})) || external_detail::shared_packing_nvme(target, source);
         for (uint64_t window : {cfg.window_bytes, uint64_t(8 * 1024 * 1024)})
         {
             auto options = cfg; options.window_bytes = window;
@@ -1619,10 +1637,23 @@ void pipeline_barriers(fs::path const& root, ExternalConfig const& ext)
             single.bandwidth->observe_durable_write(source, DurableWriteHistory::minimum_bytes,
                 DurableWriteHistory::interval_ns - 2, 1, DiskIoGovernor::Clock::time_point{});
             auto const path = root / ("single-scratch-" + std::to_string(window));
+            // The rotational bandwidth sampler deliberately ignores NVMe.
+            // Observe the first contribution's payload reads directly.
+            {
+                std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
+                state.prefix = "/run-0-"; state.reader = {}; state.fail = false; state.armed = true;
+            }
             auto const stats = complete(path, input, single, false, options);
-            require(stats.merge_inputs == 2 && contents(path) == expected &&
-                (single.bandwidth->bandwidth(source) > 0) == (independent && window > cfg.window_bytes),
-                "single HDD read-ahead exceeded its cache or changed the packed output");
+            bool const queued = read_ahead && window > cfg.window_bytes;
+            {
+                std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
+                state.armed = false;
+                require(state.reader != std::thread::id{} && (state.reader != std::this_thread::get_id()) == queued,
+                    "single-device read-ahead did not follow the topology and cache budget");
+            }
+            require(stats.merge_inputs == 2 && contents(path) == expected, "single-device packing changed the output");
+            require((single.bandwidth->bandwidth(source) > 0) == (source.rotating && queued),
+                "single-device read-ahead changed rotational bandwidth accounting");
             require(single.bandwidth->write_ns_per_byte(source) > 0,
                 "the single-root external writer did not account its completed extents");
         }
@@ -1638,7 +1669,7 @@ void pipeline_barriers(fs::path const& root, ExternalConfig const& ext)
         cfg.window_bytes < sizeof(ChunkInput) + sizeof(uint64_t) + sizeof(EncodedBlock) + regions.size() * sizeof(FragmentRegion) &&
         cfg.window_bytes < encoded * 2, "barrier fixture did not isolate a single source task");
     cfg.memory_limit_bytes = ExternalEngine::memory_bytes(18, cfg, ext, uint16_t(input.size()));
-    independent_io_barriers(root, ext, input, cfg, expected);
+    packing_io_barriers(root, ext, input, cfg, expected);
     for (bool const packing : {false, true})
         for (bool const failure : {false, true})
         {
@@ -2190,11 +2221,11 @@ void prepared_inputs(fs::path const& root, std::vector<std::vector<uint64_t>> co
         auto input = engine.prepare_input(uint16_t(raw.size()), raw.front().size()); require(bool(input), "read error reservation rejected");
         feed(*input, true);
         {
-            std::lock_guard lock(summary_read_observer.mutex); auto& state = summary_read_observer;
+            std::lock_guard lock(scratch_read_observer.mutex); auto& state = scratch_read_observer;
             state.prefix = ".xchplot2-external-"; state.fail = state.armed = true;
         }
         bool rejected = false; try { engine.append(*input); } catch (std::runtime_error const&) { rejected = true; }
-        { std::lock_guard lock(summary_read_observer.mutex); summary_read_observer.armed = false; }
+        { std::lock_guard lock(scratch_read_observer.mutex); scratch_read_observer.armed = false; }
         require(rejected && !engine.committed_member_count(), "prepared source read failure lost the durable frontier");
         require(engine.append(*input).accepted, "prepared source retry after read failure rejected");
         input.reset(); engine.finish(); require(contents(path) == reference, "prepared source retry output differs");

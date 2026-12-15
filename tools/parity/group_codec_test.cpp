@@ -603,6 +603,60 @@ void joined_chunks()
     }
 }
 
+void large_joined_chunks()
+{
+    // Uneven batches change the alignment at each join. Compare all three
+    // consumers of the decoder with independently ordered member fragments.
+    std::mt19937_64 random(75403);
+    for (uint8_t k = 18; k <= 28; k += 2)
+    {
+        ChunkCodec codec(k, 1ull << 24);
+        uint64_t const chunk = 7, range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
+        std::vector<std::vector<uint64_t>> members(128);
+        std::vector<FragmentRegion> regions;
+        std::vector<uint64_t> expected;
+        std::vector<size_t> starts;
+        for (auto& member : members)
+        {
+            starts.push_back(expected.size());
+            size_t const count = 48 + random() % 33;
+            uint64_t const step = range / count;
+            for (size_t i = 0; i < count; ++i)
+                member.push_back(chunk * range + i * step + random() % step);
+            regions.emplace_back(std::span<uint64_t const>(member));
+            expected.insert(expected.end(), member.begin(), member.end());
+        }
+        auto const canonical = copy(codec.encode(chunk, {}, 0, regions));
+        std::vector<std::vector<uint8_t>> storage;
+        std::vector<EncodedChunk> parts;
+        for (size_t first = 0; first < members.size();)
+        {
+            size_t const count = std::min<size_t>(1 + random() % 7, members.size() - first);
+            storage.push_back(copy(codec.encode(chunk, {}, 0, std::span(regions).subspan(first, count))));
+            parts.push_back({storage.back(), uint16_t(count)});
+            first += count;
+        }
+        auto const count = uint16_t(members.size());
+        require(codec.joined_size(chunk, parts) == canonical.size() && copy(codec.join(chunk, parts)) == canonical,
+                "uneven contribution joins changed a large chunk");
+        std::vector<uint64_t> decoded; decoded.reserve(expected.size());
+        std::vector<size_t> boundaries; boundaries.reserve(starts.size());
+        codec.decode_members(chunk, canonical, count, decoded, boundaries);
+        require(decoded == expected && boundaries == starts, "large chunk member boundaries changed");
+        size_t seen = 0, member = 0;
+        codec.inspect(chunk, canonical, count, [&](uint64_t value)
+        {
+            if (member + 1 < starts.size() && starts[member + 1] == seen) ++member;
+            require(seen < expected.size() && value == expected[seen] + member * range,
+                    "large chunk visitor changed member order");
+            ++seen;
+        });
+        require(seen == expected.size(), "large chunk visitor missed fragments");
+        parts.back().bytes = parts.back().bytes.first(parts.back().bytes.size() - 1);
+        rejects([&] { codec.join(chunk, parts); });
+    }
+}
+
 void compact_regions()
 {
     FragmentBoundaries boundaries;
@@ -862,7 +916,13 @@ void compact_received_tiles()
             {
                 size_t const tile = std::min(words.size() - word,
                     count > 512 ? size_t(1024) : size_t(1 + word % 7));
-                receiver.append({{}, std::span(words).subspan(word, tile), {}});
+                auto const payload = std::span(words).subspan(word, tile);
+                if (count > 512) receiver.append_parallel({{}, payload, {}}, 4, [](size_t tasks, auto copy)
+                {
+                    // An uneven final lane can finish before the first lane.
+                    while (tasks) copy(--tasks);
+                });
+                else receiver.append({{}, payload, {}});
                 word += tile;
             }
             auto received = receiver.finish();
@@ -972,6 +1032,17 @@ void compact_received_tiles()
     rejects([&] { remote.finish(); });
     rejects([&] { remote.finish(); });
     MemberBatchHash hash(2);
+    {
+        CompactMemberReceiver interrupted(k, 1, true, &hash);
+        interrupted.append({boundaries, {}, {1, 0}});
+        rejects([&] { interrupted.append_parallel({{}, words, {}}, 4, [](size_t, auto copy)
+        {
+            copy(0);
+            throw std::runtime_error("interrupted packed copy");
+        }); });
+        rejects([&] { interrupted.finish(); });
+        require(!hash.size(), "interrupted packed copy committed a recovery hash");
+    }
     {
         CompactMemberReceiver failed(k, 1, true, &hash);
         failed.append({boundaries, {}, {1, 0}});
@@ -1680,12 +1751,13 @@ void indexed_members()
                     ::setenv("XCHPLOT2_GROW_FAILPOINT", point, 1);
                     engine.append(suffix);
                 }
+                catch (std::exception const& error) { std::cerr << error.what() << '\n'; std::_Exit(1); }
                 catch (...) { std::_Exit(1); }
                 std::_Exit(0);
             }
             int status = 0;
             require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 86,
-                    "window recovery did not reach its durable boundary");
+                    "window recovery did not reach " + std::string(point) + (overlap ? " with overlap" : " in serial mode"));
             Engine engine(path, cfg, true); engine.confirm_identity();
             engine.resume(remaining);
             require(contents(path) == canonical, "window recovery changed canonical bytes");
@@ -1708,6 +1780,7 @@ void indexed_members()
             engine.confirm_identity();
             engine.append(moved, &hash);
         }
+        catch (std::exception const& error) { std::cerr << error.what() << '\n'; std::_Exit(1); }
         catch (...) { std::_Exit(1); }
         std::_Exit(0);
     }
@@ -2141,6 +2214,7 @@ int main(int argc, char** argv) try
     fresh_reservation_bounds();
     summaries();
     joined_chunks();
+    large_joined_chunks();
     segmented_sha();
     compact_regions();
     compact_word_tails();

@@ -281,6 +281,22 @@ private:
     bool stopping_ = false;
 };
 
+// Raw and already-packed transfers share the same work granularity and
+// CPU accounting. Each task borrows part of the tile until run_ranges joins.
+inline constexpr size_t compact_words_per_lane = 256 * 1024;
+template<class Operation>
+void run_compact_lanes(CodecScheduler& scheduler, size_t count, CpuTime* cpu, Operation operation)
+{
+    std::vector<CpuTime> elapsed(cpu ? count : 0);
+    scheduler.run_ranges(count, 1, [&](size_t task, size_t, size_t)
+    {
+        std::optional<ThreadCpuTimer> timer;
+        if (cpu) timer.emplace(elapsed[task]);
+        operation(task);
+    });
+    for (auto const& time : elapsed) cpu->add(time);
+}
+
 // Generate and transfer callbacks can deliver arbitrary tile lengths.
 // Use the same bounded CPU queue as group encoding, keeping small tiles
 // and nested callbacks on a single permit.
@@ -289,7 +305,7 @@ inline void append_compact_tile(CompactMemberBuilder& builder, std::span<uint64_
     std::function<void()> const& check = {})
 {
     size_t const lanes = scheduler && scheduler->can_overlap() ?
-        std::min<size_t>({scheduler->workers(), threads, values.size() / (256 * 1024)}) : 1;
+        std::min<size_t>({scheduler->workers(), threads, values.size() / compact_words_per_lane}) : 1;
     if (lanes < 2)
     {
         CodecScheduler::Lease lease(scheduler, 1, check);
@@ -301,14 +317,7 @@ inline void append_compact_tile(CompactMemberBuilder& builder, std::span<uint64_
     if (check) check();
     builder.append_parallel(values, lanes, [&](size_t count, auto pack)
     {
-        std::vector<CpuTime> elapsed(cpu ? count : 0);
-        scheduler->run_ranges(count, 1, [&](size_t task, size_t, size_t)
-        {
-            std::optional<ThreadCpuTimer> timer;
-            if (cpu) timer.emplace(elapsed[task]);
-            pack(task);
-        });
-        for (auto const& time : elapsed) cpu->add(time);
+        run_compact_lanes(*scheduler, count, cpu, pack);
     });
 }
 
@@ -604,7 +613,12 @@ public:
                         std::vector<uint64_t>& fragments, std::vector<size_t>& boundaries)
     {
         CodecScheduler::Lease compute(scheduler_.get());
-        auto const result = decode(ordinal, payload, members, &fragments, &boundaries);
+        auto const result = decode_fields(ordinal, payload, members, false, [&](uint64_t, uint64_t fragment, bool first)
+        {
+            if (first) boundaries.push_back(fragments.size());
+            group_tools::require(fragments.size() < fragments.capacity(), "decoded group exceeds fragment workspace");
+            fragments.push_back(fragment);
+        });
         group_tools::require(result.bytes == payload.size(), "group chunk has trailing data");
         check_gsz_size(result.bytes, members);
     }
@@ -760,7 +774,8 @@ private:
     Scanned inspect_encoded(uint64_t ordinal, std::span<uint8_t const> payload, uint16_t members,
                             std::function<void(uint64_t)> const* visit = nullptr)
     {
-        auto const result = decode(ordinal, payload, members, nullptr, nullptr, false, visit);
+        auto const result = visit ? decode_fields(ordinal, payload, members, false,
+            [&](uint64_t value, uint64_t, bool) { (*visit)(value); }) : decode(ordinal, payload, members);
         group_tools::require(result.bytes == payload.size(), "group chunk has trailing data");
         check_gsz_size(result.bytes, members);
         return result;
@@ -793,7 +808,7 @@ private:
         high_.size = 0; low_.size = 0;
         auto decode_part = [&](EncodedChunk const& contribution)
         {
-            auto const decoded = decode(ordinal, contribution.bytes, contribution.members, nullptr, nullptr, true);
+            auto const decoded = decode(ordinal, contribution.bytes, contribution.members, true);
             group_tools::require(decoded.bytes == contribution.bytes.size(), "group contribution has trailing data");
             check_gsz_size(decoded.bytes, contribution.members);
             return decoded;
@@ -820,7 +835,7 @@ private:
             high_.data[first_symbol] = uint8_t((delta >> (k_ - 8)) % 178);
             if (!size_only)
             {
-                grow_low(total_bits, bit_count);
+                resize(low_, bytes_for_bits(total_bits));
                 append_low_delta(delta, bit_count);
                 append_low_bits(contribution.bytes.subspan(decoded.low_offset), decoded.first_bits,
                     decoded.low_bits - decoded.first_bits, bit_count);
@@ -1104,12 +1119,6 @@ private:
         }
         return previous;
     }
-    void grow_low(size_t total_bits, size_t bit_count)
-    {
-        resize(low_, bytes_for_bits(total_bits));
-        if (bit_count & 7) low_.data[bit_count >> 3] &= uint8_t((1u << (bit_count & 7)) - 1);
-        for (size_t i = bytes_for_bits(bit_count); i < low_.size; ++i) low_.data[i] = 0;
-    }
     void copy_low(std::span<uint8_t const> bytes)
     {
         resize(low_, bytes.size());
@@ -1132,33 +1141,58 @@ private:
         auto const tail = low_.span().subspan(byte);
         // Appends are ordered. Only the low bits of this first byte belong
         // to an earlier field. The following bytes can be written directly.
-        uint64_t const word = (tail.front() & ((1u << shift) - 1)) | (value << shift);
+        uint64_t const word = (shift ? tail.front() & ((1u << shift) - 1) : 0) | (value << shift);
         if (tail.size() >= sizeof(word)) std::memcpy(low_.data.get() + byte, &word, sizeof(word));
         else std::memcpy(low_.data.get() + byte, &word, tail.size());
-        if (width > 64 - shift) low_.data[byte + 8] |= uint8_t(value >> (64 - shift));
+        if (width > 64 - shift) low_.data[byte + 8] = uint8_t(value >> (64 - shift));
         bit_count += width;
     }
     void append_low_bits(std::span<uint8_t const> source, size_t offset, size_t bits, size_t& bit_count)
     {
-        while (bits)
+        // Only the first delta was replaced. Complete the partial destination
+        // byte, then the rest of this contribution has one fixed alignment.
+        if (bits && (bit_count & 7))
         {
-            auto const tail = source.subspan(offset >> 3);
-            uint32_t const shift = uint32_t(offset & 7), width = uint32_t(std::min<size_t>(bits, 64));
-            uint64_t value = load_word(tail) >> shift;
-            if (shift && tail.size() > sizeof(uint64_t)) value |= uint64_t(tail[8]) << (64 - shift);
-            if (width < 64) value &= (1ull << width) - 1;
-            append_low_word(value, width, bit_count);
+            auto const width = uint32_t(std::min<size_t>(8 - (bit_count & 7), bits));
+            auto const word = load_word(source.subspan(offset >> 3)) >> (offset & 7);
+            append_low_word(word & ((1u << width) - 1), width, bit_count);
             offset += width; bits -= width;
         }
+        if (!bits) return;
+        auto in = source.subspan(offset >> 3);
+        auto* out = low_.data.get() + (bit_count >> 3);
+        unsigned const shift = unsigned(offset & 7);
+        // decode() checked the zero padding through the last byte.
+        size_t bytes = bytes_for_bits(bits);
+        if (!shift) std::memcpy(out, in.data(), bytes);
+        else
+        {
+            while (in.size() > sizeof(uint64_t))
+            {
+                uint64_t word;
+                std::memcpy(&word, in.data(), sizeof(word));
+                word = (word >> shift) | (uint64_t(in[sizeof(word)]) << (64 - shift));
+                std::memcpy(out, &word, sizeof(word));
+                in = in.subspan(sizeof(word)); out += sizeof(word); bytes -= sizeof(word);
+            }
+            uint64_t const word = load_word(in) >> shift;
+            std::memcpy(out, &word, bytes);
+        }
+        bit_count += bits;
     }
     void append_output(std::span<uint8_t const> bytes)
     {
         std::memcpy(output_.data.get() + output_.size, bytes.data(), bytes.size());
         output_.size += bytes.size();
     }
-    Scanned decode(uint64_t ordinal, std::span<uint8_t const> prefix, uint16_t members,
-                   std::vector<uint64_t>* fragments = nullptr, std::vector<size_t>* boundaries = nullptr,
-                   bool append_high = false, std::function<void(uint64_t)> const* visit = nullptr)
+    // Packing validates every field, but needs no fragment array or visitor.
+    Scanned decode(uint64_t ordinal, std::span<uint8_t const> prefix, uint16_t members, bool append_high = false)
+    {
+        return decode_fields(ordinal, prefix, members, append_high, [](uint64_t, uint64_t, bool) {});
+    }
+    template<class Visit>
+    Scanned decode_fields(uint64_t ordinal, std::span<uint8_t const> prefix, uint16_t members,
+                          bool append_high, Visit&& visit)
     {
         check_ordinal(ordinal);
         group_tools::require(members != 0, "empty group membership");
@@ -1210,25 +1244,54 @@ private:
         uint64_t first = 0;
         size_t first_bits = 0;
         uint64_t region_end = start + range;
-        if (boundaries) boundaries->push_back(fragments->size());
-        for (size_t i = 0; i < count; ++i)
+        auto consume = [&](size_t i, uint64_t word, uint32_t quotient)
         {
             uint8_t const symbol = high_.data[begin + i];
             group_tools::require(symbol < 178, "invalid group high symbol");
-            auto [word, available] = peek();
-            group_tools::require(available >= width, "truncated group low bits");
             uint64_t const remainder = (uint64_t(symbol) << width) | (word & mask);
-            word >>= width;
-            available -= width;
-            uint32_t quotient = std::countr_one(word);
-            if (quotient < available)
-                bit_count += width + quotient + 1;
+            uint64_t const delta = quotient * modulus + remainder;
+            group_tools::require(delta < end - previous && (i == 0 || delta != 0),
+                                 "out-of-range or duplicate group delta");
+            previous += delta;
+            if (!i) { first = previous; first_bits = bit_count; }
+            bool const crossed = previous >= region_end;
+            if (crossed)
+            {
+                group_tools::require(i != 0 && previous - region_end < range, "group member chunk is empty");
+                region_end += range;
+            }
+            visit(previous, start + (previous - (region_end - range)), i == 0 || crossed);
+        };
+        for (size_t i = 0; i < count; ++i)
+        {
+            auto const [word, available] = peek();
+            group_tools::require(available >= width, "truncated group low bits");
+            uint32_t quotient = std::countr_one(word >> width);
+            if (quotient < available - width)
+            {
+                uint32_t const step = width + quotient + 1;
+                bit_count += step;
+                consume(i, word, quotient);
+                // A second complete delta often fits in this same word. Leave
+                // a partial field untouched for the next bounded load.
+                if (i + 1 != count && available > step + width)
+                {
+                    auto const following = word >> step;
+                    uint32_t const second = std::countr_one(following >> width);
+                    if (second < available - step - width)
+                    {
+                        bit_count += width + second + 1;
+                        ++i;
+                        consume(i, following, second);
+                    }
+                }
+            }
             else
             {
                 // A field can cross a loaded word. Padding beyond the input
                 // cannot supply its terminating zero.
-                quotient = available;
-                bit_count += width + available;
+                quotient = available - width;
+                bit_count += available;
                 for (;;)
                 {
                     auto const next = peek();
@@ -1237,24 +1300,8 @@ private:
                     group_tools::require(width + quotient + 1 <= 64, "invalid group unary field");
                     if (ones < next.second) { ++bit_count; break; }
                 }
+                consume(i, word, quotient);
             }
-            uint64_t const delta = quotient * modulus + remainder;
-            group_tools::require(delta < end - previous && (i == 0 || delta != 0),
-                                 "out-of-range or duplicate group delta");
-            previous += delta;
-            if (!i) { first = previous; first_bits = bit_count; }
-            if (previous >= region_end)
-            {
-                group_tools::require(i != 0 && previous - region_end < range, "group member chunk is empty");
-                region_end += range;
-                if (boundaries) boundaries->push_back(fragments->size());
-            }
-            if (fragments)
-            {
-                group_tools::require(fragments->size() < fragments->capacity(), "decoded group exceeds fragment workspace");
-                fragments->push_back(start + (previous - (region_end - range)));
-            }
-            if (visit) (*visit)(previous);
         }
         group_tools::require(region_end == end, "group member chunk is empty");
         size_t const low_size = bytes_for_bits(bit_count);
