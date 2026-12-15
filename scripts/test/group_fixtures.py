@@ -164,7 +164,7 @@ def replot_rpc_fixture(args):
                                  "authentication_token_timeout": 5,
                                  "pool_config": {"p2_singleton_puzzle_hash": pool,
                                                  "launcher_id": "11" * 32, "target_puzzle_hash": "22" * 32,
-                                                 "owner_public_key": FARMER, "version": fixture.get("pool_protocol_version", 1),
+                                                 "owner_public_key": FARMER, "version": fixture.get("pool_protocol_version", 2),
                                                  "pool_url": "https://pool.example" if fixture.get("pool_external") else ""}}]}
         if fixture.get("omit_pool_version"):
             del result["pool_state"][0]["pool_config"]["version"]
@@ -194,7 +194,8 @@ def replot_rpc_fixture(args):
                 stat = path.stat()
                 plots.append({"filename": str(path), "plot_id": plot_id, "size": size,
                               "file_size": stat.st_size, "time_modified": int(stat.st_mtime),
-                              "pool_contract_puzzle_hash": POOL, "pool_public_key": None,
+                              "pool_contract_puzzle_hash": None if fixture.get("og_source") else POOL,
+                              "pool_public_key": FARMER if fixture.get("og_source") else None,
                               "plot_public_key": fixture.get("legacy_plot_public_keys", {}).get(str(path), FARMER)})
             if fixture.get("unloaded") or fixture.get("source_only") or (endpoint == "get_plots" and fixture.get("harvester_unloaded")):
                 continue

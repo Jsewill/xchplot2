@@ -410,9 +410,9 @@ is a string. A name consisting of the single byte `0xff` is `{"bytes_hex":"ff"}`
 
 ## Keys, limits and resume
 
-To **start a new fill**, supply the farmer public key (`-f`) and exactly one
-pool identity. Use the [Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft)
-(`-c`), its puzzle hash (`--pool-ph`) or an OG pool public key (`-p`). A preview needs no
+To **start a new fill**, supply the farmer public key (`-f`) and either
+the [v2 Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft)
+(`-c`) or its puzzle hash (`--pool-ph`). This also applies to self-pooling. A preview needs no
 plotting keys. When you resume an existing job, it restores its keys. The
 plotter generates the seed automatically. Use `-S "$SEED"` for reproducible
 identities.

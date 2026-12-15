@@ -165,7 +165,7 @@ visible, runs a multi-GPU smoke test.
 is the default. `--host-bounce` uses explicit host-pinned staging when the
 peer staging does not fit.
 
-Use the [Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft)
+Use the [v2 Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft)
 for `POOL_ADDRESS`.
 
 ```bash

@@ -1173,6 +1173,20 @@ struct FarmerContract
     Json const& config;
     std::optional<uint64_t> version;
 };
+// The contract address encodes a puzzle hash. Only an observation of the
+// matching route can establish the NFT version on the farmer.
+struct IncompatiblePlotNft : std::runtime_error
+{ using std::runtime_error::runtime_error; };
+inline constexpr char og_replot_target[] =
+    "An OG pool key (-p) cannot be used for PoS2 replacements. Start a new job with -c POOL_ADDRESS "
+    "from a v2 Plot NFT, even for self-pooling.";
+inline constexpr char legacy_plot_nft[] =
+    "The farmer reports a v1 Plot NFT. PoS2 requires a v2 Plot NFT. Check current.version with "
+    "chia plotnft inspect -i ID and select the v2 Pool contract address from chia plotnft show.";
+inline constexpr char unknown_plot_nft[] =
+    "The farmer did not report the Plot NFT version. Check current.version with chia plotnft inspect -i ID. "
+    "For replotting, use a Chia farmer that reports a v2 Plot NFT for this contract.";
+
 template<class Check>
 inline std::optional<FarmerContract> farmer_contract(Json const& response, std::string_view hash, Check check)
 {
@@ -1194,7 +1208,8 @@ inline std::optional<FarmerContract> farmer_contract(Json const& response, std::
     if (auto const* version = field(config, "version"))
     {
         result.version = integer(*version);
-        profile_require(*result.version == 1 || *result.version == 2, "target farmer reports an unsupported pooling protocol version");
+        if (*result.version != 1 && *result.version != 2)
+            throw IncompatiblePlotNft("target farmer reports an unsupported pooling protocol version. Check the selected v2 Plot NFT with chia plotnft show.");
     }
     return result;
 }

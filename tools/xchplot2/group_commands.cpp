@@ -33,10 +33,10 @@ constexpr std::string_view chia_path_help =
     "  --chia-executable FILE    override the reader path (a new Chia replot searches PATH, then install locations)\n";
 constexpr std::string_view fill_key_help =
     "  -f, --farmer-pk HEX       farmer public key, required for a new fill\n"
-    "  -c, --pool-contract-address ADDRESS  Plot NFT pool contract address (v1 or v2)\n"
-    "                            For v2 pooling, confirm current.version is 2 with chia plotnft inspect -i ID\n"
-    "  --pool-ph HEX             Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
-    "  -p, --pool-pk HEX         OG pool public key\n";
+    "  -c, --pool-contract-address ADDRESS  v2 Plot NFT pool contract address\n"
+    "                            Confirm current.version is 2 with chia plotnft inspect -i ID\n"
+    "  --pool-ph HEX             v2 Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
+    "  -p, --pool-pk HEX         OG pool public key for legacy tests only, unavailable for replotting\n";
 void require(bool condition, std::string const& message)
 { if (!condition) throw std::invalid_argument(message); }
 constexpr char farm_collection_help[] =
@@ -102,7 +102,7 @@ void command_help_all(std::string_view command)
         std::cout << "Preview a farming layout without plotting keys. With no arguments, plan lists candidate volumes.\n"
             "Writes only requested --save-plan or --save-profile files; no plotting services are started.\n";
     else
-        std::cout << "A new fill needs -f and exactly one of -c, --pool-ph or -p. Use --plan-only for an optional preview.\n"
+        std::cout << "For a new fill use -f and the v2 Plot NFT address (-c) or hash (--pool-ph). Use --plan-only for an optional preview.\n"
             "A saved job restores its keys. Use fill DIR, fill --manifest FILE, or fill -r from a destination directory.\n";
     if (command == "fill") std::cout << fill_pace_help;
     if (command == "plan") std::cout <<
@@ -331,7 +331,7 @@ void command_help(std::string_view command, bool all)
             "  --status DIR|PLAN        inspect completed work, allowance and blocked reasons\n"
             "  --revalidate              review updated resources or verification; use --from-plan and --save-plan\n";
     else
-        std::cout << "A new fill needs your farmer public key (-f) and exactly one of -c, --pool-ph or -p.\n\n"
+        std::cout << "For a new fill use your farmer public key (-f) and the v2 Plot NFT address (-c) or hash (--pool-ph).\n\n"
             "  xchplot2 fill /disk-a/plots -f FARMER_KEY -c POOL_ADDRESS\n"
             "  xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS\n"
             "  xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS\n\n"
@@ -458,6 +458,8 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
             !(args.plan_only && args.quiet))
         {
             std::cerr << '[' << command << "] " << plot_format_warning;
+            if (args.pool_pk) std::cerr << og_plot_notice;
+            else if (command != "plan" || args.pool_ph || args.pool_address) std::cerr << plot_nft_notice;
             if (command == "plan" || command == "fill" || command == "resume") std::cerr << replot_warning;
         }
         args.program = program;

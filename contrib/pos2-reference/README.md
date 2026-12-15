@@ -105,7 +105,9 @@ python3 contrib/pos2-reference/group.py \
   --max-host-ram 18G --max-group-ram 512 --out /plots/experimental.gplot
 ```
 
-`--pool-pk` is supported instead of `--pool-ph`. The default device is CPU;
+The reference tool accepts `--pool-pk` for legacy OG tests. For PoS2 use
+`--pool-ph` from a [v2 Plot NFT](../../guides/plot.md#choose-the-right-plot-nft),
+including for self-pooling. The default device is CPU.
 GPU selection is explicit and never falls back to CPU. Key generation uses
 `chia-bls` for BLS operations. Tests compare group and member IDs with
 `chia-protocol`. Both pool-public-key and pool-contract modes use the V2

@@ -2,6 +2,7 @@
 #include "host/GroupFarmFilterScope.hpp"
 #include "host/GroupFarmFilterReader.hpp"
 #include "host/GroupFarmFilterSchedule.hpp"
+#include <exception>
 
 namespace group_grow::farm
 {
@@ -62,6 +63,7 @@ class FarmingHealthMonitor
     using Clock = std::chrono::steady_clock;
     mutable std::mutex mutex_;
     bool healthy_ = false;
+    std::exception_ptr contract_error_;
     Clock::time_point observed_{}, slow_until_{};
     std::jthread thread_;
 public:
@@ -95,10 +97,12 @@ public:
             while (!options.limits.cancelled())
             {
                 bool healthy = false;
+                std::exception_ptr contract_error;
                 auto observe = [&](uint64_t cap) {
                     health.limits.memory_bytes = cap;
                     health.limits.max_output_bytes = cap / 64;
                     try { observe_farming_health(health, reviewed, k, strength, expected); return true; }
+                    catch (profile_detail::IncompatiblePlotNft const&) { contract_error = std::current_exception(); return false; }
                     catch (std::exception const&) { return false; }
                 };
                 if (lookahead && (lookahead->memory_bytes() || Clock::now() >= retry_lookahead))
@@ -112,7 +116,10 @@ public:
                     }
                     if (!lookahead->memory_bytes()) retry_lookahead = Clock::now() + std::chrono::minutes(1);
                 }
-                if (!healthy && !options.limits.cancelled()) healthy = observe(farming_health_memory_bytes);
+                if (!healthy && !contract_error && !options.limits.cancelled()) healthy = observe(farming_health_memory_bytes);
+                // The replacement identity is immutable. Retrying a confirmed
+                // mismatch as resource pressure would hide the remedy forever.
+                if (contract_error) { std::lock_guard lock(mutex_); contract_error_ = contract_error; return; }
                 { std::lock_guard lock(mutex_); healthy_ = healthy; observed_ = Clock::now(); }
                 auto const next = Clock::now() + std::chrono::seconds(5);
                 if (healthy && lookahead) lookahead->refresh_pending(stop, poll);
@@ -129,6 +136,7 @@ public:
     std::string reason() const
     {
         std::lock_guard lock(mutex_); auto const now = Clock::now();
+        if (contract_error_) std::rethrow_exception(contract_error_);
         if (!healthy_ || now < observed_ || now - observed_ > std::chrono::seconds(40)) return "unavailable-farming-health";
         if (now < slow_until_) return "degraded-farming-response";
         return {};

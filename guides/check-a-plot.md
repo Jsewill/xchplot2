@@ -21,9 +21,9 @@ will not be valid on Chia mainnet**, even when every sampled proof passes.
 
 The count can differ between runs. One challenge can yield several proofs or none. Success confirms that the sampled proofs in this file were valid. To check that a **copy** contains exactly the same bytes as its original, compare their checksums.
 
-`verify` cannot confirm your Plot NFT version or pool membership. For v2
-pooling, [check the contract in Chia](plot.md#choose-the-right-plot-nft) before
-creating more plots.
+`verify` cannot confirm your Plot NFT version or pool membership. A legacy OG
+file can pass a proof check. For PoS2, [check that the NFT is v2](plot.md#choose-the-right-plot-nft)
+before plotting, even for self-pooling.
 
 ## Check a directory
 

@@ -235,7 +235,7 @@ struct TargetPoolState
 {
     std::string mode, pool_url, launcher_id, owner_public_key, target_puzzle_hash;
     uint64_t protocol_version = 0, difficulty = 0, authentication_token_timeout = 0;
-    bool external = false, version_reported = false;
+    bool external = false;
     bool operator==(TargetPoolState const&) const = default;
 };
 struct OtherHarvesterObservation
@@ -1226,6 +1226,15 @@ inline Json const& selected_harvester_receiver(Session& session, Json const& res
     require_service_available(found, "target farmer has no synchronized receiver for the connected selected harvester");
     return *found;
 }
+inline profile_detail::FarmerContract replacement_contract(Session& session, Json const& response, std::string_view hash)
+{
+    auto const route = profile_detail::farmer_contract(response, hash, [&] { session.running(); });
+    if (!route) throw profile_detail::IncompatiblePlotNft("target farmer has no configured route matching the supplied pool-contract hash. "
+        "Check the selected Plot NFT's Pool contract address in chia plotnft show on the wallet machine.");
+    if (!route->version) throw profile_detail::IncompatiblePlotNft(profile_detail::unknown_plot_nft);
+    if (*route->version != 2) throw profile_detail::IncompatiblePlotNft(profile_detail::legacy_plot_nft);
+    return *route;
+}
 class TargetServices
 {
     Session& session_;
@@ -1234,21 +1243,17 @@ class TargetServices
     std::array<ServiceConnection, 3> farmer_links_;
     long double generation_ = 0;
     std::map<std::string, ReceiverGeneration> other_generations_;
-    std::string pool_hash_, pool_key_, farmer_version_, solver_version_, reviewed_network_;
+    std::string pool_hash_, farmer_version_, solver_version_, reviewed_network_;
     void pool_route()
     {
-        if (!pool_key_.empty()) { pool.mode = "og-public-key-route"; pool_mode = pool.mode; return; }
         auto response = session_.rpc(AdapterOperation::farmer_pool_state);
-        auto const route = profile_detail::farmer_contract(response, pool_hash_, [&] { session_.running(); });
-        require(route.has_value(), "target farmer has no configured route matching the supplied pool-contract hash. "
-            "Check the selected Plot NFT's Pool contract address in chia plotnft show on the wallet machine.");
-        auto const& row = route->row;
-        auto const& config = route->config;
+        auto const route = replacement_contract(session_, response, pool_hash_);
+        auto const& row = route.row;
+        auto const& config = route.config;
         TargetPoolState observed;
         observed.pool_url = inventory_detail::string(config, "pool_url");
         inventory_detail::bounded_text(observed.pool_url, 2048);
-        observed.version_reported = route->version.has_value();
-        observed.protocol_version = route->version.value_or(1);
+        observed.protocol_version = *route.version;
         // These are public pool route fields in both Plot NFT and
         // RewardPuzzle v2. They identify the route, not the auth secret.
         observed.launcher_id = hex_string(inventory_detail::required_field(config, "launcher_id"), 32);
@@ -1286,11 +1291,11 @@ public:
     TargetServices(Session& session, HarvesterAdapterOptions const& options, NetworkProjection const& reviewed,
         NetworkProjection& observed, TargetServiceExpectation const& expected, bool summary_only = false) : session_(session)
     {
-        pool_hash_ = expected.pool_contract_puzzle_hash; pool_key_ = expected.pool_public_key; reviewed_network_ = reviewed.network;
+        pool_hash_ = expected.pool_contract_puzzle_hash; reviewed_network_ = reviewed.network;
         farmer_version_ = reviewed.farmer_version; solver_version_ = reviewed.solver_version;
         require(inventory_detail::hex(expected.farmer_public_key, 48), "target service prerequisite requires the supplied public farmer key");
-        require(expected.pool_public_key.empty() != expected.pool_contract_puzzle_hash.empty(), "target service prerequisite requires exactly one public pool route");
-        require(pool_key_.empty() ? inventory_detail::hex(pool_hash_, 32) : inventory_detail::hex(pool_key_, 48), "target public pool route is invalid");
+        require(expected.pool_public_key.empty(), profile_detail::og_replot_target);
+        require(inventory_detail::hex(pool_hash_, 32), "target pool-contract hash is invalid");
         require(!reviewed.farmer_version.empty() && !reviewed.solver_version.empty(), "target farmer/solver versions were not observed during review; refresh inventory and migration review with these services available");
         observed.farmer_version = version(session.rpc(AdapterOperation::farmer_version)); observed.solver_version = version(session.rpc(AdapterOperation::solver_version));
         require(observed.farmer_version == reviewed.farmer_version && observed.solver_version == reviewed.solver_version,

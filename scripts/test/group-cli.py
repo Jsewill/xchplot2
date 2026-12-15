@@ -37,9 +37,10 @@ CPU_ENVIRONMENT = {"ACPP_VISIBILITY_MASK": "omp", "CUDA_VISIBLE_DEVICES": ""}
 
 
 def check_quiet_plot_warning(result, command):
-    # Quiet previews stay silent. Plotting keeps only the compatibility warning
-    # and, for commands that can resume a saved replot, the deletion warning.
+    # These fixtures use a pool contract or resume a saved contract job.
+    # Quiet mode retains compatibility and deletion warnings.
     expected = [f"[{command}] WARNING: This format works on testnet11. These plots will not be valid on Chia mainnet."]
+    expected.append("PoS2 requires a v2 Plot NFT, even for self-pooling. Check current.version with chia plotnft inspect -i ID on the wallet machine.")
     if command in ("fill", "resume"):
         expected.append("Replotting can permanently delete old plots. Keep mainnet plots out of replot jobs.")
     assert result.stderr.splitlines() == expected, result.stderr
@@ -3168,7 +3169,8 @@ def check_plot_nft_inputs(run, verify, root):
     for command in ("plot", "fill"):
         for option in ("--help", "--help-all"):
             help_text = run(command, option).stdout
-            assert "v1 or v2" in help_text and "For v2 pooling" in help_text and "chia plotnft inspect -i" in help_text
+            assert "v2 Plot NFT" in help_text and "v1 or v2" not in help_text and "chia plotnft inspect -i" in help_text
+            assert "legacy tests only" in help_text and "-p POOL_KEY" not in help_text
             assert "testnet11" in help_text and "will not be valid on Chia mainnet" in help_text
     options = ["-k", 18, "-f", FARMER, "--seed", SEED, "--devices", "cpu", "--compute", "off",
                "--workers", 2, "--max-host-ram", "512M", "--quiet"]
@@ -3184,6 +3186,11 @@ def check_plot_nft_inputs(run, verify, root):
         plots.append(digest(plot))
     assert len(set(plots)) == 1
     verify(plot)
+    og_job = root / "legacy OG test.tsv"
+    og = run("plot", *options, "-p", FARMER, "-o", root / "legacy OG test", "--manifest", og_job)
+    replay = run("batch", og_job, "--resume", "--devices", "cpu", "--quiet")
+    for result in (og, replay):
+        assert "OG pool keys are for legacy tests only" in result.stderr and "v2 Plot NFT" in result.stderr
     # The same launcher with Chia's v1 puzzle, a 3600-second delay and 32 0x22 bytes as the delayed hash.
     legacy_hash = "bb39c91aa00797c87ec5e4712bbe688d454b039690e3c26bb23aacf96eb52528"
     legacy_address = "txch1hvuujx4qq7tuslk9u3cjh0ng34z5kqukjr3uy6aj82k0jm44y55qpataw7"
@@ -6319,13 +6326,18 @@ def check_replot(binary, root, reference=None):
         temporary.write_text(json.dumps({**fixture, **values}), encoding="utf-8")
         temporary.replace(reader / "fixture.json")
 
+    def pos1_source(route):
+        plot_id = hashlib.sha256(bytes.fromhex(route + FARMER)).digest()
+        memo = bytes.fromhex(route + FARMER + "9a" * 32)
+        legacy = (b"Proof of Space Plot" + plot_id + bytes([18]) + struct.pack(">H", 4) + b"v1.0" +
+                  struct.pack(">H", len(memo)) + memo)
+        first_table = len(legacy) + 80
+        legacy += b"".join(struct.pack(">Q", first_table + 8 * i) for i in range(10)) + bytes(128)
+        return plot_id, legacy
+
     flags()
     source = farm / "legacy.plot"
-    plot_id = hashlib.sha256(bytes.fromhex(POOL + FARMER)).digest()
-    legacy = (b"Proof of Space Plot" + plot_id + bytes([18]) + struct.pack(">H", 4) + b"v1.0" +
-              struct.pack(">H", 112) + bytes.fromhex(POOL + FARMER + "9a" * 32))
-    first_table = len(legacy) + 80
-    legacy += b"".join(struct.pack(">Q", first_table + 8 * i) for i in range(10)) + bytes(128)
+    plot_id, legacy = pos1_source(POOL)
     source.write_bytes(legacy)
     source_hash = digest(source)
     adapter = ["--chia-root", reader, "--chia-executable", executable]
@@ -6335,9 +6347,10 @@ def check_replot(binary, root, reference=None):
     local = json.loads(run("doctor", *adapter, "-c", contract, "--json").stdout)
     assert any(row["name"] == "Plot NFT" and "--live" in row["detail"] for row in local["checks"]), local
     for changes, status, message in (
-            ({}, "ok", "v1 Plot NFT"),
+            ({}, "ok", "v2 Plot NFT"),
+            ({"pool_protocol_version": 1}, "error", "v1 Plot NFT"),
             ({"pool_protocol_version": 2, "pool_external": True}, "ok", "v2 Plot NFT"),
-            ({"omit_pool_version": True}, "info", "did not report"),
+            ({"omit_pool_version": True}, "warning", "did not report"),
             ({"pool_mismatch": True}, "error", "no matching contract"),
             ({"pool_protocol_version": 3}, "error", "unsupported")):
         flags(**changes)
@@ -6510,7 +6523,20 @@ def check_replot(binary, root, reference=None):
     assert all(not workload["bounded"] and workload["cost"] == "unknown"
                for workload in automatic_profile["farm_resources"]["workloads"])
     assert not automatic_setup["resource_preparation"]["missing"], automatic_setup["resource_preparation"]
-    run("fill", automatic, "--replot", *automatic_limits, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+    # Refuse a bad contract before persisting the automatic job. A key-free
+    # saved review must also report the remedy instead of waiting for health.
+    automatic_fixture = automatic_reader / "fixture.json"
+    identity = ["-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+    automatic_fixture.write_text(json.dumps({"roots": [str(automatic)], "pool_protocol_version": 1}), encoding="utf-8")
+    refused = run("fill", *automatic_args, *identity, code=2)
+    assert "v1 Plot NFT" in refused.stderr and (snapshot(farm), snapshot(automatic)) == before
+    automatic_fixture.write_text(json.dumps({"roots": [str(automatic)], "omit_pool_version": True}), encoding="utf-8")
+    refused = run("fill", review, "--chia-root", automatic_reader, "--chia-executable", executable,
+                  "-M", ram, "--compute", "off", *identity, code=2)
+    assert "did not report the Plot NFT version" in refused.stderr, refused
+    assert (snapshot(farm), snapshot(automatic)) == before and review.read_bytes() == reviewed
+    automatic_fixture.write_text(json.dumps({"roots": [str(automatic)]}), encoding="utf-8")
+    run("fill", automatic, "--replot", *automatic_limits, *identity,
         environment={**available_chia, "CHIA_ROOT": str(automatic_reader)}, point="replot-job-prepared", code=86)
     prepared_automatic = private_record(automatic, "grow-replot.review").read_bytes()
     health_log = directory / "automatic-health.log"
@@ -6626,6 +6652,9 @@ def check_replot(binary, root, reference=None):
     guided_command[guided_command.index("--save-plan") + 1] = str(directory / "direct preview.plan")
     guided_preview = json.loads(run(*guided_command, "--json").stdout)
     assert guided_preview["feasible"] and guided_preview["selected_source_files"] == 1
+    assert (snapshot(farm), snapshot(direct), snapshot(excluded)) == unchanged
+    refused = run("fill", *direct_args, "-f", FARMER, "-p", FARMER, "-S", SEED, code=2)
+    assert "cannot be used for PoS2 replacements" in refused.stderr and "-c POOL_ADDRESS" in refused.stderr
     assert (snapshot(farm), snapshot(direct), snapshot(excluded)) == unchanged
     run("fill", *direct_args, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="replot-job-prepared", code=86)
     prepared = private_record(direct, "grow-replot.review")
@@ -7281,6 +7310,12 @@ def check_replot(binary, root, reference=None):
             assert "pool" in (unavailable.stdout + unavailable.stderr).lower()
         else:
             assert "Plot NFT" in unavailable.stderr and "chia plotnft show" in unavailable.stderr
+    for change, reason in (({"pool_protocol_version": 1}, "v1 Plot NFT"),
+                           ({"omit_pool_version": True}, "did not report the Plot NFT version")):
+        flags(**change)
+        refused = run(*execute, *keys, code=2)
+        assert reason in refused.stderr and "chia plotnft inspect" in refused.stderr, refused
+        assert snapshot(farm) == before and not private_record(farm, "grow-replot.plan").exists()
     flags()
     for name in ("farmer_version", "solver_version"):
         flags(**{name: "changed-service-version"})
@@ -7288,7 +7323,7 @@ def check_replot(binary, root, reference=None):
         assert "service version changed since review" in drift.stdout + drift.stderr and snapshot(farm) == before
     flags()
     staged = run(*execute, *keys, point="replot-journal-all-staged", code=86)
-    assert "v1 Plot NFT" in staged.stderr and "chia plotnft inspect" in staged.stderr
+    assert "v2 Plot NFT" in staged.stderr
     # Reproduce an older preparing journal that preceded its local bindings.
     # Reviewing a successor must not create its directory or activate policy.
     assert private_record(farm, "grow-replot.plan.next").is_file()
@@ -7409,15 +7444,17 @@ def check_replot(binary, root, reference=None):
         assert unavailable["compute"]["diagnosis"]["status"] == "disabled" and migration_snapshot() == before_status
     flags()
     live_status = json.loads(run(*live_status_options, "--json", environment=other_chia).stdout)
+    assert any("v2 Plot NFT" in row["reason"] for row in live_status["services"]["readers"] if row["role"] == "target")
     assert live_status["inspection_complete"] and live_status["live_service_health"] == "prerequisites-observed"
     assert live_status["diagnosis"]["status"] == "live-prerequisites-observed" and live_status["blocking_reason"] is None
     assert "farming confirmation policy" in live_status["services"]["diagnosis"]["unknowns"]
-    for pool_flags, version_message in (({"pool_protocol_version": 2}, "v2 Plot NFT"),
+    for pool_flags, version_message in (({"pool_protocol_version": 1}, "v1 Plot NFT"),
                                         ({"omit_pool_version": True}, "did not report the Plot NFT version")):
         flags(**pool_flags)
-        pool_status = json.loads(run(*live_status_options, "--json", environment=other_chia).stdout)
+        pool_status = json.loads(run(*live_status_options, "--json", environment=other_chia, code=2).stdout)
         target_entry = next(row for row in pool_status["services"]["readers"] if row["role"] == "target")
-        assert target_entry["status"] == "prerequisites-observed" and version_message in target_entry["reason"]
+        assert target_entry["status"] == "unavailable" and version_message in target_entry["reason"]
+        assert pool_status["diagnosis"]["blocking"] and "chia plotnft inspect" in target_entry["reason"]
     flags()
     check_replot_status_publication(run, command, flags, review_file, private_record(farm, "grow-replot.plan"), status["journal_digest"])
     assert migration_snapshot() == before_status, "observing a busy migration changed saved progress or native objects"
@@ -8553,30 +8590,32 @@ def check_replot(binary, root, reference=None):
     assert not (structural_farm / "grow-replot.plan").exists() and not (structural_farm / "grow-farm.plan").exists()
     print("PASS default structural migration without a proof grant, explicit predelete interruption/resume and truthful saved evidence", flush=True)
 
-    # Key-free review does not prescribe NFT versus OG. Once prepared, keys
-    # are immutable, as checked above; a first preparation may choose OG.
+    # A PoS1 OG file can be a source. Only the replacement needs a v2 Plot NFT.
     og_farm = directory / "OG migration"
     og_farm.mkdir()
     og_source = og_farm / "legacy.plot"
-    og_source.write_bytes(legacy)
+    og_source.write_bytes(pos1_source(FARMER)[1])
     og_reader = directory / "OG reader"
     (og_reader / "config").mkdir(parents=True)
     (og_reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n", encoding="utf-8")
-    (og_reader / "fixture.json").write_text(json.dumps({"roots": [str(og_farm)]}), encoding="utf-8")
+    (og_reader / "fixture.json").write_text(json.dumps({"roots": [str(og_farm)], "og_source": True}), encoding="utf-8")
     og_adapter = ["--chia-root", og_reader, "--chia-executable", executable]
     og_inventory = directory / "OG inventory.plan"
     run("plan", "--inventory", og_farm, *og_adapter, "--save-plan", og_inventory, "--json")
     og_review = directory / "OG migration.plan"
     reviewed_og = json.loads(run("plan", og_farm, "--replot", og_inventory, "--harvester", profile_file,
                                 *og_adapter, *options, "--save-plan", og_review, "--json").stdout)
-    run("fill", og_review, "--harvester", profile_file, *og_adapter, *options,
-        "-f", FARMER, "--pool-pk", FARMER, "-S", SEED)
+    og_execute = ["fill", og_review, "--harvester", profile_file, *og_adapter, *options]
+    untouched = snapshot(og_farm)
+    refused = run(*og_execute, "-f", FARMER, "--pool-pk", FARMER, "-S", SEED, code=2)
+    assert "cannot be used for PoS2 replacements" in refused.stderr and snapshot(og_farm) == untouched
+    run(*og_execute, *keys)
     og_final = published_output(og_review, reviewed_og)
-    assert not og_source.exists() and len(header(og_final)[5]) == 256
+    assert not og_source.exists() and header(og_final)[5].startswith(POOL + FARMER)
     proof = run("verify", og_final, "--full", "--trials", 100)
     found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
     assert found and int(found[1]) > 0
-    print("PASS first preparation OG route, truthful loaded key metadata and full proofs", flush=True)
+    print("PASS refused OG replacement, migrated a PoS1 OG source to a v2 Plot NFT and checked full proofs", flush=True)
 
     # A real saved pool and embedded CPU executor use the same migration
     # controller. These declared protocol fixtures do not measure farm load.

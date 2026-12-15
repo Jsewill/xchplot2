@@ -8,6 +8,10 @@
 namespace pos2gpu {
 inline constexpr std::string_view plot_format_warning =
     "WARNING: This format works on testnet11. These plots will not be valid on Chia mainnet.\n";
+inline constexpr std::string_view plot_nft_notice =
+    "PoS2 requires a v2 Plot NFT, even for self-pooling. Check current.version with chia plotnft inspect -i ID on the wallet machine.\n";
+inline constexpr std::string_view og_plot_notice =
+    "OG pool keys are for legacy tests only. For PoS2, use -c POOL_ADDRESS from a v2 Plot NFT, even for self-pooling.\n";
 inline constexpr std::string_view replot_warning =
     "Replotting can permanently delete old plots. Keep mainnet plots out of replot jobs.\n";
 

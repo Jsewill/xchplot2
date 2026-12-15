@@ -22,32 +22,28 @@ Protect the private manifest named at startup. It lets you resume the same plot 
 
 ## Choose the right Plot NFT
 
-xchplot2 writes PoS2 plots with either Plot NFT version. Choose the
-contract you intend to farm on this network, even if you self-pool.
-
-| Your setup | What to use |
-|---|---|
-| Your pool uses v2 | The **v2 Plot NFT** you chose for that pool |
-| Your wallet or pool still uses v1, including on testnet | Your **v1 Plot NFT** |
-| An OG plot | The pool public key (`-p`). Skip the NFT steps below. |
+**Every PoS2 plot requires a v2 Plot NFT.** To farm on your own, select
+self-pooling on that NFT. A v1 Plot NFT or a PoS1 OG pool public key
+(`-p`) cannot take its place.
 
 1. On the wallet machine, run `chia plotnft show`. Find the **Wallet ID**
    of the Plot NFT you want. The list can include both versions.
 2. Check the version for that ID. For example, for wallet ID 7, run
    `chia plotnft inspect -i 7`. Under `pool_wallet_info`, look in
-   `current` for `version`. Expect `2` for v2 pooling and `1` for v1.
+   `current` for `version`. Continue only if it is `2`.
 3. In the same wallet's `chia plotnft show` entry, copy **Pool contract
    address** into `-c POOL_ADDRESS`. Avoid the target address, payout
    address and launcher ID. Only the pool contract address is for plotting.
 
-If you're switching to v2 pooling, check that your wallet and pool support
-it first. When creating the new NFT, select version 2 explicitly. Check
+If you only have v1 Plot NFTs, check that your wallet and pool support
+v2. When creating a new NFT, select version 2 explicitly. Check
 `chia plotnft create --help` for `--version 2` support. Some Chia versions
 default to 1.
 
-The plotter can work offline. The address alone cannot tell it the NFT
-version. A plot stays bound to the contract used to create it, even if
-you later create a different NFT. [How Chia's v2 pool checks the contract](https://github.com/Chia-Network/pool2-reference#how-it-works)
+The plotter can work offline. Neither a contract address nor a puzzle hash
+identifies the NFT version. A plot stays bound to its original contract.
+Creating a new NFT cannot fix a plot made with the wrong one.
+On the farmer, [check the contract with `doctor --live`](troubleshooting.md).
 
 ## Create and resume a plot
 
@@ -78,9 +74,9 @@ or [use `fill`](farm-layout.md#start-a-collection-sequence-on-each-drive).
 | `--compute auto\|off` | Use saved compute pool membership when present; default `auto` |
 | `-s`, `--strength S` | Proof strength from 2 through `min(17, k - 3)` (default 2) |
 | `-f`, `--farmer-pk HEX` | Required for a new plot. Farmer public key, 96 hex characters. |
-| `-p`, `--pool-pk HEX` | Choose one pool identity. This form takes a 96-character hex public key. |
-| `--pool-ph HEX` | The chosen Plot NFT's `p2_singleton_puzzle_hash`, 64 hex digits with an optional `0x` prefix. |
-| `-c`, `--pool-contract-address ADDRESS` | [Plot NFT pool contract address (v1 or v2)](#choose-the-right-plot-nft) starting with `xch1` or `txch1`. |
+| `-p`, `--pool-pk HEX` | OG pool public key (96 hex characters) for legacy tests only. |
+| `--pool-ph HEX` | The v2 Plot NFT's `p2_singleton_puzzle_hash`, 64 hex digits with an optional `0x` prefix. |
+| `-c`, `--pool-contract-address ADDRESS` | [v2 Plot NFT pool contract address](#choose-the-right-plot-nft) starting with `xch1` or `txch1`. |
 | `-o`, `--out DIR` | Output directory; default current directory |
 | `-d`, `--devices SPEC` | Select [GPUs and CPU workers](hardware.md#identify-your-device) |
 | `-M`, `--max-host-ram SIZE` | Host-memory budget, such as `8G` or `512M` |
@@ -93,8 +89,8 @@ or [use `fill`](farm-layout.md#start-a-collection-sequence-on-each-drive).
 | `-S`, `--seed HEX` | Optional 64 hex characters for reproducible identities |
 | `-v`, `--verbose` | Print additional worker and plotting details |
 
-Supply the farmer key and one of the pool key, puzzle hash, or contract
-address forms. Run `xchplot2 plot --help-all` for the full option list.
+Supply the farmer key and either the v2 contract address or its puzzle hash.
+Run `xchplot2 plot --help-all` for the full option list.
 Only k28 is valid for farming. Smaller sizes exercise construction, recovery
 and proof validation in tests; their output is not farmable.
 

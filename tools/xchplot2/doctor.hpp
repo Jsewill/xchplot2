@@ -331,9 +331,9 @@ inline void check_contract(Report& report, group_grow::ChiaDetectionOptions cons
         }
         auto const mode = text(required_field(route->config, "pool_url")).empty() ? "self-pooling" : "external pool";
         std::string detail = std::string("Contract found on the farmer (") + mode + "). ";
-        if (route->version) detail += "The farmer reports a v" + std::to_string(*route->version) + " Plot NFT.";
-        else detail += "The farmer did not report the Plot NFT version. Check it with chia plotnft show on the wallet machine.";
-        report.add("Plot NFT", route->version ? "ok" : "info", std::move(detail));
+        if (!route->version) report.add("Plot NFT", "warning", detail + unknown_plot_nft);
+        else if (*route->version == 1) report.add("Plot NFT", "error", detail + legacy_plot_nft);
+        else report.add("Plot NFT", "ok", detail + "The farmer reports a v2 Plot NFT.");
     }
     catch (std::runtime_error const&)
     {
@@ -469,8 +469,8 @@ int run(std::span<std::string const> tokens, Help help)
         std::array<uint8_t, 32> decoded{};
         bool const valid = pos2_keygen_decode_address(contract.c_str(), decoded.data()) == POS2_OK;
         if (valid && live) contract_hash = plot_id_hex(decoded);
-        else report.add("Plot NFT", valid ? "ok" : "error", valid ?
-            "Address format is valid. Add --live to check the contract and NFT version with the farmer." :
+        else report.add("Plot NFT", valid ? "info" : "error", valid ?
+            "Address format is valid. PoS2 requires a v2 Plot NFT. Add --live to check the contract and NFT version with the farmer." :
             "Use the Pool contract address from chia plotnft show instead of a wallet address or launcher ID.");
     }
     try

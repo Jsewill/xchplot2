@@ -821,12 +821,12 @@ struct Keys
     explicit Keys(Arguments const& args)
     {
         require(args.farmer.has_value(), "supply your farmer public key with -f FARMER_PK. "
-            "For a new pool-contract job, use -f FARMER_PK -c POOL_ADDRESS with the selected Plot NFT's Pool contract address.");
+            "For a new job, use -f FARMER_PK -c POOL_ADDRESS with the v2 Plot NFT's Pool contract address.");
         require(args.seed.has_value(), "key-derived output requires --seed");
         unsigned const sources = unsigned(args.pool_pk.has_value()) +
             unsigned(args.pool_ph.has_value()) + unsigned(args.pool_address.has_value());
-        require(sources == 1, "choose exactly one pool identity: -c POOL_ADDRESS (--pool-contract-address), "
-            "--pool-ph PUZZLE_HASH or --pool-pk POOL_PUBLIC_KEY");
+        require(sources == 1, "choose exactly one pool identity. Use -c POOL_ADDRESS or --pool-ph PUZZLE_HASH "
+            "from a v2 Plot NFT. The legacy --pool-pk option is for tests only.");
         auto const raw_seed = hex(*args.seed);
         require(raw_seed.size() == seed.size(), "--seed must be 64 hex chars");
         std::copy(raw_seed.begin(), raw_seed.end(), seed.begin());
@@ -843,14 +843,14 @@ struct Keys
         else if (args.pool_ph)
         {
             pool = hex(*args.pool_ph);
-            require(pool.size() == 32, "--pool-ph must be 64 hex chars (optional 0x prefix). Use the selected Plot NFT's p2_singleton_puzzle_hash.");
+            require(pool.size() == 32, "--pool-ph must be 64 hex chars (optional 0x prefix). Use the v2 Plot NFT's p2_singleton_puzzle_hash.");
         }
         else
         {
             pool.resize(32);
             require(pos2_keygen_decode_address(args.pool_address->c_str(), pool.data()) == POS2_OK,
                     "invalid --pool-contract-address; expected xch1... or txch1... "
-                    "(use the selected Plot NFT's Pool contract address from chia plotnft show)");
+                    "(use the v2 Plot NFT's Pool contract address from chia plotnft show)");
         }
         k = uint8_t(args.k.value_or(28));
         strength = uint8_t(args.strength.value_or(2));
@@ -14515,7 +14515,7 @@ int print_replot_setup(Arguments& args)
             << (profile.adaptive ? ". Automatic limits and live farming monitoring are selected.\n" : ". Complete its remaining resource declarations before execution.\n");
         print_replot_setup_decisions(preparation);
         if (!preparation.missing.empty()) std::cout << "Keep completed declarations and apply the remaining settings with:\n  " << continue_setup << " [--resource-setting ...]\n";
-        std::cout << (profile.adaptive ? "Use fill --replot with this profile and your farmer/pool keys.\n" : "After completing the declarations, use fill --replot with this profile and your farmer/pool keys.\n")
+        std::cout << (profile.adaptive ? "Use fill --replot with this profile and -f FARMER_KEY -c POOL_ADDRESS.\n" : "After completing the declarations, use fill --replot with this profile and -f FARMER_KEY -c POOL_ADDRESS.\n")
             << "Optionally preview and save the migration first with:\n  " << next << '\n';
     }
     return 0;
@@ -16397,9 +16397,9 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
         frame.add(Frame::overview, metadata ? "Saved metadata" :
             assessment.feasible ? "Feasible under the reviewed farming limits" : "Blocked under the reviewed farming limits");
         if (!next.empty()) frame.add(Frame::overview, "Next command", next +
-            (successor ? "" : "   Add your farmer and pool keys for a new job."));
+            (successor ? "" : "   Add -f FARMER_KEY -c POOL_ADDRESS for a new job."));
         else if (!metadata && assessment.feasible) frame.add(Frame::overview, "Start a replot",
-            "Use xchplot2 fill --replot with the same selection and limits. Supply your farmer and pool keys. Saving a plan is optional.");
+            "Use xchplot2 fill --replot with the same selection and limits. Add -f FARMER_KEY -c POOL_ADDRESS. Saving a plan is optional.");
         sizing.add_to(frame);
         standby.add_to(frame, !saved);
         if (state.config.k == 28)
@@ -16643,9 +16643,9 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             for (auto const& [dimension, stage] : margin.worst_stages) std::cout << "; " << dimension << " at " << stage;
             std::cout << '\n';
         }
-        if (!next.empty()) std::cout << "Continue with:\n  " << next << "\nAdd your farmer/pool keys when starting a new job.\n";
+        if (!next.empty()) std::cout << "Continue with:\n  " << next << "\nAdd -f FARMER_KEY -c POOL_ADDRESS when starting a new job.\n";
         else if (!metadata && assessment.feasible)
-            std::cout << "To start, use xchplot2 fill --replot with the same selection and limits. Supply your farmer and pool keys. Saving a plan is optional.\n";
+            std::cout << "To start, use xchplot2 fill --replot with the same selection and limits. Add -f FARMER_KEY -c POOL_ADDRESS. Saving a plan is optional.\n";
         if (args.verbose) for (auto index : review.sources)
         { auto const& plot = inputs.inventory.plots.at(size_t(index)); std::cout << "  retire " << inputs.inventory.roots.at(plot.root).path << '/' << plot.relative_path
             << " (k" << unsigned(plot.k) << ", " << plot.compression_family << ", " << plot.identity.allocated_bytes << " allocated bytes)\n"; }
@@ -19090,7 +19090,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             if (!run.previous_destinations) next += " -f FARMER_KEY -c POOL_ADDRESS";
         }
         else if (!run.previous_destinations)
-            next = "Use xchplot2 fill with the same destinations and limits. Supply your farmer and pool keys. Saving a plan is optional.";
+            next = "Use xchplot2 fill with the same destinations and limits. Add -f FARMER_KEY -c POOL_ADDRESS. Saving a plan is optional.";
         else if (!run.review && !run.repair_only)
             next = "Use xchplot2 fill with the same destinations to resume the saved job.";
     }
@@ -27242,22 +27242,13 @@ struct ReplotObjectAudit
 };
 void restore_replot_keys(Arguments& args, group_grow::FarmingState const& state)
 {
+    require(!state.pool_public_key, group_grow::profile_detail::og_replot_target);
     if (!args.seed) args.seed = state.seed;
     if (!args.farmer) args.farmer = state.farmer;
-    if (!args.pool_pk && !args.pool_ph && !args.pool_address)
-    { if (state.pool_public_key) args.pool_pk = state.pool; else args.pool_ph = state.pool; }
+    if (!args.pool_pk && !args.pool_ph && !args.pool_address) args.pool_ph = state.pool;
     restore_seed_owner(args, state.seed_owner);
 }
-std::string replot_pool_notice(group_grow::farm::TargetPoolState const& pool)
-{
-    if (!pool.protocol_version) return {}; // OG public key
-    if (pool.protocol_version == 2) return "The farmer reports a v2 Plot NFT for replacement plots.";
-    // Older farmers omit the version. Their protocol default is not a wallet observation.
-    auto const* observation = pool.version_reported ? "The farmer reports a v1 Plot NFT." :
-        "The farmer did not report the Plot NFT version.";
-    return std::string(observation) + " For v2 pooling, confirm version 2 with chia plotnft inspect -i ID "
-        "and use that wallet's Pool contract address from chia plotnft show.";
-}
+constexpr char replot_pool_notice[] = "The farmer reports a v2 Plot NFT for replacement plots.";
 constexpr char status_service_time_budget[] = "reader/service query reached its time budget";
 std::string status_service_issue(std::string_view reason, bool deadline)
 {
@@ -27267,6 +27258,9 @@ std::string status_service_issue(std::string_view reason, bool deadline)
         return status_service_time_budget;
     if (reason == group_grow::farm::adapter_detail::process_memory_shortage)
         return group_grow::farm::adapter_detail::process_memory_shortage;
+    if (reason == group_grow::profile_detail::og_replot_target) return group_grow::profile_detail::og_replot_target;
+    if (reason == group_grow::profile_detail::legacy_plot_nft) return group_grow::profile_detail::legacy_plot_nft;
+    if (reason == group_grow::profile_detail::unknown_plot_nft) return group_grow::profile_detail::unknown_plot_nft;
     if (reason.find("pool-contract") != reason.npos || reason.find("pooling protocol") != reason.npos)
         return "check the target farmer's pool configuration and the selected Plot NFT's Pool contract address with chia plotnft show";
     if (reason.find("config") != reason.npos) return "selected reader configuration changed or is unavailable";
@@ -27306,6 +27300,11 @@ StatusServiceObservation inspect_status_replot_services(Arguments const& supplie
             result.diagnosis.condition = reason;
             if (reason == adapter_detail::process_memory_shortage)
                 result.diagnosis.next = "increase --max-host-ram and retry status --live";
+            else if (reason == profile_detail::og_replot_target)
+                result.diagnosis.next = "keep the old plots and saved job intact. A saved job cannot switch from an OG key to a Plot NFT.";
+            else if (reason == profile_detail::legacy_plot_nft || reason == profile_detail::unknown_plot_nft)
+                result.diagnosis.next = "leave the old plots in place. Check the saved contract with doctor --live -c ADDRESS. "
+                    "A saved job cannot switch to a different Plot NFT.";
             else if (reason == status_service_time_budget)
                 result.diagnosis.next = supplied.status_timeout_ms < 180000 ?
                     "retry the same status --live command with --timeout-ms 180000 to allow time for the complete farm check" :
@@ -27412,7 +27411,8 @@ StatusServiceObservation inspect_status_replot_services(Arguments const& supplie
                 require(observation.ready, observation.reason); result.checked = true;
                 reader.status = "prerequisites-observed";
                 reader.reason = "reviewed target reader/network, farmer/node/solver connections, completed harvester sync and public pool route observed; no replacement acknowledged";
-                if (auto notice = replot_pool_notice(observation.pool); !notice.empty()) reader.reason += " " + notice;
+                reader.reason += " ";
+                reader.reason += replot_pool_notice;
             }
         }
         catch (std::exception const& error)
@@ -28031,6 +28031,7 @@ int control_replot(Arguments const& args, ReplotInputs const& inputs)
     auto const journal = load_replot_journals(inputs.review, inputs.digest, args.max_ram - inputs.memory_bytes, true);
     require(journal.present, "migration control requires its existing private journal; start the reviewed job first");
     validate_replot_progress(inputs.review, journal.state);
+    if (args.farm_action == "resume") require(!journal.state.farm.pool_public_key, profile_detail::og_replot_target);
     auto state = replot_control_policy(journal.state.farm);
     std::vector<std::string> targets;
     for (auto const& path : args.action_destinations)
@@ -28058,6 +28059,7 @@ struct ReplotWorkParked : std::exception
 int execute_replot(Arguments const& supplied, ReplotInputs inputs)
 {
     using namespace group_grow; using namespace group_grow::farm;
+    require(!supplied.pool_pk, profile_detail::og_replot_target);
     auto args = supplied;
     // Restore an omitted limit before assessing capacity. An explicit
     // change must wait for ownership of the saved migration below.
@@ -28746,7 +28748,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
         require_target_pool_difficulty(replot_resources(inputs), prerequisites.pool.difficulty, prerequisites.pool.external ? prerequisites.pool.protocol_version : 0);
         require_target_service_scope(replot_resources(inputs), target_service_hosts(target_options), prerequisites.other_harvesters);
         check();
-        if (auto notice = replot_pool_notice(prerequisites.pool); !notice.empty()) replot_notice(notice);
+        replot_notice(replot_pool_notice);
     };
     bool local_bindings_fit = false;
     auto journal_allocation = [&](ReplotJournal const& state)
@@ -32389,8 +32391,8 @@ uint64_t prepare_direct_replot(Arguments const& args, ReplotInputs& inputs)
 {
     using namespace group_grow; using namespace group_grow::farm;
     auto& job = inputs.job.emplace();
-    // Size the record for either pool identity before any private seed is needed.
-    job.seed.assign(64, '0'); job.farmer.assign(96, '0'); job.pool.assign(96, '0'); job.pool_public_key = true;
+    // Size the contract record before any private seed is needed.
+    job.seed.assign(64, '0'); job.farmer.assign(96, '0'); job.pool.assign(64, '0'); job.pool_public_key = false;
     job.seed_owner = args.seed_owner.value_or(args.pool_broker.empty() ? "" : args.pool_owner);
     std::ostringstream profile;
     profile << "{\"farming_profile\":"; write_farming_profile_json(profile, farming_profile(args, inputs.review.farm.config));
@@ -32429,6 +32431,16 @@ int start_replot(Arguments args, ReplotInputs inputs, uint64_t initial_bytes)
     { std::array<uint8_t, 32> seed{}; pos2gpu::read_random_bytes(seed.data(), seed.size()); args.seed = group_tools::hex(seed); }
     Keys keys(args);
     if (!assess_replot_review(args, inputs).feasible) return print_replot_review(args, std::move(inputs), false);
+    // Verify the contract before binding it to a durable private job. The
+    // live service checks repeat this observation before source retirement.
+    {
+        auto const routes = replot_adapter_table(args);
+        auto const target = routes.routes.empty() ? replot_adapter(args) : resolve_target(routes, inputs.inventory.network.target_route);
+        adapter_detail::Session session(target);
+        auto const response = session.rpc(AdapterOperation::farmer_pool_state);
+        (void)adapter_detail::replacement_contract(session, response, group_tools::hex(keys.pool));
+        session.unchanged();
+    }
     auto const records = replot_record_reservations(inputs);
     for (size_t lane = 0; lane < inputs.review.space.size(); ++lane)
     {
@@ -32473,6 +32485,9 @@ int start_replot(Arguments args, ReplotInputs inputs, uint64_t initial_bytes)
 #endif
 int run_new_replot(Arguments& args)
 {
+    // Refuse before saving the immutable replacement identity. The old
+    // plots in the inventory can still use either PoS1 pooling mode.
+    require(!args.pool_pk, group_grow::profile_detail::og_replot_target);
     // Fresh reviews may select the installed Chia CLI. Saved reviews and
     // resumed directories restore the reader accepted for that job.
     if (replot_adapter_table(args).routes.empty())

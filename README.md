@@ -7,8 +7,8 @@ farming on testnet11.
 > [!WARNING]
 > **Keep your mainnet plots.** Chia Network says the current PoS2 format
 > works on **testnet11** and will **not be valid on mainnet**. Expect
-> changes before testnet12. This applies to k28, both Plot NFT versions
-> and OG plots. A successful proof check does not change compatibility.
+> changes before testnet12. Using a v2 Plot NFT doesn't change that.
+> A successful proof check does not change compatibility.
 
 Choose **SYCL** for AMD, Intel, NVIDIA or a mix of GPUs. **Native CUDA**
 is the NVIDIA-only GPU option. Both include CPU plotting, farm planning,
@@ -18,9 +18,13 @@ replotting and shared compute.
 
 ## Quick start
 
-**For v2 pooling, use a v2 Plot NFT.** You can still plot with a v1 Plot NFT,
-including on testnet while your wallet or pool uses v1. Both produce PoS2
-plots. [Check your Plot NFT before you start](guides/plot.md#choose-the-right-plot-nft).
+**Use a v2 Plot NFT for every PoS2 plot.** To farm on your own, choose
+self-pooling on that NFT. PoS2 has no equivalent to PoS1 original (OG) plots.
+
+On the wallet machine, run `chia plotnft inspect -i ID` for the chosen
+Wallet ID and check that `pool_wallet_info.current.version` is `2`.
+If it is `1`, [select a v2 Plot NFT](guides/plot.md#choose-the-right-plot-nft)
+before plotting. The address alone cannot tell xchplot2 the version.
 
 Replace the example paths and the two names below. Use public values only.
 Keep your private keys and recovery phrase out of these commands.
@@ -28,10 +32,7 @@ Keep your private keys and recovery phrase out of these commands.
 | Replace | With | Where to find it |
 |---|---|---|
 | `FARMER_KEY` | Farmer public key | `chia keys show` |
-| `POOL_ADDRESS` | **Pool contract address** for the chosen Plot NFT | `chia plotnft show` |
-
-For an original (OG) plot, replace `-c POOL_ADDRESS` with `-p POOL_KEY` using the pool
-public key from `chia keys show`.
+| `POOL_ADDRESS` | **Pool contract address** for the chosen v2 Plot NFT | `chia plotnft show` |
 
 To start small, [make one file](guides/plot.md#create-and-resume-a-plot)
 or [limit a fill to one member](guides/fill.md#start-with-one-member).
@@ -74,8 +75,9 @@ members once their file reaches disk. [Read progress](guides/dashboard.md) · [M
 **Use a separate test farm.** Replotting can permanently delete old plots.
 Run this on your testnet11 harvester. Your network must have active PoS2,
 with a synced full node, connected farmer and running solver. A new replot
-includes the harvester's configured plot directories. For `-c`, use the
-[Plot NFT](guides/plot.md#choose-the-right-plot-nft) for the replacements.
+includes the harvester's configured plot directories. You can replace
+PoS1 OG plots as well as pooled plots. For `-c`, use the
+[v2 Plot NFT’s pool contract address](guides/plot.md#choose-the-right-plot-nft) for the replacements.
 
 **Old plots can be deleted before replacements are ready.** To keep each
 old plot until its replacement is ready, add `--replot-delete-ahead off`.

@@ -32,11 +32,12 @@ from `chia plotnft show`.
 xchplot2 doctor --live -c POOL_ADDRESS
 ```
 
-Look for **Plot NFT**. A match shows self-pooling or an external pool.
-Both v1 and v2 addresses work. If the farmer omits the version, check it
-on the wallet machine. A match confirms the farmer's configuration.
-It cannot confirm that an external pool is accepting partials.
-Without `--live`, the check covers only the address format.
+Look for **v2 Plot NFT** and the expected pooling mode. If the farmer reports
+v1, choose a v2 Plot NFT before plotting. If the version is missing, check
+the [wallet entry](plot.md#choose-the-right-plot-nft) and update the farmer
+before replotting. A live match confirms the farmer's configuration. It
+cannot confirm that an external pool is accepting partials. Without
+`--live`, the check covers only the address format.
 
 Use `xchplot2 doctor --live` to check the compute pools selected for plotting.
 If you run `fill` with `--compute-directory DIR`, give `doctor` the same

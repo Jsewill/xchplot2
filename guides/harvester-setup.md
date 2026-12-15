@@ -233,10 +233,10 @@ That classification never makes the file a retirement candidate.
 omitted roles use `native.host`. These labels must match the local adapter
 bindings. For external pooling, set `native.min_pool_difficulty` to the lowest
 difficulty covered by the full-solver envelope and `native.pool_protocol_version`
-to the [Plot NFT protocol](plot.md#choose-the-right-plot-nft) used by the
-external pool (`1` or `2`). A live difficulty below that floor, or a different
+to `2` for the [v2 Plot NFT](plot.md#choose-the-right-plot-nft).
+A live difficulty below that floor, or a different
 protocol, stops further retirement. Higher difficulty remains within the
-reviewed arrival bound. Solo and OG routes leave both values zero.
+reviewed arrival bound. For a self-pooling v2 Plot NFT, leave both values zero.
 
 Additional loaded farmer-side harvesters require reviewed aggregate workloads with
 `external_service_node_id`, `external_service_host`, `plot_count` bounding loaded

@@ -21,10 +21,11 @@ is running. Use the account that can read the Chia configuration and access
 the drives.
 
 **Check the replacement contract before starting.** For `-c`, use the
-[Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft).
-The old plots can belong to a different NFT. Changing the NFT does not
-make the plot format mainnet-compatible. A keyless preview cannot
-check your choice, and resuming a job keeps its original contract.
+[v2 Plot NFT's pool contract address](plot.md#choose-the-right-plot-nft).
+The PoS1 to PoS2 transition includes old OG plots and plots tied to a v1
+Plot NFT. Their replacements all need a v2 Plot NFT, even for self-pooling.
+A keyless preview cannot check your choice. A saved job keeps its original
+contract.
 
 **The default can delete old plots before replacements are ready.** Decide
 which old files the job may replace and how much free space you have.
@@ -154,7 +155,7 @@ that participated last time. It can change if different workers join.
 | `--chia-executable FILE` | xchplot2 looks for the Chia CLI on `PATH`, then in the usual install locations. Set this to choose a particular installation. |
 | `--chia-root DIR` | Uses `CHIA_ROOT` if set, otherwise `.chia/mainnet` under your home directory. Set this if you keep Chia data elsewhere. |
 | Plot directories | Uses the directories in the harvester configuration. Extra paths add to the inventory. Use `--replot-source-root DIR` to choose which directories can supply old plots for replacement. |
-| `-f` and one pool identity | A preview needs neither. Supply both when starting a new job. An existing job restores its keys on resume. |
+| `-f` and either `-c` or `--pool-ph` | A preview needs no keys. Supply the farmer key and v2 Plot NFT address or puzzle hash for a new job. A saved job restores its keys on resume. |
 | `--tui` | Starts with ordinary terminal output by default. Press Enter on an empty line during an interactive fill to open the dashboard. |
 
 When you replot, xchplot2 reads the activation height and eligible strengths
@@ -301,21 +302,25 @@ native file claims and bounded worker processes. A platform without the required
 telemetry or process controls refuses admission. See the
 [compatibility guide](../contrib/pos2-reference/README.md) for PoS2 reader support.
 
-Replacement routes include solo pool contracts, external pooling and OG pool
-public keys. For an external pool, the farmer must report the configured public
+The target farmer must report a **v2 Plot NFT** for the replacements.
+An OG pool key (`-p`), a v1 NFT or a missing version stops the replot before
+it can retire a source. Check the [wallet entry](plot.md#choose-the-right-plot-nft)
+and run `xchplot2 doctor --live -c POOL_ADDRESS` on the farmer. If the
+version is missing, update the farmer.
+
+On a new job, `fill --replot` checks the contract before saving it. If that
+check fails, correct the address or farmer setup and retry. An existing job
+cannot switch contracts. Keep its files and recovery records together.
+
+For an external pool, the farmer must report the configured public
 route, supported pooling protocol, initialized authentication parameters and
 current difficulty. Manually reviewed resource envelopes must cover that
 protocol and a conservative minimum difficulty; automatic policies monitor the
 live services. These RPC observations do not prove pool registration, a
-current authentication token, possession of an OG signing key or acceptance of
+current authentication token or acceptance of
 a future proof. By default the first replacement in each destination establishes
 its exact public-key route after publication; migration does not wait for a
 random winning proof or pool partial.
-When the target farmer reports a matching contract, the startup message and
-`status --live` show its Plot NFT version if available. If the farmer reports
-v1 or omits the version, check the [wallet entry](plot.md#choose-the-right-plot-nft)
-before proceeding with v2 pooling. xchplot2 cannot upgrade a Plot NFT,
-switch a saved job to another contract or change pool membership.
 
 ### Inventory existing plots
 

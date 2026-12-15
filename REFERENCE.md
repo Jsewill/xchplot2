@@ -40,15 +40,16 @@ substitute `xchplot2-cuda`.
 
 ### Plotting keys
 
-Supply `-f` and **exactly one** pool identity for a new plotting job.
+For PoS2, supply `-f` and **either** `-c` **or** `--pool-ph` from a v2 Plot NFT.
+Self-pooling uses the same options.
 [Find the values in Chia](README.md#quick-start). Never enter a recovery phrase.
 
 | Option | Value |
 |---|---|
 | `-f`, `--farmer-pk HEX` | Required farmer public key, 96 hex characters. |
-| `-c`, `--pool-contract-address ADDRESS` | [Plot NFT pool contract address (v1 or v2)](guides/plot.md#choose-the-right-plot-nft), beginning with `xch1` or `txch1`. |
+| `-c`, `--pool-contract-address ADDRESS` | [v2 Plot NFT pool contract address](guides/plot.md#choose-the-right-plot-nft), beginning with `xch1` or `txch1`. |
 | `--pool-ph HEX` | The same contract's `pool_wallet_info.p2_singleton_puzzle_hash` from `chia plotnft inspect`. Accepts 64 hex digits with an optional `0x` prefix. |
-| `-p`, `--pool-pk HEX` | OG pool public key, 96 hex characters. |
+| `-p`, `--pool-pk HEX` | OG pool public key, 96 hex characters. Legacy tests only. Replotting rejects OG replacement keys. |
 
 `-S` / `--seed HEX` takes 64 hex characters. Omit it to generate a fresh seed.
 Keep saved manifests and private job state confidential. [Security](SECURITY.md)
@@ -56,7 +57,7 @@ Keep saved manifests and private job state confidential. [Security](SECURITY.md)
 ### Fixed file count
 
 ```text
-xchplot2 plot -f FARMER_KEY (-c POOL_ADDRESS | --pool-ph HEX | -p POOL_KEY) [OPTIONS]
+xchplot2 plot -f FARMER_KEY (-c POOL_ADDRESS | --pool-ph HEX) [OPTIONS]
 ```
 
 Defaults are one file (`-n 1`) in the current directory (`-o DIR` to change
@@ -422,7 +423,7 @@ access warnings. It returns 2 for a failed check. Warnings alone return 0.
 | `--inspect` | Off | With `--live` and a directory, read the public headers of listed plots and compare their identities and group details with Chia. |
 | `-v`, `--verbose` | Off | Show all unmatched paths and scan errors. The default shows up to three examples of each. |
 | `--chia-root DIR`, `--chia-executable FILE` | [Automatic lookup](guides/replot.md#chia-settings-and-defaults) | Select a Chia installation. |
-| `-c ADDRESS`, `--pool-contract-address ADDRESS` | Omitted | Check the address format. With `--live`, ask the farmer for the matching Plot NFT, its version if reported and its pooling mode. |
+| `-c ADDRESS`, `--pool-contract-address ADDRESS` | Omitted | Check the address format. With `--live`, check for a v2 Plot NFT and its pooling mode. A v1 match is an error. A missing version produces a warning. |
 | `--json` | Off | Print checks with a status and details. |
 | `-q`, `--quiet` | Off | In text mode, show warnings and errors only. |
 

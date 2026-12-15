@@ -417,7 +417,7 @@ int fake_adapter(int argc, char** argv)
         std::cout << "{\"success\":true,\"pool_state\":[{\"p2_singleton_puzzle_hash\":\"" << pool << "\",\"pool_config\":{\"p2_singleton_puzzle_hash\":\"" << pool
             << "\",\"pool_url\":\"" << ((flag("pool-external") || flag("pool-uninitialized")) ? "https://pool.example" : "")
             << "\",\"launcher_id\":\"" << std::string(64, '1') << "\",\"owner_public_key\":\"" << std::string(96, '6')
-            << "\",\"target_puzzle_hash\":\"" << std::string(64, '2') << "\",\"version\":" << (flag("pool-version-invalid") ? 3 : flag("pool-v2") ? 2 : 1)
+            << "\",\"target_puzzle_hash\":\"" << std::string(64, '2') << "\",\"version\":" << (flag("pool-version-invalid") ? 3 : flag("pool-v1") ? 1 : 2)
             << "},\"current_difficulty\":" << (flag("pool-uninitialized") ? "null" : "17") << ",\"authentication_token_timeout\":5}";
         if (flag("many-readers")) for (unsigned i = 0; i < 129; ++i)
             std::cout << ",{\"p2_singleton_puzzle_hash\":\"" << stream_state::digest(std::to_string(i)) << "\"}";
@@ -958,7 +958,7 @@ void adapters(fs::path const& directory)
     fs::remove(root / "harvester-advertised");
     for (char const* failure : {"farmer-unavailable", "farmer-disconnected", "farmer-mismatch", "node-mismatch", "farmer-syncing",
         "farmer-zero-sync", "farmer-future-sync", "solver-stopped", "solver-disconnected", "solver-mismatch", "solver-network",
-        "pool-uninitialized", "pool-version-invalid", "pool-mismatch", "farmer-version", "solver-version", "farmer-zero-port", "harvester-port-mismatch"})
+        "pool-uninitialized", "pool-version-invalid", "pool-v1", "pool-mismatch", "farmer-version", "solver-version", "farmer-zero-port", "harvester-port-mismatch"})
     {
         { std::ofstream flag(root / failure); flag << '1'; }
         auto result = observe_target_prerequisites(options, projection, 28, 2, service);
@@ -970,15 +970,18 @@ void adapters(fs::path const& directory)
         fs::remove(root / failure);
     }
     auto og = service; og.pool_public_key = std::string(96, '4'); og.pool_contract_puzzle_hash.clear();
-    require(observe_target_prerequisites(options, projection, 28, 2, og).ready, "OG public route was unnecessarily refused");
+    auto const rejected = observe_target_prerequisites(options, projection, 28, 2, og);
+    require(!rejected.ready && !rejected.retryable && rejected.reason.find("v2 Plot NFT") != rejected.reason.npos,
+        "an OG replacement bypassed the Plot NFT check or was treated as a temporary outage");
     { std::ofstream external(root / "pool-external"); external << '1'; }
     auto pooled = observe_target_prerequisites(options, projection, 28, 2, service);
-    require(pooled.ready && pooled.pool.external && pooled.pool.difficulty == 17 && pooled.pool.protocol_version == 1,
+    require(pooled.ready && pooled.pool.external && pooled.pool.difficulty == 17 && pooled.pool.protocol_version == 2,
         "ordinary initialized pool startup required a partial or invented authentication evidence");
-    { std::ofstream modern(root / "pool-v2"); modern << '1'; }
+    { std::ofstream legacy(root / "pool-v1"); legacy << '1'; }
     pooled = observe_target_prerequisites(options, projection, 28, 2, service);
-    require(pooled.ready && pooled.pool.protocol_version == 2, "RewardPuzzle v2 route was refused");
-    fs::remove(root / "pool-v2"); fs::remove(root / "pool-external");
+    require(!pooled.ready && !pooled.retryable && pooled.reason.find("v1 Plot NFT") != pooled.reason.npos,
+        "a v1 external pool was treated as a valid or temporarily unavailable PoS2 target");
+    fs::remove(root / "pool-v1"); fs::remove(root / "pool-external");
     { std::ofstream many(root / "many-readers"); many << '1'; }
     require(observe_target_prerequisites(options, projection, 28, 2, service).ready,
         "a large farmer peer, pool or harvester view hid the reviewed target");
