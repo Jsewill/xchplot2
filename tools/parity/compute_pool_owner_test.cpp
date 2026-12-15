@@ -3107,6 +3107,11 @@ void dashboard_resource_history()
     auto const actions = dashboard_actions(web);
     require(actions.size() == 2 && actions[0].detail.find("original drive") != std::string::npos &&
         actions[1].value == "Drive B", "actions lost an offline drive or a wait, or revived a resolved event");
+    web.state = "Drive B";
+    auto const waiting = dashboard_actions(web);
+    require(waiting.size() == 2 && waiting.front().value == web.state && waiting.back().value == actions[0].value,
+        "another warning obscured the current wait or a drive warning disappeared");
+    web.state.clear();
     auto html = DashboardWeb::render(web);
     require(html.find("href=\"#drive-2\"") != html.npos && html.find("id=\"drive-2\"") != html.npos &&
         html.find(">! 1</a>") != html.npos && html.find(">= 2</a>") != html.npos && html.find(">&gt; 3</a>") != html.npos,
@@ -3123,6 +3128,13 @@ void dashboard_resource_history()
         html.find("href=\"#workers\"") != html.npos && html.find("id=\"workers\"") != html.npos &&
         html.find("&lt;worker&gt;") != html.npos && html.find("<script") == html.npos && html.find("Actions (2)") != html.npos,
         "web status lost a capacity limit, measurement gap, navigation link or text escaping");
+    web.role = Frame::Role::fill;
+    web.progress.emplace(10, 10);
+    DashboardJob::Replot{0, 1, 1}.describe(web);
+    html = DashboardWeb::render(web);
+    require(html.find("10 of 10 members on disk") != html.npos && html.find("10 members complete") == html.npos &&
+        html.find("Awaiting farm</dt><dd>1") != html.npos && html.find("Delete ahead</dt><dd>Off") != html.npos,
+        "a published replot appeared completed while still awaiting farming confirmation");
 #if defined(__linux__) || defined(_WIN32)
     html = DashboardWeb::render(dashboard_lookup_fixture());
     require(html.find("id=\"lookups\"") != html.npos && html.find("Over deadline") < html.find("Partial log") &&
@@ -3130,12 +3142,37 @@ void dashboard_resource_history()
         "web status confused a quiet source with a measured lookup or hid an overrun");
 #endif
 
+    require(dashboard_pace(0.001) == "<0.01 s/member" && dashboard_pace(1.63) == "1.63 s/member",
+        "the publication rate lost a fast member or rounded away hundredths");
+    Frame::ResourceSeries cpu{Kind::process_cpu, "Plotter CPU", 8, {{0, {}}, {1000, 2}}};
+    DashboardGraph budget(cpu, 12, 2, 0, 1000);
+    require(budget.ceiling == 8 && budget.rows.back().back() == '4' && budget.scale_label(cpu) == "Budget 8.0 cores",
+        "a two-core sample filled the CPU graph despite an eight-thread budget");
+    cpu.samples.push_back({2000, 9});
+    require(DashboardGraph(cpu, 12, 2, 0, 2000).scale_label(cpu) == "Peak 9.0 cores",
+        "a sample above the thread budget was labeled as the configured budget");
+    Frame::ResourceSeries disk{Kind::disk_write, "sda", {}, {{0, {}}}};
+    require(DashboardGraph(disk, 12, 2, 0, 0).scale_label(disk) == "Awaiting sample", "a missing disk sample appeared idle");
+    disk.samples.push_back({1000, 0});
+    require(DashboardGraph(disk, 12, 2, 0, 1000).scale_label(disk) == "Peak 0.0 MiB/s", "a zero disk reading appeared unmeasured");
+    Frame devices;
+    devices.resource_history = {cpu, disk, {Kind::network_receive, "idle", {}, {{0, 0}}},
+        {Kind::network_receive, "busy", {}, {{0, 1048576}}}, {Kind::host_ram, "RAM", {}, {{0, 4096}}}};
+    auto const& series = devices.resource_history;
+    auto charts = dashboard_series(devices, nullptr, 5);
+    require(charts.size() == 4 && charts[2]->target == "busy", "resource charts preferred an idle NIC to a busy NIC");
+    charts = dashboard_series(devices, &series[2], 2);
+    require(charts.size() == 2 && charts[0]->kind == Kind::process_cpu && charts[1]->target == "idle",
+        "a narrow terminal hid the selected NIC");
+    charts = dashboard_series(devices, &series.back(), 1);
+    require(charts.size() == 1 && charts.front()->kind == Kind::host_ram,
+        "the selected graph was crowded out by an earlier category");
     HardwareTelemetry host;
     Frame initial; host.sample(initial, uint64_t(1) << 30, 1);
     for (auto const& series : initial.resource_history)
     {
         require(series.samples.size() == 1 && !series.samples[0].at_ms, "a new observer inherited older host readings");
-        if (series.kind == Kind::process_cpu) require(series.target == "Owner CPU" && !series.samples[0].value,
+        if (series.kind == Kind::process_cpu) require(series.target == "Plotter CPU" && series.scale == 1 && !series.samples[0].value,
             "the first process CPU observation fabricated a busy interval");
         if (series.kind == Kind::host_ram) require(series.target == "Host RAM" && series.scale && series.samples[0].value &&
             *series.samples[0].value <= *series.scale, "available host RAM lost its observed capacity");
@@ -3796,6 +3833,21 @@ void owner_dashboard_feed()
     require(!shows_schedule(), "paced plotting showed a misleading performance ceiling");
     progress.pacing({});
     {
+        DashboardJob local;
+        local.plan_fill(forecast);
+        local.schedule_fill(10, 60, 0, "generation and delivery", 0, false, {}, false);
+        for (bool shared : {false, true})
+        {
+            DashboardFrame display;
+            local.fill(display, shared);
+            auto const& overview = display.rows[DashboardFrame::overview];
+            require(std::any_of(overview.begin(), overview.end(), [&](auto const& row) {
+                return row.value == (shared ? "Limiting resource   generation and delivery" : "Limiting resource   local generation") &&
+                    row.detail.find(shared ? "transfer times" : "thread allowance") != std::string::npos;
+            }), "dashboard recommended a transfer check without a worker pool or lost the shared-job advice");
+        }
+    }
+    {
         DashboardJob sharing(std::chrono::steady_clock::now() - std::chrono::seconds(10));
         sharing.plan_fill(forecast);
         sharing.roster(18, 2, 2, true, true, true, {{"old", "p", "previous", "GPU", "a", 1},
@@ -4107,10 +4159,16 @@ void owner_dashboard_feed()
     labelled.add(DashboardFrame::workers, "One", {}, Section::workers);
     labelled.add(DashboardFrame::workers, "Two", {}, Section::workers);
     labelled.rows[DashboardFrame::stages][0].section = Section::active;
+    for (auto section : {Section::processor, Section::graphics, Section::storage, Section::network, Section::power})
+        labelled.add(DashboardFrame::resources, "Device reading", {}, section);
     feed.publish(labelled);
     for (int repeat = 0; repeat < 2; ++repeat)
     {
         auto view = DashboardFeed::read(job, owner);
+        require(view && std::equal(view->rows[DashboardFrame::resources].begin(), view->rows[DashboardFrame::resources].end(),
+            labelled.rows[DashboardFrame::resources].begin(), labelled.rows[DashboardFrame::resources].end(),
+            [](auto const& a, auto const& b) { return a.section == b.section; }),
+            "the attached dashboard lost resource categories");
         require(view && view->resource_history == labelled.resource_history && view->job_pools == labelled.job_pools &&
             view->rows[DashboardFrame::workers][0].section == Section::pools &&
             view->rows[DashboardFrame::workers][1].section == Section::workers && view->rows[DashboardFrame::workers][2].section == Section::workers &&

@@ -73,7 +73,7 @@ class DashboardWeb
                     for (auto const& row : graph.rows) if (row[x] >= '1' && row[x] <= '8') height += row[x] - '0';
                     out << 'M' << x << " 33v-" << height + 1;
                 }
-                out << "\"/></svg><small>Scale " << text(dashboard_reading(series.kind, graph.ceiling)) << "</small>";
+                out << "\"/></svg><small>" << text(graph.scale_label(series)) << "</small>";
             }
             out << "</figure>";
         }
@@ -138,14 +138,22 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
             << "<h1>" << text(frame.state) << "</h1><p>" << text(frame.summary) << "</p><small>" << text(frame.title) << "</small>";
         if (auto const& progress = frame.progress ? frame.progress : frame.member_limit_progress; progress && progress->second)
             out << "<p>" << progress->first << " of " << progress->second
-                << (frame.progress ? " members complete" : " member limit") << "</p>"
+                << (!frame.progress ? " member limit" : frame.panels[1].heading == Frame::replot_heading ? " members on disk" : " members complete") << "</p>"
                 << "<progress aria-label=\"Members\" value=\"" << progress->first << "\" max=\""
                 << progress->second << "\"></progress>";
         out << "</header><main><div class=\"grid\">";
         for (auto const& metric : frame.metrics)
             if (!metric.value.empty()) out << "<article><small>" << text(metric.value) << "</small><strong>"
                 << text(metric.detail) << "</strong></article>";
-        out << "</div><nav aria-label=\"Job sections\">";
+        out << "</div>";
+        if (auto const& replot = frame.panels[1]; replot.heading == Frame::replot_heading)
+        {
+            out << "<section><h2>Replot</h2><dl class=\"grid\">";
+            for (auto const& row : replot.rows)
+                if (!row.value.empty()) out << "<div><dt>" << text(row.value) << "</dt><dd>" << text(row.detail) << "</dd></div>";
+            out << "</dl></section>";
+        }
+        out << "<nav aria-label=\"Job sections\">";
         auto has = [&](Frame::View tab) { return !frame.rows[tab].empty() || frame.omitted[tab]; };
         auto const actions = dashboard_actions(frame);
         if (!actions.empty()) out << "<a class=\"warning\" href=\"#actions\">Actions (" << actions.size() << ")</a>";
@@ -201,7 +209,7 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
             for (auto const& drive : frame.ledger)
             {
                 out << "<tr id=\"drive-" << ++index << "\"" << (drive.needs_attention() ? " class=\"warning\"" : "")
-                    << "><th scope=\"row\">" << index << " · " << text(drive.path) << "</th><td>" << text(drive.state);
+                    << "><th scope=\"row\">" << index << " · " << text(drive.path) << "</th><td>" << text(drive.state_label());
                 if (drive.missing_files.value_or(0)) out << " · " << *drive.missing_files << " missing";
                 out << "</td><td>" << count(drive.files) << "</td><td>" << count(drive.members) << "</td></tr>";
             }

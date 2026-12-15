@@ -411,8 +411,10 @@ For a standalone broker, use `compute status --broker auto --tui`. It looks
 up brokers for the selected enrollment using its saved route and LAN
 discovery. You can also specify the exact address with `--broker HOST:PORT`.
 **Overview** shows registered workers, reservations, queued and running tasks,
-and validated deliveries since the broker started. Its seconds per member use
-generation deliveries over the last minute observed by the dashboard. Codec
+and validated deliveries since the broker started. **Generation pace** uses
+up to 60 seconds of deliveries observed by this dashboard. For example,
+**0 members in 5 s** means no new members arrived during those five seconds.
+The broker's totals still include work completed before you opened the view. Codec
 chunks have their own count, and payload bytes cover both kinds of work. Older
 brokers show **Unreported** for delivery measurements they do not supply.
 **Workers** shows each worker's availability. **Tasks** shows each assignment

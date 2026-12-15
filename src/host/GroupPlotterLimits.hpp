@@ -28,6 +28,11 @@ inline uint64_t product(uint64_t left, uint64_t right)
     return left * right;
 }
 
+inline std::string farming_count(uint64_t count, char const* singular, char const* plural)
+{
+    return std::to_string(count) + ' ' + (count == 1 ? singular : plural);
+}
+
 inline std::string farming_size(uint64_t bytes)
 {
     constexpr char const* units[]{"B", "KiB", "MiB", "GiB", "TiB", "PiB"};

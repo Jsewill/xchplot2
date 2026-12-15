@@ -558,10 +558,11 @@ public:
                     using Frame = group_grow::DashboardFrame;
                     auto const generated = state->generated.load(), assembled = state->members.load(), received = state->received_bytes.load();
                     auto const waits = state->waits.load();
-                    frame.add(Frame::stages, "Generate", std::to_string(generated) + (generated == 1 ? " member generated   " : " members generated   ") +
+                    bool const shared = args_.compute_session || args_.automatic_compute || !args_.pool_broker.empty();
+                    frame.add(Frame::stages, "Generate", std::to_string(generated) + (generated == 1 ? " member   " : " members   ") +
                         std::to_string(counts[size_t(Phase::generate)]) + " active");
-                    frame.add(Frame::stages, "Transfer", group_grow::dashboard_bytes(received) + " received this session");
-                    frame.add(Frame::stages, "Assembly", std::to_string(assembled) + " members assembled, including resumed members");
+                    frame.add(Frame::stages, "Transfer", shared || received ? group_grow::dashboard_bytes(received) + " received" : "Local only");
+                    frame.add(Frame::stages, "Assembly", std::to_string(assembled) + (assembled == 1 ? " member" : " members"));
                     std::array<Frame::Row, size_t(Phase::count) - 1> phases;
                     size_t phase_count = 0;
                     for (size_t i = 1; i < counts.size(); ++i) if (counts[i])
@@ -571,7 +572,7 @@ public:
                     if (phase_count > 1) frame.state = std::to_string(phase_count) + " stages active";
                     else if (active) frame.state = std::string("Now ") + names[first_active - counts.begin()];
                     else if (waits) frame.state = "Waiting for " + progress_waits(waits, true);
-                    args_.dashboard_job->fill(frame, bool(args_.compute_session) || args_.automatic_compute || !args_.pool_broker.empty(),
+                    args_.dashboard_job->fill(frame, shared,
                         state->target.load(), state->exact_target.load(), phase_readings,
                         phase_count == 1 && counts[size_t(Phase::generate)]);
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -583,7 +584,8 @@ public:
                         frame.add(Frame::overview, "Open capacity target   "+std::to_string(capacity/mib)+" MiB of unpublished allowance",
                             "Remaining destination allowance includes space held by active groups. Final member count depends on encoded sizes.");
                     frame.add(Frame::overview, std::to_string(generated)+" generated   "+
-                        std::to_string(assembled)+" assembled   "+std::to_string(received/mib)+" MiB received");
+                        std::to_string(assembled)+" assembled   "+std::to_string(received/mib)+" MiB received",
+                        "Assembly includes resumed members. Transfer counts data received this session.");
                     for (auto const& row : phase_readings) frame.add(Frame::overview, row.value, row.detail);
                     if (waits) frame.add(Frame::overview,"Controller waiting   "+progress_waits(waits),"Several groups can wait on different resources at once");
                     try
@@ -606,7 +608,7 @@ public:
                         frame.add(Frame::resources, "External scratch allowance",
                             group_grow::dashboard_bytes(budget->remaining()) + " of " + group_grow::dashboard_bytes(budget->limit) +
                             (budget->daily() ? " remaining in the rolling 24-hour window." : " remaining for this run.") +
-                            " Destination writes are separate.");
+                            " Destination writes are separate.", Frame::Section::storage);
                     if (auto const& job = args_.dashboard_job)
                         job->scratch_resources(frame, args_.construction == "auto");
                     auto const deadline = farm_deadline_.load(std::memory_order_relaxed);
@@ -1023,10 +1025,6 @@ uint64_t batch_hash_bytes(Arguments const& args, size_t count)
     // A generation-overlap batch can coexist with the batch being consumed.
     return args.member_storage == "compact" && !has_compute(args) ?
         product(2, group_grow::MemberBatchHash::memory_bytes(count)) : 0;
-}
-std::string farming_count(uint64_t count, char const* singular, char const* plural)
-{
-    return std::to_string(count) + ' ' + (count == 1 ? singular : plural);
 }
 uint64_t space_above_reserve(fs::path const& directory, uint64_t available, uint64_t headroom,
     uint64_t preview = 0, bool new_farm = false)
@@ -16394,7 +16392,8 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             for (auto const& [_, drive] : assessment.projection->dependencies)
                 frame.add(Frame::farm, "If " + dashboard_directory_name(drive.directory) + " goes offline", drive.describe());
         }
-        if (!assessment.reasons.empty()) frame.add(Frame::overview, "Review the farming limits", assessment.reasons.front());
+        if (!assessment.reasons.empty()) frame.add(Frame::overview, "Review the farming limits", assessment.reasons.front(),
+            !metadata && !assessment.feasible ? Frame::Section::waiting : Frame::Section::general);
         frame.add(Frame::overview, metadata ? "Saved metadata" :
             assessment.feasible ? "Feasible under the reviewed farming limits" : "Blocked under the reviewed farming limits");
         if (!next.empty()) frame.add(Frame::overview, "Next command", next +
@@ -16558,9 +16557,10 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
     else if (!args.quiet)
     {
         std::cout << "Replot review: " << (successor ? "saved successor metadata only" : metadata ? "saved metadata only" : assessment.feasible ? "conditionally feasible" : "infeasible")
-            << "; " << review.sources.size() << " selected old files mapped to " << review.batches.size() << " planned replacement files.\n"
+            << "; " << farming_count(review.sources.size(), "selected old file", "selected old files") << " mapped to "
+            << farming_count(review.batches.size(), "planned replacement file", "planned replacement files") << ".\n"
             << "Selected old files: " << review.sources.size() << ", " << selected_bytes << " allocated bytes. Protected/unselected inventory: "
-            << protected_entries << " entries, " << protected_bytes << " allocated bytes (aliases counted once).\n";
+            << farming_count(protected_entries, "entry", "entries") << ", " << protected_bytes << " allocated bytes (aliases counted once).\n";
         print_replot_delete_ahead(review.reclaim_before_bytes);
         if (!metadata && args.scratch_writes) std::cout << "External scratch writes: " << scratch_allowance(args) << '\n';
         if (args.automatic_replot_pool)
@@ -19155,16 +19155,18 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         {
             auto const& ram = *run.construction_ram;
             auto const required = ram.option == "--offer-ram" ? "Worker needs " : "Local CPU needs ";
-            frame.add(Frame::overview, required + farming_size(ram.minimum) + " of RAM", construction_error + ". " + ram.next());
+            frame.add(Frame::overview, required + farming_size(ram.minimum) + " of RAM", construction_error + ". " + ram.next(),
+                Frame::Section::waiting);
             frame.add(Frame::decisions,"Construction RAM",run.construction_ram->next());
         }
         else if (empty_forecast)
         {
-            frame.add(Frame::overview,"No members forecast to fit",capacity_next);
+            frame.add(Frame::overview, "No members forecast to fit", capacity_next, Frame::Section::waiting);
             frame.add(Frame::decisions,"Destination capacity",capacity_next);
         }
         if (!run.feasible())
-            frame.add(Frame::overview, run.infeasibility_reason(), "Review a smaller layout with plan --alternative capacity DIR under the same farming limits.");
+            frame.add(Frame::overview, run.infeasibility_reason(),
+                "Review a smaller layout with plan --alternative capacity DIR under the same farming limits.", Frame::Section::waiting);
         if (direct) frame.add(Frame::overview, "Destination   The supplied directory itself",
             "The supplied directory is the destination. To require mounted drives beneath it, use --discover-drives DIR.");
         if (!args.full_destinations.empty() || !args.skipped_destinations.empty())
@@ -26197,8 +26199,8 @@ std::pair<std::string_view, std::string_view> replot_wait_guidance(std::string_v
         return {"The restored replacement matches its saved SHA-256. Its farming confirmation is pending.",
             "Check that the harvester includes the restored file at its current path and let the connected farmer finish plot synchronization. Fill retries automatically."};
     if (activity == "waiting-farming-confirmation" || activity == "waiting-independent-farming" || activity == "waiting-periodic-farming")
-        return {"The running coordinator is waiting for the reviewed farming confirmation.",
-            "Check that the target harvester loads the reviewed plot directory and that the connected farmer completes plot synchronization. Leave the reviewed files in place while the coordinator retries."};
+        return {"Farming confirmation is pending.",
+            "Leave files in place. Fill retries automatically. Check that the harvester sees the plots and the farmer completes plot synchronization."};
     if (activity == "waiting-source-unload")
         return {"The source reader still needs to confirm unload before its reserved resources can be reused.",
             "Check the reviewed source harvester's plot list and let its refresh finish. The coordinator rechecks the registry before reusing the reservation."};

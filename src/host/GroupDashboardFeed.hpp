@@ -505,6 +505,15 @@ inline bool read_farm_observations(std::span<char const> space, DashboardFrame& 
     return true;
 }
 
+// The feed has seven nonzero section codes per view. Resources previously
+// used none. Keep the existing range so older viewers retain the graphs,
+// pool directory and rows, and keep the shared waiting code unchanged.
+using Section = DashboardFrame::Section;
+inline constexpr std::array resource_sections{
+    Section::general, Section::processor, Section::graphics, Section::storage,
+    Section::waiting, Section::network, Section::power, Section::general};
+static_assert(resource_sections.size() == uint8_t(Section::published) + 1);
+
 inline size_t write_observations(std::span<char> space, DashboardFrame const& frame)
 {
     ObservationsFooter footer;
@@ -548,9 +557,11 @@ inline size_t write_observations(std::span<char> space, DashboardFrame const& fr
             auto const section = rows[first].section;
             size_t end = first + 1;
             while (end < count && rows[end].section == section) ++end;
-            if (section != DashboardFrame::Section::general && section <= DashboardFrame::Section::published)
+            auto const code = tab == DashboardFrame::resources ?
+                std::find(resource_sections.begin(), resource_sections.end(), section) - resource_sections.begin() : uint8_t(section);
+            if (code > 0 && code <= uint8_t(Section::published))
             {
-                SectionRun const run{uint8_t(tab), uint8_t(first), uint8_t(end - 1), uint8_t(section)};
+                SectionRun const run{uint8_t(tab), uint8_t(first), uint8_t(end - 1), uint8_t(code)};
                 put(&run, sizeof(run)); ++footer.runs;
             }
             first = end;
@@ -624,7 +635,8 @@ inline size_t read_observations(std::span<char const> space, DashboardFrame& fra
     {
         SectionRun r; get(r);
         auto& rows = frame.rows[r.tab];
-        for (size_t j = r.first; j <= r.last && j < rows.size(); ++j) rows[j].section = DashboardFrame::Section(r.section);
+        auto const section = r.tab == DashboardFrame::resources ? resource_sections[r.section] : Section(r.section);
+        for (size_t j = r.first; j <= r.last && j < rows.size(); ++j) rows[j].section = section;
     }
     frame.resource_history = std::move(histories);
     frame.job_pools = std::move(pools);

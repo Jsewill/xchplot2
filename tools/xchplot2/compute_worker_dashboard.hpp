@@ -95,7 +95,7 @@ struct WorkerDashboard
         auto const active_members = current.active_members(), active_chunks = current.active_chunks();
         bool const working = active_members || active_chunks || status.accepted_tasks;
         frame.state = working ? "Working" : !status.healthy_brokers ? connection :
-            status.admission == group_grow::pool::WorkerAdmission::Accepting ? "Waiting for work" :
+            status.admission == group_grow::pool::WorkerAdmission::Accepting ? "Ready for work" :
             status.admission == group_grow::pool::WorkerAdmission::Draining ? "Draining" :
             status.admission == group_grow::pool::WorkerAdmission::Drained ? "Drained" : "Paused";
         frame.metrics[0] = {"In flight", active_members || active_chunks ? work(active_members, active_chunks) :
@@ -108,16 +108,40 @@ struct WorkerDashboard
         pool_panel.rows[1] = {"Pool", member ? member->pool_id.substr(0, 12) : "Direct TLS"};
         pool_panel.rows[2] = {observing ? "Worker endpoint" : "Route", route};
         std::string admission = group_grow::pool::admission_name(status.admission);
+        std::string next;
         switch (status.hold)
         {
-        case group_grow::WorkerHold::Farming: admission = "Waiting for local farm"; break;
-        case group_grow::WorkerHold::Idle: admission = "Waiting for idle hardware"; break;
-        case group_grow::WorkerHold::Resources: admission = "Waiting for resources"; break;
-        case group_grow::WorkerHold::Operator: admission += " by operator"; break;
+        case group_grow::WorkerHold::Farming:
+            admission = "Waiting for local farm";
+            next = "Farming has priority. The worker checks again automatically.";
+            break;
+        case group_grow::WorkerHold::Idle:
+            admission = "Waiting for idle hardware";
+            next = "This worker accepts new tasks when the machine is idle.";
+            break;
+        case group_grow::WorkerHold::Resources:
+            admission = "Waiting for resources";
+            next = "The worker checks available resources again automatically.";
+            break;
+        case group_grow::WorkerHold::Operator:
+            admission += " by operator";
+            next = "To accept work again, run xchplot2 compute resume on the worker.";
+            break;
         case group_grow::WorkerHold::Leaving: admission = "Leaving pool"; break;
         case group_grow::WorkerHold::Unknown: break;
         }
         pool_panel.rows[3] = {"New work", admission};
+        if (!status.healthy_brokers)
+            frame.add(Frame::overview, connection, status.registration_conflict ? pos2gpu::compute_registration_conflict_help :
+                "Check that the broker is running and reachable from this worker.", Frame::Section::waiting);
+        else if (!next.empty())
+        {
+            if (!working && status.admission == group_grow::pool::WorkerAdmission::Paused &&
+                status.hold != group_grow::WorkerHold::Operator) frame.state = admission;
+            frame.add(Frame::overview, "New work on hold", std::move(next), Frame::Section::waiting);
+        }
+        else if (!working && status.admission == group_grow::pool::WorkerAdmission::Accepting)
+            frame.add(Frame::overview, "Between tasks", "The broker can assign compatible tasks. No action needed here.");
         auto& resources = frame.panels[1];
         resources.heading = "Worker resources";
         resources.rows[0] = {"Slots in use", std::to_string(status.active.slots) + " / " + std::to_string(status.capacity.slots)};

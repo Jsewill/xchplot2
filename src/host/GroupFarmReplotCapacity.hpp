@@ -282,9 +282,10 @@ struct ReplotProjection
         uint64_t old_left = 0, ready_members = 0, early = 0, released_elsewhere = 0;
         std::string describe() const
         {
-            return std::to_string(ready_members) + " new members ready, " + std::to_string(old_left) +
-                " selected old files remaining. These replacements retire " + std::to_string(early) +
-                " old files early and cover " + std::to_string(released_elsewhere) + " files on other filesystems.";
+            return farming_count(ready_members, "new member", "new members") + " ready, " +
+                farming_count(old_left, "selected old file", "selected old files") + " remaining. These replacements retire " +
+                farming_count(early, "old file", "old files") + " early and cover " +
+                farming_count(released_elsewhere, "file", "files") + " on other filesystems.";
         }
     };
     std::vector<Handoff> handoffs;
@@ -303,8 +304,8 @@ struct ReplotProjection
         std::string describe() const
         {
             auto detail = std::to_string(groups) + (groups == 1 ? " group needs" : " groups need") +
-                " this filesystem, first at step " + std::to_string(first) + ". " + std::to_string(sources) +
-                " selected old files here.";
+                " this filesystem, first at step " + std::to_string(first) + ". " +
+                farming_count(sources, "selected old file", "selected old files") + " here.";
             if (indirect) detail += " Another " + std::to_string(indirect) +
                 (indirect == 1 ? " group would wait" : " groups would wait") + " for space or an earlier group.";
             if (first_shortage) detail += " Step " + std::to_string(first_shortage) + " would be short by " +
@@ -327,7 +328,7 @@ struct ReplotProjection
     }
     std::string summary(size_t files) const
     {
-        return std::to_string(files - early) + " old files after replacement, " + std::to_string(early) +
+        return farming_count(files - early, "old file", "old files") + " after replacement, " + std::to_string(early) +
             " before replacement. " + std::to_string(cross_drive) + " mapped to another filesystem.";
     }
 };

@@ -65,13 +65,9 @@ struct BrokerDashboard
             {
                 auto const seconds = double(recent.back().uptime_ms - recent.front().uptime_ms) / 1000;
                 auto const members = recent.back().members - recent.front().members;
-                if (!members) pace = "No recent deliveries";
-                else
-                {
-                    double const per_member = seconds / double(members);
-                    pace = per_member < 0.01 ? "<0.01 s/member" : group_grow::dashboard_number(per_member, 2) + " s/member";
-                }
-                interval = "Last " + group_grow::dashboard_number(seconds, 0) + " s observed";
+                interval = std::to_string(members) + (members == 1 ? " member in " : " members in ") +
+                    (seconds < 1 ? "<1" : group_grow::dashboard_number(seconds, 0)) + " s";
+                pace = members ? group_grow::dashboard_pace(seconds / double(members)) : interval;
             }
         }
         frame.metrics[0] = {"Generation pace", pace};
@@ -101,10 +97,19 @@ struct BrokerDashboard
         deliveries[1] = {"Codec chunks", reports ? std::to_string(reports->chunks) : "Unreported"};
         deliveries[2] = {"Result payload", reports ? group_grow::dashboard_bytes(reports->output_bytes) : "Unreported"};
         deliveries[3] = {"Totals since", reports ? "Broker start" : "Unreported"};
+        if (!status.workers)
+            frame.add(Frame::overview, "Add a worker", "Run xchplot2 compute join --tui on the machine you want to lend.",
+                Frame::Section::waiting);
+        else if (status.queued && capacity && capacity->held == status.workers)
+            frame.add(Frame::overview, "Work on hold", "All workers are on hold. Open 2 Workers to check their status.",
+                Frame::Section::waiting);
+        else if (status.queued && !status.running && !status.granted)
+            frame.add(Frame::overview, "Waiting for a worker", "Open 3 Tasks to see why each queued task is waiting.",
+                Frame::Section::waiting);
         frame.add(Frame::overview, "Generation pace", !reports ? "This broker does not report owner-validated deliveries." :
-            interval.empty() ? "Waiting for a second broker reading." : interval + ". Pace uses generation members validated by their owners.");
+            interval.empty() ? "Waiting for a second broker reading." : interval + ". Counts members validated while this view was open.");
         if (capacity) frame.add(Frame::overview, "Open slots", std::to_string(capacity->open_slots) +
-            " unreserved slots on accepting workers. Task requirements still apply.");
+            (capacity->open_slots == 1 ? " free slot" : " free slots") + " on workers accepting tasks. Task requirements still apply.");
         frame.add(Frame::overview, "Broker", pool::endpoint_text(sample.endpoint) + "   " + status.host);
         std::set<std::string> listed;
         for (auto const& worker : sample.workers)

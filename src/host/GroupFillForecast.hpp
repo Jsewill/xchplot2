@@ -494,6 +494,8 @@ struct FillCompletionForecast
 {
     static std::string advice(std::string_view limit)
     {
+        if (limit == "local generation")
+            return "Check the plotting device and thread allowance in Resources. Another worker may help.";
         if (limit == "generation and delivery")
             return "Compare compute and transfer times in Workers. If generation takes longer, another worker may help.";
         if (limit == "owner codec CPU")

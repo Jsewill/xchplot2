@@ -527,26 +527,27 @@ class HardwareTelemetry
         if (page > 0 && statm >> size >> resident) rss = resident * uint64_t(page);
 #endif
 #endif
-        auto add = [&](std::string s, std::string detail) {
-            frame.add(DashboardFrame::resources, std::move(s), std::move(detail));
+        using Section = DashboardFrame::Section;
+        auto add = [&](Section section, std::string s, std::string detail) {
+            frame.add(DashboardFrame::resources, std::move(s), std::move(detail), section);
         };
         auto const cpu_budget = "Thread budget " + std::to_string(cpus);
         std::optional<double> active_cores;
         if (cpu_known && cpu_known_ && dt > 0 && cpu >= cpu_)
         {
             active_cores = (cpu - cpu_) / dt;
-            add("Owner CPU", dashboard_number(*active_cores, 1) + " active cores over " +
+            add(Section::processor, "Plotter CPU", dashboard_reading(Kind::process_cpu, *active_cores) + " active over " +
                 dashboard_number(dt, 1) + " s. " + cpu_budget + ". Includes controller and receiver threads.");
         }
         else
-            add("Owner CPU", (cpu_known ? "Collecting the first interval. " : "Usage unavailable. ") + cpu_budget);
-        history_.record(Kind::process_cpu, "Owner CPU", active_cores);
+            add(Section::processor, "Plotter CPU", (cpu_known ? "Collecting the first interval. " : "Usage unavailable. ") + cpu_budget);
+        history_.record(Kind::process_cpu, "Plotter CPU", active_cores, cpus ? std::optional<double>(cpus) : std::nullopt);
         auto mib = [](uint64_t bytes) { return std::to_string(bytes / (1024 * 1024)) + " MiB"; };
-        add("Owner RAM", (rss ? mib(*rss) + " resident" : "Resident memory unknown") + "   plotting cap " + mib(ram));
+        add(Section::processor, "Plotter RAM", (rss ? mib(*rss) + " resident" : "Resident memory unknown") + "   plotting cap " + mib(ram));
         auto const host_memory = profile_detail::memory_bound();
         if (host_memory.observed)
         {
-            add("Host RAM", mib(host_memory.available) + " available");
+            add(Section::processor, "Host RAM", mib(host_memory.available) + " available");
             history_.record(Kind::host_ram, "Host RAM", double(host_memory.available), double(host_memory.capacity));
         }
 #ifdef __linux__
@@ -587,7 +588,7 @@ class HardwareTelemetry
                              dashboard_number(
                                  double(io.milliseconds - old->second.milliseconds) / (io.ops - old->second.ops), 1) +
                              " ms";
-                add(name, dashboard_number(r / 1048576, 1) + " MiB/s read   " +
+                add(Section::storage, name, dashboard_number(r / 1048576, 1) + " MiB/s read   " +
                     dashboard_number(w / 1048576, 1) + " MiB/s write. " + extra);
             }
             else
@@ -595,7 +596,7 @@ class HardwareTelemetry
                 if (link_mbps > 0)
                     extra += "   RX " + dashboard_number(r * 8 / (link_mbps * 10000), 0) + "% / TX " +
                              dashboard_number(w * 8 / (link_mbps * 10000), 0) + "% of negotiated line rate";
-                add(name, dashboard_number(r * 8 / 1e9) + " Gb/s RX   " +
+                add(Section::network, name, dashboard_number(r * 8 / 1e9) + " Gb/s RX   " +
                     dashboard_number(w * 8 / 1e9) + " Gb/s TX. " + extra);
             }
         };
@@ -627,9 +628,9 @@ class HardwareTelemetry
             }
         }
         if (!disks_seen)
-            add("Physical disk I/O", "Unavailable. No requested local device could be matched to kernel disk counters.");
+            add(Section::storage, "Physical disk I/O", "Unavailable. No requested local device could be matched to kernel disk counters.");
         else if (previous_ == Clock::time_point{})
-            add("Physical disk I/O", "Collecting the first interval");
+            add(Section::storage, "Physical disk I/O", "Collecting the first interval");
         for (auto const& [id, traffic] : controller_traffic)
         {
             auto const& path = controllers_.at(id);
@@ -642,7 +643,7 @@ class HardwareTelemetry
             std::ifstream negotiated(path / "current_link_speed");
             if (lanes && std::getline(negotiated, speed))
                 detail += "   Negotiated " + speed + " x" + std::to_string(*lanes);
-            add("Controller " + id, dashboard_number(traffic.read / 1048576, 1) + " MiB/s read   " +
+            add(Section::storage, "Controller " + id, dashboard_number(traffic.read / 1048576, 1) + " MiB/s read   " +
                 dashboard_number(traffic.write / 1048576, 1) + " MiB/s write. " +
                 (driver.empty() ? "" : driver + "   ") + detail);
         }
@@ -686,7 +687,7 @@ class HardwareTelemetry
                 }
                 if (nvml_.memory && !nvml_.memory(d, &m))
                     reading += mib(m.used) + " / " + mib(m.total) + " VRAM   ";
-                reading += "NVML sample, including farming and other processes";
+                reading += "Device-wide NVML sample, including farming and other processes";
                 unsigned value = 0;
                 if (nvml_.clock && !nvml_.clock(d, 1, &value))
                     reading += "   SM clock " + std::to_string(value) + " MHz";
@@ -696,7 +697,7 @@ class HardwareTelemetry
                 unsigned long long reasons = 0;
                 if (nvml_.events && !nvml_.events(d, &reasons))
                     reading += hardware_telemetry_detail::clock_limits(reasons);
-                add(name, "Device-wide   " + reading);
+                add(Section::graphics, name, std::move(reading));
             }
         std::error_code ec;
         for (auto const& card : std::filesystem::directory_iterator("/sys/class/drm", ec))
@@ -740,9 +741,9 @@ class HardwareTelemetry
             if (s.empty()) continue;
             if (auto used = number(card.path() / "device" / "mem_info_vram_used"))
                 s += "   VRAM " + mib(*used) + " used";
-            add(name, "Device-wide   " + s + "   DRM driver sample");
+            add(Section::graphics, name, s + "   Device-wide DRM driver sample");
         }
-        if (!measured_gpu) add("GPU activity", "Unavailable from local drivers");
+        if (!measured_gpu) add(Section::graphics, "GPU activity", "Unavailable from local drivers");
         if (previous_ == Clock::time_point{}) packages_ = hardware_telemetry_detail::package_counters("/sys/class/powercap");
         auto const progress = job ? job->progress() : DashboardJob::Progress{};
         auto show_power = [&](std::string const& device, double watts, hardware_telemetry_detail::Energy const& meter) {
@@ -754,7 +755,7 @@ class HardwareTelemetry
                 if (auto eta = job->fill_prediction(); eta && !eta->conditional_pool && !eta->members.waiting && eta->members.expected)
                     reading += "   ~" + dashboard_number(*average * double(eta->members.expected) / 1000, 2) + " kWh left at this rate";
             }
-            add(device + " power", reading + "   Device-wide, including other applications");
+            add(Section::power, device + " power", reading + "   Device-wide, including other applications");
         };
         std::erase_if(energy_, [&](auto const& entry) { return !power.contains(entry.first); });
         for (auto const& [gpu, watts] : power)
@@ -767,9 +768,9 @@ class HardwareTelemetry
             if (auto watts = package.sample(number(package.counter), dt, progress))
                 show_power("CPU package " + id, *watts, package.energy);
 #else
-        add("Disk, network and GPU rates", "Unavailable on this platform");
+        add(Section::general, "Disk, network and GPU rates", "Unavailable on this platform");
 #endif
-        add("HBA utilization", "Unknown. Physical disk throughput and controller link capacity have different scopes.");
+        add(Section::storage, "HBA utilization", "Unknown. Physical disk throughput and controller link capacity have different scopes.");
         cpu_ = cpu;
         cpu_known_ = cpu_known;
         previous_ = now;

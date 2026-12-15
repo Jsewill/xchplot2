@@ -1435,7 +1435,7 @@ def check(binary, root, service_manager=False):
                 return start(owner, "broker", "--listen", address, "--discovery", "off", "--interface", "lo", port=broker_port)
             server = serve()
             with worker_observer(command(owner, "status", "--tui", "--broker", address)) as (view, observer):
-                screen(view, b"No workers registered", whole_frame=True)
+                screen(view, b"No workers registered", b"Add a worker", b"xchplot2 compute join --tui", whole_frame=True)
                 os.write(view, b"2")
                 screen(view, b"xchplot2 compute join --tui", whole_frame=True)
                 os.write(view, b"q")
@@ -1453,6 +1453,10 @@ def check(binary, root, service_manager=False):
             missing = json.loads(run("empty-broker-selection", "status", "--broker", "auto", "--json", code=1).stdout)
             assert not missing["brokers"] and "No saved or advertised broker" in missing["errors"][0]["message"], missing
             run(lender, "pause", "--worker", endpoint)
+            with worker_observer(command(lender, "status", "--tui", "--worker", endpoint)) as (view, observer):
+                screen(view, b"Paused", b"New work on hold", b"xchplot2 compute resume", whole_frame=True)
+                os.write(view, b"q")
+                assert observer.wait(timeout=5) == 0
             target = root / "broker-screen-fill"
             target.mkdir()
             plotting = subprocess.Popen(fill_command(target, owner), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -1464,7 +1468,8 @@ def check(binary, root, service_manager=False):
                 assert initial["validated_deliveries"]["generation_members"] == 0 and "s/member" not in json.dumps(initial)
                 dead = f"127.0.0.1:{pool.port()}"
                 with worker_observer(command(owner, "status", "--tui", "--broker", address, "--broker", dead, "--broker", address)) as (view, observer):
-                    frame = screen(view, b"Broker 1/2", b"Work queued", b"1 held", b"Validated deliveries", whole_frame=True)
+                    frame = screen(view, b"Broker 1/2", b"Work queued", b"1 held", b"Validated deliveries",
+                                   b"Work on hold", b"Open 2 Workers", whole_frame=True)
                     assert re.search(rb"Generation members +0", frame), frame
                     os.write(view, b"a")
                     setup = screen(view, b"On the lending machine", b"xchplot2 compute join", whole_frame=True)
@@ -1499,6 +1504,7 @@ def check(binary, root, service_manager=False):
                     server = serve()
                     ready = screen(view, b"Validated deliveries", b"1 ready", whole_frame=True)
                     assert re.search(rb"Generation members +0", ready) and b"s/member" not in ready, ready
+                    screen(view, b"0 members in ", b"1 ready", whole_frame=True)
                     os.write(view, b"\x03")
                     assert observer.wait(timeout=4) == 0 and not observer.stdout.read()
                 for route in (command(owner, "status", "--tui"), command(lender, "status", "--broker", "auto", "--tui")):

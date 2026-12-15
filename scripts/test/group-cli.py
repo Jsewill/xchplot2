@@ -364,17 +364,19 @@ def check_dashboard(binary, root):
         stdout, _ = process.communicate(timeout=15)
         assert process.returncode == 0 and not stdout, (process.returncode, stdout)
         assert termios.tcgetattr(terminal) == initial
-        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 132, 0, 0))
         process = subprocess.Popen(command("plan", *runtime, "--tui"), stdin=terminal, stderr=terminal,
                                    stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"}, preexec_fn=foreground)
         preview = until(b"q Close")
         assert b"read-only preview" in preview and b"Space budget" in preview and b"Lookup bound" in preview, preview
+        assert b"Job review" in preview and b"Selection" in preview and b"Enter Details" in preview, preview
         assert re.search(rb"Lookup bound[^\r\n]{0,60}(?:ms| s)", preview) and b"Estimated time left" in preview, preview
         assert not re.search(rb"\d+\.\d{10,} s", preview), preview
         os.write(primary, b"2")
         until(b"Resource reading")
         os.write(primary, b"5")
-        until(b"Farm ledger")
+        ledger = until(b"Groups vs plan")
+        assert b"Farm ledger" in ledger and b"Basis" in ledger, ledger
         os.write(primary, b"\r")
         detail = until(b"Back to list")
         assert b"Destination details" in detail and b"Captured on open" in detail, detail
@@ -393,9 +395,16 @@ def check_dashboard(binary, root):
                                    env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"}, preexec_fn=foreground)
         preview = until(b"q Close")
         # The renderer positions each cell with an absolute column escape.
-        banner = re.search(rb"\x1b\[(\d+)G(xchplot2[^\x1b]+)\x1b\[(\d+)GBlocked", preview)
-        assert banner and int(banner[1]) + len(banner[2]) + 2 <= int(banner[3]), preview
+        banner = re.search(rb"\x1b\[(\d+)Gxchplot2\x1b\[(\d+)GTEST ONLY\x1b\[(\d+)Gplan\x1b\[(\d+)GBlocked", preview)
+        assert banner, preview
+        starts = list(map(int, banner.groups()))
+        for left, label, right in zip(starts, ("xchplot2", "TEST ONLY", "plan"), starts[1:]):
+            assert left + len(label) + 2 <= right, preview
+        assert starts[-1] + len("Blocked") <= 40, preview
         assert b"> Local CPU needs " in preview and b"Estimated time left" not in preview, preview
+        os.write(primary, b"6")
+        issues = until(b"Local CPU")
+        assert b"Checks and waits" in issues and b"No current issues" not in issues, issues
         os.write(primary, b"\r")
         assert b"--max-host-ram" in until(b"Back to list")
         os.write(primary, b"q")
@@ -462,6 +471,8 @@ def check_dashboard(binary, root):
                 labels = (b"Per new member", b"Members on disk", b"Groups published")
                 assert all(label in dashboard for label in labels) and b"up to 8" in dashboard, dashboard
                 assert b"% of member limit" in dashboard and b"% complete" not in dashboard, dashboard
+                assert all(stage in dashboard for stage in (b"Generate", b"Transfer", b"Assembly", b"Publish")), dashboard
+                assert b"Local only" in dashboard, dashboard
                 assert dashboard.count(b"\x1b[H") == 1 and b"\x1b[2J" not in dashboard
                 sgr = re.findall(rb"\x1b\[([\d;:]*)m", dashboard)
                 if mode == "detach":
@@ -5253,13 +5264,15 @@ def check_replot_wait_dashboard(command, directory):
     try:
         received = bytearray()
         deadline = time.monotonic() + 120
-        while b"Waiting for confirmation" not in received or b"Awaiting farm" not in received:
+        markers = (b"Waiting for confirmation", b"Awaiting farm", b"Fill retries automatically.", b"Delete ahead")
+        while not all(marker in received for marker in markers):
             assert process.poll() is None and time.monotonic() < deadline, bytes(received[-3000:])
             if select.select([primary], [], [], 0.2)[0]:
                 received.extend(os.read(primary, 32768))
         screen = received.split(b"\x1b[?1049h")
         assert len(screen) == 2 and b"\x1b[?1049l" not in screen[1], "replot left the dashboard while waiting"
         assert b"[fill]" not in screen[1] and b"Delete ahead" in screen[1], bytes(screen[1][-3000:])
+        assert b"Fill retries automatically." in screen[1] and b"6 Actions" in screen[1], bytes(screen[1][-3000:])
         assert SEED.encode() not in received.lower()
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=30) != 0

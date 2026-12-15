@@ -4,41 +4,21 @@ Press **Enter** on an empty line during an interactive fill to open the
 dashboard. Press **q** to return to normal output and **Enter** to reopen it.
 In a second terminal, use `xchplot2 status DIR --tui` with a directory in the job.
 
-## Watch in a browser
-
-```bash
-xchplot2 status /mnt/farm/disk1 --web
-```
-
-Open the printed file path in a browser **on the same machine**. Leave
-the command running. The read-only page refreshes every five seconds.
-It uses the same status information as the terminal dashboard, including
-saved progress when no live owner is available. No network port opens.
-Use the section links to jump to a drive, a worker or the lookup table.
-Graphs show the latest owner readings. A gap means a reading is missing.
-The lookup table puts sources with overdue requests, slow lookups or
-incomplete logs first.
-
-To watch from another device, use a private share you can open on both
-machines. First check that the share is mounted, then run this on the plotter.
-
-```bash
-xchplot2 status /mnt/farm/disk1 --web-dir /mnt/private-share
-```
-
-On the other device, open the printed subfolder on the share and view
-`index.html` in a browser. Use an account with access to the plotter's
-private files. The page includes drive paths and worker names.
-
-Press **Ctrl-C** in the monitoring terminal to remove the temporary page.
-Plotting continues. If you connect over SSH, `status DIR --tui` lets you
-watch in the same terminal.
+Press **t** to preview a different layout or theme. Use **?** for the keys
+available on the current screen. You can also [watch in a browser](#watch-in-a-browser).
 
 ## Check whether plotting is progressing
 
 On the plotting machine, start with **1 Operations**. A durable member
 belongs to a finished file on disk. When one file holds many members,
 the published count can stay still while the workers generate them.
+
+**Per new member** is the average time from startup through the last
+publication, excluding members inherited from a previous run. After a
+second publication, **Recent** shows the pace between publications and
+how many members it covers. Both measure seconds per member. Lower is
+faster. A percentage labeled **of member limit** compares progress with
+a ceiling. The drive can fill before it reaches that number.
 
 | Question | Where to look |
 |---|---|
@@ -48,9 +28,16 @@ the published count can stay still while the workers generate them.
 | Is a drive or the harvester holding things up? | **5 Farm** shows destinations. Press **o** for **Farm observations**. |
 | Do I need to intervene? | **6 Actions** lists current problems and waits. Press **Enter** to see the next step. |
 
-In **Operations**, compare the scheduled seconds per member with the
-modeled minimum. Open the row for the cost of each stage. Stages can
-overlap, so the longest one sets the minimum.
+If **Operations** shows a wait, read the next step first. A message that
+says the job will retry means you can leave it running. Press **6** to
+review all current waits and drive problems, then **Enter** for the full
+message. Press **Esc** to go back.
+
+While a group is in progress, **Generate** counts members produced,
+**Transfer** counts data received in this session, **Assembly** includes
+resumed members and **Publish** counts groups on disk. **Local only**
+means this job needs no transfer from a worker. A job with a pool can
+still show zero bytes received while local plotting advances.
 
 In **Workers**, the rate and share cover up to the last minute with the
 current workers. A late delivery from a worker that left still counts
@@ -88,16 +75,24 @@ step. **Awaiting farm** counts published groups waiting for confirmation.
 **Delete ahead** shows how much of the job-wide allowance is in use.
 [Check a replot or pause it](replot.md#monitor-or-pause-a-migration)
 
-With many drives, check the top of **Farm** first. Drives that need attention
+With many drives, start at the top of **Farm**. Drives that need attention
 come first. When there's room, the map shows one symbol per listed drive in
 the same order. Look for `!` and open **6 Actions** for the next step. In
 the browser, select a numbered symbol to jump to that drive.
-If the dashboard cannot list every drive,
-use `xchplot2 status DIR --inspect` for a fresh check of the saved job.
+
+In a wide terminal, **Groups vs plan** compares the number of files with
+the planned count for each drive. Check **Basis** to see whether the count
+came from a disk inspection or a saved job. A dash means the comparison is
+unavailable. Even at 100%, a replot can still be waiting for confirmation.
+If the dashboard cannot list every drive, use
+`xchplot2 status DIR --inspect` for a fresh check of the saved job.
 
 Select a row and press **Enter** for details. **Esc** takes you back.
 On a worker, **1 Operations** and **2 Activity** describe that machine's
-work. Check publication on the machine with the drives.
+work. **Ready for work** means the worker is connected and accepting
+tasks. It can be idle between assignments. If new work is on hold, the
+worker explains whether it will retry or needs you to resume it.
+Check publication on the machine with the drives.
 
 ## Open and navigate the dashboard
 
@@ -108,7 +103,13 @@ to attach to an active local owner, even if the fill started with
 updated the view. When that process is remote or offline, status shows saved
 drive observations. A finished fill shows which target or limit it reached.
 Add `--live` to request bounded service and compute
-checks from status. `plan DIR --tui` lets you inspect the proposed layout.
+checks from status.
+
+To review a layout before starting, run `xchplot2 plan DIR --tui`.
+**Job review** shows the selected row's explanation alongside the list
+or below it when space allows. Use the arrow keys to choose a row and
+**Enter** for the full text. If the plan is blocked, **6 Actions**
+shows what needs to change before you can start.
 
 ### Choose a layout and theme
 
@@ -141,19 +142,19 @@ output for the entire command.
 
 ### Read the Operations view
 
-Operations opens first. It shows elapsed seconds per newly published member,
-members on disk, groups published, and recent deliveries. Its progress bar
+Operations opens first. It shows time per newly published member, members
+on disk, groups published and recent pace. Its progress bar
 says **complete** for a fixed target or **of member limit** for a capacity fill
 with a known ceiling. A fill with no known total shows the observed counts.
-Press Enter on a fill to see its forecast, observations, and full output path.
-On a worker, Operations shows current work, the resources offered, and recent
-activity. Press `2` there for the complete activity list. On a plotting host,
-the header names the current plotting stage, the number of stages running
-together, or the resource the plotter is waiting for. Press `1` for
-Operations, `2` for Resources, `3` for Workers, `4` for
-Plot activity, `5` for Farm or `6` for Actions. Tab cycles through these views. Resources
-shows hardware readings and configured limits. Workers shows eligibility
-and deliveries. Plot activity groups current stages under **In progress**,
+During a replot, **on disk** tracks published members. Check **Completed**
+to see how many replacements have also finished retirement.
+Press **Enter** on a fill to see its forecast, observations and full output path.
+
+The header names the current plotting stage, the number of stages running
+together, or the resource the plotter is waiting for. Press **Tab** to cycle
+through [the six views](#check-whether-plotting-is-progressing).
+
+**4 Plot activity** groups current stages under **In progress**,
 explains blocked work under **Waiting** and lists assignments and publications
 under **Recent activity**. Select an entry to see its reported timings,
 destination or published path. Use the arrow keys to browse. Wide terminals
@@ -230,8 +231,8 @@ construction choice.
 
 ### Find a resource bottleneck
 
-In **Operations**, look for **Limiting resource** and open it for a
-suggested next step. **Schedule** compares the planned rate with the
+In **Operations**, press **Enter** for run details. Look for **Limiting
+resource** and a suggested next step. **Schedule** compares the planned rate with the
 fastest rate the measured stages would allow if they overlapped perfectly.
 For example, a schedule of 2 s/member with a minimum of 1.5 s/member
 reaches 75% of that modeled rate.
@@ -241,6 +242,17 @@ time that stage needs. The longest bar sets the minimum. Select it and
 press **Enter** for seconds per member. Stages can overlap, so their
 percentages can add up to more than 100%. These rows need a complete
 schedule for the remaining work and disappear while pacing.
+
+In **Resources**, use the arrow keys to select a device. Its chart follows
+the selection when there is room. Press **Enter** to hold a reading still
+or see a larger graph. A blank interval means a missing reading. A line
+along the bottom means a measured zero or very low activity.
+
+| Graph label | What the top of the chart represents |
+|---|---|
+| **Budget** | CPU threads available to plotting. The controller and receiver also use CPU time. |
+| **Scale** | A known reference, such as total RAM, 100% GPU activity or the negotiated network speed. |
+| **Peak** | The highest reading in the window. A full graph can still mean spare capacity. |
 
 Resources shows owner CPU and resident memory. On Linux it also samples
 physical disks and interfaces and reads GPU activity where the driver
@@ -328,6 +340,36 @@ unstarted plots are never listed, and completed paths remain available if
 a later plot fails. Exit status is 0 for completion, 1 for argument errors,
 2 for an exception, 3 for per-plot failures, or 4 for unfinished work.
 `-q` and `-v` are mutually exclusive.
+
+## Watch in a browser
+
+```bash
+xchplot2 status /mnt/farm/disk1 --web
+```
+
+Open the printed file path in a browser **on the same machine**. Leave
+the command running. The read-only page refreshes every five seconds.
+It uses the same status information as the terminal dashboard, including
+saved progress when no live owner is available. No network port opens.
+Use the section links to jump to a drive, a worker or the lookup table.
+Graphs show the latest owner readings. A gap means a reading is missing.
+The lookup table puts sources with overdue requests, slow lookups or
+incomplete logs first.
+
+To watch from another device, use a private share you can open on both
+machines. First check that the share is mounted, then run this on the plotter.
+
+```bash
+xchplot2 status /mnt/farm/disk1 --web-dir /mnt/private-share
+```
+
+On the other device, open the printed subfolder on the share and view
+`index.html` in a browser. Use an account with access to the plotter's
+private files. The page includes drive paths and worker names.
+
+Press **Ctrl-C** in the monitoring terminal to remove the temporary page.
+Plotting continues. If you connect over SSH, `status DIR --tui` lets you
+watch in the same terminal.
 
 ## Read progress without a dashboard
 
