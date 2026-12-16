@@ -711,9 +711,9 @@ struct StreamingPinnedScratch {
     // each tile to host pinned (h_meta / h_keys_merged) so the cap-sized
     // sorted_meta never has to be alive on device in full. Re-hydrated
     // before the next match phase via H2D from the host accumulator.
-    // Drops T1-sort and T2-sort phase peaks from 5200 → ~3640 MB at
-    // k=28. Default 1 = no tiling. Used by the minimal tier (set to 4
-    // by BatchPlotter); requires h_meta + h_keys_merged populated.
+    // Minimal uses at least eight metadata tiles at k28, limiting the
+    // gather to 3380 MiB plus offsets and the counter. The radix sort
+    // can still use four runs. Default 1 disables tiling.
     int gather_tile_count = 1;
     // Minimal keeps T2 metadata on the host and loads a section pair
     // at a time. Set to the number of sections to enable input slicing,

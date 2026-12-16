@@ -40,7 +40,9 @@ inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier, int st
     switch (tier) {
         case StreamingTier::Plain:   mib = 7290; break;
         case StreamingTier::Compact: mib = 5200; break;
-        case StreamingTier::Minimal: mib = 3900; break;
+        // At k28 T2 uses 3 x 1040 MiB, 325 MiB of staging and
+        // room for the match index, counter and arena alignment.
+        case StreamingTier::Minimal: mib = k == 28 ? 3456 : 3900; break;
         case StreamingTier::Tiny:    mib = 1100; break;
         case StreamingTier::Pinned:  mib = 1150; break;
     }

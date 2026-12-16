@@ -48,7 +48,7 @@ constexpr uint64_t kTable8   = 8 * kCap;
 constexpr uint64_t kTable4   = 4 * kCap;
 constexpr uint64_t kFixed    = uint64_t(1300) << 20;
 constexpr uint64_t kTinyNeed = kCap * 80 + kFixed;   // 21.58 GiB
-constexpr uint64_t kMinNeed  = kCap * 48 + kFixed;   // 13.46 GiB
+constexpr uint64_t kMinNeed  = kCap * 68 + kFixed;   // 18.54 GiB
 constexpr uint64_t kPlainNeed = kCap * 24 + kFixed;   //  7.39 GiB
 constexpr uint64_t kGiB      = uint64_t{1} << 30;
 
@@ -117,12 +117,12 @@ void test_tier_gating()
     shared.reuse_fragment_storage = true;
     shared.host_required -= pos2gpu::streaming_table_reuse_bytes(kCap, false);
     auto const reuse = pos2gpu::plan_host_ram_spill(shared);
-    check(!reuse.tables.h_frags && !reuse.reclaimable && !reuse.tables.h_t3 && reuse.tables.h_t2_xbits,
-          "minimal: reused key and merge buffers cannot also be spilled");
-    check_eq(reuse.resident, m.resident, "minimal: reuse preserves the resident floor");
-    check_eq(reuse.spilled_bytes + 2 * kTable8, m.spilled_bytes, "minimal: reuse frees two scratch tables");
-    auto const bounded = pos2gpu::plan_host_ram_spill(shared, kTable4, false);
-    check_eq(bounded.resident, m.resident, "minimal: reuse works without filesystem mappings");
+    check(!reuse.tables.any() && !reuse.reclaimable && !reuse.spilled_bytes,
+          "minimal: shared X-bits, keys and merge buffers cannot also be spilled");
+    check_eq(reuse.resident + kTable4, m.resident, "minimal: sharing the merged keys reduces the floor");
+    check_eq(reuse.resident + 3 * kTable8, kMinNeed - 2 * kTable8, "minimal: reuse frees three tables");
+    auto const bounded = pos2gpu::plan_host_ram_spill(shared, 0, false);
+    check_eq(bounded.resident, reuse.resident, "minimal: reuse works without scratch space");
 
     // Tiny: h_t1_meta + h_t3 + h_t2_meta + h_t2_xbits. NOT h_frags — tiny
     // aliases the rotating D2H slots as device-visible working memory, so the
@@ -360,8 +360,9 @@ void test_floor_is_budget_independent()
         pos2gpu::plan_host_ram_spill(tiny_at(kTinyNeed + kGiB)).floor_bytes;
     check(f_min == f_low && f_low == f_high, "floor: same for any budget");
     check_eq(f_min, 11177820160ull, "floor: k=28 tiny");
+    // Two retired output slots, T3, the fragment merge and X-bits.
     check_eq(pos2gpu::plan_host_ram_spill(minimal_at(0)).floor_bytes,
-             4634705920ull, "floor: k=28 minimal");
+             kMinNeed - 4 * kTable8 - kTable4, "floor: k=28 minimal");
 }
 
 // ---- a forced drain-slot count outranks the policy ------------------------

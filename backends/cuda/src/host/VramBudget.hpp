@@ -19,7 +19,7 @@ inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier, int st
     switch (tier) {
         case StreamingTier::Plain:   mib = 7290; break;
         case StreamingTier::Compact: mib = 5200; break;
-        case StreamingTier::Minimal: mib = 3640; break;
+        case StreamingTier::Minimal: mib = k == 28 ? 3380 : 3640; break;
         case StreamingTier::Tiny:    mib = 1064; break;
     }
     // Capacity includes the section overflow allowance, which does not scale

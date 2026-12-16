@@ -71,8 +71,8 @@ struct HostRamSpillInputs {
     size_t pending = SIZE_MAX;
     GpuDrainTiming const* timing = nullptr;
 
-    // Minimal uses the T3 buffer for both temporary key columns, then
-    // merges in the writer slot. Neither table can be routed to disk.
+    // Minimal reuses the T3 buffer for the key columns and X-bits,
+    // then merges in retired metadata. Those tables must stay resident.
     bool reuse_fragment_storage = false;
 
     // Tiny and Pinned can borrow the two metadata tables for T3 and both
@@ -124,11 +124,12 @@ struct HostRamSpillPlan {
     }
 };
 
-// Minimal parks the key columns in T3 and merges in retired metadata.
-// Tiny/Pinned reuse both metadata tables plus T1's retired key column.
+// Minimal saves two temporary key columns, the merged keys and X-bits,
+// and the final merge table. Tiny/Pinned reuse both metadata tables
+// plus T1's retired key column.
 constexpr uint64_t streaming_table_reuse_bytes(uint64_t cap_entries, bool shared_t3)
 {
-    return cap_entries * (2 * sizeof(uint64_t) + (shared_t3 ? sizeof(uint32_t) : 0));
+    return cap_entries * (2 * sizeof(uint64_t) + (shared_t3 ? sizeof(uint32_t) : sizeof(uint64_t)));
 }
 
 // Pure: same inputs, same plan, no environment, no allocation, no I/O.

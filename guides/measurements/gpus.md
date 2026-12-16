@@ -4,6 +4,43 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 16 limited VRAM
+
+These Linux runs compare automatic tier selection before and after
+reducing the working set of Minimal. Each GPU had more than 4 GiB.
+A 3,706 MiB plotting limit simulates the memory left on a 4 GiB card
+after a 390 MiB driver allocation. Physical 4 GiB cards can have
+different clocks, memory bandwidth and driver overhead.
+
+| GPU | Build | Measured plots per build | Before (s/plot) | After (s/plot) |
+|---|---|---:|---:|---:|
+| RTX 4090 | SYCL | 4 | 4.14 | 2.86 |
+| RTX 3070 | Native CUDA | 10 | 6.77 | 5.48 |
+| RX 6700 XT | SYCL | 4 | 11.39 | 8.31 |
+| Arc B580 | SYCL | 3 | Insufficient host RAM | 7.83 |
+
+Each run used `bench` at k28 strength 2, one warm-up, one output slot,
+RAM-backed output and no spill. The RTX 3070 ran two sets of five
+in opposite order. The earlier build selected Tiny. The updated build
+selected Minimal. On the Arc, the earlier build required 10,852 MiB
+of host RAM for Tiny. The new Minimal layout needed 8,772 MiB and fit.
+These are single-member plots. Large groups also need assembly time.
+
+The largest gains came from selecting a faster tier. At a higher limit
+where both builds already used Minimal, the RTX 3070 went from 5.61 to
+5.47 s/plot over five plots each at 3,900 MiB. At 4,100 MiB the RTX 4090
+running SYCL went from 2.99 to 3.07 s/plot in one four-plot comparison
+and from 2.89 to 2.88 in another. The Radeon went from 8.35 to 8.30 in
+the second comparison. The same-tier runs show no consistent SYCL
+speedup. The main benefit there is lower memory use.
+
+All four GPUs matched the CPU reference files at strengths 2 and 3.
+The Radeon and RTX 3070 also produced the same two-member group.
+The published test files passed full proof checks.
+
+[How GPU memory is reused](../development/gpu-memory.md) ·
+[Free memory by tier](../hardware.md#memory-requirements)
+
 ## December 15 grouped plotting
 
 For a grouped job, divide the time through the last publication by the

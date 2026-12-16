@@ -82,7 +82,7 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp
         Route{&Tables::h_t2_meta, in.tier_tiny ? full : 0, kT2MetaPasses},
         Route{&Tables::h_frags, in.tier_streams && !in.tier_tiny && !compact && can_map &&
                                  !in.reuse_fragment_storage ? full : 0, {0, 0}, true},
-        Route{&Tables::h_t2_xbits, in.tier_streams ? half : 0, xbits}
+        Route{&Tables::h_t2_xbits, in.tier_streams && !in.reuse_fragment_storage ? half : 0, xbits}
     };
     // A single writer can borrow the retired T1 table. Charge this as an
     // alternative to spilling, so the normal writer wins when both fit.

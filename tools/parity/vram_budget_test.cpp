@@ -89,6 +89,8 @@ int main()
     assert(streaming_base_peak_bytes(22, StreamingTier::Pinned) >= 42 * MiB);
     assert(streaming_base_peak_bytes(26, StreamingTier::Plain) >= 1848 * MiB);
     assert(streaming_base_peak_bytes(28, StreamingTier::Tiny) == 1100 * MiB);
+    assert(streaming_base_peak_bytes(28, StreamingTier::Minimal) == 3456 * MiB);
+    assert(streaming_base_peak_bytes(28, StreamingTier::Minimal, 3) > 3456 * MiB);
     assert(streaming_match_index_bits(11, 7) == 7); // k18/s9 has only seven target bits.
     assert(streaming_match_index_bits(18, 8) == 1); // k26/s16 fits the bounded index.
     assert(streaming_match_index_bits(19, 9) == 0); // k28/s17 retains both tables' sentinels.
@@ -100,7 +102,7 @@ int main()
     // Target card capacities after a representative 390 MiB context. The
     // picker must include the buffer exactly once and stop at Tiny.
     for (auto [gib, expected] : std::array{
-             std::pair{2, StreamingTier::Tiny}, std::pair{4, StreamingTier::Tiny},
+             std::pair{2, StreamingTier::Tiny}, std::pair{4, StreamingTier::Minimal},
              std::pair{6, StreamingTier::Compact}, std::pair{8, StreamingTier::Plain}}) {
         auto const free = gib * GiB - 390 * MiB;
         for (auto tier : tiers) {

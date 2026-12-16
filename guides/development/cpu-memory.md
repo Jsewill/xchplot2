@@ -8,6 +8,7 @@ match table more densely and reduce the thread count.
 
 Both the SYCL and native CUDA binaries use the same CPU generator.
 This applies to local plots, grouped jobs and compute workers.
+For GPU workers, see [reducing memory use in GPU plotting](gpu-memory.md).
 
 ## How much memory to allow
 

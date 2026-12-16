@@ -201,12 +201,12 @@ std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident = 
 // VRAM the picker holds back beyond a path's model peak, shared by the pool
 // gate and the streaming tier picker.
 //
-// This is NOT an accounting number. Every path was measured (bench's watchdog,
-// each ballasted to its own floor so the two-phase grant is zero) to overshoot
+// This is NOT an accounting number. Earlier measurements (bench's watchdog,
+// each held to its own floor with no two-phase scratch) exceeded
 // its model by at most 28 MiB:
 //
 //   pool 10468 -> 10476 (+8)     plain   7290 -> 7304 (+14)
-//   compact 5200 -> 5228 (+28)   minimal 3900 -> 3917 (+17)
+//   compact 5200 -> 5228 (+28)   minimal 3456 -> 3463 (+7)
 //   tiny 1100 -> 1094 (-6)       pinned  1150 -> 1112 (-38)
 //
 // What the margin actually buys is tolerance for *other tenants* on the card —
@@ -237,22 +237,16 @@ size_t vram_safety_margin();
 // and OOM every 4-11 GB NVIDIA card. Validate against the driver's own
 // accounting (`bench`, which runs the VramWatchdog), not the trace.
 //
-// Measured true peaks at k=28, two-phase disabled, INCLUDING the ~390 MiB
-// context: tiny 1454, minimal 4274, compact 5590, plain 7680, pool 10860 MiB.
+// The driver context is already excluded from free VRAM at admission.
 //
 // streaming_peak_bytes: compact tier (anchored at 5200 MB at k=28).
 //   Serves ~6 GiB cards and up.
 // streaming_plain_peak_bytes: plain tier (anchored at 7290 MB at k=28,
 //   pre-park pipeline — saves ~400 ms/plot over compact via fewer PCIe
 //   round-trips, at the cost of the higher peak). Serves ~8 GiB and up.
-// streaming_minimal_peak_bytes: minimal tier (anchored at 3900 MB at k=28).
-//   Same parks as compact plus N=8 T2 match staging (cap/8 vs compact's
-//   cap/2) at the cost of more PCIe round-trips during T2 match.
-//
-//   This used to claim it "targets 4 GiB cards". It does not, and never did:
-//   the tracked peak is 3884 MB and the context adds ~390 MB, so the true
-//   process peak is ~4274 MiB — more than a 4 GiB card can offer. A 4 GiB card
-//   correctly lands on tiny. Minimal serves roughly 5 GiB and up.
+// streaming_minimal_peak_bytes: 3456 MiB at k28 before the safety
+//   margin and any additional sort workspace. On a 4 GiB GPU the
+//   choice depends on how much memory remains after context creation.
 // streaming_tiny_peak_bytes: tiny tier (anchored at 1100 MB at k=28 — the
 //   header said 1500 long after the code moved to 1100). Layers further cuts
 //   on top of minimal: tighter match staging, aggressive park-to-host of the
@@ -291,40 +285,10 @@ size_t streaming_pinned_peak_bytes(int k, int strength = 2);
 // Peak HOST memory a streaming tier needs at given k, including the pinned
 // staging buffers, the CUDA/SYCL runtime, and the file writer's heap.
 //
-// Host RAM moves OPPOSITE to VRAM across the ladder, because parking tables on
-// the host is what buys the VRAM back. Measured on an RTX 4090, k=28, peak RSS
-// sampled from /proc/PID/status over `bench -n 3 --warmup 0`:
-//
-//   path/tier   host RSS    VRAM used   s/plot
-//   pool         7.32 GiB   11.00 GiB    4.91   <- default when VRAM allows
-//   plain        7.35 GiB    7.94 GiB    4.23
-//   compact     14.44 GiB    5.86 GiB    5.89
-//   minimal     18.52 GiB    5.00 GiB   25.57
-//   tiny        21.48 GiB    1.08 GiB   38.30
-//
-// DO NOT SIZE A CARD FROM THE VRAM COLUMN. It is what that 24 GiB card USED,
-// not what the tier NEEDS, and the two differ by up to 1.2 GiB. The gap is the
-// two-phase match's candidate scratch, whose grant is free - peak - margin
-// (BatchPlotter), so it expands into whatever the card has spare: measured
-// here at +841 MiB on plain, +801 on compact, +1220 on minimal and +6 on tiny
-// over each tier's declared anchor. On a card actually tight for its tier that
-// grant collapses to zero and the match falls back to the single-kernel path,
-// so the tier still fits — which is why this column cannot be read as a floor.
-// The floors are the anchors on streaming_*_peak_bytes above (minimal: 3900
-// MiB at k=28) plus the ~390 MiB CUDA context, i.e. the "measured true peaks"
-// line in that block. Note the overstatement is WORST on minimal, the tier
-// whose users have the least headroom to spare.
-//
-// So compact buys 2.04 GiB of declared VRAM for 7.09 GiB of host, and tiny
-// buys 6.05 for 14.13 — plus 9x the wall clock. (VRAM deltas from the anchors
-// for the reason above; host deltas from the measured column.) Reaching for a
-// lower --tier to "use less memory" makes host RAM worse, which is the single
-// most confusing thing about the ladder and the reason these numbers are in
-// the header.
-//
-// Note the cliff is between plain and compact: the two cheapest paths in host
-// RAM are also the two fastest, and they differ by 50 MiB of host. There is no
-// reason to run compact or below unless the card genuinely cannot hold plain.
+// The original peak RSS measurements and fixed allowances are in
+// GpuBufferPool.cpp. The runtime adjusts those estimates for the writer
+// ring, scratch and reuse of retired tables. Compare the resulting
+// grant with available host RAM separately from the VRAM check.
 //
 // Modelled as cap(k) * bytes_per_entry + a fixed term, because every host
 // buffer is a whole table: cap = 2^k + 2^(k-6), so one u64 array over it is

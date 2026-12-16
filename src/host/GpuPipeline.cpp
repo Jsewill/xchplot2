@@ -1338,12 +1338,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     GpuPipelineConfig const& cfg,
     uint64_t* pinned_dst,
     size_t    pinned_capacity,
-    StreamingPinnedScratch const& scratch,
+    StreamingPinnedScratch const& supplied,
     GpuFragmentSink const* sink,
     PageableWriterSlot* pageable_output,
     std::function<std::span<uint64_t>()> const& acquire_output)
 {
-
+    // Borrowed views belong to this invocation only. The caller retains
+    // ownership of the complete T3 allocation, including on failure.
+    auto scratch = supplied;
     sycl::queue& q = sycl_backend::queue();
     // Grant the T2/T3 two-phase match its VRAM budget for this queue before
     // any match runs. The streaming tiers are, by definition, the ones with
@@ -1429,12 +1431,22 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     bool const borrow_t3 = writer || scratch.reuse_tiny_metadata;
     auto* const tiny_workspace = use_host_keys && borrow_t3 && !scratch.spill.h_t3 ? t3_storage : nullptr;
     auto* const early_workspace = scratch.reuse_tiny_metadata ? scratch.h_t2_meta : tiny_workspace;
-    // Minimal has a full, unused T3 table until T2 sort is complete.
-    // Each half holds one match-info column, including on the tiled
-    // fallback. Tiny already borrows this space for the partitions.
+    // The T3 buffer is idle until the sorted X-bits and keys are on
+    // the device. T2 writes its keys into the second half and X-bits
+    // into the first. Earlier phases can borrow both halves.
+    bool const shared_columns = tier == StreamingTier::Minimal && scratch.reuse_fragment_storage &&
+        scratch.pool && scratch.h_t3 && !scratch.h_keys_merged && !scratch.h_t2_xbits;
+    if (shared_columns) {
+        scratch.h_t2_xbits = reinterpret_cast<uint32_t*>(scratch.h_t3);
+        scratch.h_keys_merged = scratch.h_t2_xbits + cap;
+    }
     auto pooled_keys = [&](unsigned table) {
         if (tier == StreamingTier::Minimal && scratch.h_t3 && !scratch.spill.h_t3)
             return reinterpret_cast<uint32_t*>(scratch.h_t3) + (table - 1) * cap;
+        // Compact only needs the merged T1 keys until their device
+        // upload. T2 can stage its input here until the next upload.
+        if (tier == StreamingTier::Compact && table == 2 && scratch.h_keys_merged)
+            return scratch.h_keys_merged;
         return scratch.pool->acquire_as<uint32_t>(table == 1 ? "h_t1_mi" : "h_t2_mi", cap, q);
     };
     // Like native CUDA, use sixteen contiguous k28 runs when the keys
@@ -1507,12 +1519,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, rows);
         return ok;
     };
+    // Keep three full 32-bit columns on the device. The remaining
+    // k28 Minimal workspace holds at most 325 MiB of staged rows.
+    bool const narrow = tier == StreamingTier::Minimal && cfg.k == 28;
     auto gather_to_host = [&](uint64_t* host, uint64_t const* metadata, uint32_t const* indices,
                               uint64_t count, int tiles) {
         if (indexed && host_accessible(q, host)) {
             launch_gather_u64(metadata, indices, host, count, q);
             return;
         }
+        if (narrow) tiles = std::max(tiles, 8);
         auto const width = (count + tiles - 1) / tiles;
         uint64_t* tile = nullptr;
         s_malloc(stats, tile, width * sizeof(uint64_t), "d_meta_sorted_tile");
@@ -2112,9 +2128,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint32_t const t1_num_sections   = 1u << t1p.num_section_bits;
         uint32_t const t1_num_match_keys = 1u << t1p.num_match_key_bits;
         uint32_t const t1_num_buckets    = t1_num_sections * t1_num_match_keys;
-        // 25% safety over the per-section average expected output.
+        // When the Xs sort leaves a whole key column on the device,
+        // stage half a section of metadata at a time. Keep the same
+        // 25% headroom for uneven bucket populations.
+        uint32_t const t1_parts = narrow && d_t1_mi ? 2 : 1;
+        uint32_t const t1_passes = t1_num_sections * t1_parts;
         uint64_t const t1_section_cap =
-            ((cap + t1_num_sections - 1) / t1_num_sections) * 5ULL / 4ULL;
+            ((cap + t1_passes - 1) / t1_passes) * 5ULL / 4ULL;
         // Phase 1.6a — Tiny per-(section_l, match_key_r) sub-pass cap:
         // staging only needs to hold one bucket's match output, not the
         // full section's. Same 25% safety. Drops staging from ~247 MB
@@ -2254,7 +2274,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         // pass, and — decisively — whether that pass was FED wrong (bad
         // slice bounds) or fed right and MATCHED wrong.
         bool const t1_pass_trace = pos2gpu::plot_runtime_options().gpu_trace;
-        for (uint32_t section_l = 0; section_l < t1_num_sections; ++section_l) {
+        for (uint32_t pass = 0; pass < t1_passes; ++pass) {
+            uint32_t const section_l = pass / t1_parts;
             if (scratch.tiny_mode) {
                 uint32_t const section_r = matching_section_r(section_l, t1p.num_section_bits);
                 uint64_t const l_off = h_xs_section_starts[section_l];
@@ -2359,9 +2380,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                 }
             } else {
-                // Non-tiny: existing per-section pass (no sub-bucket).
-                uint32_t const bucket_begin = section_l * t1_num_match_keys;
-                uint32_t const bucket_end   = (section_l + 1) * t1_num_match_keys;
+                uint32_t const bucket_begin = pass * (t1_num_match_keys / t1_parts);
+                uint32_t const bucket_end   = bucket_begin + t1_num_match_keys / t1_parts;
 
                 launch_t1_match_range(
                     cfg.plot_id.data(), t1p, d_xs, total_xs,
@@ -2877,12 +2897,11 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         s_free(stats, d_t1_keys_merged);
     } else {
         // Compact: N-tile cap/N staging with pinned-host accumulators.
-        // N = scratch.t2_tile_count: 2 = compact (~2.3 GB staging at
-        // k=28); 8 = minimal (~570 MB) for 4 GiB cards. Must be a power
-        // of 2 ≤ t2_num_buckets so even bucket distribution is exact.
+        // At k28 Minimal, stage a sixteenth of the output instead of
+        // an eighth. Each pass has the same skew allowance as T1.
         uint32_t const t2_num_buckets =
             (1u << t2p.num_section_bits) * (1u << t2p.num_match_key_bits);
-        int const N = scratch.t2_tile_count;
+        int N = scratch.t2_tile_count;
         if (N < 2 || (N & (N - 1)) != 0) {
             throw std::runtime_error(
                 "scratch.t2_tile_count must be a power of 2 ≥ 2 (got " +
@@ -2893,6 +2912,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                 "scratch.t2_tile_count " + std::to_string(N) +
                 " exceeds t2_num_buckets " + std::to_string(t2_num_buckets));
         }
+        if (narrow) N = std::max(16, N);
         uint64_t const t2_tile_cap = (cap + uint64_t(N) - 1) / uint64_t(N);
         // Phase 1.6b — Tiny per-bucket-pair cap: one bucket_id per pass.
         // Halves staging vs the t2_tile_cap that the t2_tile_count=8
@@ -2900,7 +2920,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         uint64_t const t2_bucket_pair_cap =
             ((cap + uint64_t(t2_num_buckets) - 1) / uint64_t(t2_num_buckets)) * 5ULL / 4ULL;
         uint64_t t2_stage_cap =
-            scratch.tiny_mode ? t2_bucket_pair_cap : t2_tile_cap;
+            scratch.tiny_mode ? t2_bucket_pair_cap : narrow ? t2_tile_cap * 5 / 4 : t2_tile_cap;
 
         size_t t2_temp_bytes = 0;
         launch_t2_match_prepare(cfg.plot_id.data(), t2p, nullptr, t1_count,
@@ -3435,6 +3455,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         sort_streaming_match_indices(stats, q, d_t2_mi, d_t2_keys_merged, d_merged_vals,
                                      t2_count, cfg.k, base);
     } else if (!park_match_keys(d_t2_mi, d_merged_vals, h_t2_keys_merged, t2_count)) {
+        // The fallback merge needs both halves for the sorted runs.
+        // Preserve the X-bits on the device until the merge finishes.
+        // One full column plus the four-way sort fits the same grant.
+        if (shared_columns) {
+            s_malloc(stats, d_t2_xbits, cap * sizeof(uint32_t), "d_t2_xbits(merge)");
+            copy_table(d_t2_xbits, h_t2_xbits, t2_count).wait();
+        }
         constexpr int kNumT2Tiles = 4;
         uint64_t t2_tile_n  [kNumT2Tiles];
         uint64_t t2_tile_off[kNumT2Tiles + 1];
@@ -3540,6 +3567,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             h_keys, h_vals, ab_count,
             h_keys + ab_count, h_vals + ab_count, cd_count,
             d_t2_keys_merged, d_merged_vals, t2_count, q);
+        if (shared_columns) {
+            copy_table(h_t2_xbits, d_t2_xbits, t2_count).wait();
+            s_free(stats, d_t2_xbits);
+        }
         if (!scratch.pool) {
             s_free_host(stats, h_keys, q);
             s_free_host(stats, h_vals, q);
@@ -3754,8 +3785,8 @@ t3_match_entry:
         // h_t2_meta (from the T2 sort tiled gather). For each section_l
         // we H2D the matching pair of sections (l + r) into small
         // device slices, run the kernel against those slices, D2H the
-        // stage output to h_t3, then free the slices. Drops T3 match
-        // peak from ~5200 MB (compact) to ~3665 MB at k=28.
+        // stage output to h_t3, then free the slices. At k28 each
+        // pair of sections serves four consecutive ranges of keys.
         //
         // Tiny mode: also park d_t2_xbits_sorted and d_t2_keys_merged
         // on host pinned (they were never rehydrated above). Per
@@ -3776,10 +3807,15 @@ t3_match_entry:
         uint64_t const t3_section_cap =
             ((cap + num_sections - 1) / num_sections) * 3ULL / 2ULL;
 
+        // Reuse both metadata slices across smaller output ranges.
+        // No section crosses the bus again when its output is split.
+        uint32_t const parts = narrow ? 4 : 1;
+        uint32_t const keys_per_part = num_match_keys / parts;
+        uint64_t const stage_cap = t3_section_cap / parts;
         T3PairingGpu* d_t3_stage = nullptr;
         void* d_t3_match_temp = nullptr;
         if (!scratch.tiny_mode)
-            s_malloc(stats, d_t3_stage, t3_section_cap * sizeof(T3PairingGpu), "d_t3_stage");
+            s_malloc(stats, d_t3_stage, stage_cap * sizeof(T3PairingGpu), "d_t3_stage");
         s_malloc(stats, d_t3_match_temp, t3_temp_bytes, "d_t3_match_temp");
 
         bool const h_t3_owned   = (t3_storage == nullptr);
@@ -4023,34 +4059,35 @@ t3_match_entry:
                     continue;
                 }
 
-                uint32_t const bucket_begin = section_l * num_match_keys;
-                uint32_t const bucket_end   = (section_l + 1) * num_match_keys;
+                for (uint32_t part = 0; part < parts; ++part) {
+                    uint32_t const bucket_begin = section_l * num_match_keys + part * keys_per_part;
+                    uint32_t const bucket_end = bucket_begin + keys_per_part;
+                    launch_t3_match_section_pair_range(
+                        cfg.plot_id.data(), t3p,
+                        slices + left, section_l_row_start,
+                        slices + right, section_r_row_start,
+                        d_t2_xbits_sorted, d_t2_keys_merged, t2_count,
+                        d_t3_stage, d_counter, stage_cap,
+                        d_t3_match_temp, bucket_begin, bucket_end, q, d_targets);
 
-                launch_t3_match_section_pair_range(
-                    cfg.plot_id.data(), t3p,
-                    slices + left, section_l_row_start,
-                    slices + right, section_r_row_start,
-                    d_t2_xbits_sorted, d_t2_keys_merged, t2_count,
-                    d_t3_stage, d_counter, t3_section_cap,
-                    d_t3_match_temp, bucket_begin, bucket_end, q, d_targets);
-
-                uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
-                if (pass_count > t3_section_cap) {
-                    throw std::runtime_error(
-                        "T3 match (sliced) section_l=" + std::to_string(section_l) +
-                        " produced " + std::to_string(pass_count) +
-                        " pairs, staging holds " + std::to_string(t3_section_cap) +
-                        " (50% over uniform avg). Lower N or widen t3_section_cap safety factor.");
+                    uint64_t const pass_count = read_match_count(q, d_counter, "T3 match count");
+                    if (pass_count > stage_cap) {
+                        throw std::runtime_error(
+                            "T3 match (sliced) section_l=" + std::to_string(section_l) +
+                            " produced " + std::to_string(pass_count) +
+                            " pairs, staging holds " + std::to_string(stage_cap) +
+                            " (50% over uniform average).");
+                    }
+                    if (host_offset + pass_count > cap) {
+                        throw std::runtime_error("T3 overflow (staged accumulation)");
+                    }
+                    if (t3_spill)
+                        t3_spill->write_from_device(d_t3_stage, host_offset, pass_count);
+                    else
+                        copy_table(h_t3 + host_offset, d_t3_stage, pass_count).wait();
+                    host_offset += pass_count;
+                    q.memset(d_counter, 0, sizeof(uint64_t)).wait();
                 }
-                if (host_offset + pass_count > cap) {
-                    throw std::runtime_error("T3 overflow (staged accumulation)");
-                }
-                if (t3_spill)
-                    t3_spill->write_from_device(d_t3_stage, host_offset, pass_count);
-                else
-                    copy_table(h_t3 + host_offset, d_t3_stage, pass_count).wait();
-                host_offset += pass_count;
-                q.memset(d_counter, 0, sizeof(uint64_t)).wait();
 
                 left = right;
                 section_l = section_r;

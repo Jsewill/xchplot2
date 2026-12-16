@@ -119,6 +119,15 @@ __global__ void gather_u32(uint32_t const* __restrict__ src,
     dst[p] = src[indices[p]];
 }
 
+// After the metadata gather each lane owns its last index. Replace it
+// with the sorted X-bits, keeping the column on the device through T3.
+__global__ void gather_xbits(uint32_t const* __restrict__ src,
+                             uint32_t* __restrict__ indices, uint64_t count)
+{
+    uint64_t const i = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x;
+    if (i < count) indices[i] = src[indices[i]];
+}
+
 // =====================================================================
 // Streaming allocation tracker.
 //
@@ -1358,6 +1367,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     uint64_t match_extra = resident_bytes;
     auto const tier_peak = streaming_base_peak_bytes(cfg.k, tier, cfg.strength) + resident_bytes;
 
+    // T2 and T3 can each use a whole 64 MiB k28 target index. When
+    // that space is missing, free one tile instead of switching both
+    // matches to prefix searches. The index includes bucket offsets.
+    bool const tight_minimal = cfg.k == 28 && tier == StreamingTier::Minimal &&
+        spare < (uint64_t{64} << 20);
+
     // Reserve Tiny's largest pair of slices first. Each phase may use
     // spare VRAM for a direct index, but the stages never coexist. Charge
     // only the largest shortfall, leaving the pool retention limit alone.
@@ -1433,7 +1448,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     };
 
 
-    auto const gather_n = scratch.gather_tile_count;
+    // A k28 Minimal gather shares the match budget with three live
+    // 32-bit columns. An eighth of the metadata fits in the last 260 MiB.
+    auto const gather_n = tier == StreamingTier::Minimal && cfg.k == 28
+        ? std::max(8, scratch.gather_tile_count) : scratch.gather_tile_count;
     if (staged && (gather_n < 2 || !scratch.h_meta || !scratch.h_keys_merged || !scratch.h_t2_xbits ||
         scratch.spill.any() || (scratch.start_at_t2_match && scratch.start_at_t3_match) ||
         (scratch.stop_after_t1_sort && (scratch.start_at_t2_match || scratch.start_at_t3_match || scratch.stop_after_t2_sort)) ||
@@ -2217,7 +2235,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     // owns the data device-side), so h_meta is dead and reusable as a
     // sorted-meta accumulator. We gather to a cap/N device tile, D2H to
     // h_meta, then re-hydrate d_t1_meta_sorted full-cap from h_meta before
-    // T2 match. Drops gather peak from 5200 → ~3640 MB at k=28 (8 cap
+    // T2 match. Drops gather peak from 5200 to 3380 MiB at k=28 (8 cap
     // unsorted + 8/N cap tile + 4 cap merged_vals = 12 + 8/N cap).
     bool const tiled_gather_t1 = (gather_n >= 2 && scratch.h_meta != nullptr &&
                                   !scratch.tiny_mode);
@@ -2478,9 +2496,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         // key column alongside the two other tiles and the match index.
         bool const direct_keys = !resident_meta && tier == StreamingTier::Compact &&
             vram_fits(tier_peak, stats.live, cap * sizeof(uint32_t) + t2_temp_bytes);
+        // The same pinned key column receives the indexed sort. Write
+        // to it directly when the staging tile would displace the index.
+        bool const host_keys = tight_minimal && stage_keys;
         if (direct_keys)
             s_malloc(stats, d_t2_mi, cap * sizeof(uint32_t), "d_t2_mi");
-        else
+        else if (!host_keys)
             s_malloc(stats, d_t2_mi_stage, t2_tile_cap * sizeof(uint32_t), "d_t2_mi_stage");
         allocate_index(t2p, d_t2_match_temp, t2_temp_bytes, "d_t2_match_temp");
 
@@ -2509,7 +2530,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
             CHECK(launch_t2_match_range(cfg.plot_id.data(), t2p,
                                         d_t1_meta_sorted, d_t1_keys_merged, t1_count,
                                         resident_meta ? d_t2_meta + host_offset : d_t2_meta_stage,
-                                        direct_keys ? d_t2_mi + host_offset : d_t2_mi_stage,
+                                        direct_keys ? d_t2_mi + host_offset :
+                                        host_keys ? h_t2_mi + host_offset : d_t2_mi_stage,
                                         d_t2_xbits_stage, d_counter, std::min(t2_tile_cap, cap - host_offset),
                                         d_t2_match_temp,
                                         b_begin, b_end, stream));
@@ -2534,7 +2556,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
                                       pass_count * sizeof(uint64_t),
                                       cudaMemcpyDeviceToHost, stream));
             }
-            if (!direct_keys)
+            if (!direct_keys && !host_keys)
                 CHECK(cudaMemcpyAsync(h_t2_mi + host_offset, d_t2_mi_stage,
                                       pass_count * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
             if (t2_xbits_spill) {
@@ -2779,14 +2801,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         d_t2_keys_merged = nullptr;
     }
 
-    // Cut #2 (minimal tier): tile BOTH T2 sort gathers through pinned
-    // host. Same shape as cut #1 — h_meta / h_t2_xbits are dead after
-    // their JIT H2D into d_t2_meta / d_t2_xbits, so we reuse them as
-    // sorted accumulators. Re-hydration of d_t2_meta_sorted and
-    // d_t2_xbits_sorted is DEFERRED until both gathers AND d_merged_vals
-    // are freed, so the second hydration doesn't co-reside with the
-    // first. Gather peak: 5200 → ~3640 MB. Rehydrate peak: ~3120 MB
-    // (12 cap = 8 + 4 cap for d_t2_meta_sorted + d_t2_xbits_sorted).
+    // The tiled radix fallback uses the host X-bit slot for its row
+    // permutation. In that case release the device X-bits before loading
+    // metadata. An indexed sort leaves the original host column intact.
     bool const tiled_gather_t2 = (gather_n >= 2 &&
                                   scratch.h_meta != nullptr &&
                                   scratch.h_t2_xbits != nullptr &&
@@ -2796,31 +2813,27 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     if (tiled_gather_t2) {
         uint64_t const tile_cap_t2 = (cap + uint64_t(gather_n) - 1) / uint64_t(gather_n);
 
-        // Tiled sort already parked x-bits on the device. Gather them
-        // first to release that buffer before hydrating metadata.
-        if (!d_t2_xbits) {
-            s_malloc(stats, d_t2_xbits, cap * sizeof(uint32_t), "d_t2_xbits");
-            CHECK(cudaMemcpyAsync(d_t2_xbits, scratch.h_t2_xbits, t2_count * sizeof(uint32_t),
-                                  cudaMemcpyHostToDevice, stream));
+        bool const parked_xbits = d_t2_xbits != nullptr;
+        if (parked_xbits) {
+            uint32_t* d_t2_xbits_tile = nullptr;
+            s_malloc(stats, d_t2_xbits_tile, tile_cap_t2 * sizeof(uint32_t), "d_t2_xbits_tile");
+            for (int t = 0; t < gather_n; ++t) {
+                uint64_t const tile_start = uint64_t(t) * tile_cap_t2;
+                if (tile_start >= t2_count) break;
+                uint64_t const tile_end = (tile_start + tile_cap_t2 < t2_count)
+                                            ? tile_start + tile_cap_t2 : t2_count;
+                uint64_t const tile_n = tile_end - tile_start;
+                gather_u32<<<blocks(tile_n), kThreads, 0, stream>>>(
+                    d_t2_xbits, d_merged_vals + tile_start,
+                    d_t2_xbits_tile, tile_n);
+                CHECK(cudaGetLastError());
+                if (peer) send_peer(scratch.peer_t2_xbits + tile_start, d_t2_xbits_tile, tile_n * sizeof(uint32_t));
+                else CHECK(cudaMemcpyAsync(scratch.h_t2_xbits + tile_start, d_t2_xbits_tile, tile_n * sizeof(uint32_t),
+                                           cudaMemcpyDeviceToHost, stream));
+            }
+            s_free(stats, d_t2_xbits_tile);
+            s_free(stats, d_t2_xbits);
         }
-        uint32_t* d_t2_xbits_tile = nullptr;
-        s_malloc(stats, d_t2_xbits_tile, tile_cap_t2 * sizeof(uint32_t), "d_t2_xbits_tile");
-        for (int t = 0; t < gather_n; ++t) {
-            uint64_t const tile_start = uint64_t(t) * tile_cap_t2;
-            if (tile_start >= t2_count) break;
-            uint64_t const tile_end = (tile_start + tile_cap_t2 < t2_count)
-                                        ? tile_start + tile_cap_t2 : t2_count;
-            uint64_t const tile_n = tile_end - tile_start;
-            gather_u32<<<blocks(tile_n), kThreads, 0, stream>>>(
-                d_t2_xbits, d_merged_vals + tile_start,
-                d_t2_xbits_tile, tile_n);
-            CHECK(cudaGetLastError());
-            if (peer) send_peer(scratch.peer_t2_xbits + tile_start, d_t2_xbits_tile, tile_n * sizeof(uint32_t));
-            else CHECK(cudaMemcpyAsync(scratch.h_t2_xbits + tile_start, d_t2_xbits_tile, tile_n * sizeof(uint32_t),
-                                       cudaMemcpyDeviceToHost, stream));
-        }
-        s_free(stats, d_t2_xbits_tile);
-        s_free(stats, d_t2_xbits);
 
         // -- meta gather: hydrate d_t2_meta, gather per tile to host --
         s_malloc(stats, d_t2_meta, cap * sizeof(uint64_t), "d_t2_meta");
@@ -2846,15 +2859,25 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         s_free(stats, d_t2_meta_tile);
         s_free(stats, d_t2_meta);
 
-        s_free(stats, d_merged_vals);
+        if (!parked_xbits) {
+            s_malloc(stats, d_t2_xbits, cap * sizeof(uint32_t), "d_t2_xbits");
+            CHECK(cudaMemcpyAsync(d_t2_xbits, scratch.h_t2_xbits, t2_count * sizeof(uint32_t),
+                                  cudaMemcpyHostToDevice, stream));
+            d_t2_xbits_sorted = std::exchange(d_merged_vals, nullptr);
+            gather_xbits<<<blocks(t2_count), kThreads, 0, stream>>>(d_t2_xbits, d_t2_xbits_sorted, t2_count);
+            CHECK(cudaGetLastError());
+            s_free(stats, d_t2_xbits);
+            if (scratch.stop_after_t2_sort) {
+                auto const bytes = t2_count * sizeof(uint32_t);
+                if (peer) send_peer(scratch.peer_t2_xbits, d_t2_xbits_sorted, bytes);
+                else CHECK(cudaMemcpyAsync(scratch.h_t2_xbits, d_t2_xbits_sorted, bytes,
+                                           cudaMemcpyDeviceToHost, stream));
+                s_free(stats, d_t2_xbits_sorted);
+            }
+        } else {
+            s_free(stats, d_merged_vals);
+        }
 
-        // Both accumulators live on host now, merged_vals freed. Re-hydrate
-        // the sorted streams full-cap on device for T3 match — except when
-        // cut #3 (T3 match input slicing) is active, in which case
-        // d_t2_meta_sorted stays parked on h_meta (the T3 match phase will
-        // H2D per-section_l slices instead). d_t2_xbits_sorted always
-        // re-hydrates: cut #3 keeps xbits + keys_merged full-cap on device
-        // for binary-search reads.
         if (scratch.t3_input_slice_count < 2) {
             s_malloc(stats, d_t2_meta_sorted, cap * sizeof(uint64_t), "d_t2_meta_sorted");
             CHECK(cudaMemcpyAsync(d_t2_meta_sorted, scratch.h_meta,
@@ -2862,7 +2885,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
                                   cudaMemcpyHostToDevice, stream));
         }
 
-        if (!scratch.stop_after_t2_sort) {
+        if (parked_xbits && !scratch.stop_after_t2_sort) {
             s_malloc(stats, d_t2_xbits_sorted, cap * sizeof(uint32_t), "d_t2_xbits_sorted");
             CHECK(cudaMemcpyAsync(d_t2_xbits_sorted, scratch.h_t2_xbits, t2_count * sizeof(uint32_t),
                                   cudaMemcpyHostToDevice, stream));
@@ -2914,12 +2937,10 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
                                   cudaMemcpyHostToDevice, stream));
         }
 
-        s_malloc(stats, d_t2_xbits_sorted, cap * sizeof(uint32_t), "d_t2_xbits_sorted");
-        gather_u32<<<blocks(t2_count), kThreads, 0, stream>>>(
-            d_t2_xbits, d_merged_vals, d_t2_xbits_sorted, t2_count);
+        d_t2_xbits_sorted = std::exchange(d_merged_vals, nullptr);
+        gather_xbits<<<blocks(t2_count), kThreads, 0, stream>>>(d_t2_xbits, d_t2_xbits_sorted, t2_count);
         CHECK(cudaGetLastError());
         s_free(stats, d_t2_xbits);
-        s_free(stats, d_merged_vals);
     }
 
     if (scratch.stop_after_t2_sort) return finish_stage();
@@ -3126,9 +3147,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         uint64_t const slice_row_cap =
             static_cast<uint64_t>(max_pairs_per_section(cfg.k, t3p.num_section_bits));
         uint64_t const slice_capacity = slice_row_cap * 2;  // section_l + section_r rows
-        // Retain both input sections while matching half their buckets
-        // at a time. The smaller k28 output leaves room for exact offsets.
-        uint32_t const output_tiles = cfg.k == 28 ? 2 : 1;
+        // Retain both input sections across tiles. Four output tiles
+        // leave room for exact offsets even at the k28 admission floor.
+        uint32_t const output_tiles = tight_minimal ? 4 : cfg.k == 28 ? 2 : 1;
         uint32_t const keys_per_tile = num_match_keys / output_tiles;
         uint64_t const passes = uint64_t(N) * output_tiles;
         uint64_t const t3_tile_cap = (cap + passes - 1) / passes;

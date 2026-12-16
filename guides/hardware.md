@@ -285,13 +285,18 @@ Higher strengths and the GPU sort workspace can raise the requirement.
 |---|---:|---:|---:|---:|
 | Plain | 7,290 MiB | 7,418 MiB | 7,290 MiB | 7,546 MiB |
 | Compact | 5,201 MiB | 5,329 MiB | 5,201 MiB | 5,457 MiB |
-| Minimal | 3,900 MiB | 4,028 MiB | 3,641 MiB | 3,897 MiB |
+| Minimal | 3,456 MiB | 3,584 MiB | 3,381 MiB | 3,637 MiB |
 | Tiny | 1,100 MiB | 1,228 MiB | 1,064 MiB | 1,320 MiB |
 | Pinned (manual) | 1,150 MiB | 1,278 MiB | — | — |
 
 See the [SYCL](../src/host/VramBudget.hpp) and
 [native CUDA](../backends/cuda/src/host/VramBudget.hpp) allocation models
 or [compare measured results](../BENCHMARKS.md).
+
+On a 4 GiB GPU, leave the tier on automatic. With enough free memory
+after driver startup, k28 can now use Minimal. If other applications
+occupy too much VRAM, xchplot2 can still use Tiny when host RAM permits.
+[How xchplot2 reduces GPU memory use](development/gpu-memory.md)
 
 These values round up to whole MiB. Compact includes a counter and match
 index in addition to the 5,200 MiB of table storage. The selected backend's
@@ -393,17 +398,20 @@ but cannot back a writable mapping, Minimal can still stream T3 and T2
 X-bits and keep the final fragment merge in host RAM. `--max-host-ram min`
 requires scratch that can hold all the tier's eligible tables, including
 a writable mapping when Minimal needs a separate merge file.
-On Linux with a discrete GPU using CUDA, HIP or Level Zero, k28 Minimal
-batches reuse the metadata buffer and the output slot for the final sort.
-This saves up to 2.03 GiB and removes the need for that mapping.
+On Linux with a discrete GPU using CUDA, HIP or Level Zero, SYCL k28
+Minimal batches reuse the space reserved for the last table to hold keys
+and X-bits, then reuse the metadata buffer for the final sort. This saves
+another 2,080 MiB of host RAM per worker. That layout keeps the shared
+tables in RAM and needs no scratch file or writable mapping.
 
 Use `--auto-spill` to re-enable
 the fallback after an earlier flag or configuration setting. Replace an exported
 `XCHPLOT2_MAX_HOST_RAM` or `XCHPLOT2_NO_AUTO_SPILL` with `--max-host-ram SIZE`
 or `--no-auto-spill`, or set `max-host-ram` or `auto-spill` in the command’s TOML section.
 
-Compact can spill T2 X-bits and the first pass of T3. Minimal can spill T2
-X-bits and all of T3, and use a file for the final fragment merge. Tiny and
+Compact can spill T2 X-bits and the first pass of T3. Without the shared
+layout, Minimal can spill T2 X-bits and all of T3, and use a file for the
+final fragment merge. Tiny and
 Pinned can spill T1 and T2 metadata, T2 X-bits and T3 output. Two shared 32 MiB
 windows let disk I/O overlap compute.
 

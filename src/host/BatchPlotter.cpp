@@ -1297,8 +1297,8 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
     inputs.tier_tiled_gather = tier == StreamingTier::Minimal || inputs.tier_tiny;
     if (inputs.tier_tiled_gather && k == 28 &&
         sycl_backend::supports_host_partition(sycl_backend::queue().get_device(), k)) {
-        // Minimal parks both temporary key columns in T3 and merges in
-        // the writer slot using the retired metadata. Tiny and Pinned
+        // Minimal borrows T3 for the temporary and merged keys and
+        // X-bits, then merges in retired metadata. Tiny and Pinned
         // use the idle metadata columns for Xs, partitioning, T3 and merge,
         // and the retired T1 key buffer for the X-bits partition.
         inputs.shared_t3 = inputs.tier_tiny;
@@ -2182,9 +2182,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             //   - h_t3 is spillable in compact / minimal / tiny.
             bool const spill_t1meta = stream_scratch.spill.h_t1_meta;
             bool const spill_t3 = stream_scratch.spill.h_t3;
-            // h_t2_xbits routes in every streaming tier since A2 taught the
-            // T2-sort partition to pull its source streams off disk; h_t2_meta
-            // routes in Tiny only (elsewhere it aliases h_meta).
+            // Only a separate X-bit column can spill. T2 metadata
+            // shares h_meta except in Tiny and Pinned.
             bool const spill_t2xbits = stream_scratch.spill.h_t2_xbits;
             bool const spill_t2meta  = stream_scratch.tiny_mode &&
                                        stream_scratch.spill.h_t2_meta;
@@ -2194,9 +2193,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             if (!spill_t1meta) {
                 stream_scratch.h_meta    = streaming_alloc_pinned_uint64(stream_pinned_cap);
             }
-            stream_scratch.h_keys_merged = streaming_alloc_pinned_uint32(stream_pinned_cap);
-            if (!spill_t2xbits) {
-                stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(stream_pinned_cap);
+            if (!stream_scratch.reuse_fragment_storage) {
+                stream_scratch.h_keys_merged = streaming_alloc_pinned_uint32(stream_pinned_cap);
+                if (!spill_t2xbits)
+                    stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(stream_pinned_cap);
             }
             if (allocate_t3) {
                 auto const entries = stream_scratch.gather_tile_count > 1 || stream_scratch.tiny_mode
@@ -2212,8 +2212,9 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             if (stream_scratch.tiny_mode && !spill_t2meta) {
                 stream_scratch.h_t2_meta = streaming_alloc_pinned_uint64(stream_pinned_cap);
             }
-            if ((!spill_t1meta && !stream_scratch.h_meta) || !stream_scratch.h_keys_merged ||
-                (!spill_t2xbits && !stream_scratch.h_t2_xbits) ||
+            if ((!spill_t1meta && !stream_scratch.h_meta) ||
+                (!stream_scratch.reuse_fragment_storage &&
+                 (!stream_scratch.h_keys_merged || (!spill_t2xbits && !stream_scratch.h_t2_xbits))) ||
                 (allocate_t3 && !stream_scratch.h_t3) ||
                 (stream_scratch.tiny_mode && !spill_t2meta && !stream_scratch.h_t2_meta))
             {

@@ -40,7 +40,7 @@ int main()
             assert(streaming_base_peak_bytes(k, StreamingTier::Compact, strength) ==
                    20 * capacity + sizeof(std::uint64_t) + index);
             assert(streaming_base_peak_bytes(k, StreamingTier::Minimal, strength) ==
-                   14 * capacity + sizeof(std::uint64_t) + index);
+                   (k == 28 ? 13 : 14) * capacity + sizeof(std::uint64_t) + index);
             auto const extra = compact_resident_bytes(k, strength, 2 * GiB);
             if (k == 28) {
                 assert(extra == 1040 * MiB + exact - index);
@@ -76,7 +76,7 @@ int main()
     // Target card capacities after a representative 390 MiB context. The
     // picker must include the buffer exactly once and stop at Tiny.
     for (auto [gib, expected] : std::array{
-             std::pair{2, StreamingTier::Tiny}, std::pair{4, StreamingTier::Tiny},
+             std::pair{2, StreamingTier::Tiny}, std::pair{4, StreamingTier::Minimal},
              std::pair{6, StreamingTier::Compact}, std::pair{8, StreamingTier::Plain}}) {
         auto const free = gib * GiB - 390 * MiB;
         for (auto tier : tiers) {

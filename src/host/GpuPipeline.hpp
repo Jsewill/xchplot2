@@ -377,18 +377,16 @@ struct StreamingPinnedScratch {
     // above are ignored — plain mode does not park anything.
     bool plain_mode          = false;
 
-    // T2 match staging tile count (compact path only — ignored when
-    // plain_mode is true). compact uses 2 (cap/2 staging, ~2.3 GB at
-    // k=28); minimal sets it to 8 (cap/8 staging, ~570 MB) to fit 4
-    // GiB cards at the cost of more PCIe round-trips during T2 match.
+    // Base number of T2 output tiles. Compact uses two. Minimal uses
+    // at least sixteen at k28, with extra capacity for uneven buckets.
     // Must be a power of 2 in [2, t2_num_buckets] — at k=28 strength=2
     // that's [2, 16]. BatchPlotter's tier selection sets it.
     int t2_tile_count        = 2;
 
     // A full metadata gather needs input and output (8 bytes each)
-    // plus row indices (4 bytes). Minimal gathers the output in four
-    // tiles to stay within its device budget. T2 then replaces the
-    // consumed indices with sorted X-bits. Plain and Compact use 1.
+    // plus row indices (4 bytes). Minimal gathers directly to host
+    // memory or in tiles (at least eight at k28). T2 then replaces
+    // the indices with sorted X-bits. Plain and Compact use one tile.
     int gather_tile_count    = 1;
 
     // Tiny tier (host-park-everything-across-T3-match). Builds on
@@ -491,6 +489,8 @@ struct StreamingPinnedScratch {
     bool     t3_sort_full_cap   = false;
 
     // The caller owns a full-cap h_meta and a separate output or T3 slot.
+    // Minimal can omit h_keys_merged and h_t2_xbits when a full h_t3
+    // and pool are supplied. It borrows both halves of h_t3 until T3.
     // After T3 reads the last metadata slice, merge between those buffers.
     bool reuse_fragment_storage = false;
 

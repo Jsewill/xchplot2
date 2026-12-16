@@ -172,7 +172,7 @@ uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capaci
     else if (tier == "minimal")
     {
         // The group adapter always supplies the full T3 and metadata
-        // tables. Minimal borrows them for both key columns and the merge.
+        // tables. Minimal borrows them for keys, X-bits and the merge.
         baseline = pos2gpu::streaming_minimal_host_bytes(k, strength) - pos2gpu::streaming_table_reuse_bytes(capacity, false);
     }
     else
@@ -576,8 +576,10 @@ struct GpuProducer::Impl
         if (!result.plain_mode)
         {
             if (!meta) meta.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
-            if (!keys) keys.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
-            if (!xbits) xbits.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
+            if (selected != "minimal") {
+                if (!keys) keys.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
+                if (!xbits) xbits.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
+            }
             if (!result.reuse_tiny_metadata && !t3) {
                 auto const entries = selected == "compact" ? pos2gpu::compact_t3_park_entries(capacity) : capacity;
                 t3.get_deleter().bytes = entries * sizeof(uint64_t);
@@ -585,7 +587,8 @@ struct GpuProducer::Impl
             }
             if (result.tiny_mode && !t2_meta)
                 t2_meta.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
-            if (!meta || !keys || !xbits || (!result.reuse_tiny_metadata && !t3) || (result.tiny_mode && !t2_meta))
+            if (!meta || (selected != "minimal" && (!keys || !xbits)) ||
+                (!result.reuse_tiny_metadata && !t3) || (result.tiny_mode && !t2_meta))
                 throw std::runtime_error("GPU growth pinned scratch allocation failed");
             result.h_meta = meta.get();
             result.h_keys_merged = keys.get();
