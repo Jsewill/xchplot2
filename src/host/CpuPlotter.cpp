@@ -14,7 +14,8 @@
 
 namespace pos2gpu {
 
-std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts, unsigned lanes, PlotStageTimes* stages)
+std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts, unsigned lanes,
+                               std::uint64_t bytes, PlotStageTimes* stages)
 {
     validate_batch_entry(entry);
     if (entry.memo.size() > 255) {
@@ -32,7 +33,7 @@ std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts
     namespace io = group_grow::file_io;
     auto const path = io::native_path(entry.out_dir) / io::native_path(entry.out_name);
     return write_cpu_plot_file(io::path_text(path), entry, layout.lanes,
-        cpu::member_peak(entry.k, layout.lanes, entry.strength), [] {
+        bytes - std::min(bytes, cpu::worker_overhead), [] {
             if (cancel_requested()) throw std::runtime_error("CPU plotting cancelled");
         }, opts.on_plot_visible, stages);
 }

@@ -2550,15 +2550,20 @@ struct Backend
             threads = unsigned(std::min<uint64_t>(threads, args.pool_offer_cpu_limit));
         return args.producer_cpu_affinity.empty() ? threads : std::min(threads, unsigned(args.producer_cpu_affinity.size()));
     }
-    unsigned cpu_grant(Identity const& identity, Arguments const& args, uint64_t bytes) const
+    struct CpuGrant {
+        unsigned lanes = 0;
+        uint64_t bytes = 0;
+    };
+    CpuGrant cpu_grant(Identity const& identity, Arguments const& args, uint64_t bytes) const
     {
-        if (mode != "cpu") return 0;
+        if (mode != "cpu") return {};
         auto const threads = cpu_threads(args);
         require(threads, "CPU producer has no plotting CPU allowance");
-        return pos2gpu::cpu::worker_grant(identity.params.get_k(), identity.params.get_strength(), threads,
-            bytes - std::min(bytes, fallback_retained)).first;
+        auto const [lanes, reserved] = pos2gpu::cpu::worker_grant(identity.params.get_k(), identity.params.get_strength(), threads,
+            bytes - std::min(bytes, fallback_retained));
+        return {lanes, reserved};
     }
-    uint64_t generation_peak(Identity const& identity, Arguments const& args, bool borrow = false, unsigned lanes = 0) const
+    uint64_t generation_peak(Identity const& identity, Arguments const& args, bool borrow = false, CpuGrant cpu = {0, 0}) const
     {
         if (mode == "idle") return 0;
         auto const k = uint8_t(identity.params.get_k());
@@ -2587,7 +2592,7 @@ struct Backend
 #endif
         // Compact CPU export fits its destination inside the sort grant.
         // A skewed window can fall back to converting a complete owned member.
-        return sum(std::max(cpu_peak(identity.params, lanes ? lanes : cpu_threads(args)), sum(raw, compact)), fallback_retained);
+        return sum(std::max(cpu.bytes ? cpu.bytes : cpu_peak(identity.params, cpu_threads(args)), sum(raw, compact)), fallback_retained);
     }
     uint64_t retained() const
     {
@@ -2607,10 +2612,10 @@ struct Backend
         return 0;
     }
     template<class F>
-    auto generate_cpu(Identity const& identity, uint16_t index, Arguments const& args, unsigned lanes, F&& finish)
+    auto generate_cpu(Identity const& identity, uint16_t index, Arguments const& args, CpuGrant cpu, F&& finish)
     {
         require(mode == "cpu", "member producer was not initialized");
-        unsigned const threads = lanes ? lanes : cpu_threads(args);
+        unsigned const threads = cpu.lanes ? cpu.lanes : cpu_threads(args);
         require(threads && threads <= cpu_threads(args), "invalid CPU producer grant");
         // The native producer normally owns the full CPU gate for one member.
         // Keep that admission when a saved offer gives it fewer working threads.
@@ -2626,7 +2631,8 @@ struct Backend
         }
 #endif
         const auto params = identity.params.get_plot_params_for_index(index);
-        auto buckets = pos2gpu::cpu::generate_buckets(params, threads, cpu_peak(identity.params, threads), check);
+        const auto bytes = cpu.bytes ? cpu.bytes : cpu_peak(identity.params, threads);
+        auto buckets = pos2gpu::cpu::generate_buckets(params, threads, bytes, check);
         // Sinks acquire their own codec permits and release them for storage
         // I/O. Resume the full generation grant for the next parallel sort.
         auto without_compute = [&](auto&& consume)
@@ -2638,7 +2644,7 @@ struct Backend
     }
     group_grow::Member generate(Identity const& identity, uint16_t index,
                                 Arguments const& args, MemberLease* lease,
-                                group_grow::MemberBatchHash* hash, unsigned lanes = 0,
+                                group_grow::MemberBatchHash* hash, CpuGrant cpu = {0, 0},
                                 std::future<void>* previous_hash = nullptr)
     {
         check_cancel(args);
@@ -2677,7 +2683,7 @@ struct Backend
         (void)lease;
         (void)previous_hash;
 #endif
-        return generate_cpu(identity, index, args, lanes, [&](auto& buckets, auto const& check, auto without_compute)
+        return generate_cpu(identity, index, args, cpu, [&](auto& buckets, auto const& check, auto without_compute)
         {
             if (args.member_storage == "compact")
             {
@@ -2691,7 +2697,7 @@ struct Backend
                         without_compute([&]
                         {
                             group_grow::append_compact_tile(member, values, cpu_scheduler.get(),
-                                lanes ? lanes : cpu_threads(args), nullptr, check);
+                                cpu.lanes ? cpu.lanes : cpu_threads(args), nullptr, check);
                         });
                     });
                     return member.finish();
@@ -2716,13 +2722,13 @@ struct Producer
     FillStop fill_stop = FillStop::full;
     // Keep a grant on the individual producer. Concurrent group probes
     // share a backend but can have different engine and prefix allocations.
-    unsigned cpu_lanes = 0;
+    Backend::CpuGrant cpu_grant{};
     void size_cpu(uint64_t retained, std::optional<uint64_t> available, uint64_t pending = 0)
     {
         if (backend.mode != "cpu") return;
         auto room = budget - std::min(budget, sum(fixed, retained));
         if (available) room = std::min(room, sum(backend.retained(), *available - std::min(*available, pending)));
-        cpu_lanes = backend.cpu_grant(identity, args, room);
+        cpu_grant = backend.cpu_grant(identity, args, room);
     }
 
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
@@ -3709,7 +3715,7 @@ struct Producer
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (backend.gpu) return backend.gpu->host_tiled_generation_peak_bytes();
 #endif
-        return sum(cpu_peak(identity.params, cpu_lanes ? cpu_lanes : backend.cpu_threads(args)), backend.fallback_retained);
+        return sum(cpu_grant.bytes ? cpu_grant.bytes : cpu_peak(identity.params, backend.cpu_threads(args)), backend.fallback_retained);
     }
     bool fits_input(uint16_t index, uint64_t retained)
     {
@@ -3811,7 +3817,7 @@ struct Producer
 #endif
             if (!fixture && backend.mode == "cpu")
             {
-                backend.generate_cpu(identity, index, args, cpu_lanes, [&](auto& buckets, auto const& check, auto without_compute)
+                backend.generate_cpu(identity, index, args, cpu_grant, [&](auto& buckets, auto const& check, auto without_compute)
                 {
                     input.begin_member(member, buckets.size());
                     buckets.visit(buckets.window_bins(), check, [&](auto tile)
@@ -3832,7 +3838,7 @@ struct Producer
                 else
                 {
                     auto options = args; options.member_storage = "raw";
-                    values = backend.generate(identity, index, options, nullptr, nullptr);
+                    values = backend.generate(identity, index, options, nullptr, nullptr, cpu_grant);
                 }
                 input.begin_member(member, values.size()); input.append_raw(values.view().raw()); input.finish_member();
             }
@@ -3862,7 +3868,7 @@ struct Producer
     }
     uint64_t next_peak(uint16_t index, bool borrow = false) const
     {
-        if (!fixture) return backend.generation_peak(identity, args, borrow, cpu_lanes);
+        if (!fixture) return backend.generation_peak(identity, args, borrow, cpu_grant);
         require(index < fixture->paths.size(), "fixture member unavailable");
         return fixture_peak(inspect_raw(fixture->paths[index], identity, index));
     }
@@ -3912,7 +3918,7 @@ struct Producer
             uint64_t const already_resident = backend.retained();
             require(!available || predicted <= already_resident || predicted - already_resident <= *available,
                     "available host memory is below the producer generation model");
-            values = backend.generate(identity, index, args, lease, hash, cpu_lanes, previous_hash);
+            values = backend.generate(identity, index, args, lease, hash, cpu_grant, previous_hash);
         }
         generation_peak = std::max(generation_peak, predicted);
         if (args.member_storage == "compact" && !values.compact())
@@ -14303,7 +14309,7 @@ void prepare_automatic_replot_pool(Arguments& args, uint8_t k, uint8_t strength)
         member->certificate_expired || member->authority_expired)) return;
     // The job must still make progress if every remote worker leaves.
     auto const session = pos2gpu::ComputeSession::memory_bytes;
-    auto const task = worker_cpu_task_bytes(k, strength, 1, sum(args.window, args.pool_frame_bytes), 1);
+    auto const task = minimum_cpu_task_bytes(k, strength, sum(args.window, args.pool_frame_bytes));
     auto const minimum = sum(task, WorkerService::controller_bytes);
     if (args.max_ram <= session || (args.max_ram - session) / 2 < minimum ||
         (member && member->defaults.host_bytes && member->defaults.host_bytes < minimum)) return;
@@ -15546,7 +15552,7 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
             auto task_bytes = [&](uint64_t members, unsigned threads) {
                 return group_grow::worker_cpu_task_bytes(uint8_t(native.k), uint8_t(native.strength), members, transport, threads);
             };
-            uint64_t const minimum = sum(standing, task_bytes(1, 1));
+            uint64_t const minimum = sum(standing, group_grow::minimum_cpu_task_bytes(uint8_t(native.k), uint8_t(native.strength), transport));
             if (replot_resources(inputs).adaptive && effective.pool_offer_backend == "cpu")
             {
                 // The worker partition stays reserved through verification and
@@ -18720,17 +18726,18 @@ std::optional<FarmingRun::ConstructionRam> FarmingRun::minimum_construction_ram(
         if (args.local_compute)
         {
             auto const standing = product(args.local_devices.empty() ? 1 : args.local_devices.size(), WorkerService::controller_bytes);
-            auto const minimum = sum(standing, worker_cpu_task_bytes(identity.params.get_k(), identity.params.get_strength(),
-                1, sum(args.window, args.pool_frame_bytes), 1));
+            auto const minimum = sum(standing, minimum_cpu_task_bytes(identity.params.get_k(), identity.params.get_strength(),
+                sum(args.window, args.pool_frame_bytes)));
             if (minimum > args.pool_offer_ram) return FarmingRun::ConstructionRam{minimum, args.pool_offer_ram, "--offer-ram"};
         }
 #endif
         auto config = configuration(args, d.capacity_bytes, 0, producer.cpu_scheduler, {}, 1);
         // The scheduler keeps its full allowance. Only one generation
         // lane has to fit for the local producer to make progress.
-        auto generation = producer.generation_peak(identity, args, false, 1);
+        const auto minimum_cpu = producer.cpu_grant(identity, args, 0);
+        auto generation = producer.generation_peak(identity, args, false, minimum_cpu);
         if (producer.mode == "cpu" && args.member_storage == "compact" && (args.construction == "auto" || args.construction == "external"))
-            generation = std::min(generation, cpu_peak(identity.params, 1));
+            generation = std::min(generation, minimum_cpu.bytes);
         // Raising the host limit also grows the codec grant. Reprice a
         // blocked lane at its suggested limit until that limit fits. The
         // grant grows by at most 1/16 of each increase and is capped.
@@ -22636,7 +22643,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 (pooled_generation && other->scratch && other->pool_encoded && !other->needs_finish && other->metrics.members < other->maximum)))
         {
             preserve_fallback = true;
-            fallback_generation = std::max(fallback_generation, backend->generation_peak(other->requested, args, false, 1));
+            auto const minimum = backend->cpu_grant(other->requested, args, 0);
+            fallback_generation = std::max(fallback_generation, backend->generation_peak(other->requested, args, false, minimum));
         }
         auto fits_fallback = [&](uint64_t workspace)
         { return !preserve_fallback || group_grow::execution_singleton_fallback(args.max_ram,

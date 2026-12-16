@@ -39,6 +39,14 @@ struct Layout {
     static constexpr unsigned max_block = 512;
     unsigned storage_bins, slab_bytes;
 
+    // A dense k28 run stores one count per 16 match values. A count
+    // of 255 continues in another byte. Limit simultaneous packers so
+    // the staging buffers and partially filled blocks fit a small grant.
+    static constexpr unsigned dense_lanes = 8;
+    static constexpr unsigned run_rows = 65536, run_groups = run_rows / 16;
+    static constexpr unsigned run_bytes = run_groups + run_rows / 255;
+    bool dense = false;
+
     Layout(unsigned size, unsigned threads, bool large_buckets = false) : k(size), bound(member_bound(k))
     {
         if (!threads) throw std::invalid_argument("CPU plotting requires a thread grant");
@@ -57,6 +65,16 @@ struct Layout {
         const uint32_t per_bucket = n / buckets;
         right_tile = std::min(2 * per_bucket, n / (32 * lanes));
         heads = per_bucket;
+    }
+
+    static Layout low_memory(unsigned threads)
+    {
+        Layout result(28, std::min(threads, dense_lanes));
+        result.dense = true;
+        result.block = 256;
+        result.slab_bytes = 128u << 10;
+        result.query_rows = result.bound / 4 + (result.buckets / 4) * result.lanes * result.block;
+        return result;
     }
 
     uint32_t blocks(uint32_t rows, uint32_t bins) const
@@ -81,20 +99,30 @@ struct Layout {
         // coexist with five regions of fragments. Include the actual
         // slab padding for each stride, and share the slack across
         // regions to absorb skew. Tighten query windows as rows arrive.
+        if (dense) {
+            // Eleven bytes per T2 row, three for overlapping T1 and
+            // fragments, and 3/4 byte for pending rows, queries and slack.
+            return (uint64_t(n) * 59 / 4) / slab_bytes + lanes * regions / 2;
+        }
         const uint64_t full = slabs(bound, storage_bins, 13, regions);
         const uint64_t partial = slabs(uint32_t((5 * uint64_t(bound) + 15) / 16),
                                        5 * storage_bins / 16, 9, 5);
         return full + partial + (uint64_t(n) + slab_bytes - 1) / slab_bytes;
     }
 
-    uint64_t sort_budget() const { return uint64_t(bound) * 10; }
+    // Pack after three sections and both halves of the final section.
+    // Each pass leaves at most one partial run per bin.
+    uint32_t run_limit() const { return 5 * storage_bins + bound / run_rows; }
+
+    uint32_t sort_scratch() const { return bound / (dense ? 16 : 4); }
+    uint64_t sort_budget() const { return uint64_t(bound + sort_scratch()) * sizeof(uint64_t); }
 
     uint64_t peak_bytes(unsigned strength = 2) const
     {
         if (!supported_plot_strength(k, strength)) throw std::invalid_argument("unsupported CPU match strength");
         // Reserve for the wider k28 cache tile as well. Changing placement
         // must never invalidate a grant made before the CPU mask was known.
-        const unsigned tile_heads = k == 28 ? n / 2048 : heads;
+        const unsigned tile_heads = k == 28 && !dense ? n / 2048 : heads;
         const uint64_t tile = std::min(2 * tile_heads, n / (32 * lanes));
         auto const scratch = [&](unsigned key_bits, unsigned stride) {
             const uint32_t bins = std::max(1u, (storage_bins / 4) >> key_bits);
@@ -108,12 +136,19 @@ struct Layout {
         const auto table = [&](unsigned stride) {
             auto const pages = slabs(bound, storage_bins, stride, regions);
             return uint64_t(pages) * (32 + (slab_bytes / (block * stride)) * sizeof(uint32_t))
-                + uint64_t(lanes) * (storage_bins * 24 + regions * 64);
+                + uint64_t(lanes) * (storage_bins * 20 + regions * 64);
         };
-        const uint64_t directories = 3 * std::max({table(6), table(8), table(9), table(12), table(13), table(16)}) +
+        uint64_t directories = (dense ? 4 : 3) *
+            std::max({table(6), table(8), table(9), table(11), table(12), table(13), table(16)}) +
             uint64_t(blocks(bound, storage_bins)) * 16;
         const uint64_t pool = slab_limit() * (slab_bytes + 16);
-        const uint64_t matching = pool + directories + std::max(scratch(2, 8), scratch(strength, 16));
+        auto workspace = std::max(scratch(2, 8), scratch(strength, 16));
+        if (dense) {
+            directories += uint64_t(run_limit()) * (run_bytes + 32) + uint64_t(storage_bins) * 64;
+            // The T2 right index remains live during packing.
+            workspace += uint64_t(lanes) * (run_rows * (16 + 11) + run_groups * sizeof(uint32_t));
+        }
+        const uint64_t matching = pool + directories + workspace;
         // Only the six-byte fragments survive into sorting. Up to eight
         // bytes per row for the result and two for concurrent sort tiles.
         const uint64_t sorting = uint64_t(slabs(bound, storage_bins, 6, 1)) * slab_bytes + table(6) + sort_budget();
@@ -123,17 +158,19 @@ struct Layout {
 
 // A worker can receive fewer permits than it offered. Block sizes change at
 // powers of two, so the largest allocation need not use the most lanes.
-inline std::pair<unsigned, uint64_t> member_grant(unsigned k, unsigned threads, unsigned strength, uint64_t bytes)
+inline std::pair<unsigned, uint64_t> member_grant(unsigned k, unsigned threads, unsigned strength,
+                                                  uint64_t bytes, bool dense = false)
 {
-    const auto max_lanes = Layout(k, threads).lanes;
-    uint64_t peak = Layout(k, 1).peak_bytes(strength);
+    auto layout = [&](unsigned lanes) { return dense ? Layout::low_memory(lanes) : Layout(k, lanes); };
+    const auto max_lanes = layout(threads).lanes;
+    uint64_t peak = layout(1).peak_bytes(strength);
     for (unsigned n = 2; n <= max_lanes; ++n)
     {
-        auto const next = std::max(peak, Layout(k, n).peak_bytes(strength));
+        auto const next = std::max(peak, layout(n).peak_bytes(strength));
         if (next > bytes) return {n - 1, peak};
         peak = next;
     }
-    return {threads, peak};
+    return {dense ? max_lanes : threads, peak};
 }
 
 inline uint64_t member_peak(unsigned k, unsigned threads = 0, unsigned strength = 2)
@@ -153,9 +190,21 @@ inline uint64_t worker_peak(unsigned k, unsigned threads = 0, unsigned strength 
 // Keep the one-lane requirement visible when even the smallest task cannot fit.
 inline std::pair<unsigned, uint64_t> worker_grant(unsigned k, unsigned strength, unsigned threads, uint64_t bytes)
 {
-    auto grant = member_grant(k, threads, strength, bytes - std::min(bytes, worker_overhead));
+    const auto available = bytes - std::min(bytes, worker_overhead);
+    auto grant = member_grant(k, threads, strength, available);
+    // Keep the direct tables when the requested team fits. A smaller
+    // table can preserve parallelism when a grant shrinks.
+    if (k == 28 && (grant.second > available || grant.first < std::min(threads, Layout::dense_lanes))) {
+        const auto smaller = member_grant(k, threads, strength, available, true);
+        if (grant.second > available || smaller.first > grant.first) grant = smaller;
+    }
     grant.second += worker_overhead;
     return grant;
+}
+
+inline uint64_t minimum_worker_bytes(unsigned k, unsigned strength)
+{
+    return worker_grant(k, strength, 1, 0).second;
 }
 
 // Each observation is available host memory plus process RSS. The part of

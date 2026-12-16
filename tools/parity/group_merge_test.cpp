@@ -889,9 +889,10 @@ void native_cpu_fragment_order()
         for (uint64_t i = 0; i < 4096; ++i)
             expected.push_back(base | (i % 17 ? (i * 0x9e3779b97f4a7c15ULL) & mask : mask));
         auto input = [&] {
-            auto rows = std::make_unique<pos2gpu::cpu::detail::Table<uint64_t>>(layout, uint32_t(expected.size()), layout.buckets);
+            pos2gpu::cpu::detail::RowPool pool(layout);
+            auto rows = std::make_unique<pos2gpu::cpu::detail::Fragments>(layout);
             for (size_t i = 0; i < expected.size(); ++i)
-                rows->append(unsigned(i % layout.lanes), unsigned(expected[i] >> bits), expected[i]);
+                rows->append(pool, unsigned(i % layout.lanes), expected[i]);
             return pos2gpu::cpu::FragmentBuckets(layout, std::move(rows));
         };
         auto collected = input(), streamed = input();
@@ -902,30 +903,84 @@ void native_cpu_fragment_order()
         require(actual == expected, "CPU fragment windows differ from a full sort");
     }
 }
+void native_cpu_dense_table()
+{
+    using namespace pos2gpu::cpu;
+    namespace tables = pos2gpu::cpu::detail;
+    // Force count continuation, a full run plus a tail, empty groups,
+    // and multiple appends to the same bin across packing barriers.
+    const auto layout = Layout::low_memory(3);
+    const std::function<void()> check;
+    tables::Work work(layout.lanes, check);
+    tables::RowPool pool(layout);
+    tables::DenseSecondTable table(layout);
+    std::vector<std::array<uint32_t, 4>> expected, actual;
+    std::vector<uint64_t> left, right;
+    for (unsigned pass = 0; pass < 5; ++pass)
+    {
+        for (uint32_t i = 0; i < (pass ? 255u : Layout::run_rows + 1); ++i)
+        {
+            uint32_t const info = 0x0fff0000u | (pass ? 0xffffu : (i % 512 ? i & 15 : i & 0xffff));
+            tables::Second row{info, i, 0xffffff - pass, 0xfffffff - i};
+            table.append(pool, i % layout.lanes, row);
+            expected.push_back({info, row.lo, row.hi, row.xbits});
+            left.push_back(tables::meta(row));
+        }
+        table.pack(pool, work);
+    }
+    const auto last = layout.buckets - 1;
+    table.visit(last, [&](auto rows) {
+        for (auto const& row : rows) actual.push_back({row.info, row.lo, row.hi, row.xbits});
+    });
+    table.blocks(last, [&](auto rows) {
+        for (auto const& row : rows) right.push_back(tables::meta(table.decode(row)));
+    });
+    std::sort(left.begin(), left.end()); std::sort(right.begin(), right.end());
+    std::sort(expected.begin(), expected.end()); std::sort(actual.begin(), actual.end());
+    require(actual == expected && left == right && table.size() == expected.size(),
+            "dense k28 table changed a match, retained X bits or metadata");
+    table.release(pool, 15, 16);
+    require(!table.size() && pool.available() == layout.slab_limit() * layout.slab_bytes,
+            "dense k28 table held slabs after retiring the final region");
+}
 void native_cpu_budget()
 {
     using namespace grow_controller_test;
     Arguments args; args.backend = "cpu"; args.workers = 1;
     Backend backend; backend.mode = "cpu";
     backend.cpu_scheduler = std::make_shared<CodecScheduler>(1);
-    auto const requested = identity_from(identity());
     {
+        // The first several k18 widths can share the same memory peak.
+        // At k22, the minimum grant distinguishes one lane from two.
+        auto saved = identity();
+        saved.header.k = 22;
+        auto const requested = identity_from(saved);
         Backend local; local.mode = "cpu";
         local.cpu_scheduler = std::make_shared<CodecScheduler>(12, CodecScheduler::Execution::preview);
-        auto const minimum = cpu_peak(requested.params, 1);
+        auto const minimum = local.cpu_grant(requested, args, 0).bytes;
         auto const wide = cpu_peak(requested.params, 12);
         Producer probe{requested, nullptr, local, args, minimum + 1024, 1024};
-        require(wide > minimum && probe.fits(0, 0) && probe.next_peak(0) == minimum && probe.cpu_lanes == 1 &&
+        require(wide > minimum && probe.fits(0, 0) && probe.next_peak(0) == minimum && probe.cpu_grant.lanes == 1 &&
                 probe.fits_input(0, 0) && probe.input_peak(0) == minimum,
                 "a one-lane RAM grant must cover ordinary and prepared input generation");
         require(!probe.fits(0, 1) && !probe.fits_input(0, 1), "CPU grant ignored retained member data");
         probe.budget = wide + probe.fixed;
-        require(probe.fits(0, 0) && probe.cpu_lanes == 12 && probe.next_peak(0) == wide,
+        require(probe.fits(0, 0) && probe.cpu_grant.lanes == 12 && probe.next_peak(0) == wide,
                 "CPU producer did not expand again after pressure cleared");
         probe.size_cpu(0, minimum + 1, 1);
-        require(probe.cpu_lanes == 1 && probe.next_peak(0) == minimum,
+        require(probe.cpu_grant.lanes == 1 && probe.next_peak(0) == minimum,
                 "a pending allocation failed to narrow live CPU generation");
+
+        saved.header.k = 28;
+        auto const large = identity_from(saved);
+        auto const cap = uint64_t{4} << 30;
+        Producer dense{large, nullptr, local, args, cap, 0};
+        dense.size_cpu(0, cap);
+        require(dense.cpu_grant.lanes == 8 && dense.input_peak(0) == dense.cpu_grant.bytes &&
+                dense.next_peak(0) <= cap && dense.cpu_grant.bytes < cpu_peak(large.params, 8),
+                "k28 generation must keep the admitted table layout through prepared and ordinary input");
     }
+    auto const requested = identity_from(identity());
     std::thread::id producer;
     std::atomic<bool> started{false}, escaped{false}, released{false};
     std::atomic<unsigned> generation_checks{0};
@@ -9999,6 +10054,7 @@ int main(int argc, char** argv) try
     bool const farming_audit_only = argc == 2 && std::string(argv[1]) == "--farming-audit-only";
     test_producer_options();
     native_cpu_fragment_order();
+    native_cpu_dense_table();
     native_cpu_budget();
     controller_wakeups();
     test_destination_temporary();

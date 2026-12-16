@@ -122,10 +122,10 @@ a slow final task off the critical path.
 
 The [Pixel 7 Pro](https://support.google.com/pixelphone/answer/7158570?hl=en)
 has a Tensor G2 and 12 GB of RAM. Installed memory includes Android and
-other applications. The [CPU plotter](cpu-memory.md) now budgets about
-4.62 GiB for a four-thread k28 strength-2 worker, down from 8.28 GiB.
-That estimate excludes transport and the operating system. Measure the
-process on Android before offering any work to a broker.
+other applications. A four-thread k28 strength-2 [CPU worker](cpu-memory.md)
+needs about 4 GiB with the smaller tables or 4.62 GiB with the faster
+ones. Both figures exclude transport and the operating system. Measure
+the process on Android before offering any work to a broker.
 
 On phones with 8 GB or less, start with monitoring and small encoding
 tasks. Even on a 12 GB or 16 GB device, decide whether to offer a full

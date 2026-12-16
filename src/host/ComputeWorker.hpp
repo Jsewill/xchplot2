@@ -468,6 +468,7 @@ void validate_worker_config(WorkerConfig const&);
 // inside capacity.host_bytes rather than additional to that total partition.
 // An explicitly shared scheduler must also cover the complete offered CPUs.
 uint64_t worker_service_baseline_bytes(WorkerConfig const&);
+uint64_t minimum_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t transport_bytes);
 uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes, unsigned threads = 0);
 // Automatic services may reduce their discovery ceiling to retain room for a
 // supported CPU generation task. Explicit limits remain constructor errors.

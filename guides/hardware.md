@@ -72,12 +72,16 @@ two workers on a four-core allocation can use two cores each. If RAM is
 tight, the plotter can use fewer threads per plot. Use `--reserve-ram SIZE`
 to leave RAM for other applications.
 
-For k28 at strength 2, budget about **4.62 GiB for one four-thread
-CPU worker** or **4.75 GiB for one 16-thread worker**. The CPU plotter
-reuses table memory automatically. You don't need to choose a tier.
-Allow extra room for the operating system, group assembly, any compute
-pool transfers and files stored on a RAM drive.
-[How CPU memory is measured](development/cpu-memory.md)
+For k28 at strength 2, **one CPU worker can fit a 4 GiB allowance**.
+It can use up to eight threads at that limit. With more RAM, the faster
+layout needs about 4.62 GiB for four threads or 4.75 GiB for 16. The
+plotter chooses the layout automatically. Leave the RAM limit unset
+unless you need to protect other work.
+
+The allowance covers the worker. Leave extra room for the OS, group
+assembly, compute pool transfers and files on a RAM drive. A machine
+with 4 GiB of installed RAM will have less than 4 GiB available.
+[CPU memory requirements and measurements](development/cpu-memory.md)
 
 Before each new plot, a batch worker checks available RAM again. If even
 one thread cannot fit, it waits for memory to return. After five minutes
@@ -116,8 +120,9 @@ median generation time for each eight members with the first eight.
 If one median is more than 25% higher than the other, it tries the
 alternatives again. A single slow member won't trigger another trial.
 
-Use `--phase-timing on` to see the thread count,
-CPU affinity and page policy for each member. `table_pages=prefer-large`
+Use `--phase-timing on` to see the thread count, CPU affinity, page
+policy and table layout for each member. Look for `tables=dense` when
+RAM is tight and `tables=direct` for the faster layout. `table_pages=prefer-large`
 means Linux accepted the request. The kernel decides which pages to supply.
 
 ```text

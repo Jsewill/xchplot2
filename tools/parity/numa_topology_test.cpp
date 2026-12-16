@@ -86,7 +86,7 @@ int main()
         team = plan_batch_workers(22, 2, nodes, limits, 4, 1, UINT64_MAX);
         all_ok = check(team.workers.size() == 1 && team.workers.front().lanes == 4,
                        "one pending plot keeps the whole available node") && all_ok;
-        auto const floor = worker_peak(28, 1, 2);
+        auto const floor = minimum_worker_bytes(28, 2);
         team = plan_batch_workers(28, 2, nodes, limits, 4, 2, floor);
         all_ok = check(team.workers.size() == 1 && team.bytes == floor && team.workers[0].lanes == 1 &&
                        plan_batch_workers(28, 2, nodes, limits, 4, 2, floor - 1).workers.empty(),
@@ -102,7 +102,7 @@ int main()
         nodes = {{0, {}}};
         limits = {4};
         team = plan_batch_workers(28, 2, nodes, limits, 3, 20, UINT64_MAX);
-        all_ok = check(team.workers.size() == 3 && team.bytes == 3 * floor && team.workers[0].cpus.empty(),
+        all_ok = check(team.workers.size() == 3 && team.bytes == 3 * worker_peak(28, 1, 2) && team.workers[0].cpus.empty(),
                        "a host without NUMA masks still respects the thread limit") && all_ok;
     }
 
@@ -184,16 +184,27 @@ int main()
             automatic_workers(28, 16, true, false) == 1 && automatic_workers(28, 16, true, true) == 4,
             "workers: reserve lanes for k28 tables without changing mixed CPU/GPU policy") && all_ok;
         auto const budget = worker_peak(28, 4, 2);
-        all_ok = check(budget <= (uint64_t{5} << 30) && worker_grant(28, 2, 4, budget).first == 4 &&
-                       worker_grant(28, 2, 4, budget - 1).first < 4,
-                       "workers: admit a four-thread k28 member under 5 GiB and trim a smaller grant") && all_ok;
+        const auto dense = worker_grant(28, 2, 4, budget - 1);
+        const auto small = uint64_t{4} << 30;
+        all_ok = check(budget <= (uint64_t{5} << 30) && worker_grant(28, 2, 4, budget).second == budget &&
+                       dense.first == 4 && dense.second == Layout::low_memory(4).peak_bytes() + worker_overhead &&
+                       dense.second < small && worker_grant(28, 2, 4, dense.second - 1).first < 4,
+                       "workers: keep four lanes under pressure, trim below the dense grant") && all_ok;
+        const auto team = plan_batch_workers(28, 2, std::array<pos2gpu::NumaNode, 1>{{{0, {}}}},
+                                             std::array{2u}, 16, 10, small, true);
+        all_ok = check(team.workers.size() == 1 && team.lanes == Layout::dense_lanes &&
+                       team.bytes == worker_grant(28, 2, 16, small).second && team.bytes <= small,
+                       "workers: a 4 GiB batch admits one dense k28 worker") && all_ok;
+        all_ok = check(worker_grant(28, 2, 16, minimum_worker_bytes(28, 2) - 1).second == minimum_worker_bytes(28, 2) &&
+                       minimum_worker_bytes(22, 2) == worker_peak(22, 1, 2),
+                       "workers: report the actual floor, leaving small k unchanged") && all_ok;
         Layout normal(28, 12);
         normal.pages = TablePages::prefer_large;
         auto const grant = normal.peak_bytes();
         auto const wide = cache_layout(normal, 2, grant, 96u << 20);
-        all_ok = check(cache_layout(normal, 2, grant, 32u << 20, 3u << 20).buckets == wide.buckets &&
-            cache_layout(normal, 2, grant, 32u << 20, 2u << 20).buckets == normal.buckets &&
-            cache_layout(normal, 2, wide.peak_bytes() - 1, 32u << 20, 4u << 20).buckets == normal.buckets,
+        all_ok = check(cache_layout(normal, 2, grant, 32u << 20, 5u << 20).buckets == wide.buckets &&
+            cache_layout(normal, 2, grant, 32u << 20, 4u << 20).buckets == normal.buckets &&
+            cache_layout(normal, 2, wide.peak_bytes() - 1, 32u << 20, 5u << 20).buckets == normal.buckets,
             "tables: use spare L2 capacity within the original grant") && all_ok;
         all_ok = check(wide.buckets * 2 == normal.buckets && wide.lanes == normal.lanes &&
             wide.pages == normal.pages && wide.peak_bytes() <= grant,

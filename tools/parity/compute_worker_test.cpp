@@ -1075,8 +1075,18 @@ void fitted_broker_budget()
     require(options.max_brokers && options.max_brokers < explicit_limit.max_brokers,
         "automatic broker fitting did not reduce an infeasible explicit ceiling");
     WorkerService service(options); auto status = service.status();
-    require(status.capacity.host_bytes >= add(add(worker_cpu_generation_bytes(18, 2), boundary_bytes(18)), options.max_task_bytes),
+    require(status.capacity.host_bytes >= worker_cpu_task_bytes(18, 2, 1, options.max_task_bytes, options.generation_threads),
         "automatic broker transport fitting consumed supported execution memory");
+
+    auto const reserve = cpu_task_overhead(28, 2, 1, options.max_task_bytes);
+    auto const limit = (uint64_t{4} << 30) + reserve;
+    auto const dense = cpu_task_grant(28, 2, 16, limit, reserve);
+    require(dense.cpu_threads == 8 && dense.host_bytes <= limit &&
+        dense.host_bytes < worker_cpu_task_bytes(28, 2, 1, options.max_task_bytes, dense.cpu_threads),
+        "the CPU worker did not reserve a dense team separately from transport");
+    auto const floor = minimum_cpu_task_bytes(28, 2, options.max_task_bytes);
+    auto const narrow = cpu_task_grant(28, 2, 16, floor - 1, reserve);
+    require(narrow.cpu_threads == 1 && narrow.host_bytes == floor, "worker understated its minimum task memory");
 }
 
 void transport_limits()

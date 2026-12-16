@@ -357,7 +357,7 @@ class CpuMemoryGate {
 public:
     CpuMemoryGate(unsigned k, unsigned strength, std::uint64_t physical_at_start, std::uint64_t ceiling,
                   std::optional<std::uint64_t> available)
-        : k_(k), strength_(strength), minimum_(cpu::worker_peak(k, 1, strength))
+        : k_(k), strength_(strength), minimum_(cpu::minimum_worker_bytes(k, strength))
         , physical_at_start_(physical_at_start)
         , ceiling_(ceiling)
         // Both halves probed at the same instant, or their sum means nothing.
@@ -1504,7 +1504,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 if (skip_existing(i, res, t_start)) continue;
                 PlotStageTimes sample;
                 auto* stages = opts.measure_stages ? &sample : nullptr;
-                std::uint64_t const plot_bytes = run_one_plot_cpu(entries[i], opts, lanes, stages);
+                std::uint64_t const plot_bytes = run_one_plot_cpu(entries[i], opts, lanes, bytes, stages);
                 ++res.plots_written;
                 double const completion_offset = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_start).count();
@@ -2584,7 +2584,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
     auto const budget = cpu_budget_bytes(available, ceiling, gpus);
     team = cpu::plan_batch_workers(k, strength, nodes, node_limits, host_cores, jobs, budget, is_auto);
     auto const fits = team.workers.size();
-    auto const minimum = cpu::worker_peak(k, 1, strength);
+    auto const minimum = cpu::minimum_worker_bytes(k, strength);
 
     auto gib = [](std::uint64_t b) {
         char buf[32];

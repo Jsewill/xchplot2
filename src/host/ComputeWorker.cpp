@@ -907,6 +907,11 @@ static uint64_t cpu_task_overhead(uint8_t k, uint8_t strength, uint64_t members,
     return add(add(multiply(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), members - 1),
         multiply(boundary_bytes(k), members)), transport_bytes);
 }
+uint64_t minimum_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t transport_bytes)
+{
+    (void)parameters(k, strength);
+    return add(cpu_task_overhead(k, strength, 1, transport_bytes), pos2gpu::cpu::minimum_worker_bytes(k, strength));
+}
 uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes, unsigned threads)
 {
     return add(cpu_task_overhead(k, strength, members, transport_bytes), worker_cpu_generation_bytes(k, strength, threads));
@@ -2138,7 +2143,7 @@ struct WorkerService::Impl
                 // base price. Keep every fitting batch eligible, then use the
                 // remaining RAM for the widest team under that price.
                 auto const overhead = add(boundary_bytes(k), config.max_task_bytes);
-                auto const minimum = add(worker_cpu_generation_bytes(k, strength, 1), overhead);
+                auto const minimum = add(pos2gpu::cpu::minimum_worker_bytes(k, strength), overhead);
                 auto const room = capacity.host_bytes - std::min(capacity.host_bytes, minimum);
                 auto const extra = std::min<uint64_t>(cpu.max_batch_members - 1, room / cpu.member_host_bytes);
                 cpu.resources = cpu_task_grant(k, strength, cpu.cpu_threads,
@@ -2470,9 +2475,10 @@ struct WorkerService::Impl
         auto const capacity = grant ? *grant : current_capacity().capacity;
         unsigned threads = grant ? grant->cpu_threads : std::min(config.generation_threads, capacity.cpu_threads);
         require(threads && threads <= config.capacity.cpu_threads, "generation CPU allowance exceeds worker offer");
+        auto const cpu_overhead = use_gpu ? 0 : cpu_task_overhead(k, strength, retained_members, config.max_task_bytes);
         auto const demand = use_gpu ? pool::Resources{threads, 1,
             generation_host_bytes(k, strength, retained_members, true, prior_retained, threads), offered_gpu_bytes()} :
-            cpu_task_grant(k, strength, threads, capacity.host_bytes, cpu_task_overhead(k, strength, retained_members, config.max_task_bytes));
+            cpu_task_grant(k, strength, threads, capacity.host_bytes, cpu_overhead);
         threads = demand.cpu_threads;
         uint64_t const dynamic_peak = demand.host_bytes;
         if (grant && dynamic_peak > grant->host_bytes)
@@ -2837,7 +2843,7 @@ struct WorkerService::Impl
                     cancel.check();
                     CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
                     owned.push_back(pos2gpu::cpu::generate(parameters(k, strength, id), compute.threads(),
-                        worker_cpu_generation_bytes(k, strength, threads), [&] { cancel.check(); }, config.fixed_generation_threads));
+                        dynamic_peak - cpu_overhead, [&] { cancel.check(); }, config.fixed_generation_threads));
                     cancel.check();
                     require(owned.back().size() <= bound, "worker CPU output exceeds admitted fragment bound");
                     members.push_back(owned.back());

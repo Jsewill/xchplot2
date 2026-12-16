@@ -192,14 +192,14 @@ inline TablePages table_page_advice(unsigned k)
 inline Layout cache_layout(Layout layout, unsigned strength, uint64_t ram_bytes, uint64_t cache_bytes,
     uint64_t l2_bytes = 0)
 {
-    if (layout.k != 28 || !cache_bytes) return layout;
+    if (layout.k != 28 || layout.dense || !cache_bytes) return layout;
     Layout wider(layout.k, layout.lanes, true);
     uint64_t const per_lane = uint64_t(wider.right_tile) * 16 + uint64_t(wider.heads) * sizeof(uint32_t);
-    // A large L2 can hold the typical right bucket and its head array even
-    // when the shared cache alone cannot hold every lane's maximum tile.
-    uint64_t const typical = uint64_t(std::min(wider.right_tile, wider.n / wider.buckets)) * 16
-        + uint64_t(wider.heads) * sizeof(uint32_t);
-    if ((per_lane * wider.lanes > cache_bytes && typical > l2_bytes) ||
+    // Direct indexing reserves one slot per target, then more slots for
+    // duplicates. Counting just the input rows understates the footprint,
+    // especially on CPUs where several lanes share the reported L2.
+    const auto bitmap = ((uint64_t(wider.n) / 16 + 63) / 64) * sizeof(uint64_t);
+    if ((per_lane * wider.lanes + bitmap > cache_bytes && per_lane > l2_bytes) ||
         wider.peak_bytes(strength) > ram_bytes) return layout;
     wider.pages = layout.pages;
     return wider;
@@ -209,6 +209,7 @@ class ScopedPlotPlacement {
     using Clock = PlacementTrials::Clock;
     struct Scope {
         unsigned k, strength, lanes;
+        bool dense;
         TablePages advice;
         std::vector<int> allowed, physical;
         bool operator==(Scope const&) const = default;
@@ -246,10 +247,13 @@ public:
     ScopedPlotPlacement(unsigned k, unsigned strength, unsigned grant, uint64_t ram_bytes, bool fixed_threads)
         : strength_(strength), layout(k, grant)
     {
+        if (k == 28 && layout.peak_bytes(strength) > ram_bytes)
+            layout = Layout::low_memory(grant);
+        auto resize = [&](unsigned width) { return layout.dense ? Layout::low_memory(width) : Layout(k, width); };
         uint64_t peak = layout.peak_bytes(strength);
         auto const capacity = available_cpu_threads();
         if (capacity && capacity < layout.lanes) {
-            layout = Layout(k, capacity);
+            layout = resize(capacity);
             peak = std::max(peak, layout.peak_bytes(strength));
         }
         if (peak > ram_bytes)
@@ -258,10 +262,10 @@ public:
         auto physical = layout.lanes > 1 ? physical_core_cpus(allowed) : std::vector<int>{};
         unsigned const width = std::min(layout.lanes, unsigned(physical.size()));
         if (physical == allowed || (fixed_threads && width < layout.lanes) ||
-            (width && Layout(k, width).peak_bytes(strength) > ram_bytes)) physical.clear();
+            (width && resize(width).peak_bytes(strength) > ram_bytes)) physical.clear();
         auto const advice = table_page_advice(k);
         if (!physical.empty() || advice != TablePages::system) {
-            profile_ = profile({k, strength, layout.lanes, advice, std::move(allowed), std::move(physical)});
+            profile_ = profile({k, strength, layout.lanes, layout.dense, advice, std::move(allowed), std::move(physical)});
             {
                 std::lock_guard lock(profile_->mutex);
                 sequence_ = profile_->trials.sequence();
@@ -270,7 +274,7 @@ public:
             if (requested_.physical) {
                 affinity_.emplace();
                 if (pin_thread_to_cpus(profile_->scope.physical) && current_thread_cpus() == profile_->scope.physical)
-                    layout = Layout(k, width);
+                    layout = resize(width);
                 else affinity_.reset();
             }
             layout.pages = requested_.pages;
@@ -296,10 +300,10 @@ public:
             profile_->trials.observe(sequence_, applied ? elapsed : Clock::duration::max());
         }
         if (plot_runtime_options().phase_timing)
-            std::fprintf(stderr, "[cpu-tables] k=%u strength=%u lanes=%u affinity=%s table_pages=%s generation_ms=%.3f\n",
+            std::fprintf(stderr, "[cpu-tables] k=%u strength=%u lanes=%u affinity=%s table_pages=%s tables=%s generation_ms=%.3f\n",
                 layout.k, strength_, layout.lanes, affinity_ ? "physical" : "inherited",
                 layout.pages == TablePages::prefer_small ? "small" : layout.pages == TablePages::prefer_large ? "prefer-large" : "system",
-                std::chrono::duration<double, std::milli>(elapsed).count());
+                layout.dense ? "dense" : "direct", std::chrono::duration<double, std::milli>(elapsed).count());
     }
 };
 

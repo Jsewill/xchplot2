@@ -38,7 +38,10 @@ inline BatchTeam split_batch_workers(unsigned k, unsigned strength, std::span<Nu
 {
     BatchTeam team;
     if (nodes.size() != limits.size()) throw std::invalid_argument("CPU worker limits differ from the selected nodes");
-    auto const minimum = worker_peak(k, 1, strength);
+    // Prefer independent direct workers. When even one direct table
+    // would leave CPUs idle, size one worker against the whole budget.
+    const auto direct = worker_peak(k, 1, strength);
+    const auto minimum = budget >= direct ? direct : minimum_worker_bytes(k, strength);
     auto const count = std::min<uint64_t>({threads, jobs, budget / minimum});
     if (!count) return team;
 
@@ -62,6 +65,17 @@ inline BatchTeam split_batch_workers(unsigned k, unsigned strength, std::span<Nu
         for (size_t p = next[i]++; p < node.cpus.size(); p += counts[i]) worker.cpus.push_back(node.cpus[p]);
     }
     team.bytes = minimum * team.workers.size();
+
+    if (team.workers.size() == 1) {
+        auto& worker = team.workers.front();
+        const auto width = worker.cpus.empty() ? threads : std::min(threads, unsigned(worker.cpus.size()));
+        const auto limit = Layout(k, width).lanes;
+        const auto grant = worker_grant(k, strength, limit, budget);
+        team.lanes = worker.lanes = grant.first;
+        team.bytes = grant.second;
+        team.memory_limited = grant.first < limit;
+        return team;
+    }
 
     // Raise the width fairly, including a partial final round. worker_peak
     // covers smaller teams too, even where table block sizes change.

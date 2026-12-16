@@ -69,10 +69,12 @@ private:
 // moves while readers or appenders can hold a block address.
 template<class T>
 class Table {
-    struct Bin { T* cursor; uint32_t first, tail, count; };
+    // Only the tail is hot while scattering rows. Four tails fit in
+    // one 64-byte cache line. Keep the head for traversal separately.
+    struct Bin { T* cursor; uint32_t tail, count; };
     struct alignas(64) Run { uint32_t next, end, head; };
     struct Page { RowPool::Slab data; uint32_t previous; };
-    static_assert(sizeof(Bin) <= 24 && sizeof(Run) == 64 && sizeof(Page) <= 32);
+    static_assert(sizeof(Bin) <= 16 && sizeof(Run) == 64 && sizeof(Page) <= 32);
 
 public:
     Table(Layout const& layout, uint32_t rows, uint32_t bins, unsigned regions = 1)
@@ -81,19 +83,21 @@ public:
           per_slab_(layout.slab_bytes / (block_ * sizeof(T))),
           pages_(layout.slabs(rows, bins, sizeof(T), regions)),
           links_(std::make_unique_for_overwrite<uint32_t[]>(pages_.size() * per_slab_)),
-          directory_(size_t(lanes_) * bins), runs_(size_t(lanes_) * regions) {}
+          directory_(size_t(lanes_) * bins), first_(directory_.size()),
+          runs_(size_t(lanes_) * regions) {}
 
     template<bool Query = false>
     void append(RowPool& pool, unsigned lane, unsigned bin, T value)
     {
-        auto& dest = directory_[size_t(lane) * bins_ + bin];
+        const auto index = size_t(lane) * bins_ + bin;
+        auto& dest = directory_[index];
         const unsigned offset = dest.count & (block_ - 1);
         if (!offset) [[unlikely]] {
             auto& run = runs_[lane * regions_ + (bin >> region_shift_)];
             if (run.next == run.end) refill(pool, run);
             const auto id = run.next++;
             if (dest.count) links_[dest.tail] = id;
-            else dest.first = id;
+            else first_[index] = id;
             dest.tail = id;
             dest.cursor = address(id);
         }
@@ -148,13 +152,17 @@ public:
     void visit(unsigned bin, F&& f) const
     {
         for (unsigned lane = 0; lane < lanes_; ++lane) {
-            const auto& b = directory_[size_t(lane) * bins_ + bin];
-            uint32_t id = b.first, remaining = b.count;
+            const auto index = size_t(lane) * bins_ + bin;
+            uint32_t id = first_[index], remaining = directory_[index].count;
             while (remaining) {
                 const auto count = std::min(remaining, block_);
+                const auto next = remaining > count ? links_[id] : id;
+#if defined(__GNUC__) || defined(__clang__)
+                if (remaining > count) __builtin_prefetch(address(next));
+#endif
                 f(std::span<const T>(address(id), count));
                 remaining -= count;
-                if (remaining) id = links_[id];
+                id = next;
             }
         }
     }
@@ -186,6 +194,7 @@ private:
     std::vector<Page> pages_;
     std::unique_ptr<uint32_t[]> links_;
     std::vector<Bin> directory_;
+    std::vector<uint32_t> first_;
     std::vector<Run> runs_;
 };
 

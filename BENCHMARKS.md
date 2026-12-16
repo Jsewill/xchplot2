@@ -51,11 +51,12 @@ single interval in a run is never used as the average.
 
 ## Ten-plot CPU benchmark
 
-For the newer, shorter comparison of worker memory and plot times,
+For a ten-plot comparison with **4 GiB and 5 GiB** worker limits,
 see [CPU memory measurements](guides/development/cpu-memory.md#ordinary-plotting).
+Those runs used a fixed set of 16 logical CPUs.
 
 The SYCL build’s native C++ CPU plotter ran with GPU plotting off. The one-worker
-column uses the latest comparison. The two-worker column shows the
+column uses the December 13 comparison. The two-worker column shows the
 **combined output rate** when automatic scheduling chose two workers.
 With `-n 10` per worker, the common timing window covered 19 completions.
 A dash means there was no comparable two-worker measurement.

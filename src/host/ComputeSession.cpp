@@ -489,7 +489,7 @@ void prepare_group_compute(GroupOptions& args, bool use_saved_pool)
         // supported member, then check the exact shape before generation.
         auto const k = uint8_t(args.k.value_or(18)), strength = uint8_t(args.strength.value_or(2));
         require(args.window <= UINT64_MAX - args.pool_frame_bytes, "local compute transport bound overflows");
-        auto const bytes = group_grow::worker_cpu_task_bytes(k, strength, 1, args.window + args.pool_frame_bytes, 1);
+        auto const bytes = group_grow::minimum_cpu_task_bytes(k, strength, args.window + args.pool_frame_bytes);
         if (!args.automatic_devices.empty() && args.pool_offer_ram >= group_grow::WorkerService::controller_bytes &&
             bytes <= args.pool_offer_ram - group_grow::WorkerService::controller_bytes) return;
         // The native producer can use the whole job budget. A reserved fill can
