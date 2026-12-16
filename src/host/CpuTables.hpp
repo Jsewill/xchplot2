@@ -250,8 +250,14 @@ public:
                 // Check independent bitmap words together, then append just
                 // the matching queries in their original order.
                 uint32_t passing = 0;
-                for (unsigned i = 0; i < width; ++i)
-                    passing |= uint32_t(contains(targets[i])) << i;
+                static_assert(width % 4 == 0);
+                for (unsigned i = 0; i < width; i += 4) {
+                    const auto a = uint32_t(contains(targets[i]));
+                    const auto b = uint32_t(contains(targets[i + 1])) << 1;
+                    const auto c = uint32_t(contains(targets[i + 2])) << 2;
+                    const auto d = uint32_t(contains(targets[i + 3])) << 3;
+                    passing |= (a | b | c | d) << i;
+                }
                 for (; passing; passing &= passing - 1) {
                     const unsigned i = std::countr_zero(passing);
                     emit(rows[i], targets[i]);
@@ -431,16 +437,23 @@ public:
     using Block = std::span<const Stored>;
     static_assert(sizeof(Block) <= 16);
 
-    explicit MatchTable(Layout const& layout)
+    // Queries carry a target in place of the original match slot.
+    // Keep both in the same packed format, including when one cache
+    // tile spans two 16-bit storage bins.
+    explicit MatchTable(Layout const& layout, unsigned query_bins = 0, unsigned query_regions = 1)
         : split_(layout.storage_bins / layout.buckets), shift_(layout.k - std::countr_zero(layout.storage_bins)),
-          rows_(layout, layout.bound, layout.storage_bins, Layout::regions) {}
+          rows_(layout, query_bins ? layout.query_rows : layout.bound,
+                query_bins ? query_bins * split_ : layout.storage_bins, query_bins ? query_regions : Layout::regions) {}
 
+    template<bool Query = false>
     void append(RowPool& pool, unsigned lane, Row row)
     {
-        rows_.append(pool, lane, row.info >> shift_, Stored::pack(row));
+        rows_.template append<Query>(pool, lane, row.info >> shift_, Stored::pack(row));
     }
 
     uint32_t size() const { return rows_.size(); }
+    void reset(RowPool& pool) { rows_.reset(pool); }
+    uint64_t available_rows(uint64_t bytes) const { return rows_.available_rows(bytes); }
     void release(RowPool& pool, unsigned first, unsigned end) { rows_.release(pool, first, end); }
 
     template<class F>
@@ -467,20 +480,21 @@ public:
 };
 
 // For a smaller k28 grant, group the second table by the upper 12 bits
-// of each 16-bit slot. A run of up to 65536 rows shares a histogram.
+// of each 16-bit slot. Each run of up to 32768 rows shares a histogram.
 // The remaining four bits fit beside the 28 X bits, so the left side
 // still reads metadata directly and only the right side expands runs.
 class DenseSecondTable {
     struct Stored {
         std::array<uint8_t, 11> bytes;
 
-        static Stored pack(Second row)
+        static Stored pack(PackedMatch<Second> const& row)
         {
+            // Drop the two match bytes. The seven metadata bytes and
+            // four X bytes already have the desired order. Keep the
+            // last four slot bits above the 28 retained X bits.
             Stored data;
-            const uint64_t value = meta(row);
-            const uint32_t x = row.xbits | (row.info << 28);
-            std::memcpy(data.bytes.data(), &value, 7);
-            std::memcpy(data.bytes.data() + 7, &x, 4);
+            std::memcpy(data.bytes.data(), row.bytes.data() + 2, data.bytes.size());
+            data.bytes.back() |= uint8_t(row.bytes.front() << 4);
             return data;
         }
 
@@ -502,7 +516,7 @@ class DenseSecondTable {
     static_assert(sizeof(Stored) == 11);
 
     struct Scratch {
-        std::array<Second, Layout::run_rows> input;
+        std::array<PackedMatch<Second>, Layout::run_rows> input;
         std::array<Stored, Layout::run_rows> output;
         std::array<uint32_t, Layout::run_groups> offsets;
     };
@@ -512,19 +526,24 @@ class DenseSecondTable {
     Table<Stored> rows_;
     // A single allocation can be returned after matching. Thousands
     // of small allocations would leave a table in each thread's arena.
-    using Counts = std::array<uint8_t, Layout::run_bytes>;
-    std::unique_ptr<Counts[]> counts_;
+    struct Run {
+        std::array<uint8_t, Layout::run_bytes> counts;
+        uint32_t next;
+    };
+    struct Chain { uint32_t first = 0, last = 0; };
+    std::unique_ptr<Run[]> runs_;
     std::atomic<uint32_t> next_run_{0};
-    std::vector<std::vector<uint32_t>> runs_;
+    std::vector<Chain> bins_;
 
     void scatter(RowPool& pool, unsigned lane, unsigned bin, Scratch& temp, unsigned size)
     {
         auto& offsets = temp.offsets;
         offsets.fill(0);
-        for (unsigned i = 0; i < size; ++i) ++offsets[temp.input[i].info >> 4];
+        for (unsigned i = 0; i < size; ++i) ++offsets[temp.input[i].match_value(0) >> 4];
         const auto id = next_run_.fetch_add(1, std::memory_order_relaxed);
         if (id >= layout_.run_limit()) throw std::length_error("CPU match table exceeds admitted run count");
-        auto* next = counts_[id].data();
+        auto& run = runs_[id];
+        auto* next = run.counts.data();
         uint32_t end = 0;
         for (auto& count : offsets) {
             end += count;
@@ -532,12 +551,17 @@ class DenseSecondTable {
             *next++ = uint8_t(count);
             count = end;
         }
-        runs_[bin].push_back(id);
+        // As with slab lists, zero ends a chain and IDs start at one.
+        auto& chain = bins_[bin];
+        run.next = 0;
+        if (chain.last) runs_[chain.last - 1].next = id + 1;
+        else chain.first = id + 1;
+        chain.last = id + 1;
         for (unsigned i = 0; i < size; ++i) {
-            const auto row = temp.input[i];
-            temp.output[--offsets[row.info >> 4]] = Stored::pack(row);
+            const auto& row = temp.input[i];
+            temp.output[--offsets[row.match_value(0) >> 4]] = Stored::pack(row);
         }
-        for (unsigned i = 0; i < size; ++i) rows_.append(pool, lane, bin, temp.output[i]);
+        rows_.append(pool, lane, bin, std::span<const Stored>(temp.output.data(), size));
     }
 
 public:
@@ -545,9 +569,9 @@ public:
     using Block = std::span<const Stored>;
 
     explicit DenseSecondTable(Layout const& layout)
-        : layout_(layout), pending_(layout, layout.bound, layout.storage_bins, Layout::regions),
+        : layout_(layout), pending_(layout.pending_layout(), layout.bound, layout.storage_bins, Layout::regions),
           rows_(layout, layout.bound, layout.storage_bins, Layout::regions),
-          counts_(std::make_unique_for_overwrite<Counts[]>(layout.run_limit())), runs_(layout.storage_bins) {}
+          runs_(std::make_unique_for_overwrite<Run[]>(layout.run_limit())), bins_(layout.storage_bins) {}
 
     void append(RowPool& pool, unsigned lane, Second row)
     {
@@ -568,8 +592,11 @@ public:
                     const auto bin = region * bins + j;
                     unsigned size = 0;
                     pending_.visit(bin, [&](auto block) {
-                        for (auto const& row : block) {
-                            temp.input[size++] = row.unpack(row.match_value(0));
+                        while (!block.empty()) {
+                            const auto count = std::min<unsigned>(unsigned(block.size()), Layout::run_rows - size);
+                            std::copy_n(block.begin(), count, temp.input.begin() + size);
+                            block = block.subspan(count);
+                            size += count;
                             if (size == Layout::run_rows) {
                                 scatter(pool, unsigned(lane), bin, temp, size);
                                 size = 0;
@@ -595,7 +622,7 @@ public:
     template<class F>
     void visit(unsigned bin, F&& f) const
     {
-        unsigned run = 0, group = Layout::run_groups, left = 0;
+        unsigned run = bins_[bin].first, group = Layout::run_groups, left = 0;
         const uint8_t* counts = nullptr;
         rows_.visit(bin, [&](auto block) {
             std::array<Second, Layout::max_block> rows;
@@ -603,7 +630,9 @@ public:
             for (auto const& row : block) {
                 while (!left) {
                     if (group == Layout::run_groups) {
-                        counts = counts_[runs_[bin].at(run++)].data();
+                        if (!run) throw std::logic_error("missing CPU match run");
+                        counts = runs_[run - 1].counts.data();
+                        run = runs_[run - 1].next;
                         group = 0;
                     }
                     while (*counts == 255) { left += 255; ++counts; }
@@ -626,10 +655,16 @@ class MatchTable<Xs> : public Table<Xs> {
 public:
     using RowType = Xs;
     using Block = std::span<const Xs>;
-    explicit MatchTable(Layout const& layout)
-        : Table<Xs>(layout, layout.n, layout.buckets, Layout::regions), shift_(layout.k - layout.bucket_bits) {}
+    explicit MatchTable(Layout const& layout, unsigned query_bins = 0, unsigned query_regions = 1)
+        : Table<Xs>(layout, query_bins ? layout.query_rows : layout.n,
+                    query_bins ? query_bins : layout.buckets, query_bins ? query_regions : Layout::regions),
+          shift_(layout.k - layout.bucket_bits) {}
 
-    void append(RowPool& pool, unsigned lane, Xs row) { Table<Xs>::append(pool, lane, row.info >> shift_, row); }
+    template<bool Query = false>
+    void append(RowPool& pool, unsigned lane, Xs row)
+    {
+        Table<Xs>::append<Query>(pool, lane, row.info >> shift_, row);
+    }
 
     template<class F>
     void blocks(unsigned bin, F&& f) const { visit(bin, f); }
@@ -644,7 +679,8 @@ class Fragments {
     unsigned shift_;
 public:
     explicit Fragments(Layout const& layout)
-        : rows_(layout, layout.bound, layout.buckets), shift_(2 * layout.k - layout.bucket_bits) {}
+        : rows_(layout, layout.bound, layout.buckets, layout.fragment_regions()),
+          shift_(2 * layout.k - layout.bucket_bits) {}
 
     void append(RowPool& pool, unsigned lane, uint64_t value)
     {
@@ -655,6 +691,7 @@ public:
 
     uint32_t size() const { return rows_.size(); }
     uint32_t size(unsigned bin) const { return rows_.size(bin); }
+    void discard(unsigned first, unsigned end) { rows_.discard(first, end); }
 
     template<class F>
     void visit(unsigned bin, F&& f) const
@@ -693,29 +730,32 @@ struct alignas(64) FragmentBatch {
 template<class Row>
 class RightIndex {
 public:
+    RightIndex(uint32_t heads, uint32_t capacity)
+        : heads_(std::make_unique_for_overwrite<uint32_t[]>(heads)),
+          nodes_(std::make_unique_for_overwrite<Row[]>(capacity)), head_count_(heads), capacity_(capacity) {}
+
     // A query admitted by the exact bitmap has a match in this bin. Put
     // that first row at the target itself, avoiding a dependent load for
     // every query. Only duplicates need links into the rest of the tile.
     template<class Input>
-    bool build_direct(Input const& input, unsigned bin, uint32_t heads, uint32_t capacity, Work& work)
+    bool build_direct(Input const& input, unsigned bin, Work& work)
     {
-        if (capacity <= heads) return false;
-        prepare(heads, capacity);
+        if (capacity_ <= head_count_) return false;
         // Reuse the ordinary index as an occupancy bitmap during the build.
-        std::fill_n(heads_.begin(), (heads + 31) / 32, 0);
-        uint32_t filled = heads;
+        std::fill_n(heads_.get(), (head_count_ + 31) / 32, 0);
+        uint32_t filled = head_count_;
         unsigned blocks_seen = 0;
         bool overflow = false;
         input.visit(bin, [&](auto block) {
             if (overflow) return;
             if (!(blocks_seen++ % 16)) work.poll();
             for (auto row : block) {
-                const auto slot = row.info & (heads - 1);
+                const auto slot = row.info & (head_count_ - 1);
                 auto& word = heads_[slot / 32];
                 const auto bit = uint32_t{1} << (slot % 32);
                 row.info = 0;
                 if (word & bit) {
-                    if (filled == capacity) { overflow = true; return; }
+                    if (filled == capacity_) { overflow = true; return; }
                     nodes_[filled++] = nodes_[slot];
                     row.info = filled;
                 }
@@ -730,22 +770,21 @@ public:
     // Each tile retains all rows with the same target, including duplicates.
     template<class Input, class F>
     void tiles(Input const& input, unsigned bin, uint32_t base, uint32_t target_mask,
-               uint32_t heads, uint32_t capacity, Work& work, F&& consume)
+               Work& work, F&& consume)
     {
-        prepare(heads, capacity);
-        std::fill(heads_.begin(), heads_.end(), 0);
+        std::fill_n(heads_.get(), head_count_, 0);
         uint32_t filled = 0;
         unsigned blocks_seen = 0;
         input.visit(bin, [&](auto block) {
             if (!(blocks_seen++ % 16)) work.poll();
             for (auto row : block) {
                 if ((row.info & ~target_mask) != base) continue;
-                if (filled == capacity) {
+                if (filled == capacity_) {
                     consume();
-                    std::fill(heads_.begin(), heads_.end(), 0);
+                    std::fill_n(heads_.get(), head_count_, 0);
                     filled = 0;
                 }
-                auto& head = heads_[row.info & (heads - 1)];
+                auto& head = heads_[row.info & (head_count_ - 1)];
                 row.info = head;
                 nodes_[filled++] = row;
                 head = filled;
@@ -762,7 +801,7 @@ public:
         struct Match { unsigned left; uint32_t right; };
         constexpr unsigned width = 128;
         Match pending[width];
-        const auto mask = heads_.size() - 1;
+        const auto mask = head_count_ - 1;
         while (!rows.empty()) {
             const auto count = std::min<size_t>(width, rows.size());
             unsigned live = 0;
@@ -801,26 +840,66 @@ public:
     template<class F>
     void visit(uint32_t target, F&& emit) const
     {
-        for (auto id = heads_[target & (heads_.size() - 1)]; id; ) {
+        for (auto id = heads_[target & (head_count_ - 1)]; id; ) {
             const auto& row = nodes_[id - 1];
             emit(row);
             id = row.info;
         }
     }
 private:
-    void prepare(uint32_t heads, uint32_t capacity)
+    std::unique_ptr<uint32_t[]> heads_;
+    std::unique_ptr<Row[]> nodes_;
+    uint32_t head_count_, capacity_;
+};
+
+// The first section probed on the right is the last one hashed on the
+// left. Its 16-bit slot is only used on the right. Keep just the 56
+// metadata bits until the final left pass, saving about 128 MiB at k28.
+struct LeftKey {
+    std::array<uint8_t, 7> bytes;
+
+    friend uint64_t meta(LeftKey const& key)
     {
-        heads_.resize(heads);
-        if (capacity > capacity_) {
-            nodes_ = std::make_unique_for_overwrite<Row[]>(capacity);
-            capacity_ = capacity;
-        }
+        uint32_t low, high;
+        std::memcpy(&low, key.bytes.data(), 4);
+        std::memcpy(&high, key.bytes.data() + 3, 4);
+        return low | (uint64_t(high) << 24);
     }
 
-    uint32_t capacity_ = 0;
-    std::unique_ptr<Row[]> nodes_;
-    std::vector<uint32_t> heads_;
+    First decode() const
+    {
+        const auto value = meta(*this);
+        return {0, uint32_t(value), uint32_t(value >> 32)};
+    }
 };
+
+inline std::unique_ptr<Table<LeftKey>> keep_left_keys(Layout const& layout, Work& work, RowPool& pool,
+                                                       MatchTable<First>& input, unsigned section)
+{
+    const auto bins = layout.buckets / 4;
+    const auto quarter = bins / 4;
+    auto keys = std::make_unique<Table<LeftKey>>(layout, layout.bound, bins, 4);
+    // Return each source region before copying the next. There is no
+    // overlap with right readers at this barrier.
+    for (unsigned region = 0; region < 4; ++region) {
+        work.parallel(quarter, [&](unsigned lane, size_t i) {
+            const auto bin = region * quarter + unsigned(i);
+            unsigned blocks_seen = 0;
+            input.blocks(section * bins + bin, [&](auto block) {
+                if (!(blocks_seen++ % 64)) work.poll();
+                std::array<LeftKey, Layout::max_block> data;
+                size_t count = 0;
+                for (auto const& row : block) {
+                    const uint64_t value = meta(row);
+                    std::memcpy(data[count++].bytes.data(), &value, 7);
+                }
+                keys->append(pool, lane, bin, std::span<const LeftKey>(data.data(), count));
+            });
+        });
+        input.release(pool, section * 4 + region, section * 4 + region + 1);
+    }
+    return keys;
+}
 
 template<unsigned Stage, class Input, class Output, class Hash>
 void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
@@ -837,7 +916,13 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
     const unsigned extra = Stage == 1 ? params.get_strength() - 2 : 0;
     const unsigned target_rounds = AES_MATCHING_TARGET_ROUNDS << extra;
     const unsigned pair_rounds = AES_PAIRING_ROUNDS << extra;
-    std::vector<RightIndex<Row>> scratch(layout.lanes);
+    // Allocate on the caller, before starting the probes. A lane only
+    // touches its own pages, without growing a heap arena on each thread.
+    const auto indexes = std::min(layout.lanes, query_bins);
+    std::vector<RightIndex<Row>> scratch;
+    scratch.reserve(indexes);
+    for (unsigned i = 0; i < indexes; ++i)
+        scratch.emplace_back(head_count, query_bins == 1 ? 2 * head_count : layout.right_tile);
     std::vector<PairBatch<Stage, Row, Hash>> pairs(layout.lanes);
     std::vector<FragmentBatch> fragments;
     if constexpr (Stage == 3) fragments.resize(layout.lanes);
@@ -859,25 +944,37 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
         if (batch.count == Hash::width) flush(lane);
     };
 
-    std::unique_ptr<Table<Row>> queries;
+    constexpr bool pack_second = std::is_same_v<Output, DenseSecondTable>;
+    // New T2 output can open a partial block in every destination bin.
+    // Return query slabs during the probe so that burst doesn't have to
+    // fit alongside a full wave. Keep enough bins to occupy all lanes.
+    const unsigned query_regions = pack_second && query_bins >= 4 * layout.lanes ? 4 : 1;
+    const unsigned region_bins = query_bins / query_regions;
+    std::unique_ptr<MatchTable<Row>> queries;
     std::vector<uint64_t> present;
     if (query_bins > 1) {
-        queries = std::make_unique<Table<Row>>(layout, layout.query_rows, query_bins);
+        queries = std::make_unique<MatchTable<Row>>(layout, query_bins, query_regions);
         present.resize(size_t(mask) / 64 + 1);
     }
     // Traverse the four-section cycle backwards, using a section on
     // the left before retiring its right-hand keys. The first right
     // section is also the final left section and must live until then.
     if (params.get_num_sections() != 4) throw std::logic_error("unexpected CPU matching section count");
+    std::unique_ptr<Table<LeftKey>> saved;
     unsigned section = 0;
     for (unsigned step = 0; step < 4; ++step) {
+        const bool last_keys = pack_second && step == 3;
         std::vector<typename Input::Block> left;
-        left.reserve(layout.blocks(layout.bound, layout.storage_bins));
+        std::vector<std::span<const LeftKey>> keys_only;
+        if (last_keys) keys_only.reserve(layout.blocks(layout.bound, section_bins));
+        else left.reserve(layout.blocks(layout.bound, layout.storage_bins));
         std::array<size_t, 4> region_ends{};
         for (unsigned i = 0; i < section_bins; ++i) {
-            input.blocks(section * section_bins + i, [&](auto block) { left.push_back(block); });
-            region_ends[i * 4 / section_bins] = left.size();
+            if (last_keys) saved->visit(i, [&](auto block) { keys_only.push_back(block); });
+            else input.blocks(section * section_bins + i, [&](auto block) { left.push_back(block); });
+            region_ends[i * 4 / section_bins] = left.size() + keys_only.size();
         }
+        const auto blocks = region_ends.back();
         unsigned retired = 0;
         auto targets = [&](size_t first, size_t count, unsigned key, auto&& emit) {
             constexpr unsigned blocks_per_task = 8;
@@ -885,6 +982,13 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 const auto start = task * blocks_per_task;
                 for (size_t i = start; i < std::min(count, start + blocks_per_task); ++i) {
                     if (i == start || (Stage == 1 && params.get_strength() > 8)) work.poll();
+                    if constexpr (pack_second) {
+                        if (last_keys) {
+                            hashes.template targets<Stage>(keys_only[first + i], proof, key, target_rounds, mask, present,
+                                [&](LeftKey const& row, uint32_t target) { emit(lane, row.decode(), target); });
+                            continue;
+                        }
+                    }
                     hashes.template targets<Stage>(left[first + i], proof, key, target_rounds, mask, present,
                         [&](auto const& row, uint32_t target) { emit(lane, input.decode(row), target); });
                 }
@@ -894,7 +998,7 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
         for (unsigned key = 0; key < keys; ++key) {
             // During the final section the last left rows still coexist
             // with most of T2. Pack halfway through it as well.
-            if constexpr (std::is_same_v<Output, DenseSecondTable>)
+            if constexpr (pack_second)
                 if (step == 3 && key == keys / 2) output.pack(pool, work);
             const uint32_t base = (right_section * keys + key) << target_bits;
             const unsigned first_bin = base >> shift;
@@ -903,16 +1007,21 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 const unsigned region = right_section * 4 + key * 4 / keys;
                 if (step && (key + 1) * 4 % keys == 0) input.release(pool, region, region + 1);
             };
-            if (!queries) {
-                // All targets fit one index. Share it read-only while lanes probe
-                // their own left blocks. The grant holds two rows per target.
-                // A larger bucket is processed in successive tiles.
+            // A single index can be shared read-only. Larger buckets
+            // use successive tiles without allocating a query table.
+            auto probe_shared = [&](size_t first) {
                 auto& index = scratch.front();
-                index.tiles(input, first_bin, base, mask, head_count, 2 * head_count, work, [&] {
-                    targets(0, left.size(), key, [&](unsigned lane, Row row, uint32_t target) {
-                        index.visit(target, [&](Row right) { add_pair(lane, row, right); });
+                for (unsigned bin = 0; bin < query_bins; ++bin) {
+                    index.tiles(input, first_bin + bin, base, mask, work, [&] {
+                        targets(first, blocks - first, key, [&](unsigned lane, Row row, uint32_t target) {
+                            if ((target >> shift) == bin)
+                                index.visit(target, [&](Row right) { add_pair(lane, row, right); });
+                        });
                     });
-                });
+                }
+            };
+            if (!queries) {
+                probe_shared(0);
                 retire();
                 continue;
             }
@@ -929,28 +1038,35 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                     }
                 });
             });
-            // Leave room for newly matched output. Each wave accepts
-            // at most one query per left row. After filtering, use any
-            // remaining room before rebuilding the right index.
-            for (size_t first = 0; first < left.size();) {
-                const uint64_t slack = uint64_t(layout.lanes) * (layout.slab_bytes +
-                    uint64_t(query_bins) * layout.block * sizeof(Row));
-                const auto free = pool.available();
-                const auto usable = free - std::min(slack, free);
-                // In a dense grant the second stage needs extra room for
-                // incoming rows and block tails. Final fragments are smaller.
-                const auto rows = layout.dense && Stage == 2 ? usable * 2 / (5 * sizeof(Row)) :
-                    Stage == 3 ? usable * 3 / (4 * sizeof(Row)) : usable * 2 / (3 * sizeof(Row));
-                const size_t limit = std::clamp<uint64_t>(rows, layout.block, layout.query_rows);
+            // Each wave accepts at most one query per left row. After
+            // filtering, fill remaining space before rebuilding the index.
+            for (size_t first = 0; first < blocks;) {
+                const auto capacity = queries->available_rows(pool.available());
+                // Leave room for matched output. T2 expands nine-byte
+                // queries into thirteen-byte rows before packing. Narrow
+                // waves have to retain every query until the probe ends.
+                uint64_t rows;
+                if constexpr (pack_second) rows = query_regions > 1 ? capacity / 2 : capacity * 2 / 5;
+                else if constexpr (Stage == 2) rows = capacity * 3 / 5;
+                else if constexpr (Stage == 3) rows = capacity * 3 / 4;
+                else rows = capacity * 2 / 3;
+                // Under extreme skew, rebuilding every right index for
+                // one left block at a time can take longer than scanning
+                // the remaining left blocks once per bin.
+                if (rows < layout.block * query_bins) {
+                    probe_shared(first);
+                    break;
+                }
+                const size_t limit = std::min<uint64_t>(rows, layout.query_rows);
                 const size_t start = first;
-                while (first < left.size()) {
+                while (first < blocks) {
                     const size_t remaining = (limit - queries->size()) / layout.block;
-                    if (!remaining || (first != start && remaining < layout.lanes && remaining < left.size() - first))
+                    if (!remaining || (first != start && remaining < layout.lanes && remaining < blocks - first))
                         break;
-                    const auto count = std::min(remaining, left.size() - first);
+                    const auto count = std::min(remaining, blocks - first);
                     targets(first, count, key, [&](unsigned lane, Row row, uint32_t target) {
                         row.info = target;
-                        queries->template append<true>(pool, lane, target >> shift, row);
+                        queries->template append<true>(pool, lane, row);
                     });
                     first += count;
                 }
@@ -958,38 +1074,50 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 // as soon as its targets have been copied into the queries.
                 if (step == 3 && key + 1 == keys) {
                     while (retired < 4 && first >= region_ends[retired]) {
-                        input.release(pool, section * 4 + retired, section * 4 + retired + 1);
+                        if (last_keys) saved->release(pool, retired, retired + 1);
+                        else input.release(pool, section * 4 + retired, section * 4 + retired + 1);
                         ++retired;
                     }
                 }
-                work.parallel(query_bins, [&](unsigned lane, size_t bin) {
+                auto probe_bin = [&](unsigned lane, unsigned bin) {
                     auto& index = scratch[lane];
-                    const auto right_bin = first_bin + unsigned(bin);
-                    const bool direct = index.build_direct(input, right_bin, head_count, layout.right_tile, work);
+                    const auto right_bin = first_bin + bin;
+                    const bool direct = index.build_direct(input, right_bin, work);
                     auto probe = [&] {
                         unsigned blocks_seen = 0;
-                        queries->visit(unsigned(bin), [&](auto block) {
+                        queries->visit(bin, [&](auto block) {
                             if (!(blocks_seen++ % 16)) work.poll();
                             index.probe(block, direct, [&](Row row, Row right) { add_pair(lane, row, right); });
                         });
                     };
                     if (direct) probe();
-                    else index.tiles(input, right_bin, base, mask, head_count, layout.right_tile, work, probe);
-                });
+                    else index.tiles(input, right_bin, base, mask, work, probe);
+                };
+                for (unsigned region = 0; region < query_regions; ++region) {
+                    work.parallel(region_bins, [&](unsigned lane, size_t bin) {
+                        probe_bin(lane, region * region_bins + unsigned(bin));
+                    });
+                    if (region + 1 < query_regions) queries->release(pool, region, region + 1);
+                }
                 queries->reset(pool);
             }
             retire();
         }
-        if (!queries && step == 3) input.release(pool, section * 4, section * 4 + 4);
-        if constexpr (std::is_same_v<Output, DenseSecondTable>)
+        if (step == 3 && retired < 4) {
+            if (last_keys) saved->release(pool, retired, 4);
+            else input.release(pool, section * 4 + retired, section * 4 + 4);
+        }
+        if constexpr (pack_second) {
             if (step != 3) output.pack(pool, work);
+            if (!step) saved = keep_left_keys(layout, work, pool, input, right_section);
+        }
         section = proof.inverse_matching_section(section);
     }
     for (unsigned lane = 0; lane < layout.lanes; ++lane) {
         if (pairs[lane].count) flush(lane);
         if constexpr (Stage == 3) fragments[lane].flush(proof.fragment_codec, output, pool, lane);
     }
-    if constexpr (std::is_same_v<Output, DenseSecondTable>) output.pack(pool, work);
+    if constexpr (pack_second) output.pack(pool, work);
     output.size();
 }
 
@@ -1138,7 +1266,9 @@ public:
         detail::Work work(layout_.lanes, check);
         const auto capacity = largest_window(bins);
         auto values = std::make_unique_for_overwrite<uint64_t[]>(capacity);
-        const size_t scratch = std::min<size_t>(capacity, layout_.sort_scratch());
+        const size_t available = layout_.sort_budget() / sizeof(uint64_t) - capacity;
+        const size_t scratch = std::min(capacity, available);
+        const auto region_bins = layout_.buckets / layout_.fragment_regions();
         auto temp = std::make_unique_for_overwrite<uint64_t[]>(scratch);
         for (unsigned first = 0; first < layout_.buckets; first += bins) {
             auto window = std::span(values.get(), offsets_[first + bins] - offsets_[first]);
@@ -1149,6 +1279,11 @@ public:
                 detail::sort_fragments(*rows_, unsigned(bin), rows, begin + rows.size() <= scratch ? temp.get() + begin : nullptr,
                                        layout_.k * 2 - layout_.bucket_bits, work);
             });
+            // The writer may retain each completed chunk. Release its
+            // source pages before handing over the last window in a region.
+            const auto region = first / region_bins;
+            const auto end = (first + bins) / region_bins;
+            if (region != end) rows_->discard(region, end);
             if (!window.empty()) consume(std::span<const uint64_t>(window));
         }
         rows_.reset();
@@ -1160,13 +1295,13 @@ public:
         detail::Work work(layout_.lanes, check);
         work.poll();
         std::vector<uint64_t> result(size());
-        work.parallel(layout_.buckets, [&](unsigned, size_t bin) {
+        const size_t scratch = std::min<size_t>(largest_window(1), layout_.sort_scratch() / layout_.lanes);
+        auto temp = std::make_unique_for_overwrite<uint64_t[]>(scratch * layout_.lanes);
+        work.parallel(layout_.buckets, [&](unsigned lane, size_t bin) {
             auto rows = std::span(result).subspan(offsets_[bin], offsets_[bin + 1] - offsets_[bin]);
             if (rows.empty()) return;
-            std::unique_ptr<uint64_t[]> temp;
-            if (rows.size() <= layout_.sort_scratch() / layout_.lanes)
-                temp = std::make_unique_for_overwrite<uint64_t[]>(rows.size());
-            detail::sort_fragments(*rows_, unsigned(bin), rows, temp.get(), layout_.k * 2 - layout_.bucket_bits, work);
+            auto tile = rows.size() <= scratch ? temp.get() + lane * scratch : nullptr;
+            detail::sort_fragments(*rows_, unsigned(bin), rows, tile, layout_.k * 2 - layout_.bucket_bits, work);
         });
         rows_.reset();
         work.poll();

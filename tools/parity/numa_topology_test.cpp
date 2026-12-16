@@ -192,9 +192,15 @@ int main()
                        "workers: keep four lanes under pressure, trim below the dense grant") && all_ok;
         const auto team = plan_batch_workers(28, 2, std::array<pos2gpu::NumaNode, 1>{{{0, {}}}},
                                              std::array{2u}, 16, 10, small, true);
-        all_ok = check(team.workers.size() == 1 && team.lanes == Layout::dense_lanes &&
+        all_ok = check(team.workers.size() == 1 && team.lanes == 16 &&
                        team.bytes == worker_grant(28, 2, 16, small).second && team.bytes <= small,
                        "workers: a 4 GiB batch admits one dense k28 worker") && all_ok;
+        const auto full = worker_grant(28, 2, 32, small);
+        all_ok = check(full.first == 24 && full.second <= small &&
+                       full.second == Layout::low_memory(24).peak_bytes() + worker_overhead &&
+                       worker_grant(28, 2, 32, full.second - 1).first == 23 &&
+                       worker_grant(28, 2, 32, worker_peak(28, 32)).first == 32,
+                       "workers: give dense k28 up to 24 lanes and keep the full direct team when it fits") && all_ok;
         all_ok = check(worker_grant(28, 2, 16, minimum_worker_bytes(28, 2) - 1).second == minimum_worker_bytes(28, 2) &&
                        minimum_worker_bytes(22, 2) == worker_peak(22, 1, 2),
                        "workers: report the actual floor, leaving small k unchanged") && all_ok;

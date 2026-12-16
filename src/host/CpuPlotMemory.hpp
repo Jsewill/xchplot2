@@ -42,8 +42,9 @@ struct Layout {
     // A dense k28 run stores one count per 16 match values. A count
     // of 255 continues in another byte. Limit simultaneous packers so
     // the staging buffers and partially filled blocks fit a small grant.
-    static constexpr unsigned dense_lanes = 8;
-    static constexpr unsigned run_rows = 65536, run_groups = run_rows / 16;
+    static constexpr unsigned dense_lanes = 24;
+    static constexpr unsigned run_rows = 32768;
+    static constexpr unsigned run_groups = (1u << 16) / 16;
     static constexpr unsigned run_bytes = run_groups + run_rows / 255;
     bool dense = false;
 
@@ -71,10 +72,19 @@ struct Layout {
     {
         Layout result(28, std::min(threads, dense_lanes));
         result.dense = true;
-        result.block = 256;
+        result.block = 128;
         result.slab_bytes = 128u << 10;
         result.query_rows = result.bound / 4 + (result.buckets / 4) * result.lanes * result.block;
         return result;
+    }
+
+    // Before packing T2, every active lane has its own tail in each
+    // destination bin. Smaller blocks keep a burst of new tails bounded.
+    Layout pending_layout() const
+    {
+        auto pending = *this;
+        pending.block = 64;
+        return pending;
     }
 
     uint32_t blocks(uint32_t rows, uint32_t bins) const
@@ -100,22 +110,41 @@ struct Layout {
         // slab padding for each stride, and share the slack across
         // regions to absorb skew. Tighten query windows as rows arrive.
         if (dense) {
-            // Eleven bytes per T2 row, three for overlapping T1 and
-            // fragments, and 3/4 byte for pending rows, queries and slack.
-            return (uint64_t(n) * 59 / 4) / slab_bytes + lanes * regions / 2;
+            // Allow 11 bytes per T2 row, a quarter of the seven-byte
+            // T1 keys and one byte for pending rows and queries. Each
+            // lane can also leave partial blocks and slabs in both tables.
+            const uint64_t rows = uint64_t(n) * 55 / 4;
+            const uint64_t tails = uint64_t(lanes) * (5u << 20);
+            return (rows + tails) / slab_bytes;
         }
         const uint64_t full = slabs(bound, storage_bins, 13, regions);
         const uint64_t partial = slabs(uint32_t((5 * uint64_t(bound) + 15) / 16),
                                        5 * storage_bins / 16, 9, 5);
-        return full + partial + (uint64_t(n) + slab_bytes - 1) / slab_bytes;
+        // At k28, packed queries leave room for concurrent output
+        // with half a byte of extra pool space per input row.
+        const auto slack = k == 28 ? n / 2 : n;
+        return full + partial + (uint64_t(slack) + slab_bytes - 1) / slab_bytes;
     }
 
     // Pack after three sections and both halves of the final section.
     // Each pass leaves at most one partial run per bin.
     uint32_t run_limit() const { return 5 * storage_bins + bound / run_rows; }
 
-    uint32_t sort_scratch() const { return bound / (dense ? 16 : 4); }
+    unsigned fragment_regions() const { return dense ? 4 : 1; }
+
+    // A collected member needs all rows at once. A window can borrow
+    // the unoccupied part of that grant for radix sort scratch.
+    uint32_t sort_scratch() const { return bound / (dense ? 64 : 4); }
     uint64_t sort_budget() const { return uint64_t(bound + sort_scratch()) * sizeof(uint64_t); }
+
+    // Each live table owns its slab directory, next-block links and
+    // lane-local bins. A pending row can have a different block size.
+    uint64_t directory_bytes(unsigned stride) const
+    {
+        auto const pages = slabs(bound, storage_bins, stride, regions);
+        return uint64_t(pages) * (32 + (slab_bytes / (block * stride)) * sizeof(uint32_t))
+            + uint64_t(lanes) * (storage_bins * 20 + regions * 64);
+    }
 
     uint64_t peak_bytes(unsigned strength = 2) const
     {
@@ -131,27 +160,23 @@ struct Layout {
             return ((targets + 63) / 64) * sizeof(uint64_t) +
                 std::min(lanes, bins) * (tile * stride + uint64_t(tile_heads) * sizeof(uint32_t));
         };
-        // Each live table owns its slab directory, next-block links and
-        // lane-local bins. The left index holds one descriptor per block.
-        const auto table = [&](unsigned stride) {
-            auto const pages = slabs(bound, storage_bins, stride, regions);
-            return uint64_t(pages) * (32 + (slab_bytes / (block * stride)) * sizeof(uint32_t))
-                + uint64_t(lanes) * (storage_bins * 20 + regions * 64);
-        };
-        uint64_t directories = (dense ? 4 : 3) *
-            std::max({table(6), table(8), table(9), table(11), table(12), table(13), table(16)}) +
-            uint64_t(blocks(bound, storage_bins)) * 16;
+        // Two match tables and the queries, plus one descriptor per
+        // left block. Dense T2 also keeps pending rows and saved keys.
+        const auto directory = std::max({directory_bytes(6), directory_bytes(8), directory_bytes(9),
+                                         directory_bytes(11), directory_bytes(13)});
+        uint64_t directories = 3 * directory + uint64_t(blocks(bound, storage_bins)) * 16;
         const uint64_t pool = slab_limit() * (slab_bytes + 16);
         auto workspace = std::max(scratch(2, 8), scratch(strength, 16));
         if (dense) {
+            directories += pending_layout().directory_bytes(13) + directory_bytes(7);
             directories += uint64_t(run_limit()) * (run_bytes + 32) + uint64_t(storage_bins) * 64;
             // The T2 right index remains live during packing.
-            workspace += uint64_t(lanes) * (run_rows * (16 + 11) + run_groups * sizeof(uint32_t));
+            workspace += uint64_t(lanes) * (run_rows * (13 + 11) + run_groups * sizeof(uint32_t));
         }
         const uint64_t matching = pool + directories + workspace;
-        // Only the six-byte fragments survive into sorting. Up to eight
-        // bytes per row for the result and two for concurrent sort tiles.
-        const uint64_t sorting = uint64_t(slabs(bound, storage_bins, 6, 1)) * slab_bytes + table(6) + sort_budget();
+        // Only the six-byte fragments survive into sorting.
+        const uint64_t sorting = uint64_t(slabs(bound, storage_bins, 6, fragment_regions())) * slab_bytes
+            + directory_bytes(6) + sort_budget();
         return std::max(matching, sorting) + uint64_t(lanes) * 65536 + (uint64_t{2} << 20);
     }
 };

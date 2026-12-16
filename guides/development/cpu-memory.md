@@ -1,26 +1,28 @@
 # How CPU plotting uses less RAM
 
 A k28 strength-2 CPU worker can generate, sort and write a member with
-a **4 GiB worker allowance**. Leave RAM management on automatic for
-the best speed. When RAM gets tight, xchplot2 packs the second match
-table more densely so it can keep up to eight threads working.
+a **4 GiB worker allowance** and up to **24 threads**. Leave RAM
+management on automatic unless you need to reserve space for other
+work. When less RAM is available, the plotter can pack the second
+match table more densely and reduce the thread count.
 
 Both the SYCL and native CUDA binaries use the same CPU generator.
 This applies to local plots, grouped jobs and compute workers.
 
 ## How much memory to allow
 
-These are per-worker allowances in MiB, rounded up. The faster layout
-stores the match values directly. The dense layout spends more CPU
-time packing and reading them.
+These are per-worker allowances in MiB, rounded up. The direct layout
+stores the match values alongside each row. The dense layout groups
+rows that share part of a match value. Packing takes CPU time, but
+smaller rows can let more threads work at the same time.
 
-| Threads | Faster layout | Dense layout |
+| Threads | Direct (MiB) | Dense (MiB) |
 |---:|---:|---:|
-| 1 | 4,603 | 4,054 |
-| 4 | 4,729 | 4,071 |
-| 8 | 4,778 | 4,093 |
-| 16 | 4,862 | Up to 8 threads |
-| 24 | 4,907 | Up to 8 threads |
+| 1 | 4,475 | 3,864 |
+| 4 | 4,601 | 3,890 |
+| 8 | 4,649 | 3,924 |
+| 16 | 4,734 | 3,994 |
+| 24 | 4,779 | 4,063 |
 
 The allowance covers generation, sorting and worker overhead. The OS,
 other programs, transfers, group assembly and RAM-backed output also
@@ -52,14 +54,16 @@ amount that must be live at once.
   it disappears before the peak and is faster to read that way.
 - **Reuse memory as soon as the last reader finishes.** The four input
   sections form a cycle. Walking it backwards lets the plotter use a
-  section on the left before retiring its right-hand rows. Threads
-  finish each phase together. A region can then return its blocks to
-  the shared pool, even while other parts of that table are still live.
-- **Fit temporary work into the remaining space.** Busy sections can
-  borrow unused blocks from the pool. The plotter shortens query windows
-  when space is tight and can probe an index again. During sorting,
-  unusually large buckets can use an in-place sort. The file writer
-  consumes sorted windows aligned with complete file chunks.
+  section on the left before retiring its right-hand rows. The first
+  section read on the right will be needed again on the left, but its
+  match slots can go. The dense layout keeps seven bytes per row for
+  that last pass, saving about 128 MiB at k28.
+- **Fit temporary work into the remaining space.** Queries use the
+  same packed rows as the tables. The dense layout can process a batch
+  in quarters and reuse the space for new matches as each quarter
+  finishes. If a batch would be too small, threads can share an index
+  and probe it directly. During sorting the dense layout releases each
+  quarter of the source data as soon as its last window is sorted.
 
 The dense layout goes one step further at k28. It groups rows by
 the upper 12 bits of each 16-bit match slot. Rows in the same group
@@ -76,16 +80,45 @@ assuming that an extra worker will help.
 
 ## What the comparison measured
 
-The December 15–16, 2026 measurements used a Core Ultra 7 270K Plus on Linux
-with RAM-backed output. The tests generated synthetic k28 strength-2
-members on the CPU. They exclude network transfer, multi-member
-assembly and disk latency.
+These tests generated synthetic k28 strength-2 members on Linux with
+RAM-backed output. They exclude network transfer and disk latency.
 
 ### Ordinary plotting
 
-The ten-plot comparison used one CPU worker in the SYCL executable.
-Each run had the same 16 logical CPUs available, GPU plotting disabled
-and one warmup plot excluded. The times include publication.
+See the [four-CPU comparison](../measurements/processors.md#december-16-cpu-memory-comparison)
+for ten-plot averages and peak memory at 4 GiB and 5 GiB. Each plot
+was a separate file. A grouped job also needs room for assembly.
+
+In a separate comparison on the Core Ultra 7 270K Plus, the SYCL
+executable had 16 logical CPUs available and a 4 GiB worker allowance.
+After one warmup, the earlier build averaged 9.57 s/plot over ten
+plots and the updated build averaged 6.70. Peak process RAM fell
+from 4.02 to 3.77 GiB. Both runs used the CPU alone.
+
+### Time through group publication
+
+The same Core Ultra had all 24 logical CPUs available for two-member
+groups. Both SYCL builds had a **4,540 MiB job limit**, including a
+432 MiB assembly workspace. Each build published the same group twice,
+in opposite test orders. These times include generation, assembly and
+publication. Verification ran separately.
+
+| CPU generator | Threads used | Seconds per published member | Peak process RAM |
+|---|---:|---:|---:|
+| Earlier dense | 8 | 10.14 | 3.86 GiB |
+| Updated dense | 24 | 7.20 | 3.74 GiB |
+
+All four groups matched byte for byte and passed full proof checks.
+The gain came with more threads. At a fixed eight threads, the updated
+layout saved memory with a small time cost in the comparison below.
+
+### Earlier cache and hashing changes
+
+This ten-plot comparison used one CPU worker in the SYCL executable
+on a Core Ultra 7 270K Plus. The dense layout was then
+limited to eight threads. Each run had the same 16 logical CPUs
+available, GPU plotting disabled and one warmup plot excluded.
+The times include publication.
 
 | CPU tables | RAM limit | Threads used | Seconds per plot | Peak process RAM |
 |---|---:|---:|---:|---:|
@@ -94,25 +127,26 @@ and one warmup plot excluded. The times include publication.
 | Dense | 4 GiB | 8 | 8.75 | 4.03 GiB |
 
 The cache and hashing changes reduced time per plot by 7.7% on this
-workstation. The dense layout lets a smaller worker complete the same
-job. The 4 GiB run includes the effect of the smaller thread count.
-The full CLI process used about 27 MiB beyond the worker allowance
-at its peak. No swap use was observed in any of the three runs.
+workstation. The earlier dense run includes the effect of using fewer
+threads. Its full process used about 27 MiB beyond the worker allowance
+at its peak.
 
 ### Group assembly at the same thread count
 
-One two-member group ran twice with eight CPU threads, the same seed
-and collection 7. Both runs used incremental assembly in the SYCL
-executable. The limits here cover the job, including its 432 MiB
-workspace. Each time includes writing the completed group.
+With eight CPU threads, the Core Ultra used less memory with dense
+tables but took longer to publish. Each run used the same two members,
+collection 7 and incremental assembly in the SYCL executable. The job
+limit includes the 432 MiB assembly workspace.
 
 | CPU tables | Job limit | Seconds per published member | Peak process RAM |
 |---|---:|---:|---:|
-| Direct | 5,360 MiB | 8.98 | 4.55 GiB |
-| Dense | 4,540 MiB | 10.13 | 3.86 GiB |
+| Earlier direct | 5,360 MiB | 8.98 | 4.55 GiB |
+| Earlier dense | 4,540 MiB | 10.13 | 3.86 GiB |
+| Updated dense | 4,540 MiB | 10.59 | 3.66 GiB |
+| Updated dense | 4,380 MiB | 10.40 | 3.66 GiB |
 
-The files had identical SHA-256 digests and both passed full proof
-verification. This is one comparison on a RAM filesystem. Larger
+All four files had identical SHA-256 digests and passed full proof
+verification. These are single runs on a RAM filesystem. Larger
 groups and storage devices can change the assembly cost.
 
 ### Earlier memory comparison
@@ -163,18 +197,23 @@ The first prototype reserved a fixed allowance per section. An uneven
 distribution could exhaust one section while others still had spare
 capacity. The shared pool removes that restriction.
 
-In a separate four-thread test, the dense layout ran under a **4 GiB
-process address-space limit** on Linux with `MALLOC_ARENA_MAX=2`.
-It peaked at 3.92 GiB of resident memory and took 18.47 seconds to
-generate, sort and write the file. The SHA-256 matched the same
-reference. All 50 full-proof checks passed in another 28.50 seconds.
-The output file still occupied separate space on the RAM filesystem.
+The updated dense layout completed the same four-thread test under
+a **3,904 MiB process address-space limit** with the default Linux
+allocator. Peak resident memory was 3.55 GiB. Generating, sorting and
+writing took 18.88 seconds. The SHA-256 matched the reference and all
+50 full-proof checks passed in another 28.41 seconds.
 
-With the default Linux allocator, the same test ran out of address
-space under a 4 GiB process limit. It passed at 4,480 MiB, with
-3.93 GiB of peak resident memory and about 4.13 GiB of virtual
-address space. If you set a hard process limit, leave headroom above
-the worker allowance. The ten-plot CLI runs used the default allocator.
+At a **3,876 MiB** process limit, the generator automatically dropped
+to one thread. It used 3.53 GiB of resident memory and took 59.09
+seconds to generate, sort and write. The file still matched the same
+digest and passed all 50 full-proof checks. The extra 28 MiB in the
+first test let the same machine use all four threads.
+
+The earlier dense layout needed an allocator setting to finish under
+a 4 GiB process limit on this machine. The updated generator allocates
+the match indexes together and releases sorted input in sections.
+The file still needs separate space on the RAM filesystem. Allow
+headroom for the full application if you set a hard process limit.
 
 ## What remains to measure
 

@@ -6,6 +6,66 @@ Compare CPU-only runs at the same k, strength, output device and worker count. T
 
 ## Native CPU plotting
 
+### December 16 CPU memory comparison
+
+Use this comparison to decide how much RAM to leave for a CPU worker.
+At k28 strength 2, a **4 GiB** allowance selects dense tables. The
+earlier build could use eight threads at this limit. The updated
+build can use up to 24. At **5 GiB**, both used direct tables on all
+four machines. See [how the tables fit](../development/cpu-memory.md).
+
+Each Linux machine ran the native CUDA executable with **only the CPU
+selected**. Each run published ten individual plots to RAM after one
+excluded warmup. Timing includes writing the files and excludes disk
+latency and multi-member assembly. The thread count is the maximum
+available to the process. The plotter also tried using one thread per
+physical core where applicable.
+
+Each average covers two ten-plot runs per build. The second comparison
+reversed the order. Peak RAM is the highest resident memory of the
+whole process across the two runs. It excludes the files on the RAM
+drive. No swap use was observed in these processes.
+
+#### 4 GiB per worker
+
+| CPU | Logical CPUs | Earlier (s/plot) | Updated (s/plot) | Earlier peak (GiB) | Updated peak (GiB) |
+|---|---:|---:|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | 10.442 | 6.962 | 4.09 | 3.80 |
+| Ryzen 9 5950X | 32 | 14.924 | 11.405 | 4.22 | 3.84 |
+| Ryzen 5 7500X3D | 12 | 13.616 | 12.772 | 3.93 | 3.72 |
+| Ryzen 7 5800X | 16 | 14.365 | 14.106 | 3.98 | 3.75 |
+
+The largest reductions in time were on the two CPUs that could use
+24 threads. On the Core Ultra, the updated runs averaged 7.85 and
+6.07 s/plot, compared with 11.39 and 9.50 previously. These machines
+were shared with other work. The 1.8% change on the 5800X is small
+enough that a different workload could reverse it.
+
+#### 5 GiB per worker
+
+| CPU | Logical CPUs | Earlier (s/plot) | Updated (s/plot) | Earlier peak (GiB) | Updated peak (GiB) |
+|---|---:|---:|---:|---:|---:|
+| Core Ultra 7 270K Plus | 24 | 6.543 | 6.816 | 4.63 | 4.49 |
+| Ryzen 9 5950X | 32 | 11.806 | 11.251 | 4.68 | 4.55 |
+| Ryzen 5 7500X3D | 12 | 11.564 | 11.658 | 4.61 | 4.47 |
+| Ryzen 7 5800X | 16 | 13.150 | 12.781 | 4.63 | 4.51 |
+
+Direct tables used less peak memory on all four CPUs. The 5950X and
+5800X finished faster. The 7500X3D took 0.8% longer. On the Core Ultra
+the first run took 7.12 s/plot against 6.53 previously. The repeat
+took 6.51 against 6.56. Allow for that variation when comparing small
+differences between the two RAM limits.
+
+#### Repeating the comparison
+
+Choose an existing output directory. Run this command, then repeat
+with `5GiB` in the same directory. Check `tables=dense` or
+`tables=direct` and `lanes` in the timing output.
+
+```bash
+xchplot2 bench -d cpu --cpu-workers 1 -k 28 -s 2 -n 10 --warmup 1 --max-host-ram 4GiB --phase-timing on -o /mnt/plots
+```
+
 ### December 13 CPU comparison
 
 Use `--cpu-workers 1` to measure one worker. To see how much a machine

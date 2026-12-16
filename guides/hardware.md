@@ -72,11 +72,11 @@ two workers on a four-core allocation can use two cores each. If RAM is
 tight, the plotter can use fewer threads per plot. Use `--reserve-ram SIZE`
 to leave RAM for other applications.
 
-For k28 at strength 2, **one CPU worker can fit a 4 GiB allowance**.
-It can use up to eight threads at that limit. With more RAM, the faster
-layout needs about 4.62 GiB for four threads or 4.75 GiB for 16. The
-plotter chooses the layout automatically. Leave the RAM limit unset
-unless you need to protect other work.
+For k28 at strength 2, **a 4 GiB worker allowance supports up to
+24 CPU threads**. With more RAM the plotter can skip a packing step.
+That takes about 4.50 GiB for four threads or 4.63 GiB for 16.
+The plotter chooses the layout automatically. Leave the RAM limit
+unset unless you need to protect other work.
 
 The allowance covers the worker. Leave extra room for the OS, group
 assembly, compute pool transfers and files on a RAM drive. A machine

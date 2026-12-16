@@ -51,9 +51,11 @@ single interval in a run is never used as the average.
 
 ## Ten-plot CPU benchmark
 
-For a ten-plot comparison with **4 GiB and 5 GiB** worker limits,
-see [CPU memory measurements](guides/development/cpu-memory.md#ordinary-plotting).
-Those runs used a fixed set of 16 logical CPUs.
+With a **4 GiB** worker limit, k28 strength 2 took **6.96 s/plot** on
+the Core Ultra 7 270K Plus and **11.41 s/plot** on the Ryzen 9 5950X.
+Each figure averages two ten-plot runs with RAM output. See the
+[December 16 comparison of four CPUs at 4 GiB and 5 GiB](guides/measurements/processors.md#december-16-cpu-memory-comparison)
+for earlier timings, peak memory and the command to repeat the test.
 
 The SYCL build’s native C++ CPU plotter ran with GPU plotting off. The one-worker
 column uses the December 13 comparison. The two-worker column shows the

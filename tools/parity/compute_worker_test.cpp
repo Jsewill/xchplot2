@@ -1081,7 +1081,7 @@ void fitted_broker_budget()
     auto const reserve = cpu_task_overhead(28, 2, 1, options.max_task_bytes);
     auto const limit = (uint64_t{4} << 30) + reserve;
     auto const dense = cpu_task_grant(28, 2, 16, limit, reserve);
-    require(dense.cpu_threads == 8 && dense.host_bytes <= limit &&
+    require(dense.cpu_threads == 16 && dense.host_bytes <= limit &&
         dense.host_bytes < worker_cpu_task_bytes(28, 2, 1, options.max_task_bytes, dense.cpu_threads),
         "the CPU worker did not reserve a dense team separately from transport");
     auto const floor = minimum_cpu_task_bytes(28, 2, options.max_task_bytes);

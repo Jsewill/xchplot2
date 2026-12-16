@@ -879,13 +879,22 @@ void native_cpu_fragment_order()
     // Exercise the production bucket geometry without allocating a full
     // k28 member. Most bins are empty, one has a single fragment, and the
     // last spans several linked blocks on both lanes.
-    for (auto k : {18u, 22u, 24u, 28u}) for (bool large : {false, true})
+    using pos2gpu::cpu::Layout;
+    std::vector<Layout> layouts{Layout::low_memory(2)};
+    for (auto k : {18u, 22u, 24u, 28u}) for (bool large : {false, true}) layouts.emplace_back(k, 2, large);
+    for (auto const& layout : layouts)
     {
-        pos2gpu::cpu::Layout layout(k, 2, large);
+        auto const k = layout.k;
         auto const bits = 2 * k - layout.bucket_bits;
         auto const mask = (uint64_t{1} << bits) - 1;
         auto const base = uint64_t(layout.buckets - 1) << bits;
         std::vector<uint64_t> expected{mask};
+        for (unsigned region = 1; region < layout.fragment_regions(); ++region)
+        {
+            auto const boundary = uint64_t(region * layout.buckets / layout.fragment_regions()) << bits;
+            expected.push_back(boundary - 1);
+            expected.push_back(boundary);
+        }
         for (uint64_t i = 0; i < 4096; ++i)
             expected.push_back(base | (i % 17 ? (i * 0x9e3779b97f4a7c15ULL) & mask : mask));
         auto input = [&] {
@@ -902,6 +911,77 @@ void native_cpu_fragment_order()
         streamed.visit(streamed.window_bins(), {}, [&](auto block) { actual.insert(actual.end(), block.begin(), block.end()); });
         require(actual == expected, "CPU fragment windows differ from a full sort");
     }
+}
+void native_cpu_shared_index()
+{
+    using namespace pos2gpu::cpu;
+    namespace tables = pos2gpu::cpu::detail;
+    // Four bins per key. Give several right rows the same target, then
+    // compare ordinary batching with the same input and no query slabs.
+    PlotGroupParams const group(PlotGroupId(std::string(64, 'a')), 20, 2, 0);
+    auto const params = group.get_plot_params_for_index(0);
+    ProofCore proof(params);
+    tables::HashBatch<8> hashes(params.get_plot_id());
+    std::function<void()> const check;
+    tables::Work work(1, check);
+    Layout layout(20, 1);
+    auto probe = [&](bool tight)
+    {
+        tables::RowPool pool(layout);
+        tables::MatchTable<tables::Xs> input(layout);
+        input.append(pool, 0, {0, 1});
+        for (unsigned key = 0; key < 4; ++key)
+        {
+            auto const target = proof.matching_target(1, 1, key);
+            auto const base = (proof.matching_section(0) * 4 + key) << params.get_num_match_target_bits(1);
+            for (uint32_t i = 0; i < 32; ++i) input.append(pool, 0, {uint32_t(base | target), 32 * key + i});
+        }
+        std::vector<tables::RowPool::Slab> reserved;
+        if (tight)
+            while (pool.available()) reserved.push_back(pool.take());
+        struct Matches
+        {
+            std::vector<std::array<uint32_t, 3>> values;
+            void append(tables::RowPool&, unsigned, tables::First row) { values.push_back({row.info, row.lo, row.hi}); }
+            size_t size() const { return values.size(); }
+        } result;
+        tables::match<1>(layout, params, hashes, proof, work, pool, input, result);
+        std::sort(result.values.begin(), result.values.end());
+        return result.values;
+    };
+    auto const normal = probe(false);
+    require(!normal.empty() && normal == probe(true), "low-space CPU probing lost or duplicated matches");
+
+    // Two storage bins share one cache tile. The bin must restore
+    // the seventeenth target bit when reading a packed query.
+    Layout wide(28, 2, true);
+    tables::RowPool pool(wide);
+    const unsigned bins = wide.buckets / 16;
+    tables::MatchTable<tables::Second> queries(wide, bins, 4);
+    const auto available = pool.available();
+    for (auto info : {0x00042u, 0x10042u})
+        queries.append<true>(pool, 0, {info, 11, 0xffffff, 0x0fffffff});
+    std::vector<uint32_t> targets;
+    queries.visit(0, [&](auto rows) {
+        for (auto const& row : rows) targets.push_back(row.info);
+    });
+    require(targets == std::vector<uint32_t>{0x42, 0x10042}, "wide CPU query lost the upper slot bit");
+    // Consumed regions must return their slabs while later queries
+    // remain readable, even after the pool lends the memory again.
+    const uint32_t last = (bins - 1) << 17;
+    queries.append<true>(pool, 1, {last, 22, 0, 0});
+    const auto full = pool.available();
+    queries.release(pool, 0, 1);
+    require(pool.available() > full && queries.size() == 1, "CPU query region retained its storage");
+    auto borrowed = pool.take();
+    targets.clear();
+    queries.visit(bins - 1, [&](auto rows) {
+        for (auto const& row : rows) targets.push_back(row.info);
+    });
+    require(targets == std::vector<uint32_t>{last}, "CPU query release disturbed a later region");
+    queries.reset(pool);
+    pool.release(std::move(borrowed));
+    require(pool.available() == available && queries.size() == 0, "CPU query wave leaked or returned slabs twice");
 }
 void native_cpu_dense_table()
 {
@@ -943,6 +1023,49 @@ void native_cpu_dense_table()
     require(!table.size() && pool.available() == layout.slab_limit() * layout.slab_bytes,
             "dense k28 table held slabs after retiring the final region");
 }
+void native_cpu_dense_match()
+{
+    using namespace pos2gpu::cpu;
+    namespace tables = pos2gpu::cpu::detail;
+    // The first section read on the right becomes the last one on
+    // the left. Only its seven-byte keys survive in the dense pass.
+    PlotGroupParams const group(PlotGroupId(std::string(64, 'b')), 28, 2, 255);
+    auto const params = group.get_plot_params_for_index(76);
+    ProofCore proof(params);
+    tables::HashBatch<8> hashes(params.get_plot_id());
+    auto layout = Layout::low_memory(3);
+    const std::function<void()> check;
+    tables::Work work(layout.lanes, check);
+    const auto section = proof.matching_section(0);
+    auto probe = [&](auto&& output)
+    {
+        tables::RowPool pool(layout);
+        tables::MatchTable<tables::First> input(layout);
+        const auto keys = unsigned(params.get_num_match_keys(2));
+        for (unsigned i = 0; i < 512; ++i)
+        {
+            tables::First left{(section << 26) | (i << 17), i * 173u, 0xffffffu - i};
+            input.append(pool, i % layout.lanes, left);
+            for (unsigned key = 0; key < keys; ++key)
+            {
+                const auto base = (proof.matching_section(section) * keys + key) << params.get_num_match_target_bits(2);
+                const auto target = proof.matching_target(2, tables::meta(left), key);
+                input.append(pool, i % layout.lanes, {base | target, i, 0xabcdefu - key});
+            }
+        }
+        tables::match<2>(layout, params, hashes, proof, work, pool, input, output);
+        std::vector<std::array<uint32_t, 4>> rows;
+        for (unsigned bin = 0; bin < layout.buckets; ++bin)
+            output.visit(bin, [&](auto block) {
+                for (auto const& row : block) rows.push_back({row.info, row.lo, row.hi, row.xbits});
+            });
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    };
+    auto const direct = probe(tables::MatchTable<tables::Second>(layout));
+    require(!direct.empty() && direct == probe(tables::DenseSecondTable(layout)),
+            "dense k28 query waves changed the final section's matches");
+}
 void native_cpu_budget()
 {
     using namespace grow_controller_test;
@@ -976,8 +1099,8 @@ void native_cpu_budget()
         auto const cap = uint64_t{4} << 30;
         Producer dense{large, nullptr, local, args, cap, 0};
         dense.size_cpu(0, cap);
-        require(dense.cpu_grant.lanes == 8 && dense.input_peak(0) == dense.cpu_grant.bytes &&
-                dense.next_peak(0) <= cap && dense.cpu_grant.bytes < cpu_peak(large.params, 8),
+        require(dense.cpu_grant.lanes == 12 && dense.input_peak(0) == dense.cpu_grant.bytes &&
+                dense.next_peak(0) <= cap && dense.cpu_grant.bytes < cpu_peak(large.params, 12),
                 "k28 generation must keep the admitted table layout through prepared and ordinary input");
     }
     auto const requested = identity_from(identity());
@@ -10054,7 +10177,9 @@ int main(int argc, char** argv) try
     bool const farming_audit_only = argc == 2 && std::string(argv[1]) == "--farming-audit-only";
     test_producer_options();
     native_cpu_fragment_order();
+    native_cpu_shared_index();
     native_cpu_dense_table();
+    native_cpu_dense_match();
     native_cpu_budget();
     controller_wakeups();
     test_destination_temporary();

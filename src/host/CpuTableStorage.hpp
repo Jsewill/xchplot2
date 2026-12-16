@@ -80,7 +80,7 @@ public:
     Table(Layout const& layout, uint32_t rows, uint32_t bins, unsigned regions = 1)
         : block_(layout.block), limit_(rows), bins_(bins), lanes_(layout.lanes),
           regions_(regions), region_shift_(std::countr_zero(bins / regions)),
-          per_slab_(layout.slab_bytes / (block_ * sizeof(T))),
+          slab_bytes_(layout.slab_bytes), per_slab_(slab_bytes_ / (block_ * sizeof(T))),
           pages_(layout.slabs(rows, bins, sizeof(T), regions)),
           links_(std::make_unique_for_overwrite<uint32_t[]>(pages_.size() * per_slab_)),
           directory_(size_t(lanes_) * bins), first_(directory_.size()),
@@ -92,15 +92,7 @@ public:
         const auto index = size_t(lane) * bins_ + bin;
         auto& dest = directory_[index];
         const unsigned offset = dest.count & (block_ - 1);
-        if (!offset) [[unlikely]] {
-            auto& run = runs_[lane * regions_ + (bin >> region_shift_)];
-            if (run.next == run.end) refill(pool, run);
-            const auto id = run.next++;
-            if (dest.count) links_[dest.tail] = id;
-            else first_[index] = id;
-            dest.tail = id;
-            dest.cursor = address(id);
-        }
+        if (!offset) [[unlikely]] start_block(pool, lane, bin, index, dest);
 #if defined(__GNUC__) || defined(__clang__)
         // Query bins are revisited frequently. Prefetch inside this block.
         if constexpr (Query) {
@@ -112,24 +104,47 @@ public:
         ++dest.count;
     }
 
+    // Packing produces a whole run for one bin. Copy through the tail
+    // of its current block before allocating any more space.
+    void append(RowPool& pool, unsigned lane, unsigned bin, std::span<const T> rows)
+    {
+        const auto index = size_t(lane) * bins_ + bin;
+        auto& dest = directory_[index];
+        while (!rows.empty()) {
+            const unsigned offset = dest.count & (block_ - 1);
+            if (!offset) start_block(pool, lane, bin, index, dest);
+            const auto count = std::min<size_t>(block_ - offset, rows.size());
+            dest.cursor = std::copy_n(rows.begin(), count, dest.cursor);
+            dest.count += uint32_t(count);
+            rows = rows.subspan(count);
+        }
+    }
+
     void release(RowPool& pool, unsigned first, unsigned end)
     {
-        for (unsigned lane = 0; lane < lanes_; ++lane) {
-            auto* bins = directory_.data() + size_t(lane) * bins_;
-            std::fill(bins + (first << region_shift_), bins + (end << region_shift_), Bin{});
-            for (unsigned region = first; region < end; ++region) {
-                auto& run = runs_[lane * regions_ + region];
-                for (auto id = run.head; id; id = pages_[id - 1].previous)
-                    pool.release(std::move(pages_[id - 1].data));
-                run = {};
-            }
-        }
+        retire(first, end, [&](RowPool::Slab slab) { pool.release(std::move(slab)); });
+    }
+
+    // The matching pool is gone by the time the writer consumes rows.
+    void discard(unsigned first, unsigned end)
+    {
+        retire(first, end, [](RowPool::Slab) {});
     }
 
     void reset(RowPool& pool)
     {
         release(pool, 0, regions_);
         next_page_ = 0;
+    }
+
+    // Count complete blocks, leaving each lane room for one partial
+    // slab and a partial block per bin. A packed row's nominal stride
+    // alone misses the padding at the end of each slab.
+    uint64_t available_rows(uint64_t bytes) const
+    {
+        const auto blocks = (bytes / slab_bytes_) * per_slab_;
+        const auto tails = uint64_t(lanes_) * (regions_ * per_slab_ + bins_);
+        return (blocks - std::min(blocks, tails)) * block_;
     }
 
     uint32_t size() const
@@ -168,6 +183,32 @@ public:
     }
 
 private:
+    template<class F>
+    void retire(unsigned first, unsigned end, F&& release)
+    {
+        for (unsigned lane = 0; lane < lanes_; ++lane) {
+            auto* bins = directory_.data() + size_t(lane) * bins_;
+            std::fill(bins + (first << region_shift_), bins + (end << region_shift_), Bin{});
+            for (unsigned region = first; region < end; ++region) {
+                auto& run = runs_[lane * regions_ + region];
+                for (auto id = run.head; id; id = pages_[id - 1].previous)
+                    release(std::move(pages_[id - 1].data));
+                run = {};
+            }
+        }
+    }
+
+    void start_block(RowPool& pool, unsigned lane, unsigned bin, size_t index, Bin& dest)
+    {
+        auto& run = runs_[lane * regions_ + (bin >> region_shift_)];
+        if (run.next == run.end) refill(pool, run);
+        const auto id = run.next++;
+        if (dest.count) links_[dest.tail] = id;
+        else first_[index] = id;
+        dest.tail = id;
+        dest.cursor = address(id);
+    }
+
     T* address(uint32_t id) const
     {
         auto const& page = pages_[id / per_slab_];
@@ -189,7 +230,7 @@ private:
         run.end = run.next + per_slab_;
     }
 
-    unsigned block_, limit_, bins_, lanes_, regions_, region_shift_, per_slab_;
+    unsigned block_, limit_, bins_, lanes_, regions_, region_shift_, slab_bytes_, per_slab_;
     std::atomic<uint32_t> next_page_{0};
     std::vector<Page> pages_;
     std::unique_ptr<uint32_t[]> links_;
