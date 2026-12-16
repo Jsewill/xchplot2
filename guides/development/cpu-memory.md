@@ -170,6 +170,12 @@ generate, sort and write the file. The SHA-256 matched the same
 reference. All 50 full-proof checks passed in another 28.50 seconds.
 The output file still occupied separate space on the RAM filesystem.
 
+With the default Linux allocator, the same test ran out of address
+space under a 4 GiB process limit. It passed at 4,480 MiB, with
+3.93 GiB of peak resident memory and about 4.13 GiB of virtual
+address space. If you set a hard process limit, leave headroom above
+the worker allowance. The ten-plot CLI runs used the default allocator.
+
 ## What remains to measure
 
 A lower Linux memory requirement makes a full member worth testing on

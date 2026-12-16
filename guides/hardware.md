@@ -81,6 +81,8 @@ unless you need to protect other work.
 The allowance covers the worker. Leave extra room for the OS, group
 assembly, compute pool transfers and files on a RAM drive. A machine
 with 4 GiB of installed RAM will have less than 4 GiB available.
+If a service or container also limits the process, leave room above
+the worker allowance for the runtime and memory allocator.
 [CPU memory requirements and measurements](development/cpu-memory.md)
 
 Before each new plot, a batch worker checks available RAM again. If even
