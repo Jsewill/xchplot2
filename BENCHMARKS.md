@@ -51,6 +51,9 @@ single interval in a run is never used as the average.
 
 ## Ten-plot CPU benchmark
 
+For the newer, shorter comparison of worker memory and plot times,
+see [CPU memory measurements](guides/development/cpu-memory.md#ordinary-plotting).
+
 The SYCL build’s native C++ CPU plotter ran with GPU plotting off. The one-worker
 column uses the latest comparison. The two-worker column shows the
 **combined output rate** when automatic scheduling chose two workers.

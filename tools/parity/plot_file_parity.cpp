@@ -451,6 +451,9 @@ int main()
     // Twelve lanes at k=22 give each right index fewer rows than one input
     // bucket. Repeated tiles must preserve every matching pair and duplicate.
     all_ok = run_one("k22s2", 2, 22, 2, false, 12) && all_ok;
+    // Two keys share each retirement region at strength 3. Retiring after
+    // just the first key would silently drop right-hand matches.
+    all_ok = run_one("k22s3", 2, 22, 3, false, 4) && all_ok;
     all_ok = run_one("raw-k18s2", 1, 18, 2, true) && all_ok;
     all_ok = file_safety(false) && all_ok;
     all_ok = file_safety(true) && all_ok;

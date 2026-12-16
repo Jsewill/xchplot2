@@ -72,6 +72,13 @@ two workers on a four-core allocation can use two cores each. If RAM is
 tight, the plotter can use fewer threads per plot. Use `--reserve-ram SIZE`
 to leave RAM for other applications.
 
+For k28 at strength 2, budget about **4.62 GiB for one four-thread
+CPU worker** or **4.75 GiB for one 16-thread worker**. The CPU plotter
+reuses table memory automatically. You don't need to choose a tier.
+Allow extra room for the operating system, group assembly, any compute
+pool transfers and files stored on a RAM drive.
+[How CPU memory is measured](development/cpu-memory.md)
+
 Before each new plot, a batch worker checks available RAM again. If even
 one thread cannot fit, it waits for memory to return. After five minutes
 without enough RAM and no other CPU plot in progress, the worker retires.

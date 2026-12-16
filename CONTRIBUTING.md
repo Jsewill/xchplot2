@@ -235,7 +235,7 @@ Keep SYCL headers and runtime dependencies out of the native CUDA build.
 | Fill or replot drives | `GroupPlotter`, `GroupFarmReplotSources`, `GroupFarmMigration` | Space, replacement readiness and retirement order |
 | Resume after interruption | `GroupFarmState`, `GroupFile`, `BatchManifest` | Identity, ownership, durable checkpoints and missing drives |
 | Distribute work | `ComputeSession`, `ComputePool`, `ComputeWorker` | Membership, leases, resource grants and worker loss |
-| Generate members on CPU | `CpuTables`, `CpuPlotMemory` | Memory limits and agreement with the CPU reference |
+| Generate members on CPU | `CpuTables`, `CpuTableStorage`, `CpuPlotMemory` | Memory limits and agreement with the CPU reference |
 | Generate members on GPU | `GroupGpu`, `GpuPipeline`, `GpuBufferPool` and kernels in `src/gpu/` | Tier selection, device limits and buffer reuse |
 | Publish and verify files | `BatchPlotter`, `PlotFileWriterParallel` and [directory verification](tools/xchplot2/verify_directory.hpp) | Writer queues, file visibility and proof checks |
 | Report job state | `GroupDashboard`, `GroupDashboardFeed`, `GroupDashboardWeb` | Live and attached views, waiting states and missing telemetry |
@@ -259,6 +259,10 @@ the number of in-flight plots and prevent early buffer reuse.
 The user-facing tier models are in [hardware requirements](guides/hardware.md#memory-requirements).
 Measured throughput and memory use are in
 [BENCHMARKS.md](BENCHMARKS.md).
+
+For work on constrained devices, see the [mobile design proposal](guides/development/mobile.md)
+and [CPU memory study](guides/development/cpu-memory.md). Both distinguish
+experiments from behavior in the installed plotter.
 
 ## CI workflows
 

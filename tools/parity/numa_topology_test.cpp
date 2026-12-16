@@ -8,7 +8,7 @@
 // produce, which is precisely the shape no single-socket dev box can generate.
 
 #include "host/NumaTopology.hpp"
-#include "host/CpuPlotTuning.hpp"
+#include "host/CpuTableStorage.hpp"
 #include "host/CpuWorkerPlan.hpp"
 #include "host/BatchWorkerRates.hpp"
 
@@ -134,23 +134,38 @@ int main()
 
     {
         using namespace pos2gpu::cpu;
-        // The last lane consumes the short final run, then wraps to the
-        // first two ranges. Reusing the table must release every claim.
-        BlockRun runs[3];
-        constexpr unsigned capacity = 3 * BlockRun::length + 5;
+        // Skew every row into one region and one lane. A region is a
+        // retirement boundary, not an independent limit on its row count.
+        Layout layout(18, 3);
+        detail::RowPool pool(layout);
+        auto const available = pool.available();
+        detail::Table<uint64_t> table(layout, layout.n, layout.storage_bins, Layout::regions);
         for (unsigned lane : {2u, 0u}) {
-            BlockRun::reset(runs, capacity, 1024);
-            bool seen[capacity]{};
-            for (unsigned i = 0; i < capacity; ++i) {
-                const auto block = runs[lane].take(runs);
-                if (block >= capacity || seen[block]) return 1;
-                seen[block] = true;
-            }
-            bool rejected = false;
-            try { runs[lane].take(runs); }
-            catch (std::length_error const&) { rejected = true; }
-            all_ok = check(rejected, "tables: a busy lane can claim every block exactly once") && all_ok;
+            for (unsigned i = 0; i < layout.n; ++i) table.append(pool, lane, 0, i);
+            unsigned count = 0;
+            table.visit(0, [&](auto block) {
+                for (auto value : block) if (value != count++) all_ok = false;
+            });
+            all_ok = check(count == layout.n && table.size() == count && pool.available() < available,
+                           "tables: one lane can borrow all the blocks it needs") && all_ok;
+            table.reset(pool);
+            all_ok = check(!table.size() && pool.available() == available,
+                           "tables: reset returns every slab") && all_ok;
         }
+        table.append(pool, 0, 0, 55);
+        table.append(pool, 2, layout.storage_bins - 1, 77);
+        table.release(pool, 0, 1);
+        all_ok = check(!table.size(0) && table.size() == 1 && pool.available() == available - layout.slab_bytes,
+                       "tables: retiring one region preserves other rows and their storage") && all_ok;
+        table.reset(pool);
+        std::vector<detail::RowPool::Slab> slabs;
+        for (size_t i = 0; i < layout.slab_limit(); ++i) slabs.push_back(pool.take());
+        bool rejected = false;
+        try { pool.take(); } catch (std::length_error const&) { rejected = true; }
+        all_ok = check(rejected && !pool.available(), "tables: enforce the shared row budget") && all_ok;
+        pool.release(std::move(slabs.back()));
+        all_ok = check(pool.available() == layout.slab_bytes && pool.take() && !pool.available(),
+                       "tables: reuse returned storage at the limit") && all_ok;
     }
 
     {
@@ -168,6 +183,10 @@ int main()
             automatic_workers(28, 32, false, false) == 4 && automatic_workers(22, 16, false, false) == 4 &&
             automatic_workers(28, 16, true, false) == 1 && automatic_workers(28, 16, true, true) == 4,
             "workers: reserve lanes for k28 tables without changing mixed CPU/GPU policy") && all_ok;
+        auto const budget = worker_peak(28, 4, 2);
+        all_ok = check(budget <= (uint64_t{5} << 30) && worker_grant(28, 2, 4, budget).first == 4 &&
+                       worker_grant(28, 2, 4, budget - 1).first < 4,
+                       "workers: admit a four-thread k28 member under 5 GiB and trim a smaller grant") && all_ok;
         Layout normal(28, 12);
         normal.pages = TablePages::prefer_large;
         auto const grant = normal.peak_bytes();
@@ -236,8 +255,9 @@ int main()
             auto rows = table_rows<unsigned>(8192, policy);
             rows[0] = 11;
             rows[8191] = 31;
+            auto const mapped = rows.get_deleter().bytes;
             all_ok = check(rows[0] == 11 && rows[8191] == 31 &&
-                           (policy != TablePages::system) == bool(rows.get_deleter().bytes),
+                           (mapped ? mapped == 8192 * sizeof(unsigned) : policy == TablePages::system),
                            "pages: mapped and fallback rows retain their own allocation lifetime") && all_ok;
         }
     }

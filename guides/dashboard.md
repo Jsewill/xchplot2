@@ -341,6 +341,31 @@ a later plot fails. Exit status is 0 for completion, 1 for argument errors,
 2 for an exception, 3 for per-plot failures, or 4 for unfinished work.
 `-q` and `-v` are mutually exclusive.
 
+## Check a fill from a phone
+
+If you already use SSH to reach the plotting machine, open an SSH session
+from your Android phone or iPhone. Sign in as the account running the job.
+Run this on the **plotting machine**, replacing the path with any connected
+directory in the job.
+
+```bash
+xchplot2 status /mnt/farm/disk1
+```
+
+Check the saved member count, published files and suggested next action.
+For a live view, turn the phone sideways and run
+`xchplot2 status /mnt/farm/disk1 --tui`. Press **q** to close the observer.
+The original fill keeps running. If the terminal is too narrow, repeat the
+first command for a fresh report.
+
+To pause or resume, follow [the saved job controls](manage-a-fill.md#pause-drain-or-resume-work).
+Check the scope before resuming. An idle job can start with default settings.
+
+The phone needs no xchplot2 installation or compute pool membership.
+If you already have a private file share, you can also
+[view a read-only page](#watch-in-a-browser) from a browser that can open
+files on the share. The page contains drive paths and worker names.
+
 ## Watch in a browser
 
 ```bash

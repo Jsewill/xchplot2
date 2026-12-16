@@ -8,6 +8,8 @@
 [default.extend-words]
 # AMD ROCm "Heterogeneous System Architecture" runtime.
 HSA = "HSA"
+# Arm's Immortalis mobile GPU family.
+Immortalis = "Immortalis"
 # SYCL kernel range / index types: nd_range, nd_item.
 nd = "nd"
 # CUDA half-precision intrinsics: __hge ("greater-or-equal"),

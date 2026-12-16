@@ -323,14 +323,17 @@ template<class T> std::unique_ptr<T[], TableRowDelete<T>> table_rows(size_t coun
 #ifdef MADV_HUGEPAGE
     if (pages == TablePages::prefer_large) advice = MADV_HUGEPAGE;
 #endif
-    if (advice) {
-        if (count > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
+    // Slabs are also returned before the output is sorted. Do not
+    // leave gigabytes of dead rows in the allocator's per-thread caches.
+    static const long page = ::sysconf(_SC_PAGESIZE);
+    if (count > SIZE_MAX / sizeof(T)) throw std::bad_array_new_length();
+    if (page > 0 && count * sizeof(T) % page == 0) {
         size_t const bytes = count * sizeof(T);
         // A private mapping keeps the advice out of allocator arenas and
         // neighboring objects. Table rows remain first-touched by their lanes.
         void* region = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (region != MAP_FAILED) {
-            if (::madvise(region, bytes, advice) == 0)
+            if (!advice || ::madvise(region, bytes, advice) == 0)
                 return {::new (region) T[count], TableRowDelete<T>{bytes}};
             ::munmap(region, bytes);
         }

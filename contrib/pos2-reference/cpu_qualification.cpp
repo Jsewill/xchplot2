@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -52,7 +53,23 @@ try {
     auto const started = Clock::now();
     auto generated = started;
     {
-        PlotData plot{pos2gpu::cpu::generate(group.get_plot_params_for_index(0), threads, required)};
+        // Use the same sorted windows as the production writer. Keeping a
+        // whole uncompressed member alongside growing chunk vectors can
+        // otherwise exceed the grant after generation has finished.
+        auto buckets = pos2gpu::cpu::generate_buckets(group.get_plot_params_for_index(0), threads, required);
+        const auto bits = k + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
+        const auto bins = buckets.window_bins(uint64_t{1} << bits);
+        ChunkedProofFragments plot;
+        plot.proof_fragments_chunks.resize(PlotGroupFile::getChunkCountForK(k));
+        buckets.visit(bins, {}, [&](std::span<const uint64_t> window) {
+            // Each window contains only complete chunks.
+            while (!window.empty()) {
+                auto const index = window.front() >> bits;
+                auto const end = std::lower_bound(window.begin(), window.end(), (index + 1) << bits);
+                plot.proof_fragments_chunks.at(index).assign(window.begin(), end);
+                window = window.subspan(size_t(end - window.begin()));
+            }
+        });
         generated = Clock::now();
         PlotGroupFile::writeData(temporary.path, plot, group, PlotGroupFile::PROOFS_PER_CHUNK_BITS, memo);
         temporary.sync_and_close();
