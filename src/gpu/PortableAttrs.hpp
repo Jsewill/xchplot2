@@ -14,6 +14,10 @@
   #define POS2_DEVICE_INLINE      __device__ __forceinline__
   #define POS2_HOST_DEVICE_INLINE __host__ __device__ __forceinline__
   #define POS2_HOST_DEVICE        __host__ __device__
+#elif defined(_MSC_VER) && !defined(__clang__)
+  #define POS2_DEVICE_INLINE      __forceinline
+  #define POS2_HOST_DEVICE_INLINE __forceinline
+  #define POS2_HOST_DEVICE
 #else
   #define POS2_DEVICE_INLINE      inline __attribute__((always_inline))
   #define POS2_HOST_DEVICE_INLINE inline __attribute__((always_inline))

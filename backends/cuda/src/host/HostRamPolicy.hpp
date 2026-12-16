@@ -85,6 +85,8 @@ struct HostRamSpillInputs {
     int baseline_slots = 0;
     size_t pending = SIZE_MAX;
     GpuDrainTiming const* timing = nullptr;
+    // An unsplit packed batch may reuse retired T1 metadata for a single writer.
+    bool can_share_metadata = false;
 };
 
 struct HostRamSpillPlan {
@@ -102,6 +104,7 @@ struct HostRamSpillPlan {
     bool mmap_h_t2_xbits = false;
 
     int pinned_slots = 0;        // selected output slot count
+    bool share_writer_slot = false;
 
     uint64_t resident      = 0;  // modelled unswappable peak under this plan
     uint64_t reclaimable   = 0;  // of which file-backed mmap (add for RSS)

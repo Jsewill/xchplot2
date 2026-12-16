@@ -145,12 +145,13 @@ public:
     // Initializes the device runtime, but allocates no generation tables.
     static GpuProducerPreflight preflight(int k, int strength, GpuProducerOptions const& = {});
     // Ordered modes that can become the first fit as available VRAM changes.
+    // A tier can have distinct memory layouts with different device and host floors.
     static std::vector<GpuProducerPreflight> preflight_tiers(int k, int strength, GpuProducerOptions const&);
     // Raw and compact output slots available under a grant, without driver sizing queries.
     static unsigned worker_budget_class(int k, int strength, GpuProducerPreflight const&, uint64_t room);
     // Rebind cached and future scratch to this grant. False requires a new
     // producer because persistent device buffers must be dropped or acquired.
-    bool apply_device_budget(uint64_t room);
+    bool apply_device_budget(uint64_t room, GpuProducerPreflight const& profile);
     // After a streaming admission refusal, an automatic producer can select
     // a lower tier. The caller must admit its host peak before generating.
     bool use_lower_streaming_tier(uint64_t available);

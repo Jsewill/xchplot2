@@ -2,7 +2,8 @@
 // run_gpu_pipeline(). Their sizes are fixed for the plot parameters.
 // A published member's host slot can be reused by the next transfer.
 //
-// The pool has seven cap-wide uint32 columns (1,040 MiB each at k=28).
+// The full pool has seven uint32 columns. At k28 a five-column pool
+// can retire match inputs a section at a time. Only d_storage shrinks.
 //   d_storage      — three columns for packed Xs, match keys, xbits or metadata.
 //   d_pair_a       — two columns for unsorted metadata, then T3 fragments.
 //   d_pair_b       — two columns for radix outputs, sorted T1 metadata or final fragments.
@@ -72,6 +73,7 @@ struct GpuBufferPool {
     // Queries backend sort scratch using the current device queue. This may
     // initialize its runtime/context, but allocates no pool or pinned tables.
     static Sizing sizing(int k, bool testnet = false, int strength = 2);
+    static Sizing sizing_for_budget(int k, bool testnet, int strength, uint64_t available);
     // Checks device capacity and allocates the persistent device tables.
     // T1 match columns and pinned output slots are allocated on first use.
     GpuBufferPool(int k, int strength, bool testnet, uint64_t max_device_bytes = 0);
@@ -198,61 +200,16 @@ bool windows_opencl_memory(std::array<uint8_t, 8> const& luid, unsigned mask, si
 // separate Windows HIP adapter counter is unavailable.
 std::optional<size_t> worker_gpu_headroom(int device_ordinal, size_t resident = 0, bool permit_runtime_only = false);
 
-// VRAM the picker holds back beyond a path's model peak, shared by the pool
-// gate and the streaming tier picker.
-//
-// This is NOT an accounting number. Earlier measurements (bench's watchdog,
-// each held to its own floor with no two-phase scratch) exceeded
-// its model by at most 28 MiB:
-//
-//   pool 10468 -> 10476 (+8)     plain   7290 -> 7304 (+14)
-//   compact 5200 -> 5228 (+28)   minimal 3456 -> 3463 (+7)
-//   tiny 1100 -> 1094 (-6)       pinned  1150 -> 1112 (-38)
-//
-// What the margin actually buys is tolerance for *other tenants* on the card —
-// a compositor, a browser, a second plotter — taking VRAM after the pick. 128
-// MiB leaves ~100 MiB for that. That is right for a headless plotting rig and
-// thin for a GPU also driving a desktop: raise it with --vram-margin
-// if you share the card. (Idle drift on a desktop RTX 4090 measured 31 MiB over
-// 40 s, for calibration.)
-//
-// It was 512 MiB, which double-counted the CUDA context. free_bytes comes from
-// cudaMemGetInfo, and query_device_memory constructs the SYCL queue *before*
-// calling it, so the ~390 MiB context is already excluded from free — the margin
-// was reserving it a second time. The watchdog's `peak` is baseline-relative
-// (memory consumed after the pick), which is the quantity that has to fit inside
-// free; sizing the margin against the *process* peak instead was the error. It
-// cost every card 512 MiB of capability: an 8 GB card was denied `plain`, which
-// consumes 7304 MiB and fits with ~290 MiB to spare, and demoted to compact.
+// Both admission paths reserve headroom for driver overhead and other
+// workloads. The queue is created before reading free VRAM, so the
+// device context is already accounted for.
 size_t vram_safety_margin();
 
-// Upper bound on streaming-pipeline peak device VRAM at given k.
-//
-// IMPORTANT for anyone re-anchoring these: the streaming-stats trace
-// (--gpu-trace on) only sees allocations that go through s_malloc.
-// It is NOT the true device peak. Raw sycl::malloc_device allocations — the
-// T2/T3 two-phase candidate scratch was one, to the tune of 3128 MiB — are
-// invisible to it, and calibrating an anchor against a blind instrument is
-// exactly how the ladder came to under-predict every non-tiny tier by ~3 GB
-// and OOM every 4-11 GB NVIDIA card. Validate against the driver's own
-// accounting (`bench`, which runs the VramWatchdog), not the trace.
-//
-// The driver context is already excluded from free VRAM at admission.
-//
-// streaming_peak_bytes: compact tier (anchored at 5200 MB at k=28).
-//   Serves ~6 GiB cards and up.
-// streaming_plain_peak_bytes: plain tier (anchored at 7290 MB at k=28,
-//   pre-park pipeline — saves ~400 ms/plot over compact via fewer PCIe
-//   round-trips, at the cost of the higher peak). Serves ~8 GiB and up.
-// streaming_minimal_peak_bytes: 3456 MiB at k28 before the safety
-//   margin and any additional sort workspace. On a 4 GiB GPU the
-//   choice depends on how much memory remains after context creation.
-// streaming_tiny_peak_bytes: tiny tier (anchored at 1100 MB at k=28 — the
-//   header said 1500 long after the code moved to 1100). Layers further cuts
-//   on top of minimal: tighter match staging, aggressive park-to-host of the
-//   full Xs and intermediate streams, smaller per-tile sort scratch. Serves
-//   ~2 GiB cards and up, and is the FLOOR of the auto-pick ladder.
-// Tier floors scale with match capacity and include the strength-specific offset tables.
+// Peaks for the regular streaming layouts. Use streaming_plan() in
+// ResidentSizing.hpp for admission so the smaller k28 layout can be
+// selected when needed. The allocation trace misses driver reservations
+// and independent allocations. Validate both layouts against the driver's
+// free-memory delta with bench --check-vram on.
 enum class StreamingTier;
 size_t streaming_tier_peak_bytes(int k, StreamingTier tier, int strength = 2);
 StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free);
@@ -260,35 +217,22 @@ size_t streaming_peak_bytes(int k, int strength = 2);
 size_t streaming_plain_peak_bytes(int k, int strength = 2);
 size_t streaming_minimal_peak_bytes(int k, int strength = 2);
 size_t streaming_tiny_peak_bytes(int k, int strength = 2);
-// streaming_pinned_peak_bytes: pinned tier — replaces the in-VRAM T1 sort
-// gather with a streaming-partition + per-bucket-sort flow that keeps d_t1_meta
-// host-resident.
-//
-// It is NOT a sub-Tiny tier and must not be used as one: measured at k=28 it
-// peaks at 1128 MB against Tiny's 1118 MB — the same footprint, not smaller —
-// so it cannot serve as the fallback below Tiny, and the auto ladder still
-// floors at Tiny. What it IS, on that measurement, is a peer of Tiny that runs
-// a few percent faster, reachable as `--tier pinned` / `<id>:pinned`.
-//
-// Its anchor said 2200 MB until 2026-07-12 — twice its real peak. That number
-// was never measured at k=28: it was extrapolated from k=26, then re-derived as
-// a ratio against Tiny's *old* anchor, which was itself ~3x Tiny's real peak.
-// The bench watchdog cannot catch this class of error (it only fires when the
-// true peak EXCEEDS the declaration); over-declaring just quietly costs the user
-// card capability. Re-derive from the watchdog's true peak, never from a ratio.
+// Pinned is an explicit alternative to Tiny. The packed k28 layouts
+// use the same workspace for both.
 size_t streaming_pinned_peak_bytes(int k, int strength = 2);
 
 // ---------------------------------------------------------------------------
 // Host memory. The tier ladder above bounds VRAM; these bound the other side.
 // ---------------------------------------------------------------------------
 
-// Peak HOST memory a streaming tier needs at given k, including the pinned
+// Regular streaming layout at the requested k, including the pinned
 // staging buffers, the CUDA/SYCL runtime, and the file writer's heap.
 //
 // The original peak RSS measurements and fixed allowances are in
 // GpuBufferPool.cpp. The runtime adjusts those estimates for the writer
 // ring, scratch and reuse of retired tables. Compare the resulting
 // grant with available host RAM separately from the VRAM check.
+// Packed k28 uses the Plain allowance plus resident::staging_bytes().
 //
 // Modelled as cap(k) * bytes_per_entry + a fixed term, because every host
 // buffer is a whole table: cap = 2^k + 2^(k-6), so one u64 array over it is

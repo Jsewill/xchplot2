@@ -2,6 +2,7 @@
 #include "gpu/CudaDeviceList.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/PoolSizing.hpp"
+#include "host/ResidentSizing.hpp"
 #include "host/HostMemory.hpp"
 #include "host/VramBudget.hpp"
 
@@ -50,12 +51,15 @@ int main(int argc, char** argv)
         std::printf("backend=cuda\nmemory_kind=%s\ntotal_bytes=%zu\nfree_bytes=%zu\nmargin_bytes=%zu\n",
                     gpu.host_unified_memory ? "shared" : "dedicated", memory.total_bytes,
                     memory.free_bytes, pos2gpu::vram_safety_margin());
-        using pos2gpu::StreamingTier;
-        std::printf("tiny=%zu\nminimal=%zu\ncompact=%zu\nplain=%zu\n",
-                    size_t(pos2gpu::streaming_base_peak_bytes(28, StreamingTier::Tiny)),
-                    size_t(pos2gpu::streaming_base_peak_bytes(28, StreamingTier::Minimal)),
-                    size_t(pos2gpu::streaming_base_peak_bytes(28, StreamingTier::Compact)),
-                    size_t(pos2gpu::streaming_base_peak_bytes(28, StreamingTier::Plain)));
+        auto report = [](char const* name, pos2gpu::StreamingTier tier) {
+            auto const layout = pos2gpu::streaming_plan(28, tier, 2, 0);
+            std::printf("%s=%zu\n", name, size_t(layout.peak));
+            if (layout.workspace) std::printf("packed_%s=1\n", name);
+        };
+        report("tiny", pos2gpu::StreamingTier::Tiny);
+        report("minimal", pos2gpu::StreamingTier::Minimal);
+        report("compact", pos2gpu::StreamingTier::Compact);
+        report("plain", pos2gpu::StreamingTier::Plain);
         // HostRamPolicy: Compact uses SpillBuffer; Minimal uses file mappings.
         // Tiny can reduce drain slots, but cannot spill its GPU-visible host data.
         std::printf("spill_tiers=minimal,compact\n");

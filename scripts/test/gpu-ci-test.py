@@ -61,6 +61,9 @@ rejects(parse, text.replace("memory_kind=dedicated", "memory_kind=invalid"), "cu
 rejects(parse, text, "hip")
 rejects(parse, "backend=cuda\ntotal_bytes=0\n", "cuda")
 rejects(parse, text + "unknown=1\n", "cuda")
+assert parse(text + "packed_tiny=1\n", "cuda")["packed_tiny"] == 1
+rejects(parse, text + "packed_tiny=2\n", "cuda")
+rejects(parse, text + "packed_unknown=1\n", "cuda")
 rejects(parse, text.replace("spill_tiers=tiny,pinned,minimal,compact", "spill_tiers=plain"), "cuda")
 native_text = ("backend=cuda\nmemory_kind=dedicated\nspill_tiers=minimal,compact\n"
                f"total_bytes={8192*MIB}\nfree_bytes={7900*MIB}\nmargin_bytes={256*MIB}\n"
@@ -368,13 +371,19 @@ with tempfile.TemporaryDirectory(prefix="xchplot2 runtime ") as directory:
     assert (root / "ctest.xml").is_file() and not (build / "CMakePresets.json").exists()
 
     boundary = Path(__file__).with_name("vram-tiers.py")
+    required_mib = runpy.run_path(str(boundary))["required_mib"]
+    assert required_mib("tier needs 1091567617 bytes including margin, only 1 bytes available", "tiny") == 1042
+    assert required_mib("tiny: needs 144703488 bytes of VRAM", "tiny") == 138
+    assert required_mib("tier needs 100 bytes of host RAM", "tiny") is None
     for options in ([], ["--archive-runtime"], ["--archive-runtime", "--implementation", "cuda"]):
         def run_boundary(command, *, stdout, stderr, env):
             assert command[0].samefile(binary) and command[1] == "bench"
             assert command[command.index("--config") + 1] == os.devnull
             assert env.get(key) == (value if options else os.environ.get(key)) and os.environ.get(key) != value
-            reject = command[command.index("--max-vram") + 1] == "137M"
-            floor = b"tiny: needs 144703488 bytes of VRAM\n" if "cuda" in options else b"including the VRAM buffer\n"
+            margin = 256 if "cuda" in options else 128
+            assert command[command.index("--vram-margin") + 1] == f"{margin}M"
+            reject = command[command.index("--max-vram") + 1] == f"{margin + 9}M"
+            floor = b"tiny: needs 278921216 bytes of VRAM\n" if "cuda" in options else b"including the VRAM buffer\n"
             stdout.write(floor if reject else b"[batch:gpu0] vram: peak 100 MiB\n")
             return subprocess.CompletedProcess(command, int(reject))
         with patch.object(sys, "argv", [str(boundary), str(binary), "0", "--logs", str(root), *options, "tiny:10"]), \
@@ -501,7 +510,12 @@ if kind == "batch":
             sys.exit(1)
     tier = sys.argv[sys.argv.index("--tier") + 1]
     print(f"streaming tier: {tier} (")
-    print("-> disk")
+    if (failure == "correctness" and row[0] == "28" and "--max-host-ram" in sys.argv
+            and sys.argv[sys.argv.index("--max-host-ram") + 1] == "min"):
+        assert "--no-auto-spill" in sys.argv and "--temp-dir" not in sys.argv
+        print("sharing the T1 metadata buffer with the output writer")
+    else:
+        print("-> disk")
     k, strength, index, meta, format, group_id, memo, directory, name = Path(sys.argv[2]).read_text().split()
     assert format in ("gplot-v2", "raw-v2") and directory == "."
     params = [k, group_id, strength, index, meta, memo]
@@ -589,6 +603,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
         logs = root / failure
         backend = "opencl" if failure == "opencl" else "cuda"
         fixture = text.replace("backend=cuda", "backend=hip" if failure == "invalid" else f"backend={backend}")
+        if failure == "correctness":
+            fixture += "".join(f"packed_{tier}=1\n" for tier in ci["TIERS"])
         if failure == "capacity":
             fixture = fixture.replace(f"free_bytes={7900 * MIB}", f"free_bytes={500 * MIB}")
         if failure.startswith("shared-"):
@@ -661,7 +677,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             references = sum(call[0] == "test" or (call[0] == "batch" and "--cpu-workers" in call) for call in calls)
             assert references == len(vectors) + len(mixed_shapes) - 1 + 2 * len(standalone)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
-            tier_runs = 9 * len(vectors)  # Five tiers, four with a spill case.
+            tier_runs = 9 * len(vectors)  # Five tiers, four with a minimum-RAM case.
             device_batches = sum(call[0] == "batch" and "--cpu-workers" not in call for call in calls)
             host_cap_checks = int(suite in ("quick", "correctness"))
             assert sum(sample["stage"] == "tiny-host-budget" for sample in samples) == host_cap_checks
@@ -682,8 +698,9 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
                 assert "group_handoff" not in summary
             for vector in summary["vectors"]:
                 prefix = "" if vector["name"] == "baseline" else vector["name"] + "-"
+                extra = "-shared" if failure == "correctness" and vector["k"] == 28 else "-disk"
                 labels = {prefix + tier + suffix for tier in ci["TIERS"]
-                          for suffix in (("", "-disk") if tier in info["spill_tiers"] else ("",))}
+                          for suffix in (("", extra) if tier in info["spill_tiers"] else ("",))}
                 assert vector["status"] == "passed" and set(vector["full_proofs_validated"]) == labels
                 assert set(vector["full_proofs_validated"].values()) == {2}
                 params = [str(vector["k"]), vector["group_id"], str(vector["strength"]),

@@ -7,6 +7,7 @@
 #include "gpu/SyclBackend.hpp"
 #include "gpu/GpuDeviceList.hpp"
 #include "host/GpuBufferPool.hpp"
+#include "host/ResidentSizing.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/HostGuard.hpp"
 #include "host/HostPinnedPool.hpp"
@@ -138,23 +139,26 @@ struct FreePinned
 using PinnedU64 = std::unique_ptr<uint64_t, FreePinned<uint64_t, pos2gpu::streaming_free_pinned_uint64>>;
 using PinnedU32 = std::unique_ptr<uint32_t, FreePinned<uint32_t, pos2gpu::streaming_free_pinned_uint32>>;
 
-uint64_t device_peak(int k, int strength, std::string_view tier)
+pos2gpu::StreamingTier stream_tier(std::string_view name)
 {
-    if (tier == "plain") return pos2gpu::streaming_plain_peak_bytes(k, strength);
-    if (tier == "compact") return pos2gpu::streaming_peak_bytes(k, strength);
-    if (tier == "minimal") return pos2gpu::streaming_minimal_peak_bytes(k, strength);
-    if (tier == "tiny") return pos2gpu::streaming_tiny_peak_bytes(k, strength);
-    return pos2gpu::streaming_pinned_peak_bytes(k, strength);
+    using enum pos2gpu::StreamingTier;
+    if (name == "plain") return Plain;
+    if (name == "compact") return Compact;
+    if (name == "minimal") return Minimal;
+    if (name == "tiny") return Tiny;
+    if (name == "pinned") return Pinned;
+    throw std::invalid_argument("Unknown streaming tier");
 }
 
 std::string_view fitting_streaming_tier(int k, int strength, uint64_t room, uint64_t margin,
-                                       std::string_view after = {})
+                                       std::string_view start = {})
 {
-    bool eligible = after.empty();
+    bool eligible = start.empty();
     for (std::string_view tier : {"plain", "compact", "minimal", "tiny"})
     {
-        if (eligible && pos2gpu::vram_fits(room, device_peak(k, strength, tier), margin)) return tier;
-        if (tier == after) eligible = true;
+        // The same tier may still fit with a smaller k28 layout.
+        if (tier == start) eligible = true;
+        if (eligible && pos2gpu::vram_fits(room, pos2gpu::streaming_plan(k, stream_tier(tier), strength, room).peak, margin)) return tier;
     }
     return {};
 }
@@ -164,10 +168,11 @@ bool share_tiny_tables(int k, sycl::queue const& queue)
     return k == 28 && pos2gpu::sycl_backend::supports_host_partition(queue.get_device(), k);
 }
 
-uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capacity, sycl::queue const& queue)
+uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capacity, sycl::queue const& queue, bool packed)
 {
     uint64_t baseline;
     if (tier == "pool" || tier == "plain") baseline = pos2gpu::streaming_plain_host_bytes(k);
+    else if (packed) baseline = pos2gpu::streaming_plain_host_bytes(k) + pos2gpu::resident::staging_bytes(stream_tier(tier));
     else if (tier == "compact") baseline = pos2gpu::streaming_compact_host_bytes(k);
     else if (tier == "minimal")
     {
@@ -225,6 +230,7 @@ struct GpuProducer::Impl
     GpuProducerOptions options;
     uint64_t capacity;
     uint64_t twophase_budget_bytes = 0, base_device_floor = 0;
+    size_t packed_workspace = 0;
     unsigned initial_device_modes = 0;
     pos2gpu::GpuMatchPlan match;
     bool profile = false;
@@ -371,7 +377,9 @@ struct GpuProducer::Impl
             auto const tier = fitting_streaming_tier(k, strength, memory.free_bytes, margin);
             selected = tier.empty() ? "tiny" : tier;
         }
-        auto const required = device_peak(k, strength, selected);
+        auto const layout = pos2gpu::streaming_plan(k, stream_tier(selected), strength, memory.free_bytes);
+        packed_workspace = layout.workspace;
+        auto const required = layout.peak;
         if (!pos2gpu::vram_fits(memory.free_bytes, required, margin))
             throw pos2gpu::InsufficientVramError(selected + " tier needs " +
                 pos2gpu::fmt_alloc_bytes(pos2gpu::vram_peak_with_margin(required, margin)) +
@@ -563,11 +571,12 @@ struct GpuProducer::Impl
         pos2gpu::StreamingPinnedScratch result{};
         result.pool = &host_pool;
         result.max_device_bytes = base_device_floor + twophase_budget_bytes;
+        result.packed_workspace_bytes = packed_workspace;
         result.twophase_budget_bytes = twophase_budget_bytes;
         result.plain_mode = selected == "plain";
         result.tiny_mode = selected == "tiny" || selected == "pinned";
         result.pinned_mode = selected == "pinned";
-        result.reuse_tiny_metadata = result.tiny_mode && share_tiny_tables(k, *queue);
+        result.reuse_tiny_metadata = result.tiny_mode && (packed_workspace || share_tiny_tables(k, *queue));
         if (selected == "minimal" || result.tiny_mode)
         {
             result.t2_tile_count = 8;
@@ -576,19 +585,21 @@ struct GpuProducer::Impl
         if (!result.plain_mode)
         {
             if (!meta) meta.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
-            if (selected != "minimal") {
+            bool const packed_compact = packed_workspace && selected == "compact";
+            bool const separate_keys = selected != "minimal" && !packed_compact;
+            if (separate_keys) {
                 if (!keys) keys.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
                 if (!xbits) xbits.reset(pos2gpu::streaming_alloc_pinned_uint32(capacity));
             }
-            if (!result.reuse_tiny_metadata && !t3) {
+            if (!packed_compact && !result.reuse_tiny_metadata && !t3) {
                 auto const entries = selected == "compact" ? pos2gpu::compact_t3_park_entries(capacity) : capacity;
                 t3.get_deleter().bytes = entries * sizeof(uint64_t);
                 t3.reset(pos2gpu::streaming_alloc_pinned_uint64(entries));
             }
             if (result.tiny_mode && !t2_meta)
                 t2_meta.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
-            if (!meta || (selected != "minimal" && (!keys || !xbits)) ||
-                (!result.reuse_tiny_metadata && !t3) || (result.tiny_mode && !t2_meta))
+            if (!meta || (separate_keys && (!keys || !xbits)) ||
+                (!packed_compact && !result.reuse_tiny_metadata && !t3) || (result.tiny_mode && !t2_meta))
                 throw std::runtime_error("GPU growth pinned scratch allocation failed");
             result.h_meta = meta.get();
             result.h_keys_merged = keys.get();
@@ -671,15 +682,24 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     };
     if (options.tier == "auto" || options.tier == "pool")
     {
-        auto const sizing = pos2gpu::GpuBufferPool::sizing(k, false, strength);
-        append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes);
+        auto offer = [&](uint64_t budget) {
+            auto const sizing = pos2gpu::GpuBufferPool::sizing_for_budget(k, false, strength, budget);
+            append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes);
+        };
+        offer(room);
+        if (!current && k == 28) offer(0);
         if (current && !result.empty()) return result;
     }
     for (auto tier : {"plain", "compact", "minimal", "tiny", "pinned"})
         if (options.tier == tier || (options.tier == "auto" && std::string_view(tier) != "pinned"))
         {
-            auto const host = host_peak(k, strength, tier, capacity, pos2gpu::sycl_backend::queue());
-            append(tier, device_peak(k, strength, tier), std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)));
+            auto offer = [&](uint64_t budget) {
+                auto const layout = pos2gpu::streaming_plan(k, stream_tier(tier), strength, budget);
+                auto const host = host_peak(k, strength, tier, capacity, pos2gpu::sycl_backend::queue(), layout.workspace != 0);
+                append(tier, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)));
+            };
+            offer(room);
+            if (!current && k == 28) offer(0);
             if (current && !result.empty()) break;
         }
     return result;
@@ -705,10 +725,11 @@ unsigned GpuProducer::worker_budget_class(int k, int, GpuProducerPreflight const
                         profile.device_bytes, room, true, true, true);
 }
 
-bool GpuProducer::apply_device_budget(uint64_t room)
+bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const& profile)
 {
     auto& p = *impl_;
-    if (room < p.base_device_floor) return false;
+    if (p.selected != profile.tier || p.base_device_floor != profile.device_bytes || room < p.base_device_floor)
+        return false;
     auto const modes = device_modes(p.k, p.capacity, p.selected, p.match.match_bytes, p.match.staged_bytes,
         p.base_device_floor, room,
         p.options.member_overlap, p.options.compact_transfer, p.options.preserve_match_scratch);
@@ -745,7 +766,9 @@ bool GpuProducer::use_lower_streaming_tier(uint64_t available)
     p.release(p.xbits);
     p.release(p.t3);
     p.release(p.t2_meta);
-    auto const peak = device_peak(p.k, p.strength, tier);
+    auto const layout = pos2gpu::streaming_plan(p.k, stream_tier(tier), p.strength, available);
+    auto const peak = layout.peak;
+    p.packed_workspace = layout.workspace;
     auto const scratch = pos2gpu::vram_scratch_budget(available, peak, margin);
     pos2gpu::sycl_backend::set_twophase_budget(*p.queue, scratch);
     p.check_backend_result();
@@ -772,7 +795,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
         return planned;
     }
     // Include the complete single-output tier model as well as any larger retained allocation.
-    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue), planned);
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue, impl_->packed_workspace != 0), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
@@ -781,7 +804,7 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
-    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue);
+    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue, impl_->packed_workspace != 0);
     // Plain and Compact leave the final sort on the GPU. The tiled tiers
     // hand off their resident T3 table. Neither needs a raw writer slot.
     if (impl_->selected == "plain" || impl_->selected == "compact" || impl_->selected == "minimal" ||

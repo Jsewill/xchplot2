@@ -72,6 +72,21 @@ pos2gpu::HostRamSpillInputs base(std::uint64_t budget, bool compact = true)
 int main()
 {
     {
+        auto in = base(kCompactNeed - 3 * kTable8, false);
+        in.can_share_metadata = true;
+        auto const single = pos2gpu::plan_host_ram_spill(in, true);
+        check(single.meets_budget && single.pinned_slots == 1 && single.share_writer_slot &&
+              !single.disk_extent && single.resident == in.budget,
+              "packed: the last slot can share the retired metadata table");
+        --in.budget;
+        check(!pos2gpu::plan_host_ram_spill(in, true).meets_budget, "packed: one byte below the shared floor");
+        in.forced_slots = true;
+        in.pinned_slots = 2;
+        auto const pair = pos2gpu::plan_host_ram_spill(in, true);
+        check(!pair.meets_budget && !pair.share_writer_slot && pair.resident == kCompactNeed - kTable8,
+              "packed: two forced slots keep their own storage");
+    }
+    {
         auto input = base(kCompactNeed - 1);
         auto const p = pos2gpu::plan_host_ram_spill(input, false);
         pos2gpu::GpuDrainTiming delayed;

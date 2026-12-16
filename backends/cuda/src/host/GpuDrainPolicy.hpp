@@ -93,6 +93,14 @@ Plan choose_gpu_drain_layout(Inputs const& in, uint64_t temp_space, unsigned tab
             plan.drain_freed = uint64_t(std::max(0, in.baseline_slots - slots)) * slot_bytes;
             auto const base = in.host_required - std::min(in.host_required, plan.drain_freed);
             plan.resident = base - std::min(base, plan.spilled_bytes);
+            if (in.can_share_metadata && slots == 1 && !plan.spilled_bytes) {
+                auto const shared = plan.resident - std::min(plan.resident, slot_bytes);
+                floor = std::min(floor, shared);
+                if (!in.budget || in.budget < plan.resident) {
+                    plan.share_writer_slot = true;
+                    plan.resident = shared;
+                }
+            }
             floor = std::min(floor, plan.resident);
             plan.meets_budget = !in.budget || plan.resident <= in.budget;
             uint64_t const excess = !in.budget ? plan.resident :

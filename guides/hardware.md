@@ -219,8 +219,8 @@ pipeline checks other placements on the selected GPUs.
 
 At k=28, automatic selection tries the persistent pool, then Plain, Compact,
 Minimal, and Tiny. On SYCL you can also request Pinned explicitly. It uses the same
-partitioning and matching code as Tiny. At k28 strength 2 its declared VRAM
-requirement is 50 MiB higher. That can leave less memory for optional matching scratch.
+partitioning and matching code as Tiny. Both need the same amount of VRAM
+in the packed layout below.
 The owning driver supplies free VRAM after context creation. A missing
 reading or insufficient `peak + buffer` causes refusal before allocation.
 
@@ -241,10 +241,10 @@ stopped. In a shell loop over collections, append `|| break` to the plot command
 to stop at the first failure.
 
 The pool reuses table storage across stages. Its minimum depends on the
-GPU backend, sort workspace and plot strength. At k28 strength 2, the
-tested Linux Arc B580 and RX 6700 XT could use it at 7,441 MiB including
-the default margin. Additional free memory can go to matching or overlapping
-work. [GPU measurements](measurements/gpus.md#reusing-gpu-memory-across-stages)
+GPU backend, sort workspace and plot strength. When the usual seven
+columns do not fit, a k28 pool can use five. With more room, the wider
+layout can overlap work and use extra matching buffers.
+[Timings with a VRAM limit](measurements/gpus.md#december-16-packed-k28-matching)
 
 At k28, Pool, Plain and Compact on discrete Intel (Level Zero) and AMD
 (HIP) GPUs can keep an extra 1,040 MiB column in VRAM to sort related
@@ -277,34 +277,35 @@ See the [integrated Intel limitation](troubleshooting.md#troubleshoot-a-gpu) bef
 or unverified GPU memory supports admission and throughput benchmarking.
 The SYCL CPU test worker uses host RAM for admission and skips peak sampling.
 
-Use **free** GPU memory after context creation. These k28 strength 2
-figures include the default margin in the columns marked *Required*.
-Higher strengths and the GPU sort workspace can raise the requirement.
+Use **free VRAM after context creation**. These k28 strength 2 figures
+include the default buffer (128 MiB on SYCL, 256 MiB on native CUDA).
+They round up to a whole MiB. They are limits for one worker, not
+recommended card sizes. Other applications, higher strengths and different
+sort implementations can raise the requirement.
 
-| Tier | SYCL base | Required (+128 MiB) | Native CUDA base | Required (+256 MiB) |
-|---|---:|---:|---:|---:|
-| Plain | 7,290 MiB | 7,418 MiB | 7,290 MiB | 7,546 MiB |
-| Compact | 5,201 MiB | 5,329 MiB | 5,201 MiB | 5,457 MiB |
-| Minimal | 3,456 MiB | 3,584 MiB | 3,381 MiB | 3,637 MiB |
-| Tiny | 1,100 MiB | 1,228 MiB | 1,064 MiB | 1,320 MiB |
-| Pinned (manual) | 1,150 MiB | 1,278 MiB | — | — |
+| Tier | SYCL, discrete AMD or Intel | SYCL, NVIDIA | Native CUDA |
+|---|---:|---:|---:|
+| Pool | 5,393 MiB | 5,397 MiB | 5,525 MiB |
+| Plain | 5,393 MiB | 5,397 MiB | 5,525 MiB |
+| Compact | 4,646 MiB | 4,650 MiB | 4,778 MiB |
+| Minimal | 3,122 MiB | 3,122 MiB | 3,250 MiB |
+| Tiny | 1,042 MiB | 1,042 MiB | 1,170 MiB |
+| Pinned (manual) | 1,042 MiB | 1,042 MiB | — |
 
-See the [SYCL](../src/host/VramBudget.hpp) and
+The table uses the packed layout on one discrete GPU with HIP, Level Zero
+or CUDA. It reflects the sort workspaces on the RX 6700 XT, Arc B580
+and RTX 3070. OpenCL, integrated GPUs and a pipeline split across devices
+use the regular layout. On SYCL its k28 Tiny floor is 1,228 MiB with the
+default buffer. See the [SYCL](../src/host/VramBudget.hpp) and
 [native CUDA](../backends/cuda/src/host/VramBudget.hpp) allocation models
-or [compare measured results](../BENCHMARKS.md).
+and the [packed workspace calculation](../src/host/ResidentSizing.hpp).
 
-On a 4 GiB GPU, leave the tier on automatic. With enough free memory
-after driver startup, k28 can now use Minimal. If other applications
-occupy too much VRAM, xchplot2 can still use Tiny when host RAM permits.
-[How xchplot2 reduces GPU memory use](development/gpu-memory.md)
+On a 4 GiB GPU, leave the tier on automatic. If the driver and other
+applications leave enough free memory, k28 can use Minimal. Tiny can work
+with less VRAM if you have enough host RAM. A larger GPU can use more
+memory for speed. [How the layouts work](development/gpu-memory.md)
 
-These values round up to whole MiB. Compact includes a counter and match
-index in addition to the 5,200 MiB of table storage. The selected backend's
-sort workspace can raise the minimum. After reserving that space and the
-buffer, xchplot2 can use spare VRAM for faster matching and sorting. A
-peak measured on a larger card can exceed what the tier needs to start.
-
-For k28 in the Pool tier, xchplot2 times two ways to match rows in tables
+In the wider k28 Pool layout, xchplot2 times two ways to match rows in tables
 2 and 3 while producing the first member. Each table keeps its faster method
 for that GPU and strength. When scratch is tight, the matcher can process
 the rows directly. Use `--phase-timing on` to see each table's preference.
@@ -329,6 +330,18 @@ For boundary tests and the limits of software caps, see
 [CONTRIBUTING.md](development/ci.md#gpu-ci).
 
 ## Use host RAM and disk spill
+
+**Packed k28 layouts.** When VRAM is tight, Compact keeps 2,080 MiB of
+working tables in host RAM, Minimal keeps 4,160 MiB, and Tiny and Pinned
+keep 6,240 MiB. These tables must stay accessible to the GPU. With a tight
+host budget, a single output slot can reuse a table after its last reader.
+We verified single-member batches with host limits of 4 GiB for Compact,
+6 GiB for Minimal and 8 GiB for Tiny and Pinned. Allow additional memory
+for your OS, other workers and group assembly. If both RAM and VRAM are
+tight, try freeing VRAM first so a higher tier can keep more on the GPU.
+
+**Regular layouts.** The spill options below apply when the wider
+tables fit in VRAM.
 
 **Native CUDA.** Plain and Tiny can spill output buffers. Tiny needs its
 GPU-visible host tables in RAM. Compact can also spill cold metadata and

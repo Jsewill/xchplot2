@@ -123,6 +123,19 @@ void test_tier_gating()
     check_eq(reuse.resident + 3 * kTable8, kMinNeed - 2 * kTable8, "minimal: reuse frees three tables");
     auto const bounded = pos2gpu::plan_host_ram_spill(shared, 0, false);
     check_eq(bounded.resident, reuse.resident, "minimal: reuse works without scratch space");
+    shared.resident_tables = true;
+    shared.budget = reuse.resident - kTable8;
+    auto const single = pos2gpu::plan_host_ram_spill(shared);
+    check(single.meets_budget && single.pinned_slots == 1 && single.share_writer_slot &&
+          !single.tables.any() && single.resident == shared.budget,
+          "packed minimal: one writer can share retired metadata");
+    --shared.budget;
+    check(!pos2gpu::plan_host_ram_spill(shared).meets_budget, "packed minimal: one byte below the shared floor");
+    shared.pinned_slots = 2;
+    shared.forced_slots = true;
+    auto const separate = pos2gpu::plan_host_ram_spill(shared);
+    check(!separate.meets_budget && !separate.share_writer_slot && separate.resident == reuse.resident + kTable8,
+          "packed minimal: two forced slots keep their own storage");
 
     // Tiny: h_t1_meta + h_t3 + h_t2_meta + h_t2_xbits. NOT h_frags — tiny
     // aliases the rotating D2H slots as device-visible working memory, so the
@@ -136,6 +149,11 @@ void test_tier_gating()
     auto tiny = tiny_at(0);
     tiny.shared_t3 = true;
     tiny.host_required -= pos2gpu::streaming_table_reuse_bytes(kCap, true);
+    auto packed = tiny;
+    packed.resident_tables = true;
+    auto const pinned = pos2gpu::plan_host_ram_spill(packed);
+    check(!pinned.spilled_bytes && pinned.share_writer_slot && !pinned.tables.any(),
+          "packed tiny: keep mapped tables resident, allow writer slot reuse");
     auto const shared_tiny = pos2gpu::plan_host_ram_spill(tiny);
     check(shared_tiny.share_writer_slot && shared_tiny.tables.h_t2_xbits &&
           !shared_tiny.tables.h_t3 && !shared_tiny.tables.h_t1_meta && !shared_tiny.tables.h_t2_meta,

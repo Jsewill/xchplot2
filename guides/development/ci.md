@@ -209,8 +209,8 @@ runners.
 | Suite | When | Checks |
 | --- | --- | --- |
 | `quick` | Branch pushes and manual runs | CTest cases for the selected backend, then k=18 CPU byte parity and 100 full-proof challenges for every tier and disk-spill variant |
-| `correctness` | Manual runs on a shared GPU | CTest cases for the selected backend, then k=28 CPU byte parity and full proofs for every tier and spill variant, with the production VRAM caps |
-| `vram` | Daily, 04:17 UTC; manual | Quick CTest tests, three k=28 plots at each tier's budget, rejection 1 MiB below it, then k=28 CPU byte parity and full proofs for every tier and spill variant |
+| `correctness` | Manual runs on a shared GPU | CTest cases for the selected backend, then k=28 CPU byte parity and full proofs for every tier and supported minimum-RAM variant, with the production VRAM caps |
+| `vram` | Daily, 04:17 UTC; manual | Quick CTest tests, three k=28 plots at each tier's budget, rejection 1 MiB below it, then k=28 CPU byte parity and full proofs for every tier and supported minimum-RAM variant |
 | `physical` | Sunday, 07:47 UTC; manual | Actual 2/4/6/8 GiB capacity, every k=28 tier that fits, plus three uncapped auto-tier plots with full-proof verification |
 
 `quick` and `correctness` record device-wide memory measurements as diagnostics.
@@ -256,9 +256,12 @@ with `"backend":"cuda"` to test native CUDA. Omit `build` for SYCL.
 Remove old `ref` fields and replace any `"ref":"cuda-only"` with
 `"build":"cuda"` before enabling the runners.
 
-The SYCL build tests five tiers and four disk variants. Native CUDA tests
-four tiers, Compact's spill engine, and Minimal's file mappings; native Tiny
-cannot spill its GPU-visible host tables.
+SYCL tests five streaming tiers and native CUDA tests four. At the packed
+k28 VRAM floor, Compact, Minimal, Tiny and SYCL Pinned must also pass with
+`--max-host-ram min` and one shared output slot. The runner checks the
+writer actually reused a table. The regular layouts still exercise disk
+spill on the smaller vectors, including native Compact spill and Minimal
+file mappings. Native Tiny keeps its GPU-visible tables in RAM.
 
 Provide Linux x64 self-hosted runners with these additional labels:
 

@@ -27,6 +27,7 @@
 #include "gpu/MetalMemory.hpp"
 #endif
 #include "host/PoolSizing.hpp"
+#include "host/ResidentSizing.hpp"
 #include "host/VramBudget.hpp"
 #include "host/VramProbe.hpp"  // validate_sysman_reading — Level Zero probe sanity
 
@@ -139,6 +140,25 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
     return result;
 }
 
+resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available, bool prefer_packed)
+{
+    auto const wide = streaming_tier_peak_bytes(k, tier, strength);
+    auto const margin = vram_safety_margin();
+    if (k != 28 || (!prefer_packed && vram_fits(available, wide, margin))) return {wide};
+    if (!supports_indexed_match_sort(sycl_backend::queue().get_device())) return {wide};
+    auto const sort = resident::whole_table(tier) ? GpuBufferPool::sizing(k, false, strength).sort_scratch_bytes : 0;
+    return resident::plan(k, tier, strength, wide, available, margin, sort, true, prefer_packed);
+}
+
+GpuBufferPool::Sizing GpuBufferPool::sizing_for_budget(int k, bool testnet, int strength, uint64_t available)
+{
+    auto result = sizing(k, testnet, strength);
+    if (k == 28 && !vram_fits(available, result.device_bytes(), vram_safety_margin()) &&
+        supports_indexed_match_sort(sycl_backend::queue().get_device()))
+        size_resident_pool(result, strength);
+    return result;
+}
+
 GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_device_bytes)
     : k(k_), strength(strength_), testnet(testnet_)
 {
@@ -168,7 +188,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
     // --max-vram, the knob for rehearsing a smaller card, had no
     // effect here at all.
     {
-        size_t const required_device =
+        size_t required_device =
             storage_bytes + pair_a_bytes + pair_b_bytes + sort_scratch_bytes + sizeof(uint64_t);
         // Shares vram_safety_margin() with the streaming picker; the two used to
         // disagree (256 here, 128 there) for no reason anyone recorded.
@@ -191,6 +211,10 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t max_
         size_t const total_b = cap ? std::min<uint64_t>(mem.total_bytes, cap) : mem.total_bytes;
         size_t free_b = std::min(mem.free_bytes, total_b);
         if (max_device_bytes) free_b = std::min<uint64_t>(free_b, max_device_bytes);
+        if (k == 28 && !vram_fits(free_b, required_device, margin) && supports_indexed_match_sort(q.get_device())) {
+            size_resident_pool(*this, strength);
+            required_device = storage_bytes + pair_a_bytes + pair_b_bytes + sort_scratch_bytes + sizeof(uint64_t);
+        }
         if (!vram_fits(free_b, required_device, margin)) {
             auto const needed = vram_peak_with_margin(required_device, margin);
             std::string message = "SYCL pool for k=" + std::to_string(k) + " strength=" +
@@ -996,7 +1020,7 @@ size_t streaming_peak_bytes(int k, int strength)
 StreamingTier automatic_streaming_tier(int k, int strength, uint64_t free)
 {
     return first_fitting_streaming_tier([&](StreamingTier tier) {
-        return vram_fits(free, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin());
+        return vram_fits(free, streaming_plan(k, tier, strength, free).peak, vram_safety_margin());
     });
 }
 

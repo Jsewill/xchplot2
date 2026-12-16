@@ -11,6 +11,11 @@ includes transfer, group assembly and the wait for the destination drive.
 See the [December 15 grouped plotting results](guides/measurements/gpus.md#december-15-grouped-plotting)
 for ten-member comparisons and multi-group `fill` timings.
 
+For GPUs sharing memory with other applications, see the
+[December 16 tests with VRAM limits](guides/measurements/gpus.md#december-16-packed-k28-matching).
+Those tests compare two builds under the same limit. The table below
+shows performance without a user-imposed limit.
+
 ## Single-GPU plotting
 
 The table uses the latest runs from the December 13 development builds, including

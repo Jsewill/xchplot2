@@ -114,6 +114,8 @@ GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOpti
         int const plain = k == 18 ? 12 : k == 20 ? 44 : 72;
         if ((options.tier == "auto" || options.tier == "pool") && available >= (uint64_t(pool)<<20))
             return {"pool", (12ull<<20) + extra, (16ull<<20) + extra, uint64_t(pool)<<20,"gpu"};
+        if (k == 18 && (options.tier == "auto" || options.tier == "plain") && available >= (28ull<<20))
+            return {"plain", (22ull<<20) + extra, (26ull<<20) + extra, 28ull<<20,"gpu"};
         if ((options.tier == "auto" || options.tier == "plain") && available >= (uint64_t(plain)<<20))
             return {"plain", (20ull<<20) + extra, (24ull<<20) + extra, uint64_t(plain)<<20,"gpu"};
         throw pos2gpu::InsufficientVramError("injected device headroom below selected tier");
@@ -135,6 +137,8 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int streng
     uint64_t const plain = uint64_t(k == 18 ? 12 : k == 20 ? 44 : 72)<<20;
     std::vector<GpuProducerPreflight> result;
     if (options.tier=="auto" || options.tier=="pool") result.push_back({"pool",(12ull<<20) + extra,(16ull<<20) + extra,pool,"gpu"});
+    if (k == 18 && (options.tier=="auto" || options.tier=="plain"))
+        result.push_back({"plain",(22ull<<20) + extra,(26ull<<20) + extra,28ull<<20,"gpu"});
     if (options.tier=="auto" || options.tier=="plain") result.push_back({"plain",(20ull<<20) + extra,(24ull<<20) + extra,plain,"gpu"});
     return result;
 }
@@ -144,11 +148,12 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const { return (12ul
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const { return (12ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
 unsigned GpuProducer::worker_budget_class(int, int, GpuProducerPreflight const& profile, uint64_t room)
 { return worker_gpu_test::shared_load && profile.tier=="pool" && room>=profile.device_bytes+(20ull<<20); }
-bool GpuProducer::apply_device_budget(uint64_t room)
+bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const& profile)
 {
     using namespace worker_gpu_test;
     if (!shared_load) return true;
-    uint64_t const floor=uint64_t(impl_->k == 18 ? (active_tier=="pool"?40:12) : (active_tier=="pool"?56:44))<<20;
+    uint64_t const floor=uint64_t(resident_mib.load() + 2 - (fast_buffers ? 10 : 0)) << 20;
+    if (active_tier != profile.tier || profile.device_bytes != floor) return false;
     bool const next=active_tier=="pool" && room>=floor+(20ull<<20);
     if (room<floor || next!=fast_buffers) return false;
     auto const allowed=room-floor-(next?10ull<<20:0);
@@ -643,6 +648,23 @@ inline void shared_capacity()
     generate(18);
     require(active_tier == "plain", "failed to use initial small tier");
     auto lower = worker.local_generation_offer(18, 2, 1);
+    // No other tier or optional buffer threshold changes from 32 to 24.
+    // The packed layout must still reprice the lease and replace the producer.
+    auto const initial_setups = setups.load();
+    usable_mib = 24;
+    require(eventually([&] {
+        auto const current = worker.local_generation_offer(18, 2, 1);
+        return current.demand.slots && current.demand.host_bytes + (2ull << 20) == lower.demand.host_bytes;
+    }), "smaller layout in the same tier did not update host demand");
+    generate(18);
+    require(active_tier == "plain" && setups > initial_setups && resident_mib == 10,
+            "same-tier layout change reused the larger allocation");
+    usable_mib = 32;
+    require(eventually([&] {
+        return worker.local_generation_offer(18, 2, 1).demand.host_bytes == lower.demand.host_bytes;
+    }), "restored memory did not recover the wider layout");
+    generate(18);
+    require(active_tier == "plain" && resident_mib == 26, "same-tier upgrade retained the smaller layout");
     usable_mib = 64;
     require(eventually(
                 [&]

@@ -7,6 +7,58 @@ problem worse.
 
 ## What works today
 
+Both the SYCL and native CUDA plotters can now keep a k28 member
+inside a smaller VRAM allowance. A worker chooses the layout when it
+reserves memory. Two offers can have the same tier and different
+requirements. On a budget change the worker checks both the tier and
+its allocation size before reusing a producer.
+
+The following layouts apply to one discrete GPU using CUDA, HIP or
+Level Zero. They preserve the member format. The regular layout remains
+available when it fits, including cases where it can spill tables to disk.
+Split pipelines, integrated devices, OpenCL and the experimental Metal
+backend do not use these kernels.
+
+### Pool, Plain and Compact
+
+A k28 column of 32-bit values occupies 1,040 MiB including row headroom.
+The reduced Pool and Plain layouts use five columns in place of seven.
+Each section has two readers. After its last use, its space can hold the
+next table. The order 0 → 2 → 1 → 3 → 0 keeps section zero intact until the
+wraparound match.
+
+The high four bits of a key determine its bin. Store the next eight in
+the unused byte above the 56-bit metadata and the final 16 in a separate
+column. Keep the X-bits in aligned 32-bit words. This lets the GPU
+reconstruct exact keys, including duplicate keys with distinct values.
+Compact stages a section at a time and temporarily borrows part of the
+metadata allocation for the first radix sort.
+
+### Minimal, Tiny and Pinned
+
+Split a table into 16 bands. Each of 32 producers writes a run in each
+band. The left side of a match can be read directly. The right side needs
+only its own band sorted. The last stage sorts fragments within each band
+and joins the bands in key order, eliminating a separate merge. Minimal
+keeps one table in VRAM. Tiny and Pinned keep both working tables in RAM.
+
+A bounded reserve holds rows that exceed one run's capacity. Other runs
+in the same bin can take those rows. If the bin or reserve is exhausted,
+generation fails before publishing an incomplete member. This is still a
+limit for extremely uneven inputs.
+
+The [sizing code](../../src/host/ResidentSizing.hpp) accounts for the
+index, sorting workspace, reserve and scatter counters. Both backends
+use the same [whole-table](../../src/host/ResidentMatch.hpp) and
+[banded](../../src/host/BandedMatch.hpp) layouts. For streaming batches
+with a tight RAM budget, the writer can borrow retired metadata. The
+next member must wait until the writer releases that slot.
+
+See the [measurements with VRAM caps](../measurements/gpus.md#december-16-packed-k28-matching)
+and [memory requirements](../hardware.md#memory-requirements).
+
+### Regular layouts
+
 At k28, Minimal splits the matching and sorting work into smaller
 pieces. In SYCL, the second match runs in at least 16 passes. The last
 match processes four ranges of keys per pair of sections, loading the
@@ -47,6 +99,12 @@ and safety margins. They are **not measured requirements**. Use the
 | Pinned (SYCL) | Measure with Tiny | Reduce page-locked host memory and transfer costs |
 
 ## What to try
+
+The original proposal below also guides future experiments. Compare
+the packed and wider paths where both fit. The packed kernels currently
+use fixed band widths. It remains worth testing intermediate widths
+and asynchronous transfers, especially on slower PCIe links. A physical
+low-memory card and a supported Apple GPU still need separate measurements.
 
 1. **Store only the bits the next operation needs.** A sorted bucket
    supplies part of a match key. Test shorter keys in aligned columns.

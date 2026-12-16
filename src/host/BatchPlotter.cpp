@@ -13,6 +13,7 @@
 #include "host/CpuPlotter.hpp"
 #include "host/CpuWorkerPlan.hpp"
 #include "host/GpuBufferPool.hpp"
+#include "host/ResidentSizing.hpp"
 #include "host/VramBudget.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/GpuDrainTrial.hpp"
@@ -1284,7 +1285,7 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
     return {};
 }
 
-HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, size_t writer_window)
+HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, size_t writer_window, bool packed = false)
 {
     HostRamSpillInputs inputs;
     inputs.host_required = streaming_tier_host_bytes(k, strength, tier);
@@ -1295,7 +1296,12 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
     inputs.tier_tiny = tier == StreamingTier::Tiny || tier == StreamingTier::Pinned;
     inputs.tier_streams = tier != StreamingTier::Plain;
     inputs.tier_tiled_gather = tier == StreamingTier::Minimal || inputs.tier_tiny;
-    if (inputs.tier_tiled_gather && k == 28 &&
+    if (packed) {
+        inputs.resident_tables = true;
+        inputs.host_required = streaming_plain_host_bytes(k) + writer_window + resident::staging_bytes(tier);
+        inputs.shared_t3 = inputs.tier_tiny;
+        inputs.reuse_fragment_storage = tier == StreamingTier::Minimal;
+    } else if (inputs.tier_tiled_gather && k == 28 &&
         sycl_backend::supports_host_partition(sycl_backend::queue().get_device(), k)) {
         // Minimal borrows T3 for the temporary and merged keys and
         // X-bits, then merges in retired metadata. Tiny and Pinned
@@ -1312,13 +1318,25 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
     return inputs;
 }
 
-StreamingTier batch_streaming_tier(int k, int strength, DeviceMemInfo const& memory, uint64_t worker_ram, bool allow_disk)
+resident::Plan batch_layout(int k, int strength, StreamingTier tier, uint64_t room, uint64_t host_budget)
 {
-    if (!memory.shared_bytes) return automatic_streaming_tier(k, strength, memory.free_bytes);
+    return batch_streaming_plan(k, tier, strength, room, host_budget, [&](bool packed, bool disk) {
+        auto const host = tier_host_inputs(k, strength, tier, GpuWriterWindow::bytes_for(k, tier), packed);
+        return plan_host_ram_spill(host, disk).resident;
+    });
+}
+
+StreamingTier batch_streaming_tier(int k, int strength, DeviceMemInfo const& memory,
+                                   uint64_t worker_ram, bool allow_disk)
+{
     return first_fitting_streaming_tier([&](StreamingTier tier) {
-        auto const host = tier_host_inputs(k, strength, tier, GpuWriterWindow::bytes_for(k, tier));
-        auto const device = memory.device_budget(worker_ram, plan_host_ram_spill(host, allow_disk).resident);
-        return vram_fits(device, streaming_tier_peak_bytes(k, tier, strength), vram_safety_margin());
+        auto const layout = batch_layout(k, strength, tier, memory.free_bytes, worker_ram);
+        if (!vram_fits(memory.free_bytes, layout.peak, vram_safety_margin())) return false;
+        if (!memory.shared_bytes && !layout.workspace) return true;
+        auto const host = tier_host_inputs(k, strength, tier, GpuWriterWindow::bytes_for(k, tier), layout.workspace != 0);
+        auto const minimum = plan_host_ram_spill(host, allow_disk).resident;
+        if (minimum > worker_ram) return false;
+        return vram_fits(memory.device_budget(worker_ram, minimum), layout.peak, vram_safety_margin());
     });
 }
 
@@ -1808,12 +1826,15 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             auto to_gib = [](size_t b) { return b / double(1ULL << 30); };
 
             using Tier = StreamingTier;
-            auto const auto_tier = batch_streaming_tier(pool_k, pool_strength, mem, worker_ram,
+            uint64_t const host_cap = opts.has_max_host_ram ? std::min(opts.max_host_ram, worker_ram) : worker_ram;
+            auto const auto_tier = batch_streaming_tier(pool_k, pool_strength, mem, host_cap ? host_cap : worker_ram,
                                                         opts.has_max_host_ram || opts.auto_host_ram_spill);
             auto const tier = requested_tier.value_or(auto_tier);
             writer_window_bytes = GpuWriterWindow::bytes_for(pool_k, tier);
 
-            size_t const required = streaming_tier_peak_bytes(pool_k, tier, pool_strength);
+            auto const layout = batch_layout(pool_k, pool_strength, tier, mem.free_bytes, host_cap);
+            stream_scratch.packed_workspace_bytes = layout.workspace;
+            size_t const required = layout.peak;
             auto const usable_host = mem.host_budget(worker_ram, vram_peak_with_margin(required, margin));
             if (!usable_host) throw InsufficientHostMemoryError(log_prefix + " no unified RAM left for host staging after reserving the GPU tier");
             auto const budget_limit = std::min<uint64_t>(opts.max_host_ram, usable_host);
@@ -1831,23 +1852,20 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 throw e;
             }
 
-            // Host RAM. Everything above sized the DEVICE peak; this is the
-            // other half of the budget, and it moves the OPPOSITE way — see
-            // the measured table in GpuBufferPool.hpp. A card small enough to
-            // need Tiny usually sits in a box that can least afford Tiny's
-            // 19.6 GiB of host staging, so weighing only VRAM is how a 14 GiB
-            // machine ends up inviting the OOM killer instead of being told no.
-            //
-            // These are estimates. host_pinned_reserve_check() at each
-            // allocation is the mechanism that actually keeps the host alive;
-            // this exists to fail before the setup cost rather than during it.
-            auto const configured_host_need = [&](Tier which) {
-                auto const pin = tier_host_inputs(pool_k, pool_strength, which,
-                                                  GpuWriterWindow::bytes_for(pool_k, which));
+            // The packed and wide layouts of the same tier can have different
+            // host requirements. Use the admitted layout for both the worker
+            // and its diagnostics, including comparisons with other tiers.
+            auto const inputs_for = [&](Tier which) {
+                auto const plan = which == tier ? layout :
+                    batch_layout(pool_k, pool_strength, which, mem.free_bytes, host_cap);
+                return tier_host_inputs(pool_k, pool_strength, which, GpuWriterWindow::bytes_for(pool_k, which),
+                                        plan.workspace != 0);
+            };
+            auto const configured_host_need = [](HostRamSpillInputs const& pin) {
                 return host_bytes_with_drain_slots(pin.host_required, pin.cap_entries, pin.baseline_slots, pin.pinned_slots);
             };
-            uint64_t const host_required = configured_host_need(tier);
-            auto host_inputs = tier_host_inputs(pool_k, pool_strength, tier, writer_window_bytes);
+            auto host_inputs = inputs_for(tier);
+            uint64_t const host_required = configured_host_need(host_inputs);
             stream_scratch.reuse_fragment_storage = host_inputs.reuse_fragment_storage;
             stream_scratch.reuse_tiny_metadata = host_inputs.shared_t3;
             host_inputs.budget = opts.has_max_host_ram && opts.max_host_ram ? budget_limit : usable_host;
@@ -1863,7 +1881,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             // worth saying out loud: --tier tiny is the obvious reach for "use
             // less memory", and it is the single worst choice for host RAM.
             if (!auto_picked && have_host) {
-                size_t const auto_host = configured_host_need(auto_tier);
+                size_t const auto_host = configured_host_need(inputs_for(auto_tier));
                 if (tier != auto_tier && host_required > auto_host) {
                     std::fprintf(stderr,
                         "%s --tier %s needs ~%.2f GiB of HOST RAM; %s also fits "
@@ -1964,7 +1982,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                         auto const worker_budget = B ? B : usable_host;
                         std::string message = log_prefix + " tier " + streaming_tier_name(tier) + " at k=" +
                             std::to_string(pool_k) + " needs at least " + fmt_alloc_bytes(sp.floor_bytes) +
-                            " of host RAM with every routable table spilled. The host RAM budget for this worker is " +
+                            " of host RAM" + (host_inputs.resident_tables
+                                ? ". This GPU layout must keep its working tables in RAM."
+                                : " with every routable table spilled.") +
+                            " The host RAM budget for this worker is " +
                             fmt_alloc_bytes(worker_budget) + " after reservations (--max-host-ram";
                         if (!opts.max_host_ram) message += " min";
                         else if (opts.max_host_ram != worker_budget) message += " " + fmt_alloc_bytes(opts.max_host_ram);
@@ -2068,7 +2089,9 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             }
             if (!do_spill && !ram_only.meets_budget) {
                 std::string why;
-                if (!spill_problem.empty()) {
+                if (host_inputs.resident_tables) {
+                    why = " This GPU layout must keep its working tables in RAM.";
+                } else if (!spill_problem.empty()) {
                     why = " " + spill_problem;
                 } else if (auto_unreachable) {
                     why = " Automatic disk-offload cannot close this gap. With every routable "
@@ -2079,8 +2102,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 }
                 auto const worker_budget = opts.has_max_host_ram && opts.max_host_ram ? budget_limit : usable_host;
                 auto const ram_floor = [&](Tier which) {
-                    auto const pin = tier_host_inputs(pool_k, pool_strength, which, GpuWriterWindow::bytes_for(pool_k, which));
-                    return plan_host_ram_spill(pin, /*allow_disk=*/false).floor_bytes;
+                    return plan_host_ram_spill(inputs_for(which), /*allow_disk=*/false).floor_bytes;
                 };
                 std::string message =
                     log_prefix + " tier " + streaming_tier_name(tier) + " at k=" + std::to_string(pool_k) +
@@ -2094,7 +2116,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     "Plain needs " + fmt_alloc_bytes(ram_floor(Tier::Plain)) + " and Tiny needs " +
                     fmt_alloc_bytes(ram_floor(Tier::Tiny)) + "." + why +
                     (opts.has_max_host_ram && opts.max_host_ram && opts.max_host_ram < ram_only.floor_bytes
-                        ? " Raise --max-host-ram or provide working spill storage."
+                        ? (host_inputs.resident_tables ? " Raise --max-host-ram." :
+                                                        " Raise --max-host-ram or provide working spill storage.")
                         : " Free host RAM or adjust --reserve-ram."));
             }
 
@@ -2108,7 +2131,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             // input, allocates nothing, and merely slower.
             auto const device_budget = mem.device_budget(worker_ram, resident_host);
             if (mem.shared_bytes) stream_scratch.max_device_bytes = device_budget;
-            twophase_budget_bytes = vram_scratch_budget(device_budget, required, margin);
+            twophase_budget_bytes = layout.workspace ? 0 : vram_scratch_budget(device_budget, required, margin);
             stream_scratch.twophase_budget_bytes = twophase_budget_bytes;
             declared_base_bytes = required;
 
@@ -2126,7 +2149,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     streaming_tier_name(tier),
                     to_gib(mem.free_bytes),
                     to_gib(required),
-                    to_gib(streaming_plain_peak_bytes(pool_k, pool_strength) + margin),
+                    to_gib(streaming_plan(pool_k, Tier::Plain, pool_strength, 0).peak + margin),
                     num_pinned_slots, num_pinned_slots == 1 ? "" : "s");
             }
         }
@@ -2189,11 +2212,14 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                                        stream_scratch.spill.h_t2_meta;
             stream_scratch.spill.h_t2_meta = spill_t2meta;
             if (spill_t1meta || spill_t2meta) stream_scratch.reuse_tiny_metadata = false;
-            bool const allocate_t3 = !spill_t3 && !stream_scratch.reuse_tiny_metadata;
+            bool const packed_compact = stream_scratch.packed_workspace_bytes && !stream_scratch.tiny_mode &&
+                                        !stream_scratch.reuse_fragment_storage;
+            bool const separate_keys = !stream_scratch.reuse_fragment_storage && !packed_compact;
+            bool const allocate_t3 = !spill_t3 && !stream_scratch.reuse_tiny_metadata && !packed_compact;
             if (!spill_t1meta) {
                 stream_scratch.h_meta    = streaming_alloc_pinned_uint64(stream_pinned_cap);
             }
-            if (!stream_scratch.reuse_fragment_storage) {
+            if (separate_keys) {
                 stream_scratch.h_keys_merged = streaming_alloc_pinned_uint32(stream_pinned_cap);
                 if (!spill_t2xbits)
                     stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(stream_pinned_cap);
@@ -2213,8 +2239,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 stream_scratch.h_t2_meta = streaming_alloc_pinned_uint64(stream_pinned_cap);
             }
             if ((!spill_t1meta && !stream_scratch.h_meta) ||
-                (!stream_scratch.reuse_fragment_storage &&
-                 (!stream_scratch.h_keys_merged || (!spill_t2xbits && !stream_scratch.h_t2_xbits))) ||
+                (separate_keys && (!stream_scratch.h_keys_merged || (!spill_t2xbits && !stream_scratch.h_t2_xbits))) ||
                 (allocate_t3 && !stream_scratch.h_t3) ||
                 (stream_scratch.tiny_mode && !spill_t2meta && !stream_scratch.h_t2_meta))
             {
@@ -3506,7 +3531,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             }
             return minimum_storage->problem(plan, UINT64_MAX, true);
         };
-        auto budget = [&](int id, StreamingTier tier) {
+        auto budget = [&](int id, StreamingTier) {
             sycl_backend::set_current_device_id(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
             if (plot_runtime_options().check_vram) {
@@ -3517,7 +3542,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             auto const requested = requested_streaming_tier(opts, id);
             bool const allow_disk = opts.has_max_host_ram || opts.auto_host_ram_spill;
             uint64_t const worker_ram = opts.has_max_host_ram && opts.max_host_ram ? opts.max_host_ram : UINT64_MAX;
-            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k, false, strength).device_bytes();
+            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing_for_budget(k, false, strength, mem.free_bytes).device_bytes();
             auto pool_budget = mem.free_bytes;
             if (!requested && mem.shared_bytes) {
                 auto const plain = tier_host_inputs(k, strength, StreamingTier::Plain, GpuWriterWindow::bytes_for(k, StreamingTier::Plain));
@@ -3526,9 +3551,11 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             bool const pool_fits = !requested && vram_fits(pool_budget, pool_bytes, vram_safety_margin());
             auto const chosen = requested ? *requested : pool_fits ? StreamingTier::Plain :
                 batch_streaming_tier(k, strength, mem, worker_ram, allow_disk);
-            auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k, chosen));
+            auto const layout = batch_layout(k, strength, chosen, mem.free_bytes,
+                                             opts.has_max_host_ram ? opts.max_host_ram : worker_ram);
+            auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k, chosen), layout.workspace != 0);
             auto const minimum = plan_host_ram_spill(pin, allow_disk);
-            auto const peak = pool_fits ? pool_bytes : streaming_tier_peak_bytes(k, mem.shared_bytes ? chosen : tier, strength);
+            auto const peak = pool_fits ? pool_bytes : layout.peak;
             device_ram[id] = mem.shared_bytes ? vram_peak_with_margin(peak, vram_safety_margin()) : 0;
             host_floors[id] = minimum.resident + device_ram.at(id);
             auto const device_budget = mem.device_budget(worker_ram, minimum.resident);

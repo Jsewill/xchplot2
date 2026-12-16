@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "host/VramBudget.hpp"
+#include "resident_match_checks.hpp"
 #include "host/GpuBufferPool.hpp"
 #include <array>
 #include <cassert>
@@ -27,6 +28,9 @@ int main()
     assert(discrete.device_budget(3 * GiB, 3 * GiB) == 6 * GiB);
     std::array tiers{StreamingTier::Plain, StreamingTier::Compact,
                      StreamingTier::Minimal, StreamingTier::Tiny, StreamingTier::Pinned};
+    check_resident_match();
+    for (auto tier : tiers) check_resident_budget(tier, buffer);
+
     struct MatchParams {
         int k, strength, num_section_bits, num_match_key_bits, num_match_target_bits, fine_bits;
     };

@@ -4,6 +4,67 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 16 packed k28 matching
+
+A smaller working set let automatic selection use Pool where the previous
+build used Compact. At the same VRAM limit, time per published member
+fell by **13–24%** in the ten-plot comparisons.
+
+| GPU | Backend | VRAM limit | Compact before (s/member) | Pool after (s/member) |
+|---|---|---:|---:|---:|
+| RTX 3070 | Native CUDA | 5,580 MiB | 4.59 | 3.50 |
+| RTX 3070 | SYCL | 5,480 MiB | 4.65 | 3.80 |
+| RX 6700 XT | SYCL | 5,480 MiB | 7.27 | 6.30 |
+| Arc B580 | SYCL | 5,480 MiB | 6.52 | 5.00 |
+
+Each Linux comparison used `bench` at k28 strength 2 with one GPU,
+CPU plotting off, one output slot, RAM-backed output and no disk spill.
+The baseline already included the [earlier Minimal changes](#december-16-limited-vram).
+Each build ran twice in opposite order. Each run excluded one warmup
+and measured five single-member plots. Times include compression and
+publication. Multi-member groups also need assembly time.
+
+### Tighter memory limits
+
+These shorter comparisons measured three members per run, six per build,
+using the same method. Each cell shows seconds per member before → after.
+The limits differ between backends because native CUDA reserves a larger
+default VRAM buffer.
+
+| GPU | Backend | Limit | Minimal → Compact | Limit | Tiny → Minimal |
+|---|---|---:|---:|---:|---:|
+| RTX 3070 | Native CUDA | 4,850 MiB | 5.45 → 3.84 | 3,300 MiB | 6.74 → 4.58 |
+| RTX 3070 | SYCL | 4,690 MiB | 5.35 → 4.10 | 3,175 MiB | 6.80 → 6.03 |
+| RX 6700 XT | SYCL | 4,690 MiB | 8.43 → 6.84 | 3,175 MiB | 11.43 → 9.27 |
+| Arc B580 | SYCL | 4,690 MiB | 7.64 → 7.38 | 3,175 MiB | Insufficient RAM → 7.37 |
+
+On the Arc host at 3,175 MiB, the earlier Tiny path needed 10,852 MiB
+of host RAM and could not start. Both new Minimal runs finished.
+These are software limits on 8 and 12 GiB cards. They show what happens
+when memory constrains the tier choice. Smaller cards can have different
+bandwidth and compute performance. See the [uncapped results](../../BENCHMARKS.md)
+when the regular Pool already fits.
+
+### Memory during a single-member batch
+
+Each number below is a sampled drop in driver-reported free VRAM in MiB
+for a fixed k28 strength-2 member. The host limits for Compact, Minimal
+and Tiny were 4, 6 and 8 GiB respectively. Each used one shared writer
+slot. The Radeon also completed those cases, but its runtime lacked a
+verified dedicated-memory counter.
+
+| GPU | Backend | Pool | Compact | Minimal | Tiny |
+|---|---|---:|---:|---:|---:|
+| RTX 3070 | Native CUDA | 5,276 | 4,530 | 3,006 | 930 |
+| RTX 3070 | SYCL | 5,278 | 4,532 | 3,008 | 932 |
+| Arc B580 | SYCL | 5,285 | 4,538 | 3,034 | 954 |
+
+The driver includes allocation overhead. Use the
+[required free VRAM](../hardware.md#memory-requirements) with its safety
+buffer when setting a limit. The operating system did not report all
+driver-managed host allocations as locked or resident memory, so process
+RSS alone cannot establish a safe host limit.
+
 ## December 16 limited VRAM
 
 These Linux runs compare automatic tier selection before and after

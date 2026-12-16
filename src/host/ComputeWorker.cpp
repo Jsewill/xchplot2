@@ -2008,7 +2008,7 @@ struct WorkerService::Impl
         if (gpu && recycle)
         {
             auto const* next = native_tier({gpu_k, gpu_strength}, room);
-            if (!next || next->tier != gpu->tier() || !gpu->apply_device_budget(room))
+            if (!next || !gpu->apply_device_budget(room, *next))
             {
                 discard_gpu();
                 if (gpu_recovery.load()) return 0;
@@ -2024,7 +2024,8 @@ struct WorkerService::Impl
             auto const old = previous->profiles.find(shape);
             if ((old != previous->profiles.end()) != bool(selected)) { changed = true; break; }
             if (!selected) continue;
-            if (old->second.tier != selected->tier) { changed = true; break; }
+            if (old->second.tier != selected->tier || old->second.device_bytes != selected->device_bytes)
+            { changed = true; break; }
             auto const [k, strength] = shape;
             if (GpuProducer::worker_budget_class(k, strength, *selected, room) !=
                 GpuProducer::worker_budget_class(k, strength, *selected, previous->bytes))
@@ -2704,7 +2705,8 @@ struct WorkerService::Impl
                     if (auto reason = gpu_pause_reason(); !reason.empty()) throw GenerationCapacityChanged(reason);
                     throw GenerationCapacityChanged("GPU tier no longer fits available device memory");
                 }
-                if (!gpu || gpu_k != k || gpu_strength != strength || gpu_threads != threads || gpu->tier() != selected->tier || !gpu->apply_device_budget(allowed))
+                if (!gpu || gpu_k != k || gpu_strength != strength || gpu_threads != threads ||
+                    !gpu->apply_device_budget(allowed, *selected))
                 {
                     // Keep the old persistent reservation charged while
                     // rebuilding. Its bytes fund the new producer inside the

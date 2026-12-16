@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include "host/VramBudget.hpp"
+#include "resident_match_checks.hpp"
 #include <array>
 #include <cassert>
 #include <cstdint>
@@ -13,6 +14,9 @@ int main()
     constexpr std::uint64_t buffer = 256 * MiB;
     std::array tiers{StreamingTier::Plain, StreamingTier::Compact,
                      StreamingTier::Minimal, StreamingTier::Tiny};
+    check_resident_match();
+    for (auto tier : tiers) check_resident_budget(tier, buffer);
+
     for (int k = 18; k <= 28; k += 2) {
         for (auto tier : tiers) {
             auto const peak = streaming_base_peak_bytes(k, tier);

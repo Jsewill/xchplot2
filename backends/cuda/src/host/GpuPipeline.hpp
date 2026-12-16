@@ -690,6 +690,9 @@ struct StreamingPinnedScratch {
     // for T3. Staged callers may leave these null for per-call storage.
     uint64_t* h_stage_meta   = nullptr;
     bool reuse_fragment_storage = false;
+    // Zero for the ordinary layout. Otherwise the k28 matcher owns this
+    // many device bytes for the shared target index and radix scratch.
+    size_t packed_workspace_bytes = 0;
     uint32_t* h_stage_keys   = nullptr;
     uint32_t* h_stage_xbits  = nullptr;
     // Staging counts must be powers of two up to the bucket count.

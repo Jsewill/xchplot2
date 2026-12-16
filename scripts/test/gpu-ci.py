@@ -148,7 +148,10 @@ def parse_inventory(text, backend, implementation=None):
     spill_tiers = info.pop("spill_tiers").split(",")
     info = {k: int(v) for k, v in info.items()}
     required = {"total_bytes", "free_bytes", "margin_bytes", "tiny", "minimal", "compact", "plain"}
-    if not required <= info.keys() or info.keys() - required - {"pinned"}:
+    packed = {f"packed_{tier}" for tier in TIERS if tier in info}
+    if any(info.get(key, 1) != 1 for key in packed):
+        raise ValueError("Invalid packed GPU layout")
+    if not required <= info.keys() or info.keys() - required - {"pinned"} - packed:
         raise ValueError("Incomplete or unexpected GPU inventory")
     if "pinned" not in info:
         if implementation == "sycl" or backend != "cuda" or not set(spill_tiers) <= {"minimal", "compact"}:
@@ -559,8 +562,19 @@ def main():
                     vector["full_proofs_validated"] = {}
                     (logs / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
                     for tier in tiers:
-                        for spill in (False, True) if tier in info["spill_tiers"] else (False,):
-                            label = prefix + tier + ("-disk" if spill else "")
+                        # At its k28 floor the packed layout must keep every table
+                        # visible to the GPU. Its minimum-RAM case shares a writer
+                        # slot. The smaller reference vectors still require real spill.
+                        packed = vector["k"] == 28 and info.get(f"packed_{tier}")
+                        variants = [""]
+                        if packed and tier != "plain":
+                            variants.append("-shared")
+                        elif tier in info["spill_tiers"]:
+                            variants.append("-disk")
+                        for variant in variants:
+                            shared = variant == "-shared"
+                            spill = variant == "-disk"
+                            label = prefix + tier + variant
                             plot = work / (label + extension)
                             manifest = work / "manifest.tsv"
                             manifest.write_text(
@@ -572,7 +586,7 @@ def main():
                                        "--check-vram", "on" if strict_memory else "off"]
                             if vector["name"] == "strength9" and tier == "tiny" and not spill:
                                 command += ["--gpu-trace", "on"]
-                            if args.suite in ("correctness", "vram"):
+                            if shared or args.suite in ("correctness", "vram"):
                                 command += ["--max-vram", f"{caps[tier]}M"]
                             if label == "tiny" and args.suite in ("quick", "correctness"):
                                 run("tiny-host-budget", [*command, "--max-host-ram", "1M"], env, cwd=work,
@@ -586,7 +600,9 @@ def main():
                                                       r"\(\d+\.\d{2} MiB\) of host RAM\b", trace)
                                 if not floor or int(floor[1]) <= MIB or plot.exists():
                                     raise RuntimeError("tiny-host-budget: expected host-RAM rejection before plotting")
-                            if spill:
+                            if shared:
+                                command += ["--max-host-ram", "min", "--no-auto-spill"]
+                            elif spill:
                                 command += ["--max-host-ram", "min", "--temp-dir", work]
                             elif vector["name"] == "index-collection-max" and tier == ("minimal" if native else "tiny") and tier in info["spill_tiers"]:
                                 # The manifest is a regular file. Only a plan routing tables to disk needs a directory.
@@ -603,6 +619,8 @@ def main():
                             trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
                             if f"streaming tier: {tier} (" not in trace:
                                 raise RuntimeError(f"{label}: requested GPU tier did not run")
+                            if shared and "sharing the T1 metadata buffer with the output writer" not in trace:
+                                raise RuntimeError(f"{label}: the packed writer did not share its host slot")
                             if spill:
                                 if native:
                                     spilled = re.search(rf"^\S+ {tier} spill: [1-9]\d* MiB temporary space, "

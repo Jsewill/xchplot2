@@ -493,6 +493,9 @@ struct StreamingPinnedScratch {
     // and pool are supplied. It borrows both halves of h_t3 until T3.
     // After T3 reads the last metadata slice, merge between those buffers.
     bool reuse_fragment_storage = false;
+    // Zero for the ordinary layout. Otherwise the k28 matcher owns this
+    // many device bytes for the shared target index and radix scratch.
+    size_t packed_workspace_bytes = 0;
 
     // Tiny/Pinned with two resident metadata tables.
     // Borrow T2 before matching and T1 after its last read, including for T3.

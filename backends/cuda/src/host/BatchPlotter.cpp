@@ -13,6 +13,7 @@
 #include "host/CpuPlotter.hpp"
 #include "host/CpuWorkerPlan.hpp"
 #include "host/GpuBufferPool.hpp"
+#include "host/ResidentSizing.hpp"
 #include "host/VramBudget.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/GpuDrainTrial.hpp"
@@ -1250,11 +1251,20 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
     return {};
 }
 
-HostRamSpillInputs tier_host_inputs(int k, StreamingTier tier, int strength)
+HostRamSpillInputs tier_host_inputs(int k, StreamingTier tier, int strength, bool packed = false)
 {
     auto const slots = plot_runtime_options().drain_slots;
-    return native_streaming_host_inputs(k, tier, slots ? slots : GpuBufferPool::kNumPinnedBuffers,
-                                        slots != 0, strength);
+    auto host = native_streaming_host_inputs(k, tier, slots ? slots : GpuBufferPool::kNumPinnedBuffers,
+                                             slots != 0, strength, packed);
+    host.can_share_metadata = packed && tier != StreamingTier::Plain;
+    return host;
+}
+
+resident::Plan batch_layout(int k, int strength, StreamingTier tier, uint64_t room, uint64_t host_budget)
+{
+    return batch_streaming_plan(k, tier, strength, room, host_budget, [&](bool packed, bool disk) {
+        return plan_host_ram_spill(tier_host_inputs(k, tier, strength, packed), disk).resident;
+    });
 }
 
 struct SpillDirectory {
@@ -1566,6 +1576,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     std::unique_ptr<GpuBufferPool> pool_ptr;
     std::unique_ptr<NativeStreamingWorkspace> workspace;
     std::vector<NativePinnedBuffer<uint64_t>> stream_pinned;
+    bool share_writer_slot = false;
     size_t const stream_pinned_cap = match_phase_capacity(k, k < 28 ? 2 : k - 26);
     int num_pinned_slots = 0;
     uint64_t model = 0, match_extra = 0;
@@ -1575,7 +1586,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     pool_inputs.pending = pending();
     auto const ring = plan_host_ram_spill(pool_inputs);
     if (!requested && ring.meets_budget && ring.resident <= available &&
-        vram_fits(device.free_bytes, GpuBufferPool::sizing(k, testnet, strength).device_bytes(), margin)) {
+        vram_fits(device.free_bytes, GpuBufferPool::sizing_for_budget(k, testnet, strength, device.free_bytes).device_bytes(), margin)) {
         try {
             // Keep the first host slot mandatory during admission; additional
             // automatic slots are allocated only if the writer falls behind.
@@ -1594,8 +1605,9 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
         uint64_t smallest_host_need = UINT64_MAX;
         for (auto tier : native_tiers) {
             if (requested && *requested != tier) continue;
-            auto const peak = streaming_base_peak_bytes(k, tier, strength);
-            auto input = tier_host_inputs(k, tier, strength);
+            auto const layout = batch_layout(k, strength, tier, free, budget);
+            auto const peak = layout.peak;
+            auto input = tier_host_inputs(k, tier, strength, layout.workspace != 0);
             input.budget = budget;
             input.pending = pending();
             if (input.pending) {
@@ -1634,11 +1646,14 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 reasons += std::string("\n  ") + native_tier_name(tier) + ": " + reason;
                 continue;
             }
-            workspace = std::make_unique<NativeStreamingWorkspace>(k, strength, tier, plan, free, opts.quiet);
+            workspace = std::make_unique<NativeStreamingWorkspace>(k, strength, tier, plan, free, opts.quiet, layout.workspace);
             workspace->scratch().check_vram = check_vram;
             if (try_disk) trial.track(input, plan, int(tier));
             num_pinned_slots = plan.pinned_slots;
-            for (int i = 0; i < num_pinned_slots; ++i)
+            share_writer_slot = plan.share_writer_slot;
+            if (share_writer_slot && verbose)
+                std::fprintf(stderr, "%s sharing the T1 metadata buffer with the output writer\n", log_prefix.c_str());
+            for (int i = 0; !share_writer_slot && i < num_pinned_slots; ++i)
                 stream_pinned.emplace_back(stream_pinned_cap);
             model = peak;
             res.pipeline = native_tier_name(tier);
@@ -1914,6 +1929,11 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     // Device tables are independent of the previous writer's
                     // host slot until this member submits its final D2H.
                     item.result = run_gpu_pipeline(cfg, *pool_ptr, acquire_slot);
+                } else if (share_writer_slot) {
+                    // Wait for the preceding writer before T1 touches its slot.
+                    acquire_slot();
+                    auto& scratch = workspace->scratch();
+                    item.result = run_gpu_pipeline_streaming(cfg, scratch.h_meta, stream_pinned_cap, scratch);
                 } else {
                     item.result = run_gpu_pipeline_streaming(cfg, workspace->scratch(), [&] {
                         return std::span<uint64_t>(stream_pinned[acquire_slot()].get(), stream_pinned_cap);
@@ -2778,7 +2798,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             }
             return minimum_storage->problem(plan, UINT64_MAX, true);
         };
-        auto budget = [&](int id, StreamingTier tier) {
+        auto budget = [&](int id, StreamingTier) {
             bind_current_device(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
             if (plot_runtime_options().check_vram) {
@@ -2787,17 +2807,19 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                     throw std::runtime_error("no dedicated-memory measurement for --check-vram on");
             }
             auto const requested = requested_streaming_tier(opts, id);
-            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing(k, false, strength).device_bytes();
+            size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing_for_budget(k, false, strength, mem.free_bytes).device_bytes();
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
             bool const strict_minimum = opts.has_max_host_ram && !opts.max_host_ram;
+            auto const host_cap = opts.has_max_host_ram ? opts.max_host_ram : UINT64_MAX;
             std::string spill_problem;
             auto const fit = std::find_if(native_tiers.begin(), native_tiers.end(), [&](StreamingTier t) {
-                if ((requested && *requested != t) ||
-                    !vram_fits(mem.free_bytes, streaming_base_peak_bytes(k, t, strength), vram_safety_margin())) return false;
+                if (requested && *requested != t) return false;
+                auto const layout = batch_layout(k, strength, t, mem.free_bytes, host_cap);
+                if (!vram_fits(mem.free_bytes, layout.peak, vram_safety_margin())) return false;
                 // A min job runs on one GPU. Its complete layout must work
                 // before it takes that slot from another selected device.
                 if (!strict_minimum || pool_fits) return true;
-                auto const plan = plan_host_ram_spill(tier_host_inputs(k, t, strength));
+                auto const plan = plan_host_ram_spill(tier_host_inputs(k, t, strength, layout.workspace != 0));
                 if (!plan.disk_extent) return true;
                 auto const problem = minimum_spill_problem(plan);
                 if (spill_problem.empty()) spill_problem = problem;
@@ -2806,13 +2828,14 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             if (fit == native_tiers.end() && !spill_problem.empty()) throw std::runtime_error(spill_problem);
             auto const chosen = requested.value_or(pool_fits ? StreamingTier::Plain :
                 fit != native_tiers.end() ? *fit : StreamingTier::Tiny);
-            auto pin = tier_host_inputs(k, chosen, strength);
+            auto const layout = batch_layout(k, strength, chosen, mem.free_bytes, host_cap);
+            auto pin = tier_host_inputs(k, chosen, strength, layout.workspace != 0);
             bool const allow_disk = opts.has_max_host_ram || opts.auto_host_ram_spill;
             auto const minimum = plan_host_ram_spill(pin, allow_disk);
             host_floors[id] = minimum.resident;
             if (minimum.disk_extent && !strict_minimum)
                 disk_floor_inputs.emplace(id, pin);
-            return std::pair{mem.free_bytes, pool_fits ? pool_bytes : streaming_base_peak_bytes(k, tier, strength)};
+            return std::pair{mem.free_bytes, pool_fits ? pool_bytes : layout.peak};
         };
         std::vector<std::string> dropped;
         device_ids = usable_batch_devices(opts, device_ids, budget, &dropped);

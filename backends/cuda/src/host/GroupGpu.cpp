@@ -6,6 +6,7 @@
 #include "gpu/GpuDeviceList.hpp"
 #include "gpu/CudaError.hpp"
 #include "host/GpuBufferPool.hpp"
+#include "host/ResidentSizing.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/HostGuard.hpp"
 #include "host/NativeStreamingWorkspace.hpp"
@@ -31,11 +32,11 @@ pos2gpu::StreamingTier native_tier(std::string_view name)
     throw std::invalid_argument("Unknown native CUDA streaming tier");
 }
 
-uint64_t host_peak(int k, int strength, std::string_view tier)
+uint64_t host_peak(int k, int strength, std::string_view tier, bool packed)
 {
     // A group producer owns one output at most. Apply the RAM-only ring
     // policy so the tier keeps its working tables and writer allowance.
-    auto const inputs = pos2gpu::native_streaming_host_inputs(k, native_tier(tier), 1, true, strength);
+    auto const inputs = pos2gpu::native_streaming_host_inputs(k, native_tier(tier), 1, true, strength, packed);
     return pos2gpu::plan_host_ram_spill(inputs, /*allow_disk=*/false).resident;
 }
 
@@ -201,6 +202,7 @@ struct GpuProducer::Impl
     int k, strength;
     GpuProducerOptions options;
     uint64_t capacity, device_limit, base_device_floor = 0;
+    size_t packed_workspace = 0;
     unsigned initial_device_modes = 0;
     bool profile = false, locked_output = false, prepared_borrowed_output = false;
     uint64_t profile_member = 0;
@@ -260,7 +262,7 @@ struct GpuProducer::Impl
         auto const room = available_room(device_limit);
         if (select_streaming_tier(room, margin)) return;
         auto const tier = options.tier == "auto" ? pos2gpu::native_tiers.back() : native_tier(options.tier);
-        auto const needed = pos2gpu::vram_peak_with_margin(pos2gpu::streaming_base_peak_bytes(k, tier, strength), margin);
+        auto const needed = pos2gpu::vram_peak_with_margin(pos2gpu::streaming_plan(k, tier, strength, room).peak, margin);
         throw pos2gpu::InsufficientVramError(std::string(pos2gpu::native_tier_name(tier)) + " tier needs " +
             pos2gpu::fmt_alloc_bytes(needed) + " including the VRAM buffer. The plotting budget is " +
             pos2gpu::fmt_alloc_bytes(room));
@@ -268,15 +270,19 @@ struct GpuProducer::Impl
 
     bool select_streaming_tier(uint64_t room, uint64_t margin)
     {
-        bool past_selected = selected.empty();
+        bool eligible = selected.empty();
         for (auto tier : pos2gpu::native_tiers)
         {
             auto const name = pos2gpu::native_tier_name(tier);
-            if (!past_selected) { past_selected = selected == name; continue; }
+            // The same tier may still fit with a smaller k28 layout.
+            if (selected == name) eligible = true;
+            if (!eligible) continue;
             if (options.tier != "auto" && options.tier != name) continue;
-            auto const peak = pos2gpu::streaming_base_peak_bytes(k, tier, strength);
+            auto const layout = pos2gpu::streaming_plan(k, tier, strength, room);
+            auto const peak = layout.peak;
             if (!pos2gpu::vram_fits(room, peak, margin)) continue;
             selected = name;
+            packed_workspace = layout.workspace;
             base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
             return true;
         }
@@ -421,7 +427,7 @@ struct GpuProducer::Impl
     {
         if (!workspace)
             workspace = std::make_unique<pos2gpu::NativeStreamingWorkspace>(k, strength, native_tier(selected),
-                pos2gpu::HostRamSpillPlan{}, device_limit);
+                pos2gpu::HostRamSpillPlan{}, device_limit, true, packed_workspace);
         if (full_output && !output) output.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
         if (full_output && !output) throw std::runtime_error("GPU growth pinned output allocation failed");
         workspace->scratch().use_shared_device_pool = false;
@@ -489,16 +495,25 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     };
     if (options.tier == "auto" || options.tier == "pool")
     {
-        auto const sizing = pos2gpu::GpuBufferPool::sizing(k, false, strength);
-        append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes);
+        auto offer = [&](uint64_t budget) {
+            auto const sizing = pos2gpu::GpuBufferPool::sizing_for_budget(k, false, strength, budget);
+            append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes);
+        };
+        offer(room);
+        if (!current && k == 28) offer(0);
         if (current && !result.empty()) return result;
     }
     for (auto tier : pos2gpu::native_tiers)
     {
         auto const name = pos2gpu::native_tier_name(tier);
         if (options.tier != "auto" && options.tier != name) continue;
-        append(name, pos2gpu::streaming_base_peak_bytes(k, tier, strength), std::max(host_peak(k, strength, name),
-                    adapter_host_bytes + capacity * sizeof(uint64_t)));
+        auto offer = [&](uint64_t budget) {
+            auto const layout = pos2gpu::streaming_plan(k, tier, strength, budget);
+            append(name, layout.peak, std::max(host_peak(k, strength, name, layout.workspace != 0),
+                        adapter_host_bytes + capacity * sizeof(uint64_t)));
+        };
+        offer(room);
+        if (!current && k == 28) offer(0);
         if (current && !result.empty()) break;
     }
     return result;
@@ -523,10 +538,11 @@ unsigned GpuProducer::worker_budget_class(int k, int, GpuProducerPreflight const
     return device_modes(k, capacity, profile.tier == "pool", profile.device_bytes, room, true, true);
 }
 
-bool GpuProducer::apply_device_budget(uint64_t room)
+bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const& profile)
 {
     auto& p = *impl_;
-    if (room < p.base_device_floor) return false;
+    if (p.selected != profile.tier || p.base_device_floor != profile.device_bytes || room < p.base_device_floor)
+        return false;
     if (device_modes(p.k, p.capacity, bool(p.pool), p.base_device_floor, room, p.options.member_overlap,
                      p.options.compact_transfer) != p.initial_device_modes) return false;
     if (p.pool && p.pool->frags_dedicated_bytes + p.packed_scratch_words * sizeof(uint64_t) > room - p.base_device_floor)
@@ -564,7 +580,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
         return planned;
     }
     // Include the complete single-output tier model as well as any larger retained allocation.
-    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected), planned);
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->packed_workspace != 0), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
@@ -573,7 +589,7 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
-    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected);
+    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->packed_workspace != 0);
     // Plain and Compact sort on device. Minimal and Tiny drain h_meta
     // after the last sort, using the retired T3 input for a fallback merge.
     // None needs the raw output slot in addition to the transfer window.

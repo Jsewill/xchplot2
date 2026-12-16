@@ -20,7 +20,7 @@ namespace pos2gpu {
 // over-launch is free on the GPU.
 //
 // Formula mirrors pos2-chip's TableConstructorGeneric.hpp:23.
-inline std::size_t max_pairs_per_section(int k, int num_section_bits) noexcept
+inline constexpr std::size_t max_pairs_per_section(int k, int num_section_bits) noexcept
 {
     int const extra_margin_bits = 8 - ((28 - k) / 2);
     return (1ULL << (k - num_section_bits)) + (1ULL << (k - extra_margin_bits));
@@ -29,7 +29,7 @@ inline std::size_t max_pairs_per_section(int k, int num_section_bits) noexcept
 // T1 / T2 / T3 match-output upper bound: max_pairs_per_section * num_sections.
 // Centralises the cap formula that the per-shard match phases use to size
 // d_t*_meta / d_t*_mi / d_t*_xbits scratch.
-inline std::uint64_t match_phase_capacity(int k, int num_section_bits) noexcept
+inline constexpr std::uint64_t match_phase_capacity(int k, int num_section_bits) noexcept
 {
     return static_cast<std::uint64_t>(
         max_pairs_per_section(k, num_section_bits))

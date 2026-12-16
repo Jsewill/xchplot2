@@ -70,6 +70,7 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, bool allow_di
 
 HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp_space, bool can_map)
 {
+    if (in.resident_tables) temp_space = 0;
     using Tables = StreamingPinnedScratch::SpillPlan;
     struct Route { bool Tables::* table; uint64_t bytes; Passes passes; bool mapped = false; };
     auto const full = in.cap_entries * sizeof(uint64_t), half = full / 2;
@@ -86,7 +87,8 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp
     };
     // A single writer can borrow the retired T1 table. Charge this as an
     // alternative to spilling, so the normal writer wins when both fit.
-    return choose_gpu_drain_layout<HostRamSpillInputs, HostRamSpillPlan>(in, temp_space, routes.size() + in.shared_t3,
+    bool const share = in.shared_t3 || (in.resident_tables && in.tier_streams);
+    return choose_gpu_drain_layout<HostRamSpillInputs, HostRamSpillPlan>(in, temp_space, routes.size() + share,
         [&](unsigned mask, uint64_t space, HostRamSpillPlan& plan) {
             for (size_t i = 0; i < routes.size(); ++i) {
                 if (!(mask & (1u << i))) continue;
@@ -105,11 +107,11 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp
                 // workspace of the same size, with extra I/O and no RAM gain.
                 if (plan.tables.h_t1_meta != plan.tables.h_t2_meta) return false;
                 if (plan.tables.h_t1_meta) plan.released_bytes -= full;
-                if (mask & (1u << routes.size())) {
-                    if (plan.pinned_slots != 1 || plan.tables.h_t1_meta) return false;
-                    plan.share_writer_slot = true;
-                    plan.released_bytes += full;
-                }
+            }
+            if (mask & (1u << routes.size())) {
+                if (plan.pinned_slots != 1 || plan.tables.h_t1_meta) return false;
+                plan.share_writer_slot = true;
+                plan.released_bytes += full;
             }
             return true;
         });

@@ -26,7 +26,7 @@ inline char const* native_tier_name(StreamingTier tier)
 }
 
 HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsigned slots,
-                                               bool force_slots, int strength = 2);
+                                               bool force_slots, int strength = 2, bool packed = false);
 
 void release_native_pinned(void* ptr, std::uint64_t bytes) noexcept;
 
@@ -61,7 +61,7 @@ class NativeStreamingWorkspace {
 public:
     NativeStreamingWorkspace(int k, int strength, StreamingTier tier,
                              HostRamSpillPlan const& spill, std::uint64_t device_limit,
-                             bool quiet = true);
+                             bool quiet = true, size_t packed_workspace = 0);
     StreamingPinnedScratch& scratch() noexcept { return scratch_; }
 
 private:

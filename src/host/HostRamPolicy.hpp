@@ -78,6 +78,9 @@ struct HostRamSpillInputs {
     // Tiny and Pinned can borrow the two metadata tables for T3 and both
     // partitions. If both spill, restore a single resident workspace.
     bool shared_t3 = false;
+
+    // The packed matcher accesses every live table from device kernels.
+    bool resident_tables = false;
 };
 
 struct HostRamSpillPlan {

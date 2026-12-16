@@ -2,11 +2,12 @@
 #include "host/GpuBufferPool.hpp"
 #include "host/PlotParameters.hpp"
 #include "host/PoolSizing.hpp"
+#include "host/ResidentSizing.hpp"
 
 namespace pos2gpu {
 
 HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsigned slots,
-                                               bool force_slots, int strength)
+                                               bool force_slots, int strength, bool packed)
 {
     validate_plot_parameters(k, strength);
     HostRamSpillInputs inputs;
@@ -24,6 +25,12 @@ HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsig
     inputs.cap_entries = match_phase_capacity(k, k < 28 ? 2 : k - 26);
     inputs.tier_compact = tier == StreamingTier::Compact;
     inputs.tier_minimal = tier == StreamingTier::Minimal;
+    if (packed) {
+        // Packed tables are addressed by kernels. They cannot be mapped
+        // to temporary files, even with an explicit disk allowance.
+        inputs.tier_minimal = inputs.tier_compact = false;
+        inputs.host_required = streaming_plain_host_bytes(k) + resident::staging_bytes(tier);
+    }
     inputs.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
     if (!slots || slots > unsigned(inputs.baseline_slots))
         throw std::invalid_argument("Invalid native CUDA output slot count");
@@ -33,13 +40,18 @@ HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsig
 }
 
 NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, StreamingTier tier,
-    HostRamSpillPlan const& spill, std::uint64_t device_limit, bool quiet)
+    HostRamSpillPlan const& spill, std::uint64_t device_limit, bool quiet, size_t packed_workspace)
 {
     validate_plot_parameters(k, strength);
     auto const inputs = native_streaming_host_inputs(k, tier, 1, true, strength);
     auto const cap = inputs.cap_entries;
     scratch_.device_limit = device_limit;
-    scratch_.expected_peak_bytes = streaming_base_peak_bytes(k, tier, strength);
+    if (packed_workspace && (k != 28 || spill.disk_extent || spill.tables.any() ||
+                             spill.mmap_h_meta || spill.mmap_h_t2_xbits))
+        throw std::invalid_argument("Packed k28 tables must remain in memory");
+    scratch_.packed_workspace_bytes = packed_workspace;
+    scratch_.expected_peak_bytes = packed_workspace ? resident::device_bytes(tier, packed_workspace) :
+        streaming_base_peak_bytes(k, tier, strength);
     scratch_.quiet = quiet;
     scratch_.spill = spill.tables;
     if ((spill.tables.any() && !inputs.tier_compact) ||
@@ -64,7 +76,7 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         scratch_.h_stage_meta = stage_meta_.get();
         scratch_.h_keys_merged = reinterpret_cast<std::uint32_t*>(stage_meta_.get());
         scratch_.h_t2_xbits = scratch_.h_keys_merged + cap;
-    } else {
+    } else if (!(packed_workspace && tier == StreamingTier::Compact)) {
         keys_ = NativePinnedBuffer<std::uint32_t>(cap);
         scratch_.h_keys_merged = keys_.get();
         if (spill.mmap_h_t2_xbits) {
@@ -78,12 +90,14 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
     // Keep the same peak charge as per-call staging. No additional
     // columns are required for pending output slots.
     if (tier == StreamingTier::Tiny) {
-        stage_keys_ = NativePinnedBuffer<std::uint32_t>(cap);
-        scratch_.h_stage_keys = stage_keys_.get();
         stage_meta_ = NativePinnedBuffer<std::uint64_t>(cap);
-        stage_xbits_ = NativePinnedBuffer<std::uint32_t>(cap);
         scratch_.h_stage_meta = stage_meta_.get();
-        scratch_.h_stage_xbits = stage_xbits_.get();
+        if (!packed_workspace) {
+            stage_keys_ = NativePinnedBuffer<std::uint32_t>(cap);
+            scratch_.h_stage_keys = stage_keys_.get();
+            stage_xbits_ = NativePinnedBuffer<std::uint32_t>(cap);
+            scratch_.h_stage_xbits = stage_xbits_.get();
+        }
     }
     // At k28 smaller output tiles leave room for the exact match
     // index within the same tier. A spilled T3 keeps two passes to

@@ -2,7 +2,8 @@
 // run_gpu_pipeline(). Their sizes are fixed for the plot parameters.
 // A published member's host slot can be reused by the next transfer.
 //
-// The pool has seven cap-wide uint32 columns (1,040 MiB each at k=28).
+// The full pool has seven uint32 columns. At k28 a five-column pool
+// can retire match inputs a section at a time. Only d_storage shrinks.
 //   d_storage      — three columns for packed Xs, keys, xbits, metadata or fragments.
 //   d_pair_a       — two columns for Xs sorting, unsorted metadata or T3 fragments.
 //   d_pair_b       — two columns for radix outputs, sorted metadata or final fragments.
@@ -51,7 +52,8 @@ struct DeviceMemInfo { size_t free_bytes = 0, total_bytes = 0; };
 DeviceMemInfo query_device_memory();
 std::optional<size_t> worker_gpu_headroom(int device, size_t resident = 0, bool permit_runtime_only = false);
 
-// Modelled HOST-RAM peak of each streaming tier, in bytes.
+// Regular streaming layouts, in bytes. Packed k28 uses the Plain
+// allowance plus resident::staging_bytes() before adjusting writer slots.
 //
 // Host RAM moves OPPOSITE to VRAM here: the lower the tier, the more full-cap
 // tables it parks in pinned host memory, so the card that is forced down the
@@ -95,6 +97,7 @@ struct GpuPoolSizing {
 struct GpuBufferPool : GpuPoolSizing {
     using Sizing = GpuPoolSizing;
     static Sizing sizing(int k, bool testnet = false, int strength = 2);
+    static Sizing sizing_for_budget(int k, bool testnet, int strength, uint64_t available);
     uint64_t* ensure_pinned(int slot);
     void release_pinned(int slot);
     // Checks device capacity and allocates device tables and the requested

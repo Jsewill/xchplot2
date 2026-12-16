@@ -1,6 +1,7 @@
 // Machine-readable CI inventory and k=28 budgets from the production backend.
 #include "host/GpuBufferPool.hpp"
 #include "host/PoolSizing.hpp"
+#include "host/ResidentSizing.hpp"
 #include "gpu/GpuDeviceList.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 
@@ -42,7 +43,8 @@ int main(int argc, char** argv)
             // keeps two extra full output slots, covering the packed member
             // and incremental writers in this two-row qualification fixture.
             std::printf("compact_s2=%zu compact_s3=%zu host_bytes=%zu free_bytes=%zu host_available_bytes=%llu\n",
-                        pos2gpu::streaming_peak_bytes(28, 2), pos2gpu::streaming_peak_bytes(28, 3),
+                        size_t(pos2gpu::streaming_plan(28, pos2gpu::StreamingTier::Compact, 2, free_bytes).peak),
+                        size_t(pos2gpu::streaming_plan(28, pos2gpu::StreamingTier::Compact, 3, free_bytes).peak),
                         pos2gpu::streaming_compact_host_bytes(28), free_bytes,
                         static_cast<unsigned long long>(group_grow::profile_detail::available_memory()));
             return 0;
@@ -74,12 +76,16 @@ int main(int argc, char** argv)
                     backend.c_str(), kind,
                     static_cast<unsigned long long>(devices.front().vram_bytes),
                     free_bytes, pos2gpu::vram_safety_margin());
-        std::printf("tiny=%zu\nminimal=%zu\ncompact=%zu\nplain=%zu\n",
-                    pos2gpu::streaming_tiny_peak_bytes(28),
-                    pos2gpu::streaming_minimal_peak_bytes(28),
-                    pos2gpu::streaming_peak_bytes(28),
-                    pos2gpu::streaming_plain_peak_bytes(28));
-        std::printf("pinned=%zu\n", pos2gpu::streaming_pinned_peak_bytes(28));
+        auto report = [](char const* name, pos2gpu::StreamingTier tier) {
+            auto const layout = pos2gpu::streaming_plan(28, tier, 2, 0);
+            std::printf("%s=%zu\n", name, size_t(layout.peak));
+            if (layout.workspace) std::printf("packed_%s=1\n", name);
+        };
+        report("tiny", pos2gpu::StreamingTier::Tiny);
+        report("minimal", pos2gpu::StreamingTier::Minimal);
+        report("compact", pos2gpu::StreamingTier::Compact);
+        report("plain", pos2gpu::StreamingTier::Plain);
+        report("pinned", pos2gpu::StreamingTier::Pinned);
         std::printf("spill_tiers=tiny,pinned,minimal,compact\n");
         return 0;
     } catch (std::exception const& e) {

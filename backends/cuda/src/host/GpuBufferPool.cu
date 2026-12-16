@@ -6,6 +6,7 @@
 #include "gpu/CudaError.hpp"
 #include <utility>
 #include "host/PoolSizing.hpp"
+#include "host/ResidentSizing.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/VramBudget.hpp"
 
@@ -145,6 +146,23 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
     return result;
 }
 
+resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available, bool prefer_packed)
+{
+    auto const wide = streaming_base_peak_bytes(k, tier, strength);
+    auto const margin = vram_safety_margin();
+    if (k != 28 || (!prefer_packed && vram_fits(available, wide, margin))) return {wide};
+    auto const sort = resident::whole_table(tier) ? GpuBufferPool::sizing(k, false, strength).sort_scratch_bytes : 0;
+    return resident::plan(k, tier, strength, wide, available, margin, sort, true, prefer_packed);
+}
+
+GpuBufferPool::Sizing GpuBufferPool::sizing_for_budget(int k, bool testnet, int strength, uint64_t available)
+{
+    auto result = sizing(k, testnet, strength);
+    if (k == 28 && !vram_fits(available, result.device_bytes(), vram_safety_margin()))
+        size_resident_pool(result, strength);
+    return result;
+}
+
 GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t device_limit, int pinned_slots,
                              bool allow_overlap)
     : GpuPoolSizing(sizing(k_, testnet_, strength_)), k(k_), strength(strength_), testnet(testnet_)
@@ -165,7 +183,7 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
     // which double-counted the ~390 MiB CUDA context that cudaMemGetInfo has
     // already excluded from free_b. See vram_safety_margin().
     {
-        size_t const required_device = device_bytes();
+        size_t required_device = device_bytes();
         size_t const margin = vram_safety_margin();
         required_device_bytes = required_device;
         size_t free_b = 0, total_b = 0;
@@ -173,6 +191,10 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
         auto available = free_b;
         if (auto cap = plot_runtime_options().max_vram) available = std::min<uint64_t>(available, cap);
         if (device_limit) available = std::min<uint64_t>(available, device_limit);
+        if (k == 28 && !vram_fits(available, required_device, margin)) {
+            size_resident_pool(*this, strength);
+            required_device = required_device_bytes = device_bytes();
+        }
         if (!vram_fits(available, required_device, margin)) {
             auto const required = vram_peak_with_margin(required_device, margin);
             std::string message = "CUDA pool for k=" + std::to_string(k) + " strength=" +
