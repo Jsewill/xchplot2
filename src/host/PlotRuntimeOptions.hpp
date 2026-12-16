@@ -10,6 +10,7 @@ namespace pos2gpu
 // low-level allocator and kernel diagnostics used outside the batch engine.
 struct PlotRuntimeOptions
 {
+    std::string program = "xchplot2";
     std::string temp_directory;
 #ifdef XCHPLOT2_NATIVE_CUDA
     static constexpr std::uint64_t default_vram_margin = 256ULL << 20;

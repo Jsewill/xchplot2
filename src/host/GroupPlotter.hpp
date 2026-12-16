@@ -34,6 +34,7 @@ std::vector<std::string> local_nvme_devices(std::filesystem::path const& directo
 void install_farm_output_checks();
 void check_group_output_directory(std::filesystem::path const& directory);
 void check_group_output_path(std::filesystem::path const& path);
+void check_collection_outputs(PlotCollectionSet const& set, std::filesystem::path const& directory, BatchOptions const& options);
 void locate_saved_plot_outputs(std::vector<BatchEntry>& entries, BatchOptions const& options);
 BatchResult run_group_batch(std::vector<BatchEntry> const& entries,
                             BatchOptions const& options, GroupOptions group_options);

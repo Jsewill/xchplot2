@@ -173,13 +173,13 @@ pos2gpu::VerifyDevices resolve_verify_gpus(pos2gpu::BatchOptions& selection, std
     } catch (std::exception const& error) {
         if (!devices.allow_cpu)
             throw std::runtime_error(std::string("Cannot list GPUs: ") + error.what() +
-                ". Run xchplot2 devices -v or use --devices cpu.");
+                ". Run " + pos2gpu::shell_program() + " devices -v or use --devices cpu.");
         std::cerr << "[verify] WARNING: GPU discovery failed (" << error.what()
                   << "). Using the CPU for proof candidate search.\n";
         return devices;
     }
     auto unavailable = [&](std::string const& label) {
-        auto const message = "GPU " + label + " is unavailable. Run xchplot2 devices -v or use --devices cpu.";
+        auto const message = "GPU " + label + " is unavailable. Run " + pos2gpu::shell_program() + " devices -v or use --devices cpu.";
         if (!devices.allow_cpu) throw std::runtime_error(message);
         std::cerr << "[verify] WARNING: " << message << '\n';
         return true;
@@ -197,7 +197,7 @@ pos2gpu::VerifyDevices resolve_verify_gpus(pos2gpu::BatchOptions& selection, std
             if (gpu.auto_dispatchable) selection.device_ids.push_back(int(gpu.id));
     pos2gpu::bind_batch_pci_devices(selection, available);
     if (!devices.allow_cpu && selection.device_ids.empty())
-        throw std::runtime_error("No eligible GPU for proof verification. Run xchplot2 devices -v or use --devices cpu.");
+        throw std::runtime_error("No eligible GPU for proof verification. Run " + pos2gpu::shell_program() + " devices -v or use --devices cpu.");
     for (auto id : selection.device_ids)
         for (auto const& gpu : available) if (gpu.id == size_t(id))
 #ifdef _WIN32
@@ -223,10 +223,12 @@ bool resolve_progress(int tri, bool quiet)
 #endif
 }
 
-void print_usage(char const* prog, std::ostream& out = std::cerr)
+void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_view command = {})
 {
-    out
-        << "Usage:\n"
+    bool const all = command.empty();
+    bool const grouped = command == "plot" || command == "batch";
+    out << "Usage:\n";
+    if (all) out
         << "  " << prog << " plan [OPTIONS] [--] [DIR...]\n"
         << "  " << prog << " fill [OPTIONS] [--] [DIR... | PLAN]\n"
         << "  " << prog << " fill --replot [OPTIONS] [DIR...]\n"
@@ -241,7 +243,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << pos2gpu::plot_format_warning << pos2gpu::replot_warning
         << "  " << prog << " test <k> <group_id_hex> [strength] [plot_index] [collection] [verbose]\n"
         << "         [--raw] [-o|--out DIR] [-m|--memo HEX] [-N|--out-name NAME]\n"
-        << "         [-G|--gpu-all] [-P|--profile]\n"
+        << "         [-G|--gpu-all] [-P|--profile]\n";
+    if (all || command == "batch") out
         << "  " << prog << " batch <manifest.tsv> [-v|--verbose] [-q|--quiet]\n"
         << "         [-r|--resume] [--continue-on-error]\n"
         << "         [--progress|--no-progress] [-d|--devices <SPEC>]\n"
@@ -249,14 +252,17 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "      k strength plot_index collection format group_id_hex memo_hex out_dir out_name\n"
         << "    The gplot-v2-grouped format adds a final member count.\n"
         << "    Runs GPU compute and CPU FSE in a producer/consumer pipeline so they overlap\n"
-        << "    across consecutive plots. ~2x throughput vs separate `test` invocations.\n"
-        << "  " << prog << " bench [-k K] [-s S] [-n N] [-o DIR] [-d|--devices SPEC]\n"
+        << "    across consecutive plots. ~2x throughput vs separate `test` invocations.\n";
+    if (all || command == "bench") out
+        << "  " << prog << " bench [-k|--k K] [-s|--strength S] [-n|--num N] [-o|--out DIR] [-d|--devices SPEC]\n"
         << "         [--tier T] [--cpu] [--warmup W] [--keep]\n"
-        << "         [--target-size TiB] [--compute-only] [--json] [-q|--quiet]\n"
+        << "         [--target-size TiB] [--compute-only] [--json] [-q|--quiet] [-v|--verbose]\n"
+        << "         [--progress|--no-progress] [--no-keep] [--no-compute-only] [--no-json]\n"
         << "    Measure plotting throughput (TiB/hour, TiB/day, TiB/month) on\n"
         << "    synthetic unfarmable plots (default queue: 1 warmup + 10 measured\n"
         << "    plots/worker). Each .gplot file is removed after measurement.\n"
-        << "    Add --keep to retain the plots in the output directory.\n"
+        << "    Add --keep to retain the plots in the output directory.\n";
+    if (all || command == "plot") out
         << "  " << prog << " plot -f FARMER_KEY (-c POOL_ADDRESS | --pool-ph HEX)\n"
         << "         [-k K] [-n N] [-s S] [-o DIR] [-i N] [-g N] [-S HEX] [-v] [-q]\n"
         << "         [-r|--resume] [--manifest FILE] [--continue-on-error]\n"
@@ -273,7 +279,6 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    -n, --num N                     : number of output files (default 1).\n"
         << "    --group-members N               : members per file, 1..65535.\n"
         << "                                      -n still counts files; default is one member per file.\n"
-        << "    -j, --workers N                 : shared plotting CPU budget for grouped jobs.\n"
         << "    -s, --strength S                : v2 PoS strength (default 2).\n"
         << "    -o, --out DIR                   : output directory (default current directory).\n"
         << "    --manifest FILE                 : save/reuse this job manifest (default: unique\n"
@@ -287,7 +292,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    -S, --seed HEX                  : optional 64 hex chars of master-SK\n"
         << "                                      entropy. Per-plot seed = SHA256(seed || i).\n"
         << "                                      Reproducible across runs. Defaults to\n"
-        << "                                      a fresh random seed per plot.\n"
+        << "                                      a fresh random seed per plot.\n";
+    if (!all) out << pos2gpu::plot_format_warning;
+    if (all || grouped) out
         << "    -v, --verbose                   : per-plot progress on stderr.\n"
         << "    -q, --quiet                     : suppress info-level stderr output\n"
         << "                                      (progress line, summaries, tier\n"
@@ -300,8 +307,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    -r, --resume, --skip-existing   : recover the saved plot job and skip files\n"
         << "                                      with matching identity, memo, and valid bounds.\n"
         << "    --continue-on-error             : log per-plot failures and keep going\n"
-        << "                                      instead of aborting the batch.\n"
-        << "    -d, --devices SPEC              : multi-device. SPEC is a comma\n"
+        << "                                      instead of aborting the batch.\n";
+    out << "    -d, --devices SPEC              : multi-device. SPEC is a comma\n"
         << "                                      list mixing any of:\n"
         << "                                        all       — every GPU + every CPU node\n"
         << "                                        gpu       — every visible GPU\n"
@@ -346,6 +353,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                                         --devices cpu.\n"
         << "                                      Available RAM and the Linux CPU quota cap\n"
         << "                                      the total across selected nodes.\n"
+        << "    --pipeline-plot                 : distribute pipeline stages across selected GPUs.\n"
         << "    --shard-plot                    : EXPERIMENTAL — opt in to single-plot\n"
         << "                                      multi-GPU. Each plot is processed by\n"
         << "                                      ALL --devices cooperatively (one plot\n"
@@ -353,6 +361,11 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      instead of the default work-queue\n"
         << "                                      (one plot per GPU). Drop the flag for\n"
         << "                                      the default work-queue behaviour.\n"
+        << "    --no-pipeline-plot, --no-shard-plot, --no-cpu  turn off the corresponding selection.\n";
+    if (all || grouped) out
+        << "    --strategy auto|work-queue|pipeline|shard  select a multi-GPU strategy.\n"
+        << "    --pipeline-depth N              : number of preallocated stage buffers.\n"
+        << "    --pipeline-stage-tiers LIST     : one tier per stage, e.g. tiny:minimal.\n"
         << "    --host-bounce                   : with --shard-plot, force the distributed\n"
         << "                                      sort traffic through host-pinned bounce\n"
         << "                                      instead of the default Peer transport.\n"
@@ -366,7 +379,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "                                      direct, PCIe-only hosts get implicit\n"
         << "                                      single-bounce via GPU D2D, still\n"
         << "                                      one copy fewer than HostBounce.\n"
-        << "    --tier " << pos2gpu::gpu_tier_help(group_grow::streaming_tier_names) << "\n"
+        << "    --no-host-bounce                : prefer peer transfers.\n"
+        << "    --no-resume, --no-skip-existing, --no-continue-on-error  reset recovery options.\n";
+    out << "    --tier " << pos2gpu::gpu_tier_help(group_grow::streaming_tier_names) << "\n"
         << "                                    : force a streaming tier even if the pool fits.\n"
         << "                                      Every tier must fit its peak plus VRAM buffer.\n"
         << "                                      Lower VRAM tiers use more host RAM.\n"
@@ -384,6 +399,21 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    --no-auto-spill                 : keep automatic plotting in RAM. The output ring\n"
         << "                                      shrinks to fit unless --drain-slots fixes its size.\n"
         << "                                      An explicit --max-host-ram still allows disk spill.\n"
+        << "    --auto-spill                    : allow automatic use of temporary storage.\n"
+        << "    --no-quiet, --no-verbose        : reset the corresponding output setting.\n";
+    if (all || grouped) out
+        << "\n  Dashboard and grouped construction options for plot and batch\n"
+        << "  --tui / --no-tui          open the live dashboard or keep ordinary output\n"
+        << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help
+        << "  --backend auto|cpu|gpu    choose a producer for grouped jobs\n"
+        << "  --device ID               local GPU index or PCI address\n"
+        << "  -j, --workers N           shared plotting CPU budget for grouped jobs\n"
+        << "  --batch-members N         maximum members generated per construction batch\n"
+        << "  --capacity-bytes N        output capacity for a group file\n"
+        << "  --leave-free SIZE         space to keep free (--headroom-bytes is an alias)\n"
+        << pos2gpu::scratch_limit_help << pos2gpu::construction_help << pos2gpu::shared_compute_help;
+    if (!all) out << "  --config FILE             load command settings\n";
+    if (all) out
         << "  " << prog << " verify <plotfile> [--trials N] [--full] [-d|--devices SPEC]\n"
         << "  " << prog << " verify DIR --recursive [--incremental DIR] [--idle-only] [--json] [--full] [--trials N]\n"
         << "    Sample quality chains for N random challenges (default 100).\n"
@@ -431,14 +461,14 @@ void print_usage(char const* prog, std::ostream& out = std::cerr)
         << "    -N, --out-name NAME: override output filename (basename only)\n"
         << "    -G, --gpu-all      : run the full GPU pipeline\n"
         << "    -P, --profile      : print phase timings with --gpu-all\n"
-        << "\n"
-        << "  Plotting resource and diagnostic options:\n"
+        << "\n";
+    out << "  Plotting resource and diagnostic options:\n"
         << pos2gpu::plot_runtime_help
         << "  Single-member plot, batch, and bench options:\n"
         << pos2gpu::batch_tuning_help;
 }
 
-void print_command_help(char const* prog, std::string_view command, std::ostream& out = std::cout)
+void print_command_help(char const* prog, std::string_view command, std::ostream& out = std::cout, bool complete = false)
 {
     out << "Usage: " << prog << ' ' << command;
     if (command == "completions") {
@@ -532,14 +562,31 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help;
     if (command == "plot" || command == "batch" || command == "bench")
         out << "  --progress / --no-progress  override automatic terminal progress\n";
-    out << "  --config FILE       load command settings\nUse " << prog << ' ' << command
+    out << "  --config FILE       load command settings\n";
+    if (complete && command == "verify")
+        out << "  --no-recursive      verify one file without a directory scan\n"
+               "  --no-full           check quality chains only\n";
+    if (complete && command == "doctor")
+        out << "  --no-replot         run ordinary plotting checks\n"
+               "  --no-live           skip queries to running services\n"
+               "  --no-inspect        skip the plot header comparison\n";
+    if (complete && command == "test")
+        out << "  --no-raw, --no-gpu-all, --no-profile  reset the corresponding test option\n";
+    if (complete && (command == "doctor" || command == "verify"))
+        out << "  --no-json           use the text report\n";
+    if (complete) out << "  --no-quiet, --no-verbose  reset the corresponding output setting\n";
+    if (!complete) out << "Use " << prog << ' ' << command
         << " --help-all for the complete reference.\n";
 }
 
 bool command_help(char const* prog, std::string_view command, std::string_view option)
 {
     if (option == "--help" || option == "-h") { print_command_help(prog, command); return true; }
-    if (option == "--help-all") { print_usage(prog, std::cout); return true; }
+    if (option == "--help-all") {
+        if (command == "plot" || command == "batch" || command == "bench") print_usage(prog, std::cout, command);
+        else print_command_help(prog, command, std::cout, true);
+        return true;
+    }
     return false;
 }
 
@@ -1558,6 +1605,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     auto const command_started = std::chrono::steady_clock::now();
 #endif
     pos2gpu::plot_runtime_options() = {};
+    pos2gpu::plot_runtime_options().program = argv[0];
     pos2gpu::install_cancel_signal_handlers();
     // Direct help must remain available when a saved config needs repair.
     // Inspect only the first option here; command parsers handle later options
@@ -1628,6 +1676,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::string_view(argv_stripped[2]) == "plotting") &&
             !std::string_view(argv_stripped[3]).starts_with('-')) first_option = 4;
     }
+    auto const requested_config = config_path;
     if (private_worker || help_at(1) || help_at(first_option)) {
         config_path.clear();
     } else if (config_path.empty()) {
@@ -1796,7 +1845,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #ifdef XCHPLOT2_GROUP_COMMANDS
         try {
             return pos2gpu::run_group_command(argv[0], mode, group_arguments({expanded.begin() + 2, expanded.end()}), command_started,
-                configured_delete_ahead);
+                configured_delete_ahead, requested_config);
         } catch (std::exception const& error) {
             std::cerr << '[' << mode << "] " << error.what() << '\n'; return 1;
         }
@@ -3166,13 +3215,21 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             memo_prefix.insert(memo_prefix.end(), farmer_pk.begin(), farmer_pk.end());
             std::optional<pos2gpu::PlotCollectionSet> series;
             if (collection_set) {
-                series = pos2gpu::open_plot_collection_set(*collection_set, skip_existing);
-                if (auto const& anchor = series->anchor) {
+                auto validate = [&](pos2gpu::PlotCollectionSet const& set) {
+                    auto const& anchor = set.anchor;
+                    if (!anchor) return;
                     check_saved_plot_keys({*anchor});
                     if (anchor->k != k || anchor->strength != strength || anchor->memo.size() != memo_prefix.size() + 32 ||
                         !std::equal(memo_prefix.begin(), memo_prefix.end(), anchor->memo.begin()))
                         throw std::invalid_argument("this collection set already uses different keys, k or strength. Use the original settings or another --collection-set name");
-                }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                    pos2gpu::check_collection_outputs(set, output_directory, opts);
+#endif
+                };
+                series = pos2gpu::open_plot_collection_set(*collection_set, skip_existing, validate);
+                for (auto const& restored : series->restored)
+                    std::cerr << "[plot] Restored missing job manifest from the collection reservation: "
+                              << io::path_text(restored) << '\n';
                 if (!collection_given) collection = series->next;
                 if (!skip_existing) {
                     auto free_range = [&] {
@@ -3385,7 +3442,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner, series && !recovered);
             };
             try { save_job(); }
-            catch (pos2gpu::PrivateStorageUnavailable const&) {
+            catch (pos2gpu::PrivateStorageUnavailable const& error) {
+                if (series)
+                    throw std::runtime_error(std::string(error.what()) + ". Keep the whole collection set in " +
+                        io::path_text(job_path.parent_path()) + " on storage that enforces owner-only permissions, then retry");
                 if (!manifest_path.empty() || recovered)
                     throw std::runtime_error("cannot protect the private job manifest at " + io::path_text(job_path) +
                         ". Select an owner-only location with --manifest FILE, or omit --manifest for a new job to use the default location");

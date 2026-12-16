@@ -54,7 +54,7 @@ def port():
 
 
 class Process:
-    def __init__(self, command, log, point=None, extra_env=None):
+    def __init__(self, command, log, point=None, extra_env=None, *, separate_stdout=False):
         self.log = log
         self.stream = log.open("w+")
         env = dict(os.environ)
@@ -63,17 +63,24 @@ class Process:
             env["XCHPLOT2_GROW_FAILPOINT"] = point
         if extra_env:
             env.update(extra_env)
-        self.process = subprocess.Popen([str(value) for value in command], stdout=self.stream,
-                                        stderr=subprocess.STDOUT, env=env)
+        self.output = log.with_suffix(".stdout") if separate_stdout else None
+        if self.output:
+            with self.output.open("w") as out:
+                self.process = subprocess.Popen([str(value) for value in command], stdout=out,
+                                                stderr=self.stream, env=env)
+        else:
+            self.process = subprocess.Popen([str(value) for value in command], stdout=self.stream,
+                                            stderr=subprocess.STDOUT, env=env)
         self.suspended = False
 
     def finish(self, code=0, timeout=180):
         status = self.process.wait(timeout=timeout)
         self.stream.flush()
         text = self.log.read_text()
+        output = self.output.read_text() if self.output else text
+        assert SEED not in text and SEED not in output, "seed was exposed in service diagnostics"
         assert status == code, (status, self.log, text)
-        assert SEED not in text, "seed was exposed in service diagnostics"
-        return text
+        return output
 
     def stop(self):
         if self.suspended and self.process.poll() is None:

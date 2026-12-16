@@ -1152,7 +1152,9 @@ class DashboardJob
                 for (auto const& d : deliveries_) if (d.members)
                 {
                     std::ostringstream key;
-                    key << std::quoted(d.worker) << ' ' << std::quoted(d.instance) << ' ' << std::quoted(d.local_device);
+                    // Only stable identifiers belong in calibration. The
+                    // controller discards runs with a live roster change.
+                    key << std::quoted(d.worker) << ' ' << std::quoted(d.local_device);
                     routes.push_back(key.str());
                 }
                 std::sort(routes.begin(), routes.end());
@@ -3854,7 +3856,7 @@ class DashboardTerminal
                     add(destinations.back(), Band::drives, &d);
                 }
                 if (frame.omitted_destinations && !details_)
-                    line(std::to_string(frame.omitted_destinations) + " more drives. See all with xchplot2 status DIR --tui", muted);
+                    line(std::to_string(frame.omitted_destinations) + " more drives. See all in the status view (status DIR --tui)", muted);
             }
             if (farm_readings)
             {

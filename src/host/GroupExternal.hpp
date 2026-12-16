@@ -23,6 +23,25 @@ namespace group_grow
 {
 namespace external_detail
 {
+// Charge every asynchronous task to the CPU budget. Only the part that
+// could have delayed the owner belongs on the serial path. Waiting for I/O
+// is accounted for by the storage model, never as extra CPU time.
+inline void account_task_cpu(CpuTime cpu, uint64_t wait_ns, CpuTime& total, CpuTime& serial)
+{
+    total.add(cpu);
+    cpu.nanoseconds = std::min(cpu.nanoseconds, wait_ns);
+    serial.add(cpu);
+}
+inline void join_task(std::future<void>& task, CpuTime& cpu, CpuTime& total, CpuTime& serial)
+{
+    using namespace std::chrono;
+    bool const ready = task.wait_for(nanoseconds::zero()) == std::future_status::ready;
+    auto const start = ready ? steady_clock::time_point{} : steady_clock::now();
+    task.get();
+    account_task_cpu(cpu, ready ? 0 : elapsed_ns(start), total, serial);
+    cpu = {};
+}
+
 // Keep the caller's logical path for checkpoint identities. The directory
 // enumerator applies native Windows path spelling only to the filesystem call.
 template<class F> void for_each_file(std::string const& directory, F visit)
@@ -2240,13 +2259,11 @@ private:
     void account(Pending::Read& read)
     {
         if (!read.done.valid()) return;
-        read.done.get(); add_io(engine_.stats_, read.io); add_io(engine_.execution_scratch_, read.io);
-        // A queued read runs outside the owner's CPU clock. Like the output
-        // writer, its cost does not scale with the number of codec lanes.
         bool const packing = engine_.phase_ == Phase::pack;
-        (packing ? engine_.packing_cpu_ : engine_.contribution_cpu_).add(read.cpu);
-        (packing ? engine_.packing_driver_cpu_ : engine_.contribution_driver_cpu_).add(read.cpu);
-        read.io = {}; read.cpu = {};
+        external_detail::join_task(read.done, read.cpu, packing ? engine_.packing_cpu_ : engine_.contribution_cpu_,
+            packing ? engine_.packing_driver_cpu_ : engine_.contribution_driver_cpu_);
+        add_io(engine_.stats_, read.io); add_io(engine_.execution_scratch_, read.io);
+        read.io = {};
     }
     std::unique_ptr<external_detail::Descriptor> open(Segment const& segment) const
     {
@@ -3597,7 +3614,7 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
         if (worker) pending = worker->submit([&] { encode(*current); });
         else encode(*current);
         if (next && current->next < chunks) prepare(*next, current->next);
-        if (worker) pending.get();
+        if (worker) external_detail::join_task(pending, driver_cpu, contribution_cpu_, contribution_driver_cpu_);
         for (;;)
         {
             config_.check_running();
@@ -3627,12 +3644,12 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
             {
                 current.swap(next);
                 if (current->next < chunks) prepare(*next, current->next);
-                pending.get();
+                external_detail::join_task(pending, driver_cpu, contribution_cpu_, contribution_driver_cpu_);
             }
             else { prepare(*current, current->next); encode(*current); }
         }
         output.finish(); grow_failpoint("external-contribution-flushed");
-        contribution_driver_cpu_.add(driver_cpu); contribution_cpu_.add(driver_cpu); contribution_cpu_.add(encoder.cpu_time());
+        contribution_cpu_.add(encoder.cpu_time());
     }
     input_reader.reset();
     contribution_bytes_ = incoming.bytes; runs_.push_back(std::move(incoming)); incoming = {}; members_ = after; final_bound_ = final_bound;
@@ -3869,7 +3886,7 @@ inline void ExternalEngine::pack(Members members)
     auto drain_output = [&]
     {
         if (!pending_output.valid()) return;
-        pending_output.get();
+        external_detail::join_task(pending_output, output_cpu, packing_cpu_, packing_driver_cpu_);
         stats_.written_bytes += output_stats.written_bytes; stats_.write_calls += output_stats.write_calls;
         stats_.write_ns += output_stats.write_ns;
         execution_destination_.write_ns += output_service.write_ns;
@@ -4034,7 +4051,7 @@ inline void ExternalEngine::pack(Members members)
         if (worker) pending = worker->submit([&] { encode(*current); });
         else encode(*current);
         if (next && current->next < chunks) prepare(*next, current->next);
-        if (worker) pending.get();
+        if (worker) external_detail::join_task(pending, driver_cpu, packing_cpu_, packing_driver_cpu_);
     }
     while (packed_chunks_ < chunks)
     {
@@ -4083,7 +4100,7 @@ inline void ExternalEngine::pack(Members members)
         {
             current.swap(next);
             if (current->next < chunks) prepare(*next, current->next);
-            pending.get();
+            external_detail::join_task(pending, driver_cpu, packing_cpu_, packing_driver_cpu_);
         }
         else { prepare(*current, current->next); encode(*current); }
     }
@@ -4105,8 +4122,7 @@ inline void ExternalEngine::pack(Members members)
     require(!file_io::resize_file(fd_, file_io::Offset(output_bytes_)), "cannot trim external output reservation");
     sync_target(); grow_failpoint("external-index-flushed");
     identity_.header = header; phase_ = Phase::ready; identity_.old_members = members_; save("external-ready");
-    packing_driver_cpu_.add(driver_cpu); packing_driver_cpu_.add(output_cpu);
-    packing_cpu_.add(driver_cpu); packing_cpu_.add(output_cpu); packing_cpu_.add(encoder.cpu_time());
+    packing_cpu_.add(encoder.cpu_time());
 }
 inline void ExternalEngine::cleanup()
 {

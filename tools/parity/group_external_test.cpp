@@ -481,6 +481,27 @@ void checkpoint_buffer()
 
 void packing_io_policy()
 {
+    CpuTime total, serial;
+    external_detail::account_task_cpu({100}, 0, total, serial);
+    external_detail::account_task_cpu({100}, 30, total, serial);
+    external_detail::account_task_cpu({100}, 400, total, serial);
+    require(total.measured && total.nanoseconds == 300 && serial.measured && serial.nanoseconds == 130,
+        "overlap lost CPU demand or charged hidden work or I/O wait as serial CPU");
+    std::promise<void> ready;
+    auto done = ready.get_future(); ready.set_value();
+    CpuTime cpu{80};
+    external_detail::join_task(done, cpu, total, serial);
+    require(!done.valid() && !cpu.nanoseconds && total.nanoseconds == 380 && serial.nanoseconds == 130,
+        "prefetched scratch CPU was charged to the serial path");
+    ConstructionSample sample;
+    sample.codec_bytes = 1;
+    sample.cpu_ns = total.nanoseconds; sample.cpu_measured = total.measured;
+    sample.serial_cpu_ns = serial.nanoseconds; sample.serial_cpu_measured = serial.measured;
+    ConstructionSamples history; history.add(sample);
+    auto rates = execution_cpu_rates(history);
+    require(rates && rates->first == 250 && rates->second == 130, "scheduler lost the overlap in its CPU estimate");
+    external_detail::account_task_cpu({0, false}, 0, total, serial);
+    require(!total.measured && !serial.measured, "missing thread clocks yielded a CPU forecast");
     StorageDevice const ssd{"ssd", {"fast"}, true, false}, hdd{"hdd", {"slow"}, false, true};
     StorageDevice const other_ssd{"other-ssd", {"other-fast"}, true, false};
     StorageDevice const ssd_alias{"ssd-alias", {"fast", "other-fast"}, true, false};

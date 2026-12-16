@@ -156,7 +156,18 @@ even when the farming layout fits. A fresh `fill` checks that budget before
 saving its job plan. JSON reports the layout in
 `farming_feasible` and the RAM check in `construction_ram`. A value of
 `minimum-fits` leaves live headroom, scratch, and final admission to `fill`.
-GPU and remote execution, and recovery of started groups, report `unassessed`.
+For GPU or remote execution and recovery of started groups, the RAM check
+reports `unassessed`.
+
+If a new job requires a particular local GPU, the preview checks whether
+it is visible. Run `xchplot2 devices -v` to check the device number or PCI
+address. If the GPU is unavailable, choose another device or try
+`--devices cpu`. A fresh local fill stops before saving a job in this case.
+
+In JSON, `gpu_inventory` reports `visible`, `unavailable`, `deferred` or
+`not-required`. A visible card still needs enough free VRAM when work
+starts. A worker can supply its own GPU, and an interrupted job may have
+only publication left. In those cases the check can wait until generation.
 
 The construction forecast estimates time through the last durable publication.
 It shows the expected remaining members, sealed commitments and any upper
@@ -172,7 +183,10 @@ estimate. Repeats supply an observed range in seconds per newly durable
 member. For a different job length with the same drive and group layout, the
 projection retains the time to the first file and scales the remaining
 publications. Missing measurements are shown as unmeasured. The current pool
-and its grants are checked during execution. Use `-v` to compare observed
+and its grants are checked during execution. A restarted worker can reuse
+past estimates when its identity, hardware, network address and offered
+capacity still match. A change during the job invalidates that comparison.
+Use `-v` to compare observed
 construction policies or look at `completion_forecast` in JSON.
 
 When you plot locally with `--compute off`, the planner can still show
@@ -291,8 +305,10 @@ xchplot2 plan /disk-a/plots /disk-b/plots --save-plan farm.plan
 ```
 
 Check the selected drives, limits and member counts. The **Next** command
-keeps your plotting options, such as `--compute off` and `--max-host-ram`.
-Use that command to keep those limits when you start the job. To inspect
+uses the same executable and carries over your settings, including an
+explicit `--config`, `--compute off`, `--max-host-ram`, `--max-vram` and
+`--vram-margin`. Copy that command to keep the limits you reviewed. The
+plan file alone does not set the GPU limits on another machine. To inspect
 the saved plan later, use `xchplot2 plan farm.plan`. When you are ready to start,
 supply [your public plotting values](../README.md#quick-start).
 

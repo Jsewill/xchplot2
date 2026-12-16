@@ -15,6 +15,35 @@ inline constexpr std::string_view og_plot_notice =
 inline constexpr std::string_view replot_warning =
     "Replotting can permanently delete old plots. Keep mainnet plots out of replot jobs.\n";
 
+inline constexpr std::string_view scratch_limit_help =
+    "  --scratch-write-limit SIZE  external scratch across drives (new jobs default to unlimited)\n"
+    "                           2TiB or unlimited applies to one run. 2TiB/day rolls over 24 hours.\n"
+    "                           Saved fills remember the daily limit on this account.\n";
+inline constexpr std::string_view construction_help =
+    "  --destination-temp off|on|ssd|hdd  allow temporary files on destinations\n"
+    "                           default on without --temp-dir; otherwise off\n"
+    "  --temp-capacity-bytes N   temporary capacity per filesystem\n"
+    "  --construction auto|incremental|staged|merged|external\n"
+    "  --member-storage compact|raw  temporary member storage format\n"
+    "  --window-bytes N          I/O window size in bytes\n"
+    "  --checkpoint-bytes SIZE|auto  bytes between recovery checkpoints (default auto)\n"
+    "  --io-overlap on|off --generation-overlap auto|on|off --cache-release on|off\n";
+inline constexpr std::string_view shared_compute_help =
+    "  --compute auto|off        use shared compute (auto) or run locally (off)\n"
+    "  --compute-local on|off    use this machine for local generation, default on\n"
+    "  --compute-directory DIR  saved pool membership directory\n"
+    "  --compute-broker HOST:PORT --compute-owner-id ID\n"
+    "  --compute-ca FILE --compute-cert FILE --compute-key FILE\n"
+    "  --compute-inflight N --compute-codec-ram auto|N\n"
+    "  --compute-output auto|packed|encoded --compute-writers auto|N\n"
+    "  --compute-timeout-ms N --compute-socket-timeout-ms N --compute-frame-bytes N\n"
+    "  --compute-listen HOST:PORT --compute-advertise HOST:PORT\n"
+    "  --offer-ram SIZE          optional local generation RAM cap within --max-host-ram (default automatic)\n"
+    "  --offer-vram SIZE         optional local generation GPU memory cap\n"
+    "  --offer-cpus N            optional local generation thread limit\n"
+    "  --offer-slots N           maximum concurrent local generation tasks, 0 selects the default\n"
+    "  --offer-backend auto|cpu|gpu  choose the local compute backend\n";
+
 // chia plotnft inspect prints p2_singleton_puzzle_hash with a 0x prefix.
 // Keep other hex options (keys, seeds and IDs) on their existing syntax.
 inline std::string_view pool_puzzle_hash_hex(std::string_view value)
@@ -143,7 +172,7 @@ GroupOptions parse_group_options(int argc, char** argv, std::string_view command
     std::optional<uint64_t> configured_delete_ahead = {});
 GroupOptions group_batch_options(BatchOptions const&, std::vector<std::string> const&);
 int run_group_command(std::string_view program, std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started,
-    std::optional<uint64_t> configured_delete_ahead);
+    std::optional<uint64_t> configured_delete_ahead, std::string const& config_path);
 int run_compute_broker(int argc, char** argv);
 int run_compute_worker(int argc, char** argv, std::string_view program = "xchplot2");
 int run_compute_pool_command(int argc, char** argv);

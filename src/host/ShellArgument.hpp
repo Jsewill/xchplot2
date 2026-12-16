@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host/GroupFile.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 #include "host/Utf8.hpp"
 #include <filesystem>
 #include <string>
@@ -71,7 +72,7 @@ inline std::string shell_path(std::filesystem::path const& path)
     return shell_argument({reinterpret_cast<char const*>(text.data()), text.size()});
 }
 
-inline std::string shell_program(std::string_view program)
+inline std::string shell_program(std::string_view program = plot_runtime_options().program)
 {
     if (program == "xchplot2" || program == "xchplot2.exe") return std::string(program);
     namespace io = group_grow::file_io;
@@ -85,6 +86,14 @@ inline std::string shell_program(std::string_view program)
         return shell_path(path);
 #endif
     }
-    catch (std::filesystem::filesystem_error const&) { return "xchplot2"; } // The invocation directory may be gone.
+    // If the invocation directory is gone, keep the selected executable.
+    catch (std::filesystem::filesystem_error const&)
+    {
+#ifdef _WIN32
+        return "& " + shell_argument(program);
+#else
+        return shell_argument(program);
+#endif
+    }
 }
 } // namespace pos2gpu

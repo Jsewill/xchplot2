@@ -113,6 +113,14 @@ def check_public_plot_names(binary, root, farmer):
 
     initial = check_scan()
     assert initial["verified"] == 2 and initial["inventory_status"] == "recorded"
+    # A public name sharing the prefix must not hide a relocated plot.
+    public = scan / ".xchplot2-farm"
+    public.mkdir()
+    moved = first.rename(public / first.name)
+    relocated = check_scan()
+    assert not relocated["missing_members"] and relocated["cached"] + relocated["verified"] == 2
+    moved.rename(first)
+    check_scan()
     repeat = check_scan()
     assert repeat["cached"] == 2 and repeat["inventory_status"] == "compared"
     run("verify", scan, "--recursive", "--incremental", cache, *config, error="0 missing members")

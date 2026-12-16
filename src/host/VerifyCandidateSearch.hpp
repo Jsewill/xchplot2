@@ -32,7 +32,7 @@ public:
             }
         }
         if (workers_.empty() && !allow_cpu_)
-            throw std::runtime_error("No GPU is available for full proof search. Run xchplot2 devices or use --devices cpu.");
+            throw std::runtime_error("No GPU is available for full proof search. Check the devices report or use --devices cpu.");
     }
 
     // Returning false asks the reference solver to perform this entire search.
@@ -102,7 +102,7 @@ private:
     {
         auto message = "Full proof search on " + device_label(id) + " failed: " + e.what();
         if (!allow_cpu_)
-            throw std::runtime_error(message + ". Run xchplot2 devices to select another GPU or use --devices cpu.");
+            throw std::runtime_error(message + ". Select another GPU from the devices report or use --devices cpu.");
         result_.device_warnings.push_back(message + ". Continuing with the remaining available devices.");
     }
     struct Worker {

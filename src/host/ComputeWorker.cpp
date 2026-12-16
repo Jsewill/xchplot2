@@ -56,6 +56,32 @@
 
 namespace group_grow
 {
+std::string WorkerGenerationCapacity::signature(Scope scope) const
+{
+    if (!roster || !roster->complete || !slots || roster->routes.empty()) return {};
+    std::vector<std::string> routes;
+    for (auto const& route : roster->routes)
+    {
+        std::ostringstream key;
+        key.imbue(std::locale::classic());
+        key << std::quoted(route.identity) << ' ' << std::quoted(route.host) << ' ' << std::quoted(route.gpu_identity)
+            << ' ' << std::quoted(route.endpoint.host) << ' ' << std::quoted(route.endpoint.server_name)
+            << ' ' << route.cpu_slots << ' ' << route.gpu_slots;
+        for (auto width : {route.cpu_packed_batch, route.gpu_packed_batch})
+            key << ' ' << (width ? std::to_string(*width) : "?");
+        // A port and process token can change on restart. Drop them only
+        // from historical estimates with an identified worker and hardware.
+        if (scope == Scope::live || route.identity.empty() || route.host.empty() ||
+            (route.gpu_slots && route.gpu_identity.empty()))
+            key << ' ' << std::quoted(route.instance) << ' ' << route.endpoint.port;
+        routes.push_back(key.str());
+    }
+    std::sort(routes.begin(), routes.end());
+    auto signature = std::to_string(slots) + " " + std::to_string(batch);
+    for (auto const& route : routes) signature += '\n' + route;
+    return signature;
+}
+
 std::string WorkerGenerationPrior::profile(std::string const& owner, WorkerTaskObservation const& task,
     pool::GenerationRoute const& route, uint64_t ingress_bytes_per_second)
 {
@@ -1085,7 +1111,7 @@ static void select_worker_gpu(WorkerConfig& config)
     try { config.device = pos2gpu::default_gpu_device(); }
     catch (std::exception const&) { if (config.backend == "gpu") throw; }
     if (config.device < 0) {
-        require(config.backend != "gpu", "no GPU available for automatic plotting. Inspect xchplot2 devices");
+        require(config.backend != "gpu", "no GPU available for automatic plotting. Check the devices -v report on the worker");
         config.capacity.gpu_bytes = 0;
     }
 }

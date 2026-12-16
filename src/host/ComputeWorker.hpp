@@ -105,6 +105,8 @@ struct WorkerGenerationCapacity
     std::shared_ptr<pool::GenerationRoster const> roster;
     // Private executor still has work or a fitting lane waiting for headroom.
     bool private_pending = false;
+    enum class Scope { history, live };
+    std::string signature(Scope scope) const;
 };
 struct WorkerPackedRoute
 {

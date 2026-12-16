@@ -347,11 +347,28 @@ to confirm this. Use the same keys, k and strength each time. A different
 name starts an independent set. Omit `--seed` and `--manifest`.
 
 **After an interruption**, repeat the last command with `--resume`.
-Without it, a new command reserves new indices. To resume an earlier job,
-run `xchplot2 batch FILE --resume` with the private manifest printed at
-startup. Keep the entire set directory private and intact, including
-manifests for files you moved. Copying it to two active controllers can
-produce duplicate plots.
+To resume an earlier job, run `xchplot2 batch FILE --resume` with the
+private manifest printed at startup.
+
+**After moving completed plots to another drive**, omit `--resume` to
+reserve new indices. Resuming recreates any files xchplot2 can no longer
+find at the plotting destination, including plots you moved away.
+
+Keep a private backup of the whole set directory, including the
+`.tsv` manifests and matching `.reservation` files. Both contain private
+plot keys. Use the set on one controller at a time.
+
+- If a manifest is missing, the next `plot --collection-set` command
+  restores it from its reservation. Add `--resume` to continue the last job.
+- If a manifest differs from its reservation, move the damaged manifest
+  outside the set directory and retry. Keep the reservation in place.
+- If the reservation is damaged or a plot on the destination is missing
+  from the saved history, restore a complete backup or choose a new set
+  name. Keep your existing plots.
+
+Older sets gain reservations when opened. Make sure their history is
+complete first. If a backup predates a job and you already moved its
+plots off the destination, xchplot2 cannot detect those missing records.
 
 To choose the first index for a run, add `--collection N`. Numbering wraps
 from 255 to 0. A set holds up to 256 files. A narrower farming filter can

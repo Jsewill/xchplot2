@@ -169,7 +169,9 @@ extracted archive on Windows hardware.
 Run `scripts/test/release.py ARCHIVE.tar.gz` (or `ARCHIVE.zip` on Windows)
 from a writable directory on disk. Add `--backend cuda` for native CUDA. Use
 `--scratch DIR` to choose another existing directory for extraction, plots
-and spill. On Windows, use an uncompressed, unencrypted scratch directory
+and spill. On Linux, install the `openssl` command so the direct compute
+test can create temporary certificates for its loopback connections.
+On Windows, use an uncompressed, unencrypted scratch directory
 with persistent ACLs for the test pool credentials and spill files.
 For SYCL, the archive check also compares the plotting pipeline
 on OpenMP against the CPU reference, covering CUDA-enabled builds without

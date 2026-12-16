@@ -1067,6 +1067,7 @@ if(WIN32)
 endif()
 
 include(cmake/Keygen.cmake)
+target_link_libraries(pos2_gpu_host PRIVATE pos2_keygen)
 
 # xchplot2_cli: the CLI dispatch logic as a static library, with the
 # entrypoint exported as `extern "C" int xchplot2_main(int, char**)`.

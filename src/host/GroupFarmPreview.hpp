@@ -100,7 +100,7 @@ inline FarmingPreviewFile load_farming_preview(std::filesystem::path const& path
 {
     auto const file = read_farming_state(path, memory_limit,
         "This file was opened as a saved preview. Supply the plot directory for a direct plan or fill. "
-        "To use a saved preview, restore a valid copy or create a fresh one with xchplot2 plan DIR --save-plan NEW_PLAN.");
+        "Restore a valid preview or use the plan subcommand with DIR --save-plan NEW_PLAN.");
     auto preview = parse_farming_preview(file.body, memory_limit, mode);
     require(stream_state::stamp(path) == file.stamp, "farming preview changed while loading");
     return {std::move(preview), file.stamp, file.digest};

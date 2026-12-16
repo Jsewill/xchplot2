@@ -239,7 +239,7 @@ jobs:
             --mount type=volume,dst=/scratch -v "$PWD:/src:ro" -w /src ${{ matrix.arch == 'aarch64' && 'ubuntu:26.04' || 'ubuntu:24.04' }} bash -euc '
             apt-get update
             apt-get install -y --no-install-recommends \
-              python3 libstdc++6 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1
+              python3 openssl libstdc++6 libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1
             python3 scripts/test/release.py build/release-linux/dist/*.tar.gz --scratch /scratch \
               --sycl-probe build/release-linux/tools/sanity/hellosycl
           '
@@ -497,7 +497,7 @@ jobs:
         run: |
           docker run --rm --mount type=volume,dst=/scratch -v "$PWD:/src:ro" -w /src ubuntu:22.04 bash -euc '
             apt-get update
-            apt-get install -y --no-install-recommends python3 libstdc++6 libssl3
+            apt-get install -y --no-install-recommends python3 openssl libstdc++6 libssl3
             python3 scripts/test/release.py --backend cuda build/release-cuda/dist/*.tar.gz --scratch /scratch
           '
 

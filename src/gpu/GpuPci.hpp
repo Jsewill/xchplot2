@@ -39,7 +39,7 @@ inline std::string pci_identity(std::string_view address)
 // multiple partitions on the same backend. Only the former has a unique
 // automatic choice. Never turn a missing physical selection into GPU zero.
 template<class Devices>
-int gpu_at_pci(std::string const& identity, Devices const& devices)
+int gpu_at_pci(std::string const& identity, Devices const& devices, bool suggest_devices = true)
 {
     int match = -1, preferred = -1;
     unsigned matches = 0, preferred_count = 0;
@@ -54,9 +54,8 @@ int gpu_at_pci(std::string const& identity, Devices const& devices)
     }
     if (matches == 1) return match;
     if (!partitions && preferred_count == 1) return preferred;
-    if (!matches) throw std::invalid_argument("GPU " + identity +
-        " is unavailable. Run xchplot2 devices -v to see the visible GPUs and PCI addresses.");
-    throw std::invalid_argument("GPU " + identity +
-        " has multiple visible devices. Use xchplot2 devices -v and select the required gpuN.");
+    auto reason = "GPU " + identity + (matches ? " has multiple visible devices" : " is unavailable");
+    if (suggest_devices) reason += ". Use the devices -v command to select a visible gpuN.";
+    throw std::invalid_argument(reason);
 }
 } // namespace pos2gpu

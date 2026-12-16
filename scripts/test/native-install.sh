@@ -76,8 +76,8 @@ for binary in "$cargo_binary" "$cmake_binary"; do
     echo "Testing plot recovery and proofs with $binary"
     python3 scripts/test/recovery.py "$binary" || failed+=("recovery.py with $binary")
     if [[ $binary == "$full_binary" ]]; then
-        echo "Testing grouped plotting and automatic compute with $binary"
-        python3 scripts/test/group-cli.py "$binary" --automatic-compute || failed+=("group-cli.py with $binary")
+        echo "Testing grouped plotting, direct and automatic compute with $binary"
+        python3 scripts/test/group-cli.py "$binary" --automatic-compute --compute || failed+=("group-cli.py with $binary")
         echo "Testing compute management with $binary"
         python3 scripts/test/compute-cli.py "$binary" || failed+=("compute-cli.py with $binary")
     fi

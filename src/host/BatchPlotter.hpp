@@ -313,15 +313,18 @@ std::vector<BatchEntry> parse_manifest(std::string const& path, bool* saved_plot
 // Automatic discovery ignores other users' private manifests.
 std::filesystem::path private_plot_job_directory(std::filesystem::path const& destination, bool create);
 std::vector<BatchEntry> read_owned_plot_job(std::filesystem::path const& path, std::optional<std::string>& seed_owner);
-// Each set reservation is an ordinary, immutable batch manifest. The next
-// writer claims a new record exclusively before starting any generation.
+// The immutable private reservation owns the indices and can recreate a
+// missing batch manifest without deriving fresh keys or reusing a slot.
 struct PlotCollectionSet {
     std::filesystem::path manifest;
+    std::vector<std::filesystem::path> restored;
     std::optional<BatchEntry> anchor;
     std::array<bool, 256> used{};
     int next = 0;
 };
-PlotCollectionSet open_plot_collection_set(std::string const& name, bool resume);
+// Check the entire set against the destination before adopting older jobs.
+PlotCollectionSet open_plot_collection_set(std::string const& name, bool resume,
+    std::function<void(PlotCollectionSet const&)> const& validate);
 // Publish a job manifest before plotting (owner-only on POSIX). Never replaces a
 // different job; an identical existing manifest is safe to reuse.
 void write_manifest(std::string const& path, std::vector<BatchEntry> const& entries,

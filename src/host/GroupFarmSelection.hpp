@@ -14,7 +14,7 @@ inline void require_external_replot_review(Arguments const& args, FarmingMetadat
         if (!farm_metadata_detail::present(path)) continue;
         auto const directory = file_io::path_text(metadata.root);
         std::string help = "A saved migration journal is present at " + directory +
-            ". Use the original saved review with xchplot2 status --from-plan REVIEW to inspect its recovery";
+            ". Inspect the original review with " + pos2gpu::shell_program() + " status --from-plan REVIEW";
         try
         {
             auto const file = read_farming_state(path, args.max_ram / 4);
@@ -35,12 +35,12 @@ inline void require_external_replot_review(Arguments const& args, FarmingMetadat
                     "the controller review does not match this destination's journal");
                 auto const saved = file_io::path_text(inspect.from_plan);
                 help = "This destination has a reviewed migration at " + directory + ". Inspect it with " +
-                    farming_next_command({"xchplot2", "status", "--from-plan", saved});
+                    farming_next_command({"status", "--from-plan", saved});
                 auto const current = load_replot_journals(review.review, review.digest, inspect.max_ram - review.memory_bytes, true);
                 if (current.present && current.state.policy_digest == review.policy_digest)
-                    help += ". To resume that reviewed job, run " + farming_next_command({"xchplot2", "fill", "--from-plan", saved});
+                    help += ". To resume that reviewed job, run " + farming_next_command({"fill", "--from-plan", saved});
                 else if (current.present)
-                    help += ". To resume, use xchplot2 fill --from-plan with the saved successor matching active policy " +
+                    help += ". To resume, use " + pos2gpu::shell_program() + " fill --from-plan with the saved successor matching active policy " +
                         current.state.policy_digest;
             }
         }

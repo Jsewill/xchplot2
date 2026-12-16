@@ -417,22 +417,17 @@ inline bool supports_private_records(farm::inventory_detail::RootHandle const& r
     return private_records;
 #endif
 }
-inline std::string read_location_record(fs::path const& path, size_t limit, file_io::Stat* locator = nullptr)
+inline std::string read_held_record(int fd, fs::path const& path, size_t limit, file_io::Stat* locator = nullptr)
 {
     auto const use = file_io::FileUse::ordinary;
-    int flags = file_io::read_only | file_io::no_follow | file_io::close_on_exec;
-#ifndef _WIN32
-    flags |= O_NONBLOCK;
-#endif
-    farm::inventory_detail::Handle file(file_io::open_file(path, flags, 0600, use));
     file_io::Stat held{}, named{};
-    require(!file_io::inspect_publication_fd(file.fd, &held, use) && file_io::is_regular(held.st_mode) &&
+    require(!file_io::inspect_publication_fd(fd, &held, use) && file_io::is_regular(held.st_mode) &&
         (held.st_nlink == 1 || (locator && held.st_nlink == 2)) && held.st_size >= 0 &&
         uint64_t(held.st_size) <= limit, "invalid farming account-state record");
     std::string content(size_t(held.st_size), '\0');
     size_t offset = 0;
     while (offset < content.size()) {
-        auto const count = file_io::read_at(file.fd, content.data() + offset, content.size() - offset, file_io::Offset(offset));
+        auto const count = file_io::read_at(fd, content.data() + offset, content.size() - offset, file_io::Offset(offset));
         if (count < 0 && errno == EINTR) continue;
         require(count > 0, "cannot read farming account-state record");
         offset += size_t(count);
@@ -444,6 +439,16 @@ inline std::string read_location_record(fs::path const& path, size_t limit, file
         "farming account-state record changed during lookup");
     if (locator) *locator = named;
     return content;
+}
+inline std::string read_location_record(fs::path const& path, size_t limit, file_io::Stat* locator = nullptr)
+{
+    auto const use = file_io::FileUse::ordinary;
+    int flags = file_io::read_only | file_io::no_follow | file_io::close_on_exec;
+#ifndef _WIN32
+    flags |= O_NONBLOCK;
+#endif
+    farm::inventory_detail::Handle file(file_io::open_file(path, flags, 0600, use));
+    return read_held_record(file.fd, path, limit, locator);
 }
 inline bool publish_new_record(pos2gpu::PlotOutputTemp& temporary, fs::path const& path, std::string const& content)
 {

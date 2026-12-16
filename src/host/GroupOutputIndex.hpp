@@ -377,6 +377,11 @@ public:
     }
     size_t size() const { return candidates_.size(); }
     size_t pending_size() const { return pending_.size(); }
+    bool contains_collection(std::array<uint8_t, 32> const& group, uint8_t collection) const
+    {
+        Key const key{group, collection};
+        return candidates_.contains(key) || pending_.contains(key);
+    }
     bool has_moves() const { return moves_; }
     std::optional<Observation> find(Identity const& expected) const { return match(candidates_, expected); }
     std::optional<Observation> find_manifest_output(Identity const& expected) const

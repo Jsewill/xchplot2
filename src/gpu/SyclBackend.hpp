@@ -317,7 +317,7 @@ inline QueuePtr make_device_queue(int id)
         auto devices = usable_gpu_devices();
         int const chosen = id < 0 ? default_dispatch_index() : id;
         if (chosen < 0)
-            throw std::runtime_error("no GPU with plotting support and a measured memory budget; see xchplot2 devices -v");
+            throw std::runtime_error("no GPU with plotting support and a measured memory budget. Check the devices -v report");
         if (chosen >= static_cast<int>(devices.size())) {
             throw std::runtime_error(
                 "sycl_backend::queue: device id " + std::to_string(chosen) +

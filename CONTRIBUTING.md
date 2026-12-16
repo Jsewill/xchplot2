@@ -58,14 +58,15 @@ compute admission, and authenticated loopback worker/membership operations.
 
 ### Check a worker from another build
 
-Use two Linux executables to test a mixed pool over loopback. The first
-build runs the plotting jobs and brokers. The second runs the shared worker.
+Use two Linux executables to test a mixed pool over loopback. Install the
+`openssl` command for the direct compute test. The first build runs that
+test and the brokers. The second runs the automatically enrolled worker.
 For example, run the SYCL build with a native CUDA worker, then swap paths
 to check the other direction.
 
 ```bash
-python3 scripts/test/group-cli.py /path/to/sycl/xchplot2 --suite groups \
-    --automatic-compute --worker-binary /path/to/cuda/xchplot2
+python3 scripts/test/group-cli.py /path/to/sycl/xchplot2 --suite compute \
+    --worker-binary /path/to/cuda/xchplot2
 ```
 
 The pool test uses CPU plotting. It checks late joins, sharing one worker

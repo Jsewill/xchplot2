@@ -1,4 +1,5 @@
 #include "host/PlotParameters.hpp"
+#include "host/ShellArgument.hpp"
 #include "runtime_options.hpp"
 #include "group_commands.hpp"
 #include "pace_options.hpp"
@@ -102,7 +103,9 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
         for (int id : gpu_ids)
         {
             auto const found = std::find_if(available.begin(), available.end(), [&](auto const& value) { return value.id == size_t(id); });
-            require(found != available.end(), "selected GPU is unavailable: " + pos2gpu::device_label(id));
+            if (found == available.end())
+                throw std::runtime_error("Selected GPU " + pos2gpu::device_label(id) + " is unavailable. Run " +
+                    pos2gpu::shell_program() + " devices -v and update --devices.");
             require(found->physical_identity.empty() || physical.insert(found->physical_identity).second,
                 "selected GPU devices share one physical allocation; select one device per physical GPU");
         }
@@ -342,7 +345,9 @@ void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
     {
         // Only a local job is limited to the kinds found on this machine.
         // The request snapshot keeps the selector for pools attached later.
-        require(!result.local_device_backend.empty(), "no selected local producers are available; inspect xchplot2 devices");
+        if (result.local_device_backend.empty())
+            throw std::runtime_error("No selected local devices are available. Run " +
+                pos2gpu::shell_program() + " devices -v and update --devices.");
         result.backend = result.local_device_backend;
     }
     if (!result.pool_offer_slots) result.pool_offer_slots = 1;
@@ -527,9 +532,12 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             group_runtime_option(key))
         {
             require(i + 1 < argc, "missing value for " + key);
-            set_plot_runtime_option(key, argv[++i]); continue;
+            set_plot_runtime_option(key, argv[++i]);
+            result.runtime_settings[key] = argv[i];
+            continue;
         }
         if (key == "--") { literal = true; continue; }
+        if (key.starts_with("--")) result.specified.insert(key);
         if (!command.empty() && key.starts_with("--compute-")) key.replace(2, 8, "pool-");
         if (key == "--help" && command.empty()) { reference_help(argv[0]); std::exit(0); }
         if (key == "--resume" || key == "-r") { result.resume = result.resume_set = true; continue; }

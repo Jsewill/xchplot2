@@ -81,7 +81,10 @@ struct GroupOptions : GroupComputeOptions
 {
     std::function<void(std::filesystem::path const&, std::string const&, bool, std::stop_token,
         std::function<void(std::string)> const&)> change_plotting_pool;
-    std::string command, program = "xchplot2";
+    std::string command, program = "xchplot2", config_path;
+    // Keep invocation-only controls out of the portable farm review.
+    std::map<std::string, std::string> runtime_settings;
+    std::set<std::string> specified;
     bool json = false, quiet = false, verbose = false, progress = false, report_metrics = true;
     group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;

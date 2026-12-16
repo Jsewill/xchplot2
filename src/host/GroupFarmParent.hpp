@@ -4,20 +4,15 @@
 #include "host/GroupFarmState.hpp"
 #include "host/GroupStorage.hpp"
 #include "host/ShellArgument.hpp"
+#include "host/PlotRuntimeOptions.hpp"
 
 namespace group_grow
 {
-inline std::string farming_next_command(std::vector<std::string> const& arguments)
+inline std::string farming_next_command(std::vector<std::string> const& arguments,
+    std::string_view program = pos2gpu::plot_runtime_options().program)
 {
-    std::string result;
-#ifdef _WIN32
-    result = "& ";
-#endif
-    for (auto const& argument : arguments)
-    {
-        if (!result.empty() && result.back() != ' ') result += ' ';
-        result += pos2gpu::shell_argument(argument);
-    }
+    auto result = pos2gpu::shell_program(program);
+    for (auto const& argument : arguments) result += " " + pos2gpu::shell_argument(argument);
     return result;
 }
 
@@ -146,7 +141,7 @@ inline std::optional<farming_parent_detail::Selection> saved_farming_parent(std:
         auto const text = file_io::path_text(root);
         throw std::runtime_error("Cannot read the private mounted-drive selection for " + text + ". " + error.what() +
             ". Restore the account state or select the intended directory explicitly with " +
-            farming_next_command({"xchplot2", "plan", "--directory-only", "--", text}));
+            farming_next_command({"plan", "--directory-only", "--", text}));
     }
 }
 inline std::optional<std::vector<std::filesystem::path>> remembered_farming_parent(std::filesystem::path const& root,
@@ -243,8 +238,8 @@ inline std::optional<std::vector<std::filesystem::path>> remembered_farming_pare
     throw std::runtime_error("No original mounted member of the saved farming job is available for " + text +
         (selection.pending ? ". Its first policy publication was interrupted" : "") +
         ". Reconnect an original drive (previously " + selection.member + ") and retry. To review a new set of mounted drives, run " +
-        farming_next_command({"xchplot2", "plan", "--discover-drives", text}) + ". To use the parent directory itself, run " +
-        farming_next_command({"xchplot2", "plan", "--directory-only", "--", text}) +
+        farming_next_command({"plan", "--discover-drives", text}) + ". To use the parent directory itself, run " +
+        farming_next_command({"plan", "--directory-only", "--", text}) +
         (rejected.empty() ? "" : ". A candidate could not be read: " + rejected));
 }
 
@@ -294,7 +289,7 @@ public:
             {
                 throw std::runtime_error("Cannot reserve private account state for mounted-drive selection at " + text + ". " +
                     error.what() + ". Check the account state permissions or another active fill and retry. "
-                    "To select an individual drive explicitly, use xchplot2 plan --directory-only DRIVE");
+                    "To select an individual drive explicitly, use " + pos2gpu::shell_program() + " plan --directory-only DRIVE");
             }
         }
         // Preserve the mounted name. On Windows its canonical scheduler
@@ -336,7 +331,7 @@ public:
                 {
                     throw std::runtime_error("Cannot save the mounted-drive selection for " + file_io::path_text(entry.root) +
                         ". Check free space and permissions in " + file_io::path_text(entry.directory) + " and retry. "
-                        "To preview this drive directly, run " + farming_next_command({"xchplot2", "plan", "--directory-only", "--",
+                        "To preview this drive directly, run " + farming_next_command({"plan", "--directory-only", "--",
                             file_io::path_text(path)}) + ". " + error.what());
                 }
                 break;
@@ -357,7 +352,7 @@ public:
             catch (std::exception const& error)
             {
                 throw std::runtime_error("The farming policy was saved. Check private account storage and resume with " +
-                    farming_next_command({"xchplot2", "fill", "--", file_io::path_text(entry.root)}) + ". " + error.what());
+                    farming_next_command({"fill", "--", file_io::path_text(entry.root)}) + ". " + error.what());
             }
         }
         entries_.clear();

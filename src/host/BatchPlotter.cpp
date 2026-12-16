@@ -4000,7 +4000,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     }
 
     if (opts.use_all_devices && device_ids.empty())
-        throw BatchGpuUnavailable("no GPU with plotting support and a usable memory reading for --devices gpu/all; see xchplot2 devices -v");
+        throw BatchGpuUnavailable("no GPU with plotting support and a usable memory reading for --devices gpu/all. Check the devices -v report");
 
     if (!opts.quiet || opts.display_progress) {
         std::string producers;

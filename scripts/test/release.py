@@ -89,7 +89,7 @@ def check_cli_suites(binary, work):
 
     def run_group(suite, timeout):
         options = ["--suite", suite, "--scratch", work]
-        if suite == "groups":
+        if suite == "groups" and sys.platform != "linux":
             options.append("--automatic-compute")
         return run_suite("group-cli.py", options, timeout)
 
@@ -98,6 +98,7 @@ def check_cli_suites(binary, work):
         # Protected replotting observes live CPU availability. Give each
         # suite the runner to itself and replotting its own time limit.
         results.append(run_group("groups", 15 * 60))
+        results.append(run_group("compute", 10 * 60))
         results.append(run_group("farm", 15 * 60))
         results.append(run_group("replot", 60 * 60))
     else:

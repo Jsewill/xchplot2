@@ -839,6 +839,22 @@ def check_farm_guided_plans(run, command, verify, root):
     admission = [directory, "--compute", "off", "--backend", "cpu", "--workers", 1,
                  "--construction", "incremental", "--group-members", 1, "--max-groups", 1,
                  "--max-total-members", 1, "--leave-free", 0, "--window-bytes", "64K"]
+    unavailable = [directory, "--compute", "off", "-k", 18, "-M", "512M", "--capacity-bytes", "64M",
+                   "--max-total-members", 1, "--leave-free", 0]
+    for selection in (["--devices", "gpu987"], ["--backend", "gpu", "--device", 987],
+                      ["--devices", "pci:ffff:ff:1f.7"]):
+        review = root / "blocked GPU.plan"
+        for action in (["plan"], ["fill", "--plan-only"]):
+            result = run(*action, *unavailable, *selection, "--save-plan", review, "--json", code=2,
+                         environment=CPU_ENVIRONMENT)
+            blocked = json.loads(result.stdout)
+            assert blocked["farming_feasible"] and not blocked["feasible"] and not review.exists(), blocked
+            assert blocked["gpu_inventory"] == "unavailable" and blocked["construction_ram"] == "unassessed"
+            assert "GPU" in blocked["infeasibility_reason"] and "--devices cpu" in blocked["construction_next"]
+            assert "devices -v" not in blocked["infeasibility_reason"] and "devices -v" in blocked["construction_next"]
+        failed = run("fill", *unavailable, *selection, "-f", FARMER, "--pool-ph", POOL,
+                     code=2, environment=CPU_ENVIRONMENT)
+        assert (failed.stdout + failed.stderr).count("devices -v") == 1 and not list(directory.iterdir()), failed
     for k, cap, space in ((18, "16M", "64M"), (28, "160M", "4G")):
         bounded = [*admission, "-k", k, "-M", cap, "--capacity-bytes", space]
         for action in (("plan",), ("fill", "--plan-only")):
@@ -861,6 +877,28 @@ def check_farm_guided_plans(run, command, verify, root):
             assert json.loads(run("plan", *retry, "-M", minimum - 1, code=2).stdout)["construction_ram"] == "insufficient"
     fits = json.loads(run("plan", *admission, "-k", 18, "-M", "512M", "--capacity-bytes", "64M", "--json").stdout)
     assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
+    if os.name != "nt":
+        # The printed command should run verbatim with side-by-side installs,
+        # quoted paths and command-line overrides of the user's [fill] defaults.
+        program = directory.parent / "user's xchplot2-cuda"
+        program.symlink_to(command("plan")[0])
+        for verb in ("plan", "fill"):
+            help_text = subprocess.check_output([program, verb, "--help"], text=True)
+            assert shlex.split(help_text.splitlines()[0])[:3] == ["Usage:", program.name, verb], help_text
+        config = root / "user's settings.toml"
+        config.write_text('[fill]\npace = "1/day"\nio-overlap = "off"\nmax-vram = "1G"\n')
+        review = root / "user's plan"
+        overrides = ["--config", config, "--max-vram", "0", "--vram-margin", "0",
+                     "--pace", "unlimited", "--io-overlap", "on", "--checkpoint-bytes", "auto"]
+        preview = subprocess.run([program, "fill", "--plan-only", *map(str, admission), "-k", "18", "-M",
+                                  "512M", "--capacity-bytes", "64M", "--save-plan", review, *map(str, overrides)],
+                                 check=True, text=True, capture_output=True, timeout=60)
+        argv = shlex.split(next(line[6:] for line in preview.stdout.splitlines() if line.startswith("Next: ")))
+        assert argv[:4] == [str(program), "fill", "--from-plan", str(review)]
+        for flag, value in zip(overrides[::2], overrides[1::2]):
+            assert argv[argv.index(flag) + 1] == str(value), argv
+        subprocess.run([*argv[:-4], "--plan-only"], check=True, text=True, capture_output=True, timeout=60)
+        assert not list(directory.iterdir())
     # A fresh automatic fill on a CPU-only host must price the same local
     # producer, even if the single NUMA node needs no private worker service.
     pool = root / "CPU-only preview pool"
@@ -937,7 +975,7 @@ def check_farm_guided_plans(run, command, verify, root):
     assert "--capacity-bytes" in json.loads(run("plan", *capped, "--json").stdout)["construction_next"]
     no_room = run("plan", fresh, *runtime, "--leave-free", shutil.disk_usage(fresh).free + (128 << 20), code=2)
     assert str(fresh) in no_room.stderr and "--leave-free" in no_room.stderr and "Free space" in no_room.stderr
-    assert "xchplot2 plan --replot." in no_room.stderr
+    assert Path(no_room.args[0]).name in no_room.stderr and " plan --replot." in no_room.stderr
     assert not list(fresh.iterdir())
     if sys.platform.startswith("linux") and os.access("/dev/shm", os.W_OK):
         # Exercise different filesystem capacities without filling either one.
@@ -2687,7 +2725,7 @@ def check_configured_destinations(run, root):
             assert str(absent) in refused.stderr and "original path" in refused.stderr
             if os.name != "nt":
                 next_plan = shlex.split(refused.stderr.split("To preview just the available directories, run ", 1)[1])
-                assert next_plan == ["xchplot2", "plan", "--directory-only", "--", str(healthy)]
+                assert next_plan == [refused.args[0], "plan", "--directory-only", "--", str(healthy)]
                 assert json.loads(run("plan", *limits, *runtime, "--json", *next_plan[2:]).stdout)["required_destinations"] == 1
     for selection in (["--inventory"], ["--replot", "--exclude-destination", absent]):
         refused = run("plan", *selection, "--farm-config", config, "--json", code=2)
@@ -3153,6 +3191,58 @@ def check_plot_collection_set(run, verify, root):
     run("plot", *named, "--seed", SEED, code=1)
     run("plot", *named, "-n", 257, code=1)
     run("plot", *args, "--collection-set", "../bad", code=2)
+    # A lost tail must not rewind --resume or release its collection even
+    # if the published plots have already moved to a different machine.
+    job = Path(re.search(r"saved job: (.*?\.tsv) \(", second.stderr)[1])
+    original = job.read_bytes()
+    reservation = job.with_suffix(".reservation")
+    if os.name != "nt":
+        assert not reservation.stat().st_mode & 0o077
+        reservation.chmod(0o640)
+        try:
+            exposed = run("plot", *named, "--resume", code=2)
+            assert str(reservation) in exposed.stderr and "--manifest FILE" not in exposed.stderr
+        finally:
+            reservation.chmod(0o600)
+    job.rename(job.with_suffix(".aside"))
+    resumed = run("plot", *named, "--resume")
+    assert "Restored missing job manifest" in resumed.stderr and Path(resumed.stdout.strip()) == files[-1]
+    assert job.read_bytes() == original
+    older = job.with_name("job-0.tsv")
+    intact = older.read_bytes()
+    cut = b"".join(intact.splitlines(keepends=True)[:-1])
+    older.write_bytes(cut)
+    failed = run("plot", *named, code=2)
+    assert "Move that manifest aside" in failed.stderr and older.read_bytes() == cut
+    incomplete = run("batch", older, "--resume", "--devices", "cpu", code=(1, 2))
+    assert "incomplete collection manifest" in incomplete.stderr
+    older.rename(older.with_suffix(".aside"))
+    run("plot", *named, "--resume")
+    assert older.read_bytes() == intact
+    receipt = reservation.read_bytes()
+    reservation.write_bytes(receipt[:-1])
+    assert "Restore the original" in run("plot", *named, code=2).stderr
+    reservation.write_bytes(receipt)
+    # Rolling back both records cannot hide a header in the selected tree.
+    job.rename(job.with_suffix(".saved"))
+    reservation.rename(job.with_suffix(".sealed"))
+    nested = destination / ".xchplot2-farm"
+    nested.mkdir()
+    renamed = files[-1].rename(nested / "moved.gplot")
+    assert "already in use" in run("plot", *named, code=2).stderr
+    renamed.rename(files[-1])
+    job.with_suffix(".saved").rename(job)
+    job.with_suffix(".sealed").rename(reservation)
+    # An upgraded installation must not seal a truncated older manifest
+    # before matching its contents against the existing plots.
+    seal = older.with_suffix(".reservation")
+    seal.unlink()
+    legacy = [line for line in intact.splitlines(keepends=True) if not line.startswith(b"# xchplot2 collection-rows")]
+    older.write_bytes(b"".join(legacy[:-1]))
+    assert "already in use" in run("plot", *named, code=2).stderr and not seal.exists()
+    older.write_bytes(b"".join(legacy))
+    run("plot", *named, "--resume")
+    assert seal.is_file() and older.read_bytes() == b"".join(legacy)
     assert before == [digest(path) for path in files]
     fourth = header(Path(run("plot", *args, "--collection-set", "drive-a").stdout.strip()))
     assert fourth[0] == rows[0][0] and fourth[4] == 1
@@ -3549,7 +3639,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     farming_size = run("plan", preview, "--group-members", 1, "--max-total-members", 1,
                        "--max-groups", 1, "--capacity-bytes", "2G", "--headroom-bytes", 0).stdout
     assert "k28" in farming_size and "test only" not in farming_size
-    assert "xchplot2 fill" in farming_size and "Saving a plan is optional" in farming_size
+    assert binary.name in farming_size and " fill with the same destinations" in farming_size and "Saving a plan is optional" in farming_size
     assert "supplied directory is the destination" in farming_size and "--discover-drives DIR" in farming_size
     planned = json.loads(run("plan", *options, "--json").stdout)
     filled = json.loads(run("fill", *options, "--plan-only", "--json").stdout)
@@ -3559,7 +3649,8 @@ printf '%s\n' "${COMPREPLY[@]}"
             "--harvester-log", preview_peer, root / "second missing.log"]
     mapped = json.loads(run("plan", *options, *logs, "--json").stdout)
     assert mapped == json.loads(run("fill", *options, *logs, "--plan-only", "--json").stdout) and mapped["feasible"]
-    saved = run("plan", *options, *logs, "--compute", "off", "--save-plan", root / "reader bindings.plan").stdout
+    diagnostics = ["--max-vram", "512M", "--vram-margin", "0", "--phase-timing", "off", "--gpu-trace", "off"]
+    saved = run("plan", *options, *logs, "--compute", "off", *diagnostics, "--save-plan", root / "reader bindings.plan").stdout
     guidance = next(line for line in saved.splitlines() if line.startswith("Next: "))
     assert "Member limit per destination: 3" in saved and "--compute" in guidance and "off" in guidance
     numbered = run("plan", *options, "--compute", "off", "--collection", 7).stdout
@@ -3569,11 +3660,13 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert numbered.count("Collections 7, 8") == 2, numbered
     if os.name != "nt":
         suggested = shlex.split(guidance.removeprefix("Next: "))
-        assert suggested[:3] == ["xchplot2", "fill", "--from-plan"]
+        assert suggested[:3] == [str(binary), "fill", "--from-plan"]
         assert suggested[-4:] == ["-f", "FARMER_KEY", "-c", "POOL_ADDRESS"]
         for option, value in (("--compute", "off"), ("--max-host-ram", str(512 << 20)), ("--workers", "2"),
                               ("--devices", "cpu"), ("--window-bytes", "65536"), ("--checkpoint-bytes", "65536")):
             assert suggested[suggested.index(option) + 1] == value, suggested
+        for flag, value in zip(diagnostics[::2], diagnostics[1::2]):
+            assert suggested[suggested.index(flag) + 1] == value
         replay = json.loads(run(*suggested[1:-4], "--plan-only", "--json").stdout)
         assert replay["feasible"] and len(replay["destinations"]) == 2
     assert guidance.count("--harvester-log") == 2 and all(str(path) in guidance for path in logs[1::3] + logs[2::3])
@@ -5041,7 +5134,8 @@ def check_replot_reader_discovery(run, directory, farm, reader, executable, opti
     clean_home.mkdir()
     failed = preview("plan", HOME=str(clean_home), PATH=str(skipped), code=2)
     assert str(clean_home / ".chia/mainnet/config/config.yaml") in failed.stderr and "--chia-root" in failed.stderr, failed.stderr
-    assert re.search(r"xchplot2 (?:plan|fill)\b[^\n]*\s--replot\b", failed.stderr), failed.stderr
+    hint = shlex.split(failed.stderr.rsplit(", use ", 1)[-1])
+    assert hint == [failed.args[0], "plan", "--replot", "--no-discover-farm", "DIR"], failed.stderr
     assert snapshot(farm) == before
     return {"PATH": str(installed), "CHIA_ROOT": str(reader)}, {"PATH": str(cwd), "CHIA_ROOT": str(missing)}
 
@@ -5204,7 +5298,7 @@ def check_external_review_hint(run, refusal, expected):
     assert "This destination has a reviewed migration" in refusal.stderr and "--from-plan" in refusal.stderr
     if os.name != "nt":
         command = shlex.split(refusal.stderr.split("Inspect it with ", 1)[1].split(". To resume", 1)[0])
-        assert len(command) == 4 and command[:3] == ["xchplot2", "status", "--from-plan"] and Path(command[3]).is_file()
+        assert len(command) == 4 and command[:3] == [refusal.args[0], "status", "--from-plan"] and Path(command[3]).is_file()
         current = json.loads(run(*command[1:], "--json").stdout)
         assert all(current[key] == expected[key] for key in ("origin_review_digest", "active_policy_digest", "journal_revision", "journal_digest"))
 
@@ -5239,7 +5333,7 @@ def check_replot_changed_source(run, review, source, destination):
             refused = run("fill", "--from-plan", review, "--compute", "off", code=2)
             prefix = "[fill] Inspect the reviewed source and private claim paths with "
             hint = next(line for line in refused.stderr.splitlines() if line.startswith(prefix))
-            assert shlex.split(hint[len(prefix):]) == ["xchplot2", "status", "--from-plan", str(review), "--live"]
+            assert shlex.split(hint[len(prefix):]) == [refused.args[0], "status", "--from-plan", str(review), "--live"]
             assert "[fill] FAILED:" in refused.stderr
             if substituted:
                 assert str(source) in refused.stderr and "file identity and timestamps" in refused.stderr, refused.stderr
@@ -7513,8 +7607,13 @@ def check_replot(binary, root, reference=None):
     foreign_before = migration_snapshot()
     foreign_refusal = run("fill", "--from-plan", review_file, *options, code=2)
     assert "another host or user" in foreign_refusal.stdout + foreign_refusal.stderr and migration_snapshot() == foreign_before
-    run("plan", "--revalidate", "--from-plan", review_file, "--harvester", profile_file, "--farm-adapter", "chia",
-        *adapter, *options, "--save-plan", directory / "explicit foreign-default replacement.plan")
+    replacement = directory / "explicit foreign-default replacement.plan"
+    revised = run("plan", "--revalidate", "--from-plan", review_file, "--harvester", profile_file,
+                  "--farm-adapter", "chia", *adapter, *options, "--save-plan", replacement,
+                  "--max-vram", "0", "--vram-margin", "128M")
+    activate = shlex.split(revised.stdout.splitlines()[-1])
+    assert activate[:4] == [str(binary), "fill", "--from-plan", str(replacement)]
+    assert activate[activate.index("--max-vram") + 1] == "0" and activate[activate.index("--vram-margin") + 1] == "128M"
     assert migration_snapshot() == foreign_before, "explicit local binding review trusted or changed foreign defaults"
     local_bindings.write_bytes(saved_local)
     before_status = migration_snapshot()
@@ -8701,10 +8800,13 @@ def check_replot(binary, root, reference=None):
     remote_setup = json.loads(run("plan", compute_farm, "--replot", compute_inventory, "--harvester", compute_file,
                                   *compute_adapter, *options, "--compute", "auto", "--compute-directory", membership,
                                   "--compute-local", "off", "--compute-broker", "127.0.0.1:1",
+                                  "--max-vram", "0", "--vram-margin", "128M", "--gpu-trace", "off",
                                   "--save-profile", remote_setup_file, "--json").stdout)
     for field in ("continue_setup_command", "next_command"):
         selected = shlex.split(remote_setup[field])
-        for key, value in (("--compute-directory", str(membership)), ("--compute-local", "off"),
+        assert selected[0] == str(binary)
+        for key, value in (("--max-vram", "0"), ("--vram-margin", "128M"), ("--gpu-trace", "off"),
+                           ("--compute-directory", str(membership)), ("--compute-local", "off"),
                            ("--compute-broker", "127.0.0.1:1")):
             assert selected[selected.index(key) + 1] == value
     continued = shlex.split(remote_setup["continue_setup_command"])[1:]
@@ -8885,8 +8987,9 @@ def check_compute(binary, root):
         proof = re.search(r"(\d+) full proofs validated", (result.stdout + result.stderr).lower())
         assert proof and int(proof[1]) > 0
 
-    def start(args, name):
-        process = pool.Process([binary, *args, "--config", os.devnull], root / (name + ".log"))
+    def start(args, name, *, separate_stdout=False):
+        process = pool.Process([binary, *args, "--config", os.devnull], root / (name + ".log"),
+                               separate_stdout=separate_stdout)
         processes.append(process)
         return process
 
@@ -8911,7 +9014,7 @@ def check_compute(binary, root):
             network = ["--compute-broker", endpoint, "--compute-owner-id", owner,
                        "--compute-ca", ca, "--compute-cert", cert, "--compute-key", key,
                        "--compute-inflight", 2, "--compute-codec-ram", 0, "--compute-timeout-ms", 120000]
-            owners.append((owner, network, start([*staged, "-S", SEED, "-o", root / owner, *network], owner)))
+            owners.append((owner, network, start([*staged, "-S", SEED, "-o", root / owner, *network], owner, separate_stdout=True)))
         paths = []
         for owner, network, process in owners:
             path = Path(process.finish().strip())
@@ -9364,20 +9467,22 @@ def main():
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--compute", action="store_true", help="also test authenticated loopback compute sharing (needs openssl)")
     parser.add_argument("--automatic-compute", action="store_true", help="test saved enrollment and automatic LAN compute over loopback")
-    parser.add_argument("--worker-binary", type=Path, help="use a second xchplot2 build for the shared worker in --automatic-compute")
+    parser.add_argument("--worker-binary", type=Path, help="use a second build for the automatically enrolled worker")
     parser.add_argument("--scratch", type=Path, default=Path.cwd(), help="existing directory on real disk")
     suites = ["all", "groups", "farm"]
     if sys.platform == "linux":
-        suites.append("replot")
+        suites.extend(("replot", "compute"))
     parser.add_argument("--suite", choices=suites, default="all",
-                        help="select grouped plotting, farm policy and recovery, or Linux replotting")
+                        help="select grouping, farm recovery, Linux replotting or direct and automatic compute")
     args = parser.parse_args()
     if args.suite in ("farm", "replot") and (args.compute or args.automatic_compute):
         parser.error("--compute and --automatic-compute apply to grouped plotting")
-    if args.suite == "farm" and args.reference:
+    if args.suite == "compute":
+        args.compute = args.automatic_compute = True
+    if args.suite in ("farm", "compute") and args.reference:
         parser.error("--reference applies to grouped plotting and replotting")
     if args.worker_binary and not args.automatic_compute:
-        parser.error("--worker-binary requires --automatic-compute")
+        parser.error("--worker-binary requires --automatic-compute or --suite compute")
     allocated_console = False
     if os.name == "nt":
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -9400,7 +9505,7 @@ def main():
             reference = args.reference.resolve() if args.reference else None
             if args.suite in ("all", "groups"):
                 check_dashboard(binary, work)
-            if args.suite != "replot":
+            if args.suite in ("all", "groups", "farm"):
                 check(binary, work, reference, args.suite)
             if sys.platform == "linux" and args.suite in ("all", "replot"):
                 check_replot(binary, work, reference)

@@ -7,6 +7,7 @@
 #include "host/GroupFarmMetadata.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/GroupPlotter.hpp"
+#include "host/ShellArgument.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/Json.hpp"
 #include "host/PlotNames.hpp"
@@ -405,9 +406,9 @@ int run(std::span<std::string const> tokens, Help help)
             if (d.host_unified_memory.value_or(false)) detail += d.backend == "metal" ? " unified working set" : " shared memory";
             if (!d.physical_identity.empty()) detail += "  " + d.physical_identity;
             if (!d.plotting_error.empty()) detail += ". " + d.plotting_error;
-            else if (!d.free_memory_bytes) detail += ". Cannot check free device memory. Check the driver with xchplot2 devices -v.";
+            else if (!d.free_memory_bytes) detail += ". Cannot check free device memory. Check the driver with " + pos2gpu::shell_program() + " devices -v.";
             else if (!*d.free_memory_bytes) detail += ". No device memory is free. Wait for other GPU work to finish or use --devices cpu.";
-            else if (!d.auto_dispatchable) detail += ". Outside automatic selection. Check xchplot2 devices -v.";
+            else if (!d.auto_dispatchable) detail += ". Outside automatic selection. Check " + pos2gpu::shell_program() + " devices -v.";
             bool const ready = d.auto_dispatchable && d.free_memory_bytes.value_or(0) && d.plotting_error.empty();
             report.add(label, ready ? "ok" : "warning", detail);
         }
@@ -433,7 +434,7 @@ int run(std::span<std::string const> tokens, Help help)
     catch (std::exception const& error)
     {
         report.add("Fill selection", "warning", std::string(error.what()) +
-            " Showing only the supplied directories. Check the drive selection with xchplot2 plan.");
+            " Showing only the supplied directories. Check the drive selection with " + pos2gpu::shell_program() + " plan.");
     }
 #endif
     if (selected.empty()) for (auto const& path : roots) selected.push_back({path, {}});
@@ -515,9 +516,9 @@ int run(std::span<std::string const> tokens, Help help)
             std::chrono::steady_clock::now() + options.timeout);
     }
     catch (std::exception const& e)
-    { report.add("Compute", "warning", std::string(e.what()) + ". Check xchplot2 compute status or use --compute off."); }
+    { report.add("Compute", "warning", std::string(e.what()) + ". Check " + pos2gpu::shell_program() + " compute status or use --compute off."); }
 #endif
-    if (replot) report.add("Replot", "info", "Run xchplot2 plan --replot with the same paths to review deletion and storage limits.");
+    if (replot) report.add("Replot", "info", "Run " + pos2gpu::shell_program() + " plan --replot with the same paths to review deletion and storage limits.");
     return report.print(json, quiet);
 }
 }

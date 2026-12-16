@@ -130,7 +130,7 @@ inline void select_positional_farming_mounts(Arguments& args, std::map<fs::path,
         if (blocked != mounted.read_only.end())
             require(args.plan_only || args.replot_status, "The saved farm drive is read-only: " + file_io::path_text(path) +
                 ". Restore write access to the original drive and retry. Inspect the job with " +
-                farming_next_command({"xchplot2", "status", "--", file_io::path_text(path)}));
+                farming_next_command({"status", "--", file_io::path_text(path)}));
         auto const& identities = blocked == mounted.read_only.end() ? mounted.identities : mounted.read_only;
         auto const at = identities.find(path);
         if (at != identities.end()) args.discovered_mounts.emplace(resolved, mounted.selection(path));
@@ -151,7 +151,7 @@ inline void select_positional_farming_mounts(Arguments& args, std::map<fs::path,
         auto const root = file_io::path_text(*expanded.begin());
         std::string message = "no eligible mounted drives beneath " + root +
             ". Check mounts, permissions and exclusions, then repeat the command. To target the parent itself, preview it with " +
-            farming_next_command({"xchplot2", "plan", "--directory-only", "--", root});
+            farming_next_command({"plan", "--directory-only", "--", root});
         for (auto const& [path, reason] : args.skipped_destinations)
             message += "\n  " + file_io::path_text(path) + ": " + reason;
         throw std::runtime_error(message);
@@ -246,10 +246,11 @@ inline void discover_farm_destinations(Arguments& args, std::map<fs::path, std::
         args.destination_temp_set = true; // An explicitly empty selection must survive saved-policy restoration.
     if (roots.empty() && !(args.inventory && !args.inventory_roots.empty()))
     {
-        std::string const preview = args.replot ? "xchplot2 plan --replot --no-discover-farm DIR" : "xchplot2 plan --directory-only DIR";
+        auto const preview = pos2gpu::shell_program() + (args.replot ?
+            " plan --replot --no-discover-farm DIR" : " plan --directory-only DIR");
         if (!configured && args.excluded_destinations.empty() && !args.mounts_under.empty())
         {
-            std::vector<std::string> inspect{"xchplot2", "plan", "--verbose"};
+            std::vector<std::string> inspect{"plan", "--verbose"};
             if (args.replot) inspect.insert(inspect.end(), {"--replot", "--no-discover-farm"});
             for (auto const& scope : args.mounts_under)
                 inspect.insert(inspect.end(), {"--discover-drives", file_io::path_text(scope)});

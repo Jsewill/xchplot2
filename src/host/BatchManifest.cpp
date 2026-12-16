@@ -3,6 +3,8 @@
 #include "host/Cancel.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/PlotOutputTemp.hpp"
+#include "host/PlotNames.hpp"
+#include "pos2_keygen.h"
 #include "host/GroupFarmMetadata.hpp"
 #include "host/GroupPublication.hpp"
 #include <algorithm>
@@ -75,6 +77,7 @@ void validate_batch_entry(BatchEntry const& e)
 namespace {
 
 constexpr char plot_job_header[] = "# xchplot2 PoS2 1.0 job manifest; contains private plot keys";
+constexpr std::string_view collection_rows_header = "# xchplot2 collection-rows ";
 constexpr std::string_view seed_owner_header = "# xchplot2 seed-owner-hex";
 constexpr std::string_view local_seed_header = "# xchplot2 seed-scope local";
 
@@ -934,7 +937,7 @@ static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const
 
     std::vector<BatchEntry> out;
     std::string line;
-    std::optional<std::string> owner;
+    std::optional<std::string> owner, collection_rows;
     size_t line_no = 0;
     while (std::getline(in, line)) {
         check_plot_cancelled();
@@ -944,6 +947,10 @@ static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const
         if (line[first] == '#') {
             auto const comment = std::string_view(line).substr(first, line.find_last_not_of(" \t\r") - first + 1);
             if (saved_plot_job && out.empty() && comment == plot_job_header) *saved_plot_job = true;
+            if (comment.starts_with(collection_rows_header)) {
+                if (!out.empty() || collection_rows) throw std::invalid_argument("invalid collection row count in " + path);
+                collection_rows = comment.substr(collection_rows_header.size());
+            }
             if (comment == local_seed_header) {
                 if (!out.empty() || owner) throw std::invalid_argument("invalid seed scope in job manifest: " + path);
                 owner.emplace();
@@ -995,6 +1002,9 @@ static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const
         out.push_back(std::move(e));
     }
     if (in.bad() || !in.eof()) throw std::runtime_error("cannot read manifest: " + path);
+    if (collection_rows && *collection_rows != std::to_string(out.size()))
+        throw std::invalid_argument("incomplete collection manifest: " + path +
+            ". Move the damaged manifest aside and retry plot with the original --collection-set name");
     if (out.empty()) throw std::invalid_argument("manifest contains no plot entries: " + path);
     check_batch_paths(out, manifest);
     if (seed_owner) *seed_owner = std::move(owner);
@@ -1026,7 +1036,37 @@ std::filesystem::path private_plot_job_directory(std::filesystem::path const& de
     return group_grow::farm_metadata_detail::account_state_directory(fs::path("plot-jobs") / std::to_string(scope), create);
 }
 
-PlotCollectionSet open_plot_collection_set(std::string const& name, bool resume)
+// Commit the reservation before publishing the ordinary batch manifest.
+// Either a crash between those steps or a missing manifest is recoverable.
+// Both records live in the account's private set directory.
+static std::string collection_checksum(fs::path const& job, std::string const& text)
+{
+    auto const id = "xchplot2 collection reservation 1 " + io::path_text(job.filename()) + "\n";
+    pos2_sha256_segment parts[] = {
+        {reinterpret_cast<uint8_t const*>(id.data()), id.size()},
+        {reinterpret_cast<uint8_t const*>(text.data()), text.size()}
+    };
+    std::array<uint8_t, 32> digest{};
+    if (pos2_sha256_segments(parts, 2, digest.data()) != POS2_OK)
+        throw std::runtime_error("cannot calculate collection reservation checksum");
+    return plot_id_hex(digest);
+}
+
+static std::string collection_reservation(fs::path const& job, std::string const& text)
+{
+    return collection_checksum(job, text) + "\n" + text;
+}
+
+static std::string private_collection_record(fs::path const& path)
+{
+    auto file = open_owned_manifest(path, true);
+    if (file.fd < 0) throw std::runtime_error("collection record belongs to another user: " + io::path_text(path));
+    // At most 256 rows, each with two quoted native paths and the plot keys.
+    return group_grow::farm_metadata_detail::read_held_record(file.fd, path, 64 * 1024 * 1024);
+}
+
+PlotCollectionSet open_plot_collection_set(std::string const& name, bool resume,
+    std::function<void(PlotCollectionSet const&)> const& validate)
 {
     if (name.empty() || name.size() > 64 ||
         name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != name.npos)
@@ -1034,23 +1074,30 @@ PlotCollectionSet open_plot_collection_set(std::string const& name, bool resume)
     auto key = name;
     for (char& c : key) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     auto const root = group_grow::farm_metadata_detail::account_state_directory(fs::path("plot-sets") / ("set-" + key), !resume);
-    size_t jobs = 0;
-    if (!root.empty()) for_each_private_entry(root, [&](fs::path const& entry) {
-        if (entry.extension() == ".tsv") ++jobs;
-    });
-    if (resume && !jobs) throw std::invalid_argument("no saved jobs for --collection-set " + name + ". Check the name and plotting account");
-    auto record = [&](size_t i) { return root / ("job-" + std::to_string(i) + ".tsv"); };
     auto invalid = [&] {
-        throw std::runtime_error("incomplete or conflicting collection set. Restore the original job manifests in " +
-            io::path_text(root) + " or choose a new --collection-set name");
+        throw std::runtime_error("incomplete or conflicting collection set. Restore the original private set in " +
+            io::path_text(root) + " or choose a new --collection-set name. Keep the existing plots");
     };
-    if (jobs > 256) invalid();
+    using namespace group_grow::farm_metadata_detail;
+    std::set<fs::path> jobs;
+    if (!root.empty()) for_each_private_entry(root, [&](fs::path const& entry) {
+        if (entry.extension() == ".tsv" || entry.extension() == ".reservation") jobs.insert(entry.stem());
+        if (jobs.size() > 256) invalid();
+    });
+    if (resume && jobs.empty()) throw std::invalid_argument("no saved jobs for --collection-set " + name + ". Check the name and plotting account");
+    auto record = [&](size_t i) { return root / ("job-" + std::to_string(i) + ".tsv"); };
     PlotCollectionSet set;
-    for (size_t i = 0; i < jobs; ++i) {
+    std::vector<std::pair<fs::path, std::string>> unsealed;
+    for (size_t i = 0; i < jobs.size(); ++i) {
         auto const path = record(i);
-        auto file = open_owned_manifest(path, true);
-        if (file.fd < 0) invalid();
-        ManifestInput buffer(file.fd); std::istream in(&buffer);
+        if (!jobs.contains(path.stem())) invalid();
+        auto const receipt = record(i).replace_extension(".reservation");
+        bool const reserved = present(receipt, io::FileUse::ordinary);
+        auto const content = reserved ? private_collection_record(receipt) : private_collection_record(path);
+        if (reserved && content.size() <= 65) invalid();
+        auto const text = reserved ? content.substr(65) : content;
+        if (reserved && content != collection_reservation(path, text)) invalid();
+        std::istringstream in(text);
         bool saved = false;
         auto const entries = read_manifest(in, io::path_text(path), &saved, nullptr);
         if (!saved) invalid();
@@ -1062,9 +1109,30 @@ PlotCollectionSet open_plot_collection_set(std::string const& name, bool resume)
             set.used[entry.collection] = true;
             set.next = (entry.collection + 1) % 256;
         }
-        if (resume && i + 1 == jobs) set.next = entries.front().collection;
+        if (resume && i + 1 == jobs.size()) set.next = entries.front().collection;
+        if (!reserved) {
+            unsealed.emplace_back(path, collection_checksum(path, text));
+        } else if (!present(path, io::FileUse::ordinary) &&
+            publish_new_record(path, text, OutputAccess::private_record)) {
+            set.restored.push_back(path);
+        } else if (private_collection_record(path) != text) {
+            throw std::runtime_error("the saved manifest differs from its collection reservation: " + io::path_text(path) +
+                ". Move that manifest aside and retry to restore it, or choose a new --collection-set name");
+        }
     }
-    set.manifest = record(resume ? jobs - 1 : jobs);
+    set.manifest = record(resume ? jobs.size() - 1 : jobs.size());
+    validate(set);
+    // An older manifest can be missing complete rows. Do not seal a
+    // partial history, or a file that changed while checking the plots.
+    for (auto const& [path, checksum] : unsealed) {
+        auto const text = private_collection_record(path);
+        if (collection_checksum(path, text) != checksum) invalid();
+        auto receipt = path;
+        receipt.replace_extension(".reservation");
+        auto const sealed = checksum + "\n" + text;
+        if (!publish_new_record(receipt, sealed, OutputAccess::private_record) &&
+            private_collection_record(receipt) != sealed) invalid();
+    }
     return set;
 }
 
@@ -1086,6 +1154,7 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     std::ostringstream data;
     auto const manifest = resolved_batch_path(name);
     data << plot_job_header << '\n';
+    if (exclusive) data << collection_rows_header << entries.size() << '\n';
     if (seed_owner) {
         if (seed_owner->empty()) data << local_seed_header << '\n';
         else data << seed_owner_header << ' ' << hex({reinterpret_cast<uint8_t const*>(seed_owner->data()), seed_owner->size()}) << '\n';
@@ -1106,6 +1175,13 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
     check_batch_paths(entries, manifest);
     auto const storage = private_storage_path(name);
     bool existing = fs::is_regular_file(storage);
+    if (exclusive) {
+        auto receipt = name;
+        receipt.replace_extension(".reservation");
+        if (existing || !group_grow::farm_metadata_detail::publish_new_record(receipt,
+                collection_reservation(name, data.str()), OutputAccess::private_record))
+            throw std::runtime_error("another plot command reserved this collection set. Retry to select the next free index");
+    }
     if (!existing) {
         PlotOutputTemp temporary(name, OutputAccess::private_record);
         auto const text = data.str();
@@ -1132,8 +1208,8 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
         existing = bool(ec);
     }
     if (existing) {
-        if (exclusive)
-            throw std::runtime_error("another plot command reserved this collection set. Retry to select the next free index");
+        // A second reader may already have restored our manifest from the
+        // exclusively published reservation. Accept only the identical job.
         bool saved_job = false;
         std::optional<std::string> saved_owner;
         auto file = open_owned_manifest(name, true);

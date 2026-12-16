@@ -212,6 +212,7 @@ std::vector<FillStorageCheck> inspect_fill_storage(std::vector<std::filesystem::
 int run_group(GroupOptions const& options)
 { ++group_calls; last_group_options = options; return 0; }
 void install_farm_output_checks() {}
+void check_collection_outputs(PlotCollectionSet const&, std::filesystem::path const&, BatchOptions const&) {}
 void locate_saved_plot_outputs(std::vector<BatchEntry>&, BatchOptions const&) {}
 void check_group_output_directory(std::filesystem::path const& directory)
 { checked_group_directories.push_back(directory); }
@@ -419,6 +420,15 @@ int main(int argc, char** argv)
                     [&](auto const&, auto const&) { ++visits; return false; },
                     [](auto const&, auto const&) { assert(false); });
                 assert(visits == 1);
+                for (auto name : {".xchplot2", ".xchplot2-work", ".xchplot2-work-42", ".xchplot2-farm"}) {
+                    std::filesystem::create_directory(scan / name);
+                    put(scan / name / "copy.gplot", "copy");
+                }
+                std::set<std::filesystem::path> seen;
+                pos2gpu::plot_directory::walk({scan}, true,
+                    [&](auto const& path, auto const&) { seen.insert(path); return true; },
+                    [](auto const&, auto const&) { assert(false); });
+                assert(seen.size() == 3 && seen.contains(scan / ".xchplot2-farm" / "copy.gplot"));
             }
             auto const [ok, report] = capture({"doctor", "--json", dir.string()});
             assert(ok == 0 && report.find("\"ok\":true") != std::string::npos && report.find("Storage") != std::string::npos);
@@ -558,7 +568,7 @@ int main(int argc, char** argv)
     put(config, "");
     assert(cli({"--config", config.string()}) != 0);
     assert(cli({"--unknown", "--config", config.string()}) != 0);
-    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "devices", "parity-check", "completions"}) {
+    for (auto const* command : {"plot", "batch", "bench", "test", "verify", "doctor", "devices", "parity-check", "completions"}) {
         int const calls_before_help = batch_calls;
         auto const [code, help] = capture({command, "--help", "--config", config.string()});
         assert(code == 0 && help.starts_with("Usage:") && help.find(command) != std::string::npos);
@@ -567,6 +577,17 @@ int main(int argc, char** argv)
         assert((help.find("will not be valid on Chia mainnet") != help.npos) == plots);
         assert(batch_calls == calls_before_help);
         assert(capture({command, "-h", "--config", config.string()}).second == help);
+        auto const [full_code, full] = capture({command, "--help-all", "--config", config.string()});
+        assert(full_code == 0 && full.starts_with("Usage:"));
+        if (name != "completions") assert(full.find("--no-verbose") != full.npos && full.find("--no-quiet") != full.npos);
+        for (size_t at = help.find("--"); at != help.npos; at = help.find("--", at + 2)) {
+            auto option = help.substr(at, help.find_first_not_of("-abcdefghijklmnopqrstuvwxyz0123456789", at) - at);
+            if (option != "--help-all") assert(full.find(option) != full.npos);
+        }
+        if (name == "plot" || name == "batch")
+            for (auto const* option : {"--batch-members", "--scratch-write-limit", "--io-overlap", "--compute-output",
+                                       "--tui-layout", "--tui-theme", "--max-vram", "--vram-margin"})
+                assert(full.find(option) != full.npos);
     }
     // Help-like option values must reach their actual parser.
     assert(cli({"plot", "--farmer-pk", "--help", "--config", config.string()}) != 0);
@@ -1431,6 +1452,7 @@ int main(int argc, char** argv)
     auto const [fill_all_code, fill_all] = capture({"fill", "--config", config.string(), "--help-all"});
     assert(fill_all_code == 0 && fill_all.find("--paths-from") != std::string::npos && fill_all.size() > fill_help.size());
     assert(fill_help.find("Enter on an empty line") != std::string::npos && fill_all.find("Enter on an empty line") != std::string::npos);
+    assert(fill_all.find("--config FILE") != fill_all.npos && fill_all.find("--no-plan-only") != fill_all.npos);
     assert(fill_help.find("--pace VALUE") != fill_help.npos && fill_all.find("--pace VALUE") != fill_all.npos);
     assert(fill_help.find("--collection") != std::string::npos && fill_all.find("--collection") != std::string::npos);
     assert(fill_help.find("--replot-delete-ahead auto|off|SIZE") != std::string::npos &&

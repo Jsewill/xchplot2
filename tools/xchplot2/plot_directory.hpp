@@ -2,6 +2,7 @@
 #pragma once
 #include "host/Cancel.hpp"
 #include "host/GroupFile.hpp"
+#include "host/GroupFarmMetadata.hpp"
 #include <filesystem>
 #include <set>
 #include <sstream>
@@ -47,7 +48,8 @@ void walk(std::vector<fs::path> pending, bool include_pos1, Check check, Report 
                 try {
                     auto const info = inspect(path);
                     if (io::is_directory(info.st_mode)) {
-                        if (!io::path_text(path.filename()).starts_with(".xchplot2")) pending.push_back(path);
+                        using namespace group_grow::farm_metadata_detail;
+                        if (group_work_kind(path, true) == GroupWork::none) pending.push_back(path);
                     } else if (io::is_regular(info.st_mode)) {
                         auto extension = io::path_text(path.extension());
                         for (char& ch : extension) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';

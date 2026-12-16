@@ -283,7 +283,7 @@ inline void check_saved_replot_request(Arguments const& args, ReplotInputs const
     auto const& review = inputs.review;
     auto compatible = [](bool ok, std::string_view option) {
         if (!ok) throw std::runtime_error(std::string(option) +
-            " conflicts with the saved migration. Inspect it with xchplot2 status. "
+            " conflicts with the saved migration. Inspect it with the status subcommand. "
             "Resume its original selection or review a new job before changing it.");
     };
     compatible(!args.replot_disabled, "--no-replot");
@@ -291,7 +291,7 @@ inline void check_saved_replot_request(Arguments const& args, ReplotInputs const
     if (auto cap = args.replot_delete_ahead_bytes; cap && review.reclaim_before_bytes > *cap)
         throw std::runtime_error("the saved job permits " + std::to_string(review.reclaim_before_bytes) +
             " allocated bytes of early deletion, exceeding the requested --replot-delete-ahead " +
-            (*cap ? std::to_string(*cap) : "off") + ". Inspect the saved policy with xchplot2 status");
+            (*cap ? std::to_string(*cap) : "off") + ". Inspect the saved policy with the status subcommand");
     if (args.replot_confirmation)
         compatible((*args.replot_confirmation == "directory") == review.directory_confirmation, "--replot-confirmation");
     if (!args.replot_revalidate && args.replot_verification)

@@ -960,6 +960,33 @@ void confirmed_generation_prior()
     routes->routes.push_back({"worker","active",endpoint,"host","device",0,1});
     auto const& active = routes->routes.front();
     auto restart = active; restart.instance = "new";
+    using Scope = WorkerGenerationCapacity::Scope;
+    auto signature = [&](pool::GenerationRoute const& route, Scope scope) {
+        WorkerGenerationCapacity reading; reading.slots = reading.batch = 1;
+        auto roster = std::make_shared<pool::GenerationRoster>();
+        roster->routes.push_back(route); reading.roster = roster;
+        return reading.signature(scope);
+    };
+    auto moved = restart; ++moved.endpoint.port;
+    auto const history = signature(active, Scope::history);
+    require(!history.empty() && history == signature(moved, Scope::history) &&
+        signature(active, Scope::live) != signature(moved, Scope::live),
+        "restarting a known worker should reuse only historical estimates");
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        auto changed = moved;
+        if (i == 0) changed.identity = "another";
+        if (i == 1) changed.host = "new-host";
+        if (i == 2) changed.gpu_identity = "new-device";
+        if (i == 3) changed.endpoint.host = "192.0.2.2";
+        if (i == 4) ++changed.gpu_slots;
+        if (i == 5) changed.gpu_packed_batch = 3;
+        require(history != signature(changed, Scope::history), "different worker capacity reused a fill forecast");
+    }
+    auto unknown = active; unknown.gpu_identity.clear();
+    auto anonymous_restart = unknown; anonymous_restart.instance = "new";
+    require(signature(unknown, Scope::history) != signature(anonymous_restart, Scope::history),
+        "a restarted worker without GPU identity reused a fill forecast");
     auto const profile = WorkerGenerationPrior::profile("owner", task, active, 125000000);
     require(profile == WorkerGenerationPrior::profile("owner", task, restart, 125000000) &&
         WorkerGenerationPrior::profile("owner", task, active, 0) != WorkerGenerationPrior::profile("owner", task, restart, 0),
