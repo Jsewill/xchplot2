@@ -979,9 +979,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     bool packed = false;
     if (pool.storage_bytes == cap * sizeof(uint32_t)) {
         auto const prefix = resident_index_prefix(cfg.strength);
+        auto const index_size = pool.sort_scratch_bytes - resident::scatter_bytes(4);
         ResidentDevice<decltype(begin_phase), decltype(end_phase)> device{
-            cfg, stream, begin_phase, end_phase, d_count, d_sort_scratch, pool.sort_scratch_bytes, prefix};
-        auto* counts = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_sort_scratch) + prefix + resident::counters_offset);
+            cfg, stream, begin_phase, end_phase, d_count, d_sort_scratch, index_size, prefix};
+        auto* counts = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_sort_scratch) + index_size);
         auto const rows = resident::match(device, d_frags_out, reinterpret_cast<uint64_t*>(pair_a),
                                           storage, cap, 1u << cfg.strength,
                                           static_cast<uint64_t*>(d_sort_scratch), counts);

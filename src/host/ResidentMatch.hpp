@@ -122,31 +122,43 @@ struct Scatter {
     }
 };
 
+// Store the four input runs and both sets of offsets once per T3 step.
+// Indexing arrays in a kernel argument can require a private copy in
+// every thread. Reuse the retired T2 counters outside both the sort
+// scratch and the exact targets, which start at different offsets on
+// CUDA and SYCL.
+struct RunIndex {
+    Run runs[4];
+    uint32_t left[16];
+    uint32_t right[4][4];
+};
+
+static_assert(sizeof(RunIndex) <= 64 * sizeof(uint32_t));
+
 // All 16 slices of a left section can be concatenated in producer
 // order. Only the right side is searched by key.
 struct Left {
     uint64_t* meta;
     uint32_t* xs;
-    Run runs[4];
+    RunIndex const* index;
     uint32_t first_bin, stride;
-    uint32_t start[16];
 
     POS2_DEVICE_INLINE void operator()(uint32_t i) const
     {
         uint32_t part = 0;
         for (uint32_t bit = 8; bit; bit >>= 1)
-            if (start[part + bit] <= i) part += bit;
-        auto const src = (first_bin + part % 4) * stride + (i - start[part]);
-        auto const& run = runs[part / 4];
+            if (index->left[part + bit] <= i) part += bit;
+        auto const src = (first_bin + part % 4) * stride + (i - index->left[part]);
+        auto const& run = index->runs[part / 4];
         meta[i] = run.metadata(src);
         xs[i] = run.xs[src];
     }
 };
 
 struct Right {
-    Run runs[4];
+    Run const* runs;
     uint32_t bin, stride;
-    uint32_t start[4];
+    uint32_t const* start;
     uint32_t* keys;
     uint32_t* indices;
 
@@ -351,26 +363,29 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
     // After decoding each left section except zero, its four input
     // spans are available to receive T3. The first step uses A3.
     gpu.begin("T3 sort + match");
+    auto* index = reinterpret_cast<RunIndex*>(counts);
+    RunIndex inputs{{runs[0], runs[1], runs[2], runs[3]}, {}, {}};
     Tile result[16]{};
     uint64_t total = 0;
     for (uint32_t step = 0; step < 4; ++step) {
         auto const l = cycle[step], r = cycle[step + 1];
         auto* left_xs = cache ? cache : k;
-        Left left{a, left_xs, {runs[0], runs[1], runs[2], runs[3]}, 4 * l, stride, {}};
         uint32_t length = 0;
         for (uint32_t i = 0; i < 16; ++i) {
-            left.start[i] = length;
+            inputs.left[i] = length;
             length += sizes[i / 4][4 * l + i % 4];
         }
-        gpu.apply(length, left);
+        for (unsigned part = 0; part < 4; ++part)
+            for (unsigned i = 1; i < 4; ++i)
+                inputs.right[part][i] = inputs.right[part][i - 1] + sizes[i - 1][4 * r + part];
+        gpu.write(index, &inputs, sizeof(inputs));
+        gpu.apply(length, Left{a, left_xs, index, 4 * l, stride});
         for (uint32_t part = 0; part < 4; ++part) {
             auto const bin = 4 * r + part;
             uint32_t const n = prefix[bin + 1] - prefix[bin];
             if (!n) continue;
             auto* words = reinterpret_cast<uint32_t*>(meta);
-            Right right{{runs[0], runs[1], runs[2], runs[3]}, bin, stride, {}, words, words + tile};
-            for (unsigned i = 1; i < 4; ++i)
-                right.start[i] = right.start[i - 1] + sizes[i - 1][bin];
+            Right right{index->runs, bin, stride, index->right[part], words, words + tile};
             gpu.apply(n, right);
             auto sorted = gpu.sort(words, mi, tile, n);
             auto* other = reinterpret_cast<uint64_t*>(sorted == words ? mi : words);

@@ -503,14 +503,16 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
     for (uint32_t stage = 1; stage < 3; ++stage) {
         gpu.begin(stage == 1 ? "T2 bands" : "T3 bands");
         gpu.zero(counts, sizeof(Bins::Counts));
-        // When B is on the device, a second left load costs less than
-        // sorting the right band twice. Keep a host left slice staged for
-        // all four parts when it would otherwise cross PCIe repeatedly.
-        bool const reuse_right = narrow || full || (device_b && stage == 2);
+        // With thirteen columns, use the two device output pages of
+        // a T2 band for its metadata until permutation. This leaves
+        // room for both left halves and sorts each right band once.
+        // Keep a host left slice staged across parts to save PCIe reads.
+        bool const resident_t2 = device_b && stage == 1 && work_size == arena_bytes;
+        bool const reuse_right = narrow || full || resident_t2 || (device_b && stage == 2);
         auto const [runs, left_words, keep_left] = left_slice(work_size, stage);
         bool const two_bands = runs == 2 * producers;
         auto const slice_rows = runs * rows_per_run;
-        uint32_t const slots = full ? 2 : 1;
+        uint32_t const slots = full || resident_t2 ? 2 : 1;
         auto* cols = narrow ? work : work + slots * (stage == 2 ? 6 : 4) * band;
         auto* out = reinterpret_cast<uint64_t*>(cols + 4 * band + left_words);
         uint32_t loaded[2] = {16, 16};
@@ -556,6 +558,7 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             if (last_bin != bin) {
                 if (stage == 2) release_page();
                 auto* meta = keep_left ? out : reinterpret_cast<uint64_t*>(cols + 4 * band);
+                if (resident_t2) meta = data.b + bin * band;
                 auto* xs = stage == 2 && !minimum ? reinterpret_cast<uint32_t*>(meta + band) : nullptr;
                 gpu.apply(band, LoadRight{right, data, stage, meta, xs, cols, cols + band});
                 sorted = gpu.sort(cols, cols + 2 * band, band, nr);
@@ -572,7 +575,8 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             // hold both output columns when the window is tight.
             uint32_t* mi = nullptr;
             if (stage == 1)
-                mi = work_size <= slice_arena_bytes ? sorted + band : reinterpret_cast<uint32_t*>(out + page);
+                mi = resident_t2 || work_size <= slice_arena_bytes
+                    ? sorted + band : reinterpret_cast<uint32_t*>(out + page);
             auto* x = mi ? mi + page : nullptr;
             auto const begin = l * keys + part * (keys / 4);
             auto const slot = half % slots;
@@ -606,10 +610,11 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             totals[stage] += made;
             release_page();
             bool const keep = keep_left && order % 2;
-            auto* dest = narrow ? (keep ? raw : left_meta) : out + 2 * page;
-            if (narrow && !keep) loaded[slot] = 16;
             auto* bins = counts + pass * 16;
             auto const base = pass * page;
+            auto* dest = resident_t2 ? data.b + base : out + 2 * page;
+            if (narrow) dest = keep ? raw : left_meta;
+            if (narrow && !keep) loaded[slot] = 16;
             if (stage == 2) {
                 auto* target = data.fragments(pass, 0);
                 bool const direct = pass >= data.first_device_page;
@@ -617,13 +622,12 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
                                                reserve(pass), direct ? band : rows_per_run});
                 if (!direct) store_page(target, dest);
             } else {
-                // The last match has retired its index. Six columns
-                // put the scatter keys and X values there until the next
-                // right sort or match rebuilds the index.
-                auto* low = reinterpret_cast<uint16_t*>(minimum ? offsets : dest + page);
+                // The last match has retired its index. Use it for
+                // keys and X when there is no spare scatter column.
+                auto* low = reinterpret_cast<uint16_t*>(minimum || resident_t2 ? offsets : dest + page);
                 auto* bits = reinterpret_cast<uint32_t*>(low + page);
                 gpu.scatter(made, Scatter{{dest, bits, low}, out, mi, x, bins, rows_per_run, reserve(pass)});
-                store_page(data.b + base, dest);
+                if (!resident_t2) store_page(data.b + base, dest);
                 // With a resident right band neither half needs to read
                 // its host keys again. Otherwise keep the first page
                 // until its second reader has finished with those keys.

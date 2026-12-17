@@ -864,9 +864,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     if (pool.storage_bytes == cap * sizeof(uint32_t)) {
         if (draining) previous->wait();
         auto* a = static_cast<uint64_t*>(pool.ensure_pair_a());
-        ResidentDevice device{cfg, q, phases, d_count, d_sort_scratch, pool.sort_scratch_bytes,
+        auto const index_size = pool.sort_scratch_bytes - resident::scatter_bytes(4);
+        ResidentDevice device{cfg, q, phases, d_count, d_sort_scratch, index_size,
                               resident_index_prefix(cfg.strength)};
-        auto* counts = device.targets() + resident::counters_offset / sizeof(uint32_t);
+        auto* counts = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_sort_scratch) + index_size);
         auto const rows = resident::match(device, d_frags_out, a, storage, cap, 1u << cfg.strength,
                                           static_cast<uint64_t*>(d_sort_scratch), counts);
         t1_count = rows.first;

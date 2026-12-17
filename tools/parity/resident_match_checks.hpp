@@ -57,6 +57,13 @@ void check_resident_match()
         auto const a = visit(i, true), b = visit(i + 1, true);
         assert(a.part == both.part && b.part == both.part);
         assert(both.half == std::min(a.half, b.half) && both.half + 1 == std::max(a.half, b.half));
+        // A thirteen-column T2 visit borrows both output pages for
+        // the right input. Folded X leaves section zero at visit 24.
+        auto const bin = 4 * cycle[a.half / 2 + 1] + a.part;
+        assert(bin == 4 * cycle[b.half / 2 + 1] + b.part);
+        assert((bin < 4) == (i >= 24));
+        assert((2 * bin + std::min(a.half % 2, b.half % 2)) * page == bin * band);
+        assert((2 * bin + std::max(a.half % 2, b.half % 2) + 1) * page == (bin + 1) * band);
     }
 
     // The first two steps never write the last half of A. After two
@@ -150,6 +157,20 @@ void check_resident_match()
         assert(out.metadata(pos) == meta[i]);
         assert(out.xs[pos] == xs[i]);
     }
+    // Empty runs before and between the populated slices must select
+    // the last equal offset. The right gather must retain both equal keys.
+    RunIndex run_index{{{}, dest(0), {}, dest(1)}, {}, {}};
+    std::fill_n(run_index.left + 8, 8, 2u);
+    run_index.right[3][2] = run_index.right[3][3] = 2;
+    uint64_t gathered[3]{};
+    uint32_t values_x[3]{}, packed_keys[3]{};
+    host.apply(3, Left{gathered, values_x, &run_index, bin - 3, stride});
+    assert(std::equal(gathered, gathered + 3, meta) && std::equal(values_x, values_x + 3, xs));
+    Right load_right{run_index.runs, bin, stride, run_index.right[3], packed_keys, values_x};
+    host.apply(3, load_right);
+    host.apply(3, GatherRight{load_right, gathered, values_x, nullptr});
+    assert(std::equal(packed_keys, packed_keys + 3, keys));
+    assert(std::equal(gathered, gathered + 3, meta) && std::equal(values_x, values_x + 3, xs));
     for (auto excess : {1u, extra_per_run + 1}) {
         sizes[0][bin] = stride + excess;
         sizes[1][bin] = stride;
@@ -277,6 +298,13 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         auto const radix = whole_table(tier) ? (size_t{68} << 20) + 3 : 0;
         auto const reduced = plan(28, tier, strength, wide, wide + margin - 1, margin, radix, true);
         auto const index = reduced.workspace.index;
+        struct Pool {
+            size_t cap, storage_bytes, sort_scratch_bytes;
+        } pool{capacity, 0, radix};
+        size_resident_pool(pool, strength);
+        auto const scratch = pool.sort_scratch_bytes - scatter_bytes(4);
+        assert(scratch == index_bytes(strength, radix) && scratch % alignof(RunIndex) == 0);
+        assert(scratch >= (size_t(4u << strength) + 1) * sizeof(uint64_t) + target_bytes);
         assert(index % 256 == 0 && index >= resident_index_prefix(strength) + radix);
         assert(index >= resident_index_prefix(strength) + target_bytes);
         assert(reduced.peak < wide);

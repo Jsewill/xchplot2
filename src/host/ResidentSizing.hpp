@@ -33,18 +33,22 @@ inline constexpr size_t scatter_bytes(size_t runs)
     return runs * 16 * (sizeof(uint32_t) + extra_per_run * sizeof(ExtraRow));
 }
 
-} // namespace resident
-
-inline constexpr size_t resident_workspace_bytes(int strength)
+// The exact index and the radix sort share their storage. Neither may
+// touch the counters that follow it. Radix queries can return byte counts
+// that are not multiples of the alignment required by the next table.
+inline constexpr size_t index_bytes(int strength, size_t sort_bytes)
 {
-    return resident_index_prefix(strength) + resident::counters_offset + resident::scatter_bytes(4);
+    auto const radix = std::max(sort_bytes, target_bytes);
+    return resident_index_prefix(strength) + ((radix + 255) & ~size_t{255});
 }
+
+} // namespace resident
 
 template<class Sizing>
 inline void size_resident_pool(Sizing& s, int strength)
 {
     s.storage_bytes = s.cap * sizeof(uint32_t);
-    s.sort_scratch_bytes = std::max(s.sort_scratch_bytes, resident_workspace_bytes(strength));
+    s.sort_scratch_bytes = resident::index_bytes(strength, s.sort_scratch_bytes) + resident::scatter_bytes(4);
 }
 
 namespace resident {
@@ -164,10 +168,7 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
 {
     bool const regular = preference == Preference::Regular;
     if (!supported || k != 28 || (regular && vram_fits(available, wide, margin))) return {wide};
-    // CUB's byte count need not be aligned. The counter array follows
-    // the radix workspace and must support naturally aligned atomics.
-    size_t const radix = std::max(sort_bytes, target_bytes);
-    size_t const index = resident_index_prefix(strength) + ((radix + 255) & ~size_t{255});
+    size_t const index = index_bytes(strength, sort_bytes);
     auto layout = [&](size_t arena, unsigned arrays) {
         Workspace w{band_index_bytes(index, arena), arena, arrays};
         return Plan{device_bytes(tier, w), w};
