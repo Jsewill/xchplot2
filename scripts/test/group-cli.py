@@ -5439,6 +5439,7 @@ def check_replot_confirmation_wait(run, process, review):
         assert "farmer completes plot synchronization" in diagnosis["next_safe_action"]
         assert result["active_published"] and not result["active_ready_history"] and result["completed_retirements"] == 0
         assert result["awaiting_farming_confirmation"] > 0 and result["confirmed_pending_retirement"] == 0
+    return result
 
 
 def check_replot_status_publication(run, command, flags, review, journal, journal_digest):
@@ -6823,19 +6824,26 @@ def check_replot(binary, root, reference=None):
                 assert waiting.poll() is None, waiting_log.read_text(encoding="utf-8")
                 assert time.monotonic() < until, "direct replot did not retain its published replacement while waiting"
                 time.sleep(0.1)
-            publications = list(direct.glob("*.gplot"))
+            publications = {path: digest(path) for path in direct.glob("*.gplot")}
             assert 1 <= len(publications) <= 2 and digest(direct / "legacy.plot") == source_hash
-            published_hash = digest(publications[0])
-            assert not list(direct.rglob("*.building")), "farming confirmation retained construction scratch"
-            check_replot_confirmation_wait(run, waiting, prepared)
+            status = check_replot_confirmation_wait(run, waiting, prepared)
+            # Directory confirmation lets the next group start while the farmer
+            # catches up. Only published batches must have released their stage.
+            artifacts = replot_artifacts(direct, status["job_id"])
+            published = [status["active_replacement"]["batch"]]
+            published.extend(item["batch"] for item in status["queued_outputs"] if item["published"])
+            for batch in published:
+                stage = artifacts / f"stage-{batch}.building"
+                assert not stage.exists(), f"published replacement retained construction scratch: {stage}"
             flags(roots=[str(farm), str(direct), str(excluded)], first_replacement_only=True)
             assert waiting.wait(timeout=120) == 0, waiting_log.read_text(encoding="utf-8")
-            assert digest(publications[0]) == published_hash
+            assert {path: digest(path) for path in publications} == publications
         finally:
             if waiting.poll() is None:
                 waiting.terminate()
                 waiting.wait(timeout=30)
     assert not (direct / "legacy.plot").exists() and private_record(direct, "grow-farm.plan").is_file()
+    assert not list(direct.rglob("*.building")), "completed migration retained construction scratch"
     direct_paths = list(direct.glob("*.gplot"))
     assert len(direct_paths) == 2 and digest(prepared) == prepared_hash
     for path in direct_paths:
