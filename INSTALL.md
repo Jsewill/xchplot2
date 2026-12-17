@@ -491,7 +491,7 @@ one target at a time. For example, `cargo build --workspace --release --locked -
 builds both packages in sequence.
 
 **From Git**, name the package after the repository URL. Run either line
-or both. Add `--tag v0.16.0` to select that release once available.
+or both. Add `--tag v0.17.0` to install this release.
 
 ```bash
 cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2

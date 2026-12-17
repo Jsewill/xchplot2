@@ -2,7 +2,8 @@
 
 <a name="benchmarks"></a>
 
-**k28 · strength 2 · Linux · RAM output · seconds per completed plot**
+These timings show seconds per completed k28 plot at strength 2 on Linux
+with output written to RAM.
 
 Lower is faster. For a farm `fill`, compare **seconds per newly published
 member**. That includes group assembly, transfers and the wait for the

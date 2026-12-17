@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(pos2-gpu VERSION 0.16.0 LANGUAGES C CXX)
+project(pos2-gpu VERSION 0.17.0 LANGUAGES C CXX)
 include(cmake/BuildVersion.cmake)
 
 set(XCHPLOT2_BACKEND "sycl" CACHE STRING "Plotter backend (sycl or cuda)")

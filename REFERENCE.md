@@ -6,7 +6,7 @@
 > This format works on testnet11. These plots will not be valid on Chia
 > mainnet. Replotting can permanently delete existing plots.
 
-This is a lookup guide to common **xchplot2 0.16.0** commands and defaults.
+This is a lookup guide to common **xchplot2 0.17.0** commands and defaults.
 Run `xchplot2 COMMAND --help` for syntax. Where offered, `--help-all` lists
 the full option set. In usage lines, `[ ]` marks optional arguments, `|`
 separates alternatives and `...` means the argument can repeat. Replace `DIR`
