@@ -113,15 +113,15 @@ GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOpti
         int const pool = k == 18 ? 40 : k == 20 ? 56 : 96;
         int const plain = k == 18 ? 12 : k == 20 ? 44 : 72;
         if ((options.tier == "auto" || options.tier == "pool") && available >= (uint64_t(pool)<<20))
-            return {"pool", (12ull<<20) + extra, (16ull<<20) + extra, uint64_t(pool)<<20,"gpu"};
+            return {"pool", (12ull<<20) + extra, (11ull<<20) + extra, uint64_t(pool)<<20,"gpu"};
         if (k == 18 && (options.tier == "auto" || options.tier == "plain") && available >= (28ull<<20))
-            return {"plain", (22ull<<20) + extra, (26ull<<20) + extra, 28ull<<20,"gpu"};
+            return {"plain", (22ull<<20) + extra, (21ull<<20) + extra, 28ull<<20,"gpu"};
         if ((options.tier == "auto" || options.tier == "plain") && available >= (uint64_t(plain)<<20))
-            return {"plain", (20ull<<20) + extra, (24ull<<20) + extra, uint64_t(plain)<<20,"gpu"};
+            return {"plain", (20ull<<20) + extra, (19ull<<20) + extra, uint64_t(plain)<<20,"gpu"};
         throw pos2gpu::InsufficientVramError("injected device headroom below selected tier");
     }
     if (k != 18 || options.max_vram_bytes < (16ull<<20)) throw pos2gpu::InsufficientVramError("insufficient test VRAM");
-    return {"pool", (12ull<<20) + extra, (16ull<<20) + extra, 16ull<<20, pos2gpu::list_gpu_devices().at(options.device_id).physical_identity};
+    return {"pool", (12ull<<20) + extra, (11ull<<20) + extra, 16ull<<20, pos2gpu::list_gpu_devices().at(options.device_id).physical_identity};
 }
 std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int strength, GpuProducerOptions const& options)
 {
@@ -136,16 +136,16 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int streng
     uint64_t const pool = uint64_t(k == 18 ? 40 : k == 20 ? 56 : 96)<<20;
     uint64_t const plain = uint64_t(k == 18 ? 12 : k == 20 ? 44 : 72)<<20;
     std::vector<GpuProducerPreflight> result;
-    if (options.tier=="auto" || options.tier=="pool") result.push_back({"pool",(12ull<<20) + extra,(16ull<<20) + extra,pool,"gpu"});
+    if (options.tier=="auto" || options.tier=="pool") result.push_back({"pool",(12ull<<20) + extra,(11ull<<20) + extra,pool,"gpu"});
     if (k == 18 && (options.tier=="auto" || options.tier=="plain"))
-        result.push_back({"plain",(22ull<<20) + extra,(26ull<<20) + extra,28ull<<20,"gpu"});
-    if (options.tier=="auto" || options.tier=="plain") result.push_back({"plain",(20ull<<20) + extra,(24ull<<20) + extra,plain,"gpu"});
+        result.push_back({"plain",(22ull<<20) + extra,(21ull<<20) + extra,28ull<<20,"gpu"});
+    if (options.tier=="auto" || options.tier=="plain") result.push_back({"plain",(20ull<<20) + extra,(19ull<<20) + extra,plain,"gpu"});
     return result;
 }
 uint64_t GpuProducer::runtime_host_allowance_bytes() noexcept { return 1ull<<20; }
 uint64_t GpuProducer::host_generation_peak_bytes() const { return (16ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
 uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const { return (12ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
-uint64_t GpuProducer::host_tiled_generation_peak_bytes() const { return (12ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
+uint64_t GpuProducer::host_tiled_generation_peak_bytes() const { return (11ull<<20) + worker_gpu_test::extra_host_bytes(impl_->strength); }
 unsigned GpuProducer::worker_budget_class(int, int, GpuProducerPreflight const& profile, uint64_t room)
 { return worker_gpu_test::shared_load && profile.tier=="pool" && room>=profile.device_bytes+(20ull<<20); }
 bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const& profile)
@@ -435,6 +435,11 @@ inline void recovery(bool network)
         auto const current = late_registration.local_generation_offer(18,2,1);
         require(current.capacity == original.capacity && current.demand.host_bytes > original.demand.host_bytes,
             "fixture missed the isolated host allocation at unchanged capacity");
+        // The child's 1 MiB smaller tiled peak offsets the 1 MiB runtime
+        // already charged to the in-process producer's standing grant.
+        auto const isolated = current.demand.host_bytes - original.demand.host_bytes;
+        require(isolated == worker_gpu::mapping_size(pos2gpu::cpu::member_bound(18)),
+            "isolated generation must account for its window and exactly one mapped result");
         late_registration.start();
         pool::Task task; task.task_id = "same-budget-recovery"; task.sequence = 1;
         task.compatibility = worker_compatibility(); task.kind = kind; task.k = 18; task.strength = 2;

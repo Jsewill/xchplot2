@@ -122,7 +122,9 @@ struct GpuProducerOptions
 struct GpuProducerPreflight
 {
     std::string tier;
-    uint64_t borrowed_host_bytes = 0, owning_host_bytes = 0;
+    // Peaks before the consumer's destination. A tiled producer keeps
+    // a transfer window, a borrowed producer keeps its final table.
+    uint64_t borrowed_host_bytes = 0, tiled_host_bytes = 0;
     uint64_t device_bytes = 0;
     std::string physical_identity;
     // Native CUDA includes all match scratch in device_bytes.
@@ -218,7 +220,8 @@ public:
     // only until consume returns. The next device transfer can run concurrently.
     // The consumer must finish reading each tile synchronously; total_count is
     // constant and permits allocating a compact destination before appending.
-    // A prior full-size output slot is released before allocating the window.
+    // Release a prior full-size slot first. Packed streaming tiers can
+    // use retired metadata as the window after the last match.
     uint64_t generate_into(std::array<uint8_t, 32> const& plot_id,
         std::function<void(std::span<uint64_t const>, uint64_t total_count)> const& consume);
     bool member_overlap_available() const;

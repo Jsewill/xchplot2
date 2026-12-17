@@ -745,6 +745,7 @@ struct ResidentDevice {
     size_t prefix;
     int phase = -1;
     resident::SharedWriter writer{};
+    cudaStream_t download = nullptr;
 
     void end() { finish(phase); phase = -1; }
     void begin(char const* name)
@@ -767,6 +768,19 @@ struct ResidentDevice {
     void copy(void* dst, void const* src, size_t n)
     {
         if (n) CHECK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, stream));
+    }
+    void finish_download()
+    {
+        if (download) CHECK(cudaStreamSynchronize(download));
+    }
+    void download_band(void* dst, void const* src, size_t n)
+    {
+        if (!download) return copy(dst, src, n);
+        // The previous download and this producer used disjoint buffers.
+        // Finish both before handing over the next page or sorted band.
+        CHECK(cudaStreamSynchronize(stream));
+        finish_download();
+        CHECK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDefault, download));
     }
     void zero(void* dst, size_t n) { CHECK(cudaMemsetAsync(dst, 0, n, stream)); }
     template<class F>
@@ -1577,6 +1591,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         };
         ResidentDevice<decltype(start), decltype(finish)> gpu{cfg, stream, start, finish, buffers.counter,
             buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+        gpu.download = stats.download_stream(scratch.tiny_mode);
         if (scratch.share_writer_slot) {
             pinned_dst = scratch.shared_output();
             pinned_capacity = cap;

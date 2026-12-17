@@ -326,7 +326,7 @@ struct GpuProducer::Impl
 
     std::span<uint64_t> payload_window() const
     {
-        return {transfer.get(), payload_words(transfer_capacity(), device_output != nullptr)};
+        return {transfer_data(), payload_words(transfer_capacity(), device_output != nullptr)};
     }
 
     void drain_packed(std::span<uint64_t const> fragments, std::span<uint64_t> scratch,
@@ -343,12 +343,12 @@ struct GpuProducer::Impl
                 throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
             detail::launch_validate_packed_fragments(k, fragments.data(), count,
                 scratch.data(), stream);
-            TimedCopyEvent metadata{stream, wall, transfer.get(), scratch.data(),
+            TimedCopyEvent metadata{stream, wall, transfer_data(), scratch.data(),
                                     layout.metadata_words * sizeof(uint64_t)};
             metadata.wait_and_throw();
             PackedMemberValidation validation;
             auto const* summaries = reinterpret_cast<PackedMemberValidation const*>(
-                transfer.get() + layout.boundary_words);
+                transfer_data() + layout.boundary_words);
             for (uint64_t group = 0; group < layout.validation_groups; ++group)
             {
                 uint64_t const expected = std::min(detail::packed_values_per_group,
@@ -364,7 +364,7 @@ struct GpuProducer::Impl
                 throw std::runtime_error("GPU compact fragments are unsorted or out of range");
             {
                 AddWallTime const timing(wall.consume_ns, wall.enabled);
-                consume_packed({{reinterpret_cast<uint32_t const*>(transfer.get()),
+                consume_packed({{reinterpret_cast<uint32_t const*>(transfer_data()),
                     size_t(layout.boundary_count)}, {}, validation}, count);
             }
             struct Context
@@ -406,9 +406,24 @@ struct GpuProducer::Impl
         else release(output);
     }
 
+    uint64_t* transfer_data() const
+    {
+        if (transfer) return transfer.get();
+        // A packed match finishes before the sink runs. Metadata A is
+        // retired even when Tiny keeps its sorted fragments in table B.
+        auto* window = workspace ? workspace->scratch().h_meta : nullptr;
+        if (!window || !can_lend_output()) throw std::logic_error("GPU transfer window unavailable");
+        return window;
+    }
+
     void prepare_tiled_output()
     {
         release_full_output();
+        if (can_lend_output())
+        {
+            (void)scratch(false);
+            return;
+        }
         if (!transfer)
             transfer.reset(pos2gpu::streaming_alloc_pinned_uint64(transfer_capacity()));
         if (!transfer) throw std::runtime_error("GPU growth pinned transfer allocation failed");
@@ -494,19 +509,20 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     auto const margin = pos2gpu::vram_safety_margin();
     auto const identity = pos2gpu::gpu_physical_identity(device);
     std::vector<GpuProducerPreflight> result;
-    auto append = [&](char const* tier, uint64_t device, uint64_t host)
+    auto const window = std::min<uint64_t>(capacity * sizeof(uint64_t), transfer_window_bytes);
+    auto append = [&](char const* tier, uint64_t device, uint64_t host, uint64_t tiled, bool lend)
     {
         if (!pos2gpu::vram_fits(room, device, margin)) return;
         // A less-preferred mode with the same or a greater floor can never
         // become the automatic choice at any amount of free memory.
         if (!result.empty() && device + margin >= result.back().device_bytes) return;
-        result.push_back({tier, host, host + capacity * sizeof(uint64_t), device + margin, identity});
+        result.push_back({tier, host, std::max(tiled, adapter_host_bytes) + (lend ? 0 : window), device + margin, identity});
     };
     if (options.tier == "auto" || options.tier == "pool")
     {
         auto offer = [&](uint64_t budget) {
             auto const sizing = pos2gpu::GpuBufferPool::sizing_for_budget(k, false, strength, budget);
-            append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes);
+            append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes, adapter_host_bytes, false);
         };
         offer(room);
         if (!current && k == 28) offer(0);
@@ -517,8 +533,10 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         auto const name = pos2gpu::native_tier_name(tier);
         if (options.tier != "auto" && options.tier != name) continue;
         pos2gpu::streaming_profiles(k, tier, strength, room, margin, current, [&](auto const& layout) {
-            append(name, layout.peak, std::max(host_peak(k, strength, name, layout.workspace),
-                        adapter_host_bytes + capacity * sizeof(uint64_t)));
+            auto const host = host_peak(k, strength, name, layout.workspace);
+            auto const tiled = host_peak(k, strength, name, layout.workspace, true);
+            append(name, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)),
+                   tiled, layout.workspace.can_lend_output(tier));
         });
         if (current && !result.empty()) break;
     }
@@ -566,7 +584,11 @@ bool GpuProducer::use_lower_streaming_tier(uint64_t available)
     if (p.options.tier != "auto" || p.pool || available >= p.base_device_floor) return false;
     if (!p.select_streaming_tier(available, pos2gpu::vram_safety_margin())) return false;
     p.workspace.reset();
-    if (p.can_lend_output()) p.release_full_output();
+    if (p.can_lend_output())
+    {
+        p.release_full_output();
+        p.release(p.transfer);
+    }
     return true;
 }
 
@@ -592,13 +614,13 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
-    // generate_into releases the full-size output before allocating its window.
-    // Keep every other retained allocation, and count the window exactly once.
+    // Exclude the previous output mode, then charge a separate window
+    // only when the final match cannot lend its metadata table.
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
     auto const peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->packed_workspace, true);
-    return std::max(peak, retained) + window;
+    return std::max(peak, retained) + (impl_->can_lend_output() ? 0 : window);
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
 uint64_t GpuProducer::locked_host_output_bytes() const
@@ -781,7 +803,7 @@ uint64_t GpuProducer::generate_tiled_output(std::array<uint8_t, 32> const& plot_
         OutputWallTimings& wall;
     } context{*impl_, consume, consume_packed, wall};
     pos2gpu::GpuFragmentSink sink;
-    sink.pinned_window = {impl_->transfer.get(), impl_->transfer_capacity()};
+    sink.pinned_window = {impl_->transfer_data(), impl_->transfer_capacity()};
     sink.context = &context;
     if (consume_packed)
     {
@@ -854,7 +876,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         impl_->prepare_tiled_output();
     }
     pos2gpu::GpuDeviceFragmentOutput output;
-    output.pinned_count = impl_->transfer.get() + impl_->payload_window().size();
+    output.pinned_count = impl_->transfer_data() + impl_->payload_window().size();
     struct Context { Impl& impl; OutputWallTimings& wall; decltype(release)& before_wait; } context{*impl_, wall, release};
     output.context = &context;
     output.acquire = [](void* opaque, uint64_t count)

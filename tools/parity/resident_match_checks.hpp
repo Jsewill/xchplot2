@@ -48,6 +48,15 @@ void check_resident_match()
         }
     }
 
+    // A full window joins both consecutive visits. It must release the
+    // same pages before advancing to the next section.
+    for (unsigned i = 0; i < producers; i += 2) {
+        auto const both = visit(i, true, true);
+        auto const a = visit(i, true), b = visit(i + 1, true);
+        assert(a.part == both.part && b.part == both.part);
+        assert(both.half == std::min(a.half, b.half) && both.half + 1 == std::max(a.half, b.half));
+    }
+
     // The first two steps never write the last half of A. After two
     // steps, moving bins 0 and 3 leaves one half of each X table free.
     for (bool reuse : {false, true}) {

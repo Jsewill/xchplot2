@@ -1006,9 +1006,9 @@ int run_worker_gpu_child(char const* handle, char const* bytes)
         options.device_id = device; options.host_threads = r.threads; options.tier = r.tier;
         options.max_vram_bytes = r.safe_gpu_bytes;
         auto const preflight = GpuProducer::preflight(r.k, r.strength, options);
-        if (r.probe) r.profiles.front().owning = preflight.owning_host_bytes;
+        if (r.probe) r.profiles.front().tiled = preflight.tiled_host_bytes;
         auto const output_bytes = mapping->output().size_bytes();
-        if (output_bytes > r.host_bytes || preflight.owning_host_bytes > r.host_bytes - output_bytes)
+        if (output_bytes > r.host_bytes || preflight.tiled_host_bytes > r.host_bytes - output_bytes)
             throw pool::UnsupportedResources("isolated GPU generation exceeds its host grant");
         if (r.probe == worker_gpu::canary)
             for (unsigned k = 18; k <= 28; k += 2)
@@ -1018,22 +1018,22 @@ int run_worker_gpu_child(char const* handle, char const* bytes)
                     for (auto const& profile : GpuProducer::preflight_tiers(k, strength, options))
                     {
                         if (profile.device_bytes > r.gpu_bytes) continue;
-                        if (!target.minimum_owning || profile.owning_host_bytes < target.minimum_owning)
-                            target.minimum_owning = profile.owning_host_bytes;
+                        if (!target.minimum_tiled || profile.tiled_host_bytes < target.minimum_tiled)
+                            target.minimum_tiled = profile.tiled_host_bytes;
                         if (target.device) continue;
                         if (profile.device_bytes > r.safe_gpu_bytes)
                         {
                             r.next_upgrade = std::min(r.next_upgrade, profile.device_bytes);
                             continue;
                         }
-                        target.borrowed = profile.borrowed_host_bytes; target.owning = profile.owning_host_bytes;
+                        target.borrowed = profile.borrowed_host_bytes; target.tiled = profile.tiled_host_bytes;
                         target.device = profile.device_bytes; gpu_text(target.tier, profile.tier);
                     }
                 }
         {
             GpuProducer producer(r.k, r.strength, options);
             auto const tiled = producer.host_tiled_generation_peak_bytes();
-            if (r.probe) r.profiles.front().owning = std::max(r.profiles.front().owning, tiled);
+            if (r.probe) r.profiles.front().tiled = std::max(r.profiles.front().tiled, tiled);
             if (tiled > r.host_bytes - output_bytes)
                 throw pool::UnsupportedResources("isolated GPU allocation exceeds its host grant");
             uint64_t written = 0;
@@ -1365,7 +1365,7 @@ struct WorkerService::Impl
         uint64_t gpu_bytes = 0;
         GpuProfiles profiles;
         uint64_t next_upgrade = UINT64_MAX;
-        worker_gpu::Profiles<uint64_t> minimum_owning{};
+        worker_gpu::Profiles<uint64_t> minimum_tiled{};
     };
     SharedSnapshot<Recovery const> gpu_recovery;
     std::string gpu_pause_reason() const
@@ -1392,7 +1392,9 @@ struct WorkerService::Impl
     }
     static uint64_t child_host_bytes(GpuProducerPreflight const& profile, uint8_t k, uint8_t strength)
     {
-        return add(profile.owning_host_bytes, multiply(fragment_count_bound(k, strength), sizeof(uint64_t)));
+        // The child streams into the parent's mapping. It never makes
+        // another owning copy of the complete member.
+        return add(profile.tiled_host_bytes, multiply(fragment_count_bound(k, strength), sizeof(uint64_t)));
     }
 
 #endif
@@ -2066,8 +2068,8 @@ struct WorkerService::Impl
         {
             if (!pos2gpu::supported_plot_parameters(k, strength)) return 0;
             GpuProducerPreflight profile;
-            profile.owning_host_bytes = state->minimum_owning[worker_gpu::profile_index(k, strength)];
-            if (!profile.owning_host_bytes) return 0;
+            profile.tiled_host_bytes = state->minimum_tiled[worker_gpu::profile_index(k, strength)];
+            if (!profile.tiled_host_bytes) return 0;
             return gpu_generation_host_bytes(profile,k,strength,members,0,true);
         }
         auto at = gpu_tiers.find({k, strength});
@@ -2295,9 +2297,9 @@ struct WorkerService::Impl
                 {
                     auto const index = worker_gpu::profile_index(k, strength);
                     auto const& profile = r.profiles[index];
-                    recovered->minimum_owning[index] = profile.minimum_owning;
-                    if (!profile.device || !profile.borrowed || !profile.owning || profile.tier[sizeof(profile.tier)-1]) continue;
-                    recovered->profiles.emplace(GpuShape{k, strength}, GpuProducerPreflight{profile.tier,profile.borrowed,profile.owning,
+                    recovered->minimum_tiled[index] = profile.minimum_tiled;
+                    if (!profile.device || !profile.borrowed || !profile.tiled || profile.tier[sizeof(profile.tier)-1]) continue;
+                    recovered->profiles.emplace(GpuShape{k, strength}, GpuProducerPreflight{profile.tier,profile.borrowed,profile.tiled,
                         profile.device,gpu_identity.physical_identity});
                 }
             require(recovered->gpu_bytes && recovered->profiles.contains({18, 2}), "fresh GPU has no admitted generation profile");

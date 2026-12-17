@@ -682,6 +682,17 @@ struct ResidentDevice {
         for (size_t i = 0; i < n; i += window)
             write(static_cast<uint8_t*>(dst) + i, static_cast<uint8_t const*>(src) + i, std::min(window, n - i));
     }
+    void finish_download()
+    {
+        sycl_backend::finish_queue(q);
+        check_gpu_output("k28 band download");
+    }
+    void download_band(void* dst, void const* src, size_t n)
+    {
+        if (bounded_host) return copy(dst, src, n);
+        finish_download();
+        q.memcpy(dst, src, n);
+    }
     void zero(void* dst, size_t n) { finish(q.memset(dst, 0, n)); }
     template<class F>
     void apply(uint32_t count, F fn)
@@ -1629,6 +1640,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             pinned_capacity = cap;
             gpu.writer = {&acquire_output, pinned_dst};
         }
+        // A failed stage must still join the previous page's transfer
+        // before the scratch or host tables can be released.
+        TileTransfers transfers{q, scratch.tiny_mode};
         auto const rows = buffers.run(gpu, tier, cfg.strength, scratch.h_meta, keys, x);
         validate_t1_count(rows.first, cfg.k, q);
         sycl_backend::finish_queue(q);

@@ -18,7 +18,7 @@ namespace group_grow::worker_gpu
 {
 using calibration_process::check;
 enum Probe : uint32_t { generation, canary, budget_only };
-struct Profile { uint64_t borrowed = 0, owning = 0, device = 0, minimum_owning = 0; char tier[16]{}; };
+struct Profile { uint64_t borrowed = 0, tiled = 0, device = 0, minimum_tiled = 0; char tier[16]{}; };
 // Shared between this executable and its recovery child for even k=18..28, s=2..17.
 template<class T> using Profiles = std::array<T, 6 * 16>;
 constexpr size_t profile_index(unsigned k, unsigned strength) { return (k - 18) / 2 * 16 + (strength - 2); }
@@ -30,7 +30,7 @@ struct ResourcesUnavailable : std::runtime_error
 struct DeviceLost : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Request
 {
-    static constexpr uint64_t identity = 0x5843484750553033ULL;
+    static constexpr uint64_t identity = 0x5843484750553034ULL;
     uint64_t format = identity, mapping_bytes = 0, host_bytes = 0, gpu_bytes = 0, parent = 0;
     uint64_t count = 0, safe_gpu_bytes = 0, original_total = 0, measured_room = UINT64_MAX, next_upgrade = UINT64_MAX;
     uint64_t max_vram = 0, vram_margin = 128ULL << 20;
@@ -220,7 +220,7 @@ public:
         if (result.lost) throw DeviceLost(result.error);
         if (result.unavailable)
         {
-            auto const native = result.probe == canary ? result.profiles.front().owning : 0;
+            auto const native = result.probe == canary ? result.profiles.front().tiled : 0;
             throw ResourcesUnavailable(result.error, native && native <= UINT64_MAX - output().size_bytes() ?
                 native + output().size_bytes() : 0);
         }

@@ -475,14 +475,14 @@ struct GpuProducer::Impl
                 throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
             auto validated = detail::launch_validate_packed_fragments(k, fragments.data(), count,
                 scratch.data(), queue);
-            TimedCopyEvent metadata{queue, queue.memcpy(transfer.get(), scratch.data(),
+            TimedCopyEvent metadata{queue, queue.memcpy(transfer_data(), scratch.data(),
                 layout.metadata_words * sizeof(uint64_t), validated), wall, profile_events};
             wall.bytes += layout.metadata_words * sizeof(uint64_t);
             metadata.wait_and_throw();
             pos2gpu::check_gpu_output();
             PackedMemberValidation validation;
             auto const* summaries = reinterpret_cast<PackedMemberValidation const*>(
-                transfer.get() + layout.boundary_words);
+                transfer_data() + layout.boundary_words);
             for (uint64_t group = 0; group < layout.validation_groups; ++group)
             {
                 uint64_t const expected = std::min(detail::packed_values_per_group,
@@ -501,7 +501,7 @@ struct GpuProducer::Impl
                                          pos2gpu::first_async_error());
             {
                 AddWallTime const timing(wall.consume_ns, wall.enabled);
-                consume_packed({{reinterpret_cast<uint32_t const*>(transfer.get()),
+                consume_packed({{reinterpret_cast<uint32_t const*>(transfer_data()),
                     size_t(layout.boundary_count)}, {}, validation}, count);
             }
             struct Context
@@ -511,7 +511,7 @@ struct GpuProducer::Impl
                 OutputWallTimings& wall;
             } context{consume_packed, count, wall};
             pos2gpu::GpuFragmentSink sink;
-            sink.pinned_window = {transfer.get(), transfer_capacity()};
+            sink.pinned_window = {transfer_data(), transfer_capacity()};
             sink.context = &context;
             sink.consume = [](void* opaque, std::span<uint64_t const> words, uint64_t)
             {
@@ -548,9 +548,24 @@ struct GpuProducer::Impl
         else release(output);
     }
 
+    uint64_t* transfer_data() const
+    {
+        if (transfer) return transfer.get();
+        // A packed match finishes before the sink runs. Metadata A is
+        // retired even when Tiny keeps its sorted fragments in table B.
+        auto* window = meta.get();
+        if (!window || !can_lend_output()) throw std::logic_error("GPU transfer window unavailable");
+        return window;
+    }
+
     void prepare_tiled_output()
     {
         release_full_output();
+        if (can_lend_output())
+        {
+            (void)scratch(false);
+            return;
+        }
         if (!transfer)
             transfer.reset(pos2gpu::streaming_alloc_pinned_uint64(transfer_capacity()));
         if (!transfer) throw std::runtime_error("GPU growth pinned transfer allocation failed");
@@ -684,21 +699,22 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     auto const margin = pos2gpu::vram_safety_margin();
     auto const identity = pos2gpu::gpu_physical_identity(device);
     std::vector<GpuProducerPreflight> result;
-    auto append = [&](char const* tier, uint64_t device, uint64_t host)
+    auto const window = std::min<uint64_t>(capacity * sizeof(uint64_t), transfer_window_bytes);
+    auto append = [&](char const* tier, uint64_t device, uint64_t host, uint64_t tiled, bool lend)
     {
         if (!pos2gpu::vram_fits(room, device, margin)) return;
         // A less-preferred mode with the same or a greater floor can never
         // become the automatic choice at any amount of free memory.
         if (!result.empty() && device + margin >= result.back().device_bytes) return;
         auto const match = pos2gpu::gpu_match_plan(k, strength, capacity, tier);
-        result.push_back({tier, host, host + capacity * sizeof(uint64_t), device + margin, identity,
+        result.push_back({tier, host, std::max(tiled, adapter_host_bytes) + (lend ? 0 : window), device + margin, identity,
                           match.match_bytes, match.staged_bytes});
     };
     if (options.tier == "auto" || options.tier == "pool")
     {
         auto offer = [&](uint64_t budget) {
             auto const sizing = pos2gpu::GpuBufferPool::sizing_for_budget(k, false, strength, budget);
-            append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes);
+            append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes, adapter_host_bytes, false);
         };
         offer(room);
         if (!current && k == 28) offer(0);
@@ -708,8 +724,11 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         if (options.tier == tier || (options.tier == "auto" && std::string_view(tier) != "pinned"))
         {
             pos2gpu::streaming_profiles(k, stream_tier(tier), strength, room, margin, current, [&](auto const& layout) {
-                auto const host = host_peak(k, strength, tier, capacity, pos2gpu::sycl_backend::queue(), layout.workspace);
-                append(tier, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)));
+                auto const& queue = pos2gpu::sycl_backend::queue();
+                auto const host = host_peak(k, strength, tier, capacity, queue, layout.workspace);
+                auto const tiled = host_peak(k, strength, tier, capacity, queue, layout.workspace, true);
+                append(tier, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)),
+                       tiled, layout.workspace.can_lend_output(stream_tier(tier)));
             });
             if (current && !result.empty()) break;
         }
@@ -784,7 +803,11 @@ bool GpuProducer::use_lower_streaming_tier(uint64_t available)
     pos2gpu::sycl_backend::set_twophase_budget(*p.queue, scratch);
     p.check_backend_result();
     p.selected = tier;
-    if (p.can_lend_output()) p.release_full_output();
+    if (p.can_lend_output())
+    {
+        p.release_full_output();
+        p.release(p.transfer);
+    }
     p.base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
     p.twophase_budget_bytes = scratch;
     return true;
@@ -812,13 +835,13 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
-    // generate_into releases the full-size output before allocating its window.
-    // Keep every other retained allocation, and count the window exactly once.
+    // Exclude the previous output mode, then charge a separate window
+    // only when the final match cannot lend its metadata table.
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
     auto const peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue, impl_->packed_workspace, true);
-    return std::max(peak, retained) + window;
+    return std::max(peak, retained) + (impl_->can_lend_output() ? 0 : window);
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
 uint64_t GpuProducer::locked_host_output_bytes() const
@@ -1010,7 +1033,7 @@ uint64_t GpuProducer::generate_tiled_output(std::array<uint8_t, 32> const& plot_
         OutputWallTimings& wall;
     } context{*impl_, consume, consume_packed, wall};
     pos2gpu::GpuFragmentSink sink;
-    sink.pinned_window = {impl_->transfer.get(), impl_->transfer_capacity()};
+    sink.pinned_window = {impl_->transfer_data(), impl_->transfer_capacity()};
     sink.context = &context;
     if (consume_packed)
     {
@@ -1119,7 +1142,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
             using Consumer = std::function<void(std::span<uint64_t const>, uint64_t)>;
             struct Context { Consumer const& consume; OutputWallTimings& wall; } context{consume, wall};
             pos2gpu::GpuFragmentSink sink;
-            sink.pinned_window = {impl->transfer.get(), impl->transfer_capacity()};
+            sink.pinned_window = {impl->transfer_data(), impl->transfer_capacity()};
             sink.context = &context;
             sink.consume = [](void* opaque, std::span<uint64_t const> tile, uint64_t total)
             {

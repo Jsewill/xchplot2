@@ -15600,7 +15600,9 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
         }();
         require(!preflight.physical_identity.empty(), "selected GPU has no supported authoritative physical identity");
         gpu_identity = "host:" + group_grow::profile_detail::host_name() + '/' + preflight.physical_identity; gpu_bytes = preflight.device_bytes;
-        gpu_host_bytes = std::max(preflight.borrowed_host_bytes, preflight.owning_host_bytes);
+        // Match Backend::generation_peak. The destination is added once
+        // below, whether it receives compact tiles or copies a raw lease.
+        gpu_host_bytes = effective.member_storage == "compact" ? preflight.tiled_host_bytes : preflight.borrowed_host_bytes;
 #else
         throw std::runtime_error("GPU migration construction is unavailable in this build");
 #endif
