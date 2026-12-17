@@ -427,15 +427,6 @@ private:
     void release_contributions() noexcept;
     static uint64_t multiply(uint64_t a, uint64_t b)
     { require(!b || a <= UINT64_MAX / b, "external size overflow"); return a * b; }
-    uint64_t codec_window_chunks(unsigned workers, uint64_t maximum_work, uint64_t limit, uint64_t codec_bytes) const
-    {
-        uint64_t const baseline = ChunkCodec::estimate_base(), budget = codec_bytes / workers;
-        require(limit && maximum_work > baseline && maximum_work <= budget, "external codec window exceeds admission");
-        // ParallelEncoder partitions contiguous chunks with ceil(count/workers)
-        // tasks per worker. Bound that ceiling by each worker's codec budget.
-        uint64_t const per_worker = (budget - baseline) / (maximum_work - baseline);
-        return std::min(limit, multiply(workers, per_worker));
-    }
     static uint64_t descriptor_limit(ExternalConfig const& external);
     static uint64_t scratch_queue_bytes(ExternalConfig const& external)
     {
@@ -3559,9 +3550,9 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
             input ? std::max<uint64_t>(1, config_.window_bytes / multiply(maximum_input_words, sizeof(uint64_t))) : chunks});
         bool const overlap = config_.io_overlap && maximum_incoming_work <= config_.codec_bytes / 2;
         uint64_t const budget = overlap ? config_.codec_bytes / 2 : config_.codec_bytes;
-        unsigned const workers = unsigned(std::max<uint64_t>(1, std::min({uint64_t(config_.workers),
-            budget / maximum_incoming_work, limit})));
-        uint64_t const window_chunks = codec_window_chunks(workers, maximum_incoming_work, limit, budget);
+        CodecWindow capacity{config_.workers, limit};
+        require(capacity.admit(0, maximum_incoming_work, budget), "external codec window exceeds admission");
+        auto const [workers, window_chunks] = capacity;
         ParallelEncoder encoder(identity_.header.k, workers, config_.codec_bytes, config_.cpu_scheduler);
         CpuTime driver_cpu;
         stats_.contribution_workers = std::max<uint64_t>(stats_.contribution_workers, workers);
@@ -3840,9 +3831,9 @@ inline void ExternalEngine::pack(Members members)
     uint64_t const limit = std::min({chunks, uint64_t(65536), config_.window_bytes / std::max(uint64_t(1), packing_source_bytes_),
         uint64_t(UINT16_MAX) / std::max(uint64_t(1), packet_count_), std::max<uint64_t>(1, config_.window_bytes / task_bytes)});
     uint64_t const budget = overlap ? config_.codec_bytes / 2 : config_.codec_bytes;
-    unsigned const workers = unsigned(std::max<uint64_t>(1, std::min({uint64_t(config_.workers),
-        budget / packing_work_, limit})));
-    uint64_t const window_chunks = codec_window_chunks(workers, packing_work_, limit, budget);
+    CodecWindow capacity{config_.workers, limit};
+    require(capacity.admit(0, packing_work_, budget), "external codec window exceeds admission");
+    auto const [workers, window_chunks] = capacity;
     stats_.packing_workers = workers;
     ParallelEncoder encoder(identity_.header.k, workers, config_.codec_bytes, config_.cpu_scheduler, config_.remote_encoder);
     CpuTime driver_cpu, output_cpu;

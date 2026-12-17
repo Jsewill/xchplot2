@@ -48,6 +48,48 @@ std::array<uint8_t, 32> framed_digest(Members members)
     return grow_digest(bytes);
 }
 
+void codec_windows()
+{
+    uint64_t const base = ChunkCodec::estimate_base();
+    uint64_t const work = ChunkCodec::estimate_work(28, 1500, 0);
+    uint64_t const budget = 4 * (base + 3 * (work - base));
+    CodecWindow exact{4, 100};
+    require(exact.admit(0, work, budget) && exact.workers == 4 && exact.chunks == 12,
+            "full window left a codec idle");
+    require(!exact.admit(7, budget, budget) && exact.workers == 4 && exact.chunks == 12,
+            "deferred chunk changed the active partition");
+    CodecWindow short_window{4, 100};
+    require(short_window.admit(0, work, budget - 1) && short_window.chunks == 8,
+            "rounded partition exceeds the codec budget");
+    CodecWindow single{4, 100};
+    require(!single.admit(0, work, work - 1) && single.admit(0, work, work) &&
+            single.workers == 1 && single.chunks == 1, "one-chunk admission boundary changed");
+
+    // Check the actual contiguous partitions after each accepted prefix.
+    // A later large chunk may reduce the number of workers or start a new window.
+    std::array<uint64_t, 8> const costs{work, work, work, 2 * work, budget / 2, work, budget, work};
+    size_t first = 0;
+    while (first < costs.size())
+    {
+        CodecWindow window{4, costs.size() - first};
+        size_t used = 0;
+        while (first + used < costs.size() && window.admit(used, costs[first + used], budget))
+        {
+            ++used;
+            size_t const width = (used + window.workers - 1) / window.workers;
+            for (size_t begin = 0; begin < used; begin += width)
+            {
+                uint64_t bytes = base;
+                for (size_t i = begin; i < std::min(used, begin + width); ++i)
+                    bytes += costs[first + i] - base;
+                require(bytes <= budget / window.workers, "skewed codec window exceeded a worker's share");
+            }
+        }
+        require(used, "skewed codec window stalled");
+        first += used;
+    }
+}
+
 void segmented_sha()
 {
     auto check = [](std::span<std::span<uint8_t const> const> parts)
@@ -2209,6 +2251,7 @@ int main(int argc, char** argv) try
 {
     shared_scheduler();
     shared_consumers();
+    codec_windows();
     remote_codec_handoff();
     synthetic();
     fresh_reservation_bounds();

@@ -218,19 +218,19 @@ class MergeEngine
     Admission compact(Admission plan, std::span<Summary const> summary, Members incoming,
                       std::span<uint64_t const> sizes);
     void validate_remaining();
-    unsigned encoding_workers(std::span<uint64_t const> costs, uint64_t budget) const;
     struct ContributionWindow
     {
         uint64_t first = 0, next = 0, codec_ns = 0;
+        unsigned workers = 0;
         std::vector<FragmentRegion> regions;
         std::vector<ChunkInput> tasks;
         std::vector<ChunkSummary> details;
-        std::vector<uint64_t> costs, lengths;
+        std::vector<uint64_t> lengths;
         std::vector<EncodedBlock> blocks;
         ContributionWindow(size_t limit, size_t members)
         {
             regions.reserve(limit * members); tasks.reserve(limit); details.reserve(limit);
-            costs.reserve(limit + 1); lengths.reserve(limit); blocks.reserve(limit);
+            lengths.reserve(limit); blocks.reserve(limit);
         }
     };
     // Match the ordinary grower's bounded producer. Joining on unwind drains
@@ -659,26 +659,6 @@ inline void MergeEngine::validate_remaining()
     // Canonical packed prefixes are scanned before their next write in pack().
     remember();
 }
-inline unsigned MergeEngine::encoding_workers(std::span<uint64_t const> costs, uint64_t budget) const
-{
-    uint64_t const baseline = ChunkCodec::estimate_base();
-    require(costs.size() > 1 && budget >= baseline, "empty merged codec window");
-    size_t const count = costs.size() - 1;
-    unsigned workers = unsigned(std::min({uint64_t(config().workers), uint64_t(count), budget / baseline}));
-    for (;;)
-    {
-        size_t const per_worker = count / workers + (count % workers != 0);
-        bool fits = true;
-        for (size_t begin = 0; begin < count; begin += per_worker)
-        {
-            size_t const end = std::min(count, begin + per_worker);
-            if (baseline + costs[end] - costs[begin] > budget / workers) { fits = false; break; }
-        }
-        if (fits) return workers;
-        require(workers > 1, "merged codec window exceeds admission"); --workers;
-    }
-}
-
 inline uint64_t MergeEngine::contribution(Members members, std::span<uint64_t> sizes,
                                           std::span<Summary> summary, MergeState::Writer* output)
 {
@@ -714,55 +694,41 @@ inline uint64_t MergeEngine::contribution(Members members, std::span<uint64_t> s
     bool const overlap = immutable && output && config().io_overlap && config().workers > 1 &&
         required <= config().codec_bytes / 2;
     uint64_t const budget = overlap ? config().codec_bytes / 2 : config().codec_bytes;
-    unsigned workers = unsigned(std::min<uint64_t>(config().workers, budget / required));
-    require(workers, "merged contribution requires a codec worker");
+    CodecWindow capacity{config().workers, limit};
+    if (immutable)
+        require(capacity.admit(0, required, budget), "merged contribution requires a codec worker");
     auto prepare = [&](ContributionWindow& window, uint64_t first)
     {
         config().check_running();
-        auto& tasks = window.tasks; auto& costs = window.costs;
-        tasks.clear(); window.regions.clear(); costs.clear(); costs.push_back(0);
+        auto& tasks = window.tasks;
+        tasks.clear(); window.regions.clear();
         window.first = first;
-        uint64_t const available = budget - (immutable ? uint64_t(workers) : 1) * baseline;
-        while (tasks.size() < limit && first + tasks.size() < chunks())
+        auto width = capacity;
+        while (tasks.size() < width.chunks && first + tasks.size() < chunks())
         {
             uint64_t const chunk = first + tasks.size();
             incoming_regions(members, chunk, cursors, regions, false);
-            uint64_t const cost = ChunkCodec::estimate_work(k(), 0, symbol_count(regions)) - baseline;
-            if (cost > available - costs.back()) break;
+            if (!immutable && !width.admit(tasks.size(), ChunkCodec::estimate_work(k(), 0, symbol_count(regions)), budget))
+                break;
             size_t const begin = window.regions.size();
             window.regions.insert(window.regions.end(), regions.begin(), regions.end());
             tasks.push_back({chunk, {}, 0,
                 std::span<FragmentRegion const>(window.regions).subspan(begin, members.size())});
-            costs.push_back(grow_add(costs.back(), cost));
             for (size_t i = 0; i < members.size(); ++i) if (!members[i].compact()) cursors[i] += regions[i].size();
         }
         require(!tasks.empty(), "merged contribution chunk exceeds codec budget");
-        size_t count = tasks.size();
-        if (!immutable) workers = encoding_workers(costs, budget);
-        else
-        {
-            for (;;)
-            {
-                size_t const partitions = std::min<size_t>(workers, count);
-                size_t const per_worker = count / partitions + (count % partitions != 0);
-                bool fits = true;
-                for (size_t begin = 0; begin < count; begin += per_worker)
-                    if (baseline + costs[std::min(count, begin + per_worker)] - costs[begin] > budget / workers)
-                    { fits = false; break; }
-                if (fits) break;
-                count = std::max<size_t>(1, count / 2);
-            }
-        }
-        tasks.resize(count); window.regions.resize(count * members.size()); costs.resize(count + 1);
+        size_t const count = tasks.size();
+        window.workers = immutable ? width.workers : std::min(width.workers, unsigned(count));
         window.lengths.resize(count); window.details.resize(!output || !summary.empty() ? count : 0);
         window.next = first + count;
-        arena_.stats.contribution_workers = std::max<uint64_t>(arena_.stats.contribution_workers, workers);
+        arena_.stats.contribution_workers = std::max<uint64_t>(arena_.stats.contribution_workers, window.workers);
     };
     auto current = std::make_unique<ContributionWindow>(limit, members.size());
     auto next = overlap ? std::make_unique<ContributionWindow>(limit, members.size()) : nullptr;
     std::unique_ptr<ParallelEncoder> encoder;
     auto encode = [&](ContributionWindow& window)
     {
+        unsigned const workers = window.workers;
         if (!encoder || encoder->workers() != workers)
         { encoder.reset(); encoder = std::make_unique<ParallelEncoder>(k(), workers, config().codec_bytes, config().cpu_scheduler); }
         auto const begin = std::chrono::steady_clock::now();
@@ -1129,7 +1095,6 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
     // Workers validate and join the encoded contributions in contiguous
     // partitions. Ordered reads can prepare the next bounded encoded window.
     uint64_t const encoding_budget = config().codec_bytes;
-    uint64_t const baseline = ChunkCodec::estimate_base();
     uint64_t const metadata_per_task = sizeof(ChunkInput) + 32 + uint64_t(state.members) * sizeof(EncodedChunk) +
         input.size() * sizeof(uint64_t);
     size_t const limit = size_t(std::max<uint64_t>(1, std::min({chunks(), uint64_t(65536), config().window_bytes / metadata_per_task})));
@@ -1137,35 +1102,36 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
     {
         Gather gathered;
         std::vector<ChunkInput> tasks;
-        std::vector<uint64_t> costs, frontiers;
+        std::vector<uint64_t> frontiers;
+        unsigned workers = 0;
         uint64_t first = 0, next = 0;
         Window(MergeEngine const& engine, size_t limit, uint16_t members, size_t runs) : gathered(engine)
         {
             gathered.contributions.reserve(size_t(MergeState::multiply(limit, members)));
-            tasks.reserve(limit); costs.reserve(limit + 1); frontiers.reserve(limit * runs);
+            tasks.reserve(limit); frontiers.reserve(limit * runs);
         }
     };
     auto prepare = [&](Window& window, uint64_t first)
     {
         config().check_running();
-        auto& gathered = window.gathered; auto& tasks = window.tasks; auto& costs = window.costs;
-        tasks.clear(); costs.clear(); window.frontiers.clear(); gathered.payload.clear(); gathered.contributions.clear(); costs.push_back(0);
+        auto& gathered = window.gathered; auto& tasks = window.tasks;
+        tasks.clear(); window.frontiers.clear(); gathered.payload.clear(); gathered.contributions.clear();
+        CodecWindow capacity{config().workers, limit};
         window.first = first; window.next = first; uint64_t source_bytes = 0;
-        while (window.next < chunks() && tasks.size() < limit)
+        while (window.next < chunks() && tasks.size() < capacity.chunks)
         {
             uint64_t const chunk = window.next;
             uint64_t const bytes = input.chunk_bytes(chunk);
-            uint64_t const cost = ChunkCodec::estimate_work(k(), bytes, 0) - baseline;
             if (bytes > config().window_bytes - source_bytes ||
-                cost > encoding_budget - baseline - costs.back())
+                !capacity.admit(tasks.size(), ChunkCodec::estimate_work(k(), bytes, 0), encoding_budget))
             { require(!tasks.empty(), "merged packing chunk exceeds window admission"); break; }
             size_t const contribution = gathered.contributions.size();
             require(gathered.read(*this, input, chunk, true) == bytes, "merged packing window coverage changed");
-            costs.push_back(grow_add(costs.back(), cost));
             for (size_t i = 0; i < input.size(); ++i) window.frontiers.push_back(input.reader(i).position());
             tasks.push_back({chunk, {}, 0, {}, std::span<EncodedChunk const>(gathered.contributions).subspan(contribution)});
             source_bytes += bytes; ++window.next;
         }
+        window.workers = std::min(capacity.workers, unsigned(tasks.size()));
     };
     auto current = std::make_unique<Window>(*this, limit, state.members, input.size());
     auto next = config().io_overlap ? std::make_unique<Window>(*this, limit, state.members, input.size()) : nullptr;
@@ -1175,7 +1141,7 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
     {
         config().check_running();
         auto const first = current->first; auto const& tasks = current->tasks;
-        unsigned const workers = encoding_workers(current->costs, encoding_budget);
+        unsigned const workers = current->workers;
         arena_.stats.packing_workers = std::max<uint64_t>(arena_.stats.packing_workers, workers);
         if (!encoder || encoder->workers() != workers)
         { encoder.reset(); encoder = std::make_unique<ParallelEncoder>(k(), workers, encoding_budget, config().cpu_scheduler); }

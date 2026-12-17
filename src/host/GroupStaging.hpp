@@ -978,7 +978,6 @@ inline Result StagingEngine::finish()
         std::vector<uint64_t> sizes(size_t(chunks), 0);
         Gather gathered(size_t(config_.window_bytes), size_t(multiply(task_limit, inputs.size() + !old_sizes_.empty())));
         std::vector<ChunkInput> tasks; tasks.reserve(task_limit);
-        std::vector<uint64_t> costs; costs.reserve(task_limit + 1);
         std::vector<uint64_t> frontiers; frontiers.reserve(size_t(multiply(task_limit, inputs.size())));
         std::vector<uint64_t> old_frontiers; old_frontiers.reserve(task_limit);
         std::vector<uint64_t> offsets(inputs.size());
@@ -991,10 +990,10 @@ inline Result StagingEngine::finish()
         for (uint64_t first = 0; first < chunks;)
         {
             config_.check_running();
-            gathered.clear(); tasks.clear(); costs.clear(); frontiers.clear(); old_frontiers.clear();
-            costs.push_back(0);
-            uint64_t source_bytes = 0, estimated_work = baseline, next = first;
-            while (next < chunks && tasks.size() < task_limit)
+            gathered.clear(); tasks.clear(); frontiers.clear(); old_frontiers.clear();
+            CodecWindow capacity{config_.workers, task_limit};
+            uint64_t source_bytes = 0, next = first;
+            while (next < chunks && tasks.size() < capacity.chunks)
             {
                 uint64_t const old_bytes = old_sizes_.empty() ? 0 : old_sizes_[size_t(next)];
                 uint64_t combined = old_bytes;
@@ -1003,13 +1002,14 @@ inline Result StagingEngine::finish()
                     uint64_t const length = readers[i].length(); offsets[i] = inputs[i].cursor;
                     readers[i].skip(length); combined = grow_add(combined, length);
                 }
-                uint64_t const work = ChunkCodec::estimate_work(k, combined, 0) - baseline;
-                if (combined > config_.window_bytes - source_bytes || work > config_.codec_bytes - estimated_work)
+                uint64_t const work = ChunkCodec::estimate_work(k, combined, 0);
+                if (combined > config_.window_bytes - source_bytes ||
+                    !capacity.admit(tasks.size(), work, config_.codec_bytes))
                 {
                     for (size_t i = 0; i < inputs.size(); ++i) inputs[i].cursor = offsets[i] - sizeof(uint64_t);
                     require(!tasks.empty(), "combined staged chunk exceeds codec/window admission"); break;
                 }
-                source_bytes += combined; estimated_work += work;
+                source_bytes += combined;
                 size_t const begin = gathered.contributions.size();
                 if (old_bytes)
                     read_at(old_position, gathered.add(old_bytes, record_.original.group_size));
@@ -1019,24 +1019,9 @@ inline Result StagingEngine::finish()
                     frontiers.push_back(inputs[i].cursor);
                 }
                 tasks.push_back({next, {}, 0, {}, std::span<EncodedChunk const>(gathered.contributions).subspan(begin)});
-                costs.push_back(grow_add(costs.back(), work));
                 old_position = grow_add(old_position, old_bytes); old_frontiers.push_back(old_position); ++next;
             }
-            // Match ParallelEncoder's contiguous ceil-partitions exactly. A
-            // serial partition always fits the conservative gather bound.
-            unsigned workers = unsigned(std::min({uint64_t(config_.workers), uint64_t(tasks.size()), config_.codec_bytes / baseline}));
-            for (;;)
-            {
-                size_t const per_worker = tasks.size() / workers + (tasks.size() % workers != 0);
-                bool fits = true;
-                for (size_t begin = 0; begin < tasks.size(); begin += per_worker)
-                {
-                    size_t const end = std::min(tasks.size(), begin + per_worker);
-                    if (baseline + costs[end] - costs[begin] > config_.codec_bytes / workers) { fits = false; break; }
-                }
-                if (fits) break;
-                require(workers > 1, "staged gathered codec window exceeds admission"); --workers;
-            }
+            unsigned const workers = std::min(capacity.workers, unsigned(tasks.size()));
             if (!encoder || encoder->workers() != workers)
             {
                 encoder.reset();

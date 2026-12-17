@@ -1327,6 +1327,29 @@ struct EncodedBlock
     std::span<uint8_t const> bytes;
 };
 
+// ParallelEncoder assigns ceil(chunks/workers) consecutive chunks to a
+// worker. Reserve one codec per worker before filling a window. Filling
+// the entire budget for one codec first can serialize every full window.
+struct CodecWindow
+{
+    unsigned workers;
+    uint64_t chunks;
+
+    // Admit the known largest chunk once, or tighten the bound before
+    // each read. A rejected chunk leaves the current window unchanged.
+    bool admit(uint64_t used, uint64_t work, uint64_t budget)
+    {
+        uint64_t const base = ChunkCodec::estimate_base();
+        if (!workers || used >= chunks || work <= base || work > budget) return false;
+        unsigned const lanes = unsigned(std::min({uint64_t(workers), chunks, budget / work}));
+        uint64_t const per_worker = (budget / lanes - base) / (work - base);
+        uint64_t const limit = std::min(chunks, lanes * per_worker);
+        if (used >= limit) return false;
+        workers = lanes; chunks = limit;
+        return true;
+    }
+};
+
 struct RemoteEncodedWindow
 {
     // The remote provider owns a separately admitted memory partition. Keep
