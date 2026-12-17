@@ -167,7 +167,8 @@ inline constexpr uint64_t staging_bytes(StreamingTier tier, Workspace w = {})
 enum class Preference { Automatic, Regular, Packed, MinimumHost };
 
 inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_t available,
-                 uint64_t margin, size_t sort_bytes, bool supported, Preference preference = Preference::Regular)
+                 uint64_t margin, size_t sort_bytes, bool supported, Preference preference = Preference::Regular,
+                 uint64_t key_bytes_needed = UINT64_MAX)
 {
     bool const regular = preference == Preference::Regular;
     if (!supported || k != 28 || (regular && vram_fits(available, wide, margin))) return {wide};
@@ -204,6 +205,9 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
             auto const bands = free / (key_band_words * sizeof(uint32_t));
             candidate = layout(arena, bands * key_band_words);
             candidate.workspace.reuse_xbits = true;
+            // A small RAM shortfall need not force the smallest arena.
+            // Keep the widest window whose device keys cover the gap.
+            if (candidate.workspace.auxiliary_bytes() >= key_bytes_needed) return candidate;
             if (candidate.workspace.device_words > best.workspace.device_words ||
                 (candidate.workspace.device_words == best.workspace.device_words && arena > best.workspace.arena))
                 best = candidate;
@@ -216,21 +220,26 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
 } // namespace resident
 
 resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available,
-                              resident::Preference preference = resident::Preference::Automatic);
+                              resident::Preference preference = resident::Preference::Automatic,
+                              uint64_t key_bytes_needed = UINT64_MAX);
 
-// Keep the selected window if sharing the X column suffices. If
-// the remaining keys still exceed the host grant, try a narrower
-// window that leaves room for them on the device. Always report the
-// selected window's device floor when enumerating worker offers.
+// Preserve the preferred layout when possible. Reuse the retired X
+// column first, then move enough key bands to meet the host grant.
+// Workers must advertise the device floor of that same layout.
 template<class Select, class Peak>
-resident::Plan group_streaming_plan(StreamingTier tier, uint64_t host_budget, Select select, Peak peak)
+resident::Plan host_streaming_plan(StreamingTier tier, uint64_t host_budget, Select select, Peak peak)
 {
-    auto plan = select(resident::Preference::Automatic);
-    auto& w = plan.workspace;
+    using resident::Preference;
+    auto const normal = select(Preference::Automatic);
+    if (tier == StreamingTier::Plain || peak(normal.workspace) <= host_budget) return normal;
+    auto packed = normal.workspace ? normal : select(Preference::Packed);
+    auto& w = packed.workspace;
+    if (!w) return normal;
     w = w.for_host_budget(tier, host_budget, [&] { return peak(w); });
-    if (w.reuse_xbits && !w.device_keys() && peak(w) > host_budget)
-        return select(resident::Preference::MinimumHost);
-    return plan;
+    auto const required = peak(w);
+    if (w.reuse_xbits && !w.device_keys() && required > host_budget)
+        return select(Preference::MinimumHost, required - host_budget);
+    return packed;
 }
 
 // Enumerate the reserve thresholds in descending order. Workers use
@@ -254,19 +263,14 @@ resident::Plan batch_streaming_plan(int k, StreamingTier tier, int strength, uin
                                     uint64_t host_budget, Floor floor)
 {
     using resident::Preference;
-    auto const normal = streaming_plan(k, tier, strength, room);
-    if (k != 28 || tier == StreamingTier::Plain) return normal;
+    auto select = [&](Preference preference, uint64_t key_bytes = UINT64_MAX) {
+        return streaming_plan(k, tier, strength, room, preference, key_bytes);
+    };
+    if (k != 28 || tier == StreamingTier::Plain) return select(Preference::Automatic);
     bool const minimum = host_budget == 0;
-    if (!minimum) {
-        auto const peak = floor(normal.workspace, false);
-        if (peak <= host_budget) return normal;
-        // Preserve the fastest device layout when an X-bit column is
-        // all that separates this grant from an in-memory run.
-        auto const shared = normal.workspace.for_host_budget(tier, host_budget, [=] { return peak; });
-        if (shared.reuse_xbits && floor(shared, false) <= host_budget) return {normal.peak, shared};
-    }
-    auto const lean = streaming_plan(k, tier, strength, room, Preference::MinimumHost);
-    if (!lean.workspace) return normal;
+    auto const lean = host_streaming_plan(tier, host_budget, select,
+        [&](auto const& w) { return floor(w, false); });
+    if (!lean.workspace) return lean;
     auto const packed_floor = floor(lean.workspace, false);
     if (!minimum && packed_floor <= host_budget) return lean;
     auto const regular = streaming_plan(k, tier, strength, room, Preference::Regular);

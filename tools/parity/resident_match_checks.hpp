@@ -374,18 +374,22 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         auto const room = small.peak + one + margin;
         auto const cost = [&](Workspace w) { return staging_bytes(tier, w); };
         auto const limited = [&](uint64_t available, uint64_t host) {
-            return group_streaming_plan(tier, host, [&](Preference preference) {
-                return plan(28, tier, strength, wide, available, margin, radix, true, preference);
+            return host_streaming_plan(tier, host, [&](Preference preference, uint64_t key_bytes = UINT64_MAX) {
+                return plan(28, tier, strength, wide, available, margin, radix, true, preference, key_bytes);
             }, cost);
         };
         auto const staged = limited(room, before - one);
-        auto const narrower = limited(room, before - one - 1);
+        auto const narrower = limited(room, before - 2 * one);
         assert(staged.workspace.reuse_xbits && !staged.workspace.device_keys());
         assert(narrower.workspace.arena < staged.workspace.arena && narrower.workspace.device_keys());
         assert(narrower.peak + margin == room && cost(narrower.workspace) == before - 2 * one);
         // One byte less VRAM keeps one more complete key band on the
         // host. No T1 run or T2 scatter page crosses an allocation.
         constexpr auto bytes = key_band_words * sizeof(uint32_t);
+        auto const partial = limited(room, before - one - 1);
+        assert(partial.workspace.arena > narrower.workspace.arena);
+        assert(cost(partial.workspace) < before - one && cost(partial.workspace) > before - 2 * one);
+        assert(partial.peak + margin <= room);
         for (size_t i = 0; i < 16; ++i) {
             auto const available = small.peak + margin + i * bytes;
             auto const split = limited(available + bytes - 1, before - 2 * one);

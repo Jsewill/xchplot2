@@ -46,10 +46,10 @@ uint64_t host_peak(int k, int strength, std::string_view tier, pos2gpu::resident
 pos2gpu::resident::Plan group_layout(int k, int strength, std::string_view tier, uint64_t room, uint64_t budget)
 {
     auto const selected = native_tier(tier);
-    auto select = [&](auto preference) {
-        return pos2gpu::streaming_plan(k, selected, strength, room, preference);
+    auto select = [&](auto preference, uint64_t key_bytes = UINT64_MAX) {
+        return pos2gpu::streaming_plan(k, selected, strength, room, preference, key_bytes);
     };
-    return pos2gpu::group_streaming_plan(selected, budget, select, [&](auto packed) {
+    return pos2gpu::host_streaming_plan(selected, budget, select, [&](auto packed) {
         return host_peak(k, strength, tier, packed);
     });
 }
@@ -583,6 +583,9 @@ bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const&
     auto& p = *impl_;
     if (p.selected != profile.tier || p.base_device_floor != profile.device_bytes || room < p.base_device_floor)
         return false;
+    // Different splits of keys and sorting space can have the same device floor.
+    if (p.packed_workspace && (host_borrowed_generation_peak_bytes() > profile.borrowed_host_bytes ||
+                               host_tiled_generation_peak_bytes() > profile.tiled_host_bytes)) return false;
     if (device_modes(p.k, p.capacity, bool(p.pool), p.base_device_floor, room, p.options.member_overlap,
                      p.options.compact_transfer) != p.initial_device_modes) return false;
     if (p.pool && p.pool->frags_dedicated_bytes + p.packed_scratch_words * sizeof(uint64_t) > room - p.base_device_floor)
