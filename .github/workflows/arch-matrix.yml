@@ -17,6 +17,8 @@ on:
       - src/gpu/SortCubInternal.cuh
       - contrib/pos2-plotter-output-move.patch
       - contrib/pos2-solver-*.patch
+      - contrib/pos2-sparse-index.patch
+      - contrib/pos2-inclusive-range.patch
       - contrib/pos2-worker-thread-limit.patch
       - contrib/cccl-arch-list.patch
       - scripts/install-deps.sh

@@ -50,6 +50,7 @@ function(pos2_grow_identity target upstream_dir)
         "${host_dir}/PlotRuntimeOptions.hpp"
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
+        "${repo_dir}/contrib/pos2-sparse-index.patch"
         "${repo_dir}/contrib/pos2-inclusive-range.patch"
         "${repo_dir}/cmake/ComputeWorker.cmake"
         "${repo_dir}/cmake/GroupPlotter.cmake")

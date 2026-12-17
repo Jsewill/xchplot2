@@ -138,7 +138,7 @@ constexpr Rule rules[] = {
     {"from-plan", "plan fill status pause drain resume retire", Value::text},
     {"save-plan paths-from paths0-from discover-drives mounts-under farm-config exclude-destination", farm, Value::text},
     {"save-profile", "plan", Value::text}, {"resource-setting", farm, Value::text},
-    {"farming-reader", farm, Value::choice, "cached stateless"}, {"farming-objective", farm, Value::choice, "auto idle latency energy"},
+    {"farming-reader", farm, Value::choice, "cached sparse stateless"}, {"farming-objective", farm, Value::choice, "auto idle latency energy"},
     {"farming-standby-seconds farming-wake-ms", farm, Value::integer, {}, 0, UINT32_MAX},
     {"farming-cores farming-lookup-workers", farm, Value::integer, {}, 1, 1024},
     {"farming-filter-bits farming-future-filter-bits", farm, Value::integer, {}, 0, 13},

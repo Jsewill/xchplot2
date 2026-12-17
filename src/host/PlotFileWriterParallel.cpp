@@ -28,6 +28,7 @@
 #include "plot/ChunkCompression.hpp"
 #include "plot/PlotData.hpp"
 #include "plot/PlotFile.hpp"
+#include "host/GroupProofIndex.hpp"
 #include "plot/PlotIO.hpp"
 #include "plot/Plotter.hpp"
 #include "pos/ProofParams.hpp"
@@ -246,7 +247,7 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
 
 bool valid_group_structure(std::string const& filename, BatchEntry const* expected);
 
-bool group_identity_matches(PlotGroupFile::Header const& header, BatchEntry const& entry,
+bool group_identity_matches(auto const& header, BatchEntry const& entry,
                             std::vector<uint8_t> const& memo)
 {
     return !entry.raw && header.group_id == PlotGroupId(entry.group_id) && header.k == entry.k &&
@@ -804,24 +805,32 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
         throw std::runtime_error("Plot file not found: " + filename);
     if (!std::filesystem::is_regular_file(status))
         throw std::runtime_error("Expected a regular plot file: " + filename);
-    bool const grouped = valid_group_structure(filename, nullptr);
-    bool const valid_structure = grouped || valid_raw_structure(filename, nullptr, true);
-    if (cancel_requested()) return res;
-    if (!valid_structure) {
-        if (!std::ifstream(path, std::ios::binary))
-            throw std::runtime_error("Cannot open plot for reading: " + filename);
-        throw std::runtime_error("Invalid, obsolete, or truncated plot header/chunk layout: " + filename);
-    }
     std::unique_ptr<GroupProver> group;
     std::unique_ptr<Prover> raw;
     auto const storage = group_grow::file_io::path_text(path);
-    if (grouped) group = std::make_unique<GroupProver>(storage);
-    else raw = std::make_unique<Prover>(storage);
-    auto const group_params = grouped
-        ? PlotGroupParams(group->getPlotGroup().getInfo().group_id,
-            group->getPlotGroup().getInfo().k, group->getPlotGroup().getInfo().strength,
-            group->getPlotGroup().getInfo().meta_group)
-        : raw->getGroupParams();
+    try {
+        group = std::make_unique<GroupProver>(storage);
+        auto& file = group->getPlotGroup();
+        file.setChunkLocator(verification_detail::GroupProofIndex(file, UINT64_MAX, [] {
+            if (cancel_requested()) throw PlotInterrupted();
+        }));
+    } catch (PlotInterrupted const&) {
+        return res;
+    } catch (std::exception const&) {
+        group.reset();
+        // Raw files and ordinary groups have distinct magic bytes. Preserve
+        // the raw reader even for files with a nonstandard extension.
+        bool const valid = valid_raw_structure(filename, nullptr, true);
+        if (cancel_requested()) return res;
+        if (!valid) {
+            if (!std::ifstream(path, std::ios::binary))
+                throw std::runtime_error("Cannot open plot for reading: " + filename);
+            throw std::runtime_error("Invalid, obsolete, or truncated plot header/chunk layout: " + filename);
+        }
+        raw = std::make_unique<Prover>(storage);
+    }
+    bool const grouped = bool(group);
+    auto const group_params = grouped ? group->getPlotGroup().getGroupProofParams() : raw->getGroupParams();
 
     auto const first = group_params.get_plot_params_for_index(0);
     std::copy_n(first.get_plot_id().span().begin(), res.member_zero_id.size(), res.member_zero_id.begin());
@@ -937,78 +946,26 @@ uint64_t calibration_measure(ReaderCalibrationPhase& phase, Operation&& operatio
     }
     return wall;
 }
-struct CanonicalGroupIndex
+PlotGroupFile open_group_file(std::string const& filename)
 {
-    PlotGroupFile::Header header{};
-    std::vector<uint64_t> offsets;
-    uint64_t chunks = 0, index_bytes = 0, largest_chunk_bytes = 0;
-};
-CanonicalGroupIndex read_canonical_group_index(std::string const& filename, uint64_t memory_bytes,
-    std::function<void()> const& check_cancelled, BatchEntry const* entry = nullptr)
-{
-    auto require = [](bool condition, char const* message)
-    { if (!condition) throw std::runtime_error(message); };
-    auto room = [&](uint64_t bytes)
-    { require(bytes <= memory_bytes && bytes <= SIZE_MAX, "group index buffers exceed the worker memory cap"); };
-    if (check_cancelled) check_cancelled();
-    CanonicalGroupIndex index; auto& header = index.header; auto& offsets = index.offsets;
-    constexpr uint64_t fixed_bytes = 1024 * 1024;
-    auto const path = plot_storage_path(filename);
-    std::ifstream input(path, std::ios::binary);
-    input.exceptions(std::ios::failbit | std::ios::badbit);
-    input.read(reinterpret_cast<char*>(&header), sizeof(header));
-    require(header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION && header.group_size,
-        "verification requires a complete ordinary v2 group");
-    PlotProofParams::validate_input_args(header.k, header.strength);
-    require(header.k >= 18 && header.k <= 28 && !(header.k & 1), "unsupported verification plot k");
-    if (entry) {
-        // A grown group still contains member zero of the original job.
-        std::vector<uint8_t> memo(header.memo_length);
-        input.read(reinterpret_cast<char*>(memo.data()), memo.size());
-        require(group_identity_matches(header, *entry, memo),
-            "group identity differs from the manifest");
-    }
-    uint64_t const begin = sizeof(header) + header.memo_length;
-    auto const size = std::filesystem::file_size(path);
-
-    index.chunks = PlotGroupFile::getChunkCountForK(header.k);
-    require(header.chunk_index_offset >= begin && header.chunk_index_offset < size &&
-        size - header.chunk_index_offset <= calibration_product(index.chunks, 16), "invalid group index bounds");
-    index.index_bytes = size - header.chunk_index_offset;
-    // Covers packed input, decoded offsets and canonical re-encoding's
-    // vector growth, then the retained offsets beside the actual reader.
-    room(calibration_add(fixed_bytes, calibration_add(index.index_bytes, calibration_product(index.chunks, 32))));
-    std::vector<uint64_t> packed(size_t((index.index_bytes + 7) / 8));
-    offsets.resize(size_t(index.chunks));
-    input.seekg(std::streamoff(header.chunk_index_offset));
-    input.read(reinterpret_cast<char*>(packed.data()), std::streamsize(index.index_bytes));
-    BitReader bits(packed, size_t(index.index_bytes * 8));
-    gsz_decode(offsets, header.group_size, bits);
-    uint64_t end = begin;
-    auto const expected = gsz_expected_for_g(header.group_size);
-    unsigned const rice = unsigned(gsz_rice_k_for_g(header.group_size));
-    require(rice < 63, "invalid group index parameter");
-    for (auto bytes : offsets)
-    {
-        require(bytes && bytes <= header.chunk_index_offset - end, "group index does not cover payload");
-        auto const magnitude = bytes < expected ? expected - bytes : bytes - expected;
-        require((magnitude >> rice) <= 62 - rice, "group index code exceeds its bound");
-        index.largest_chunk_bytes = std::max(index.largest_chunk_bytes, bytes); end += bytes;
-    }
-    require(end == header.chunk_index_offset, "group index does not cover payload");
-    BitWriter canonical; gsz_encode(offsets, header.group_size, canonical);
-    auto const encoded = canonical.asBytes();
-    require(encoded.size() == index.index_bytes && std::equal(encoded.begin(), encoded.end(),
-        reinterpret_cast<uint8_t const*>(packed.data())), "group plot has a noncanonical index or unfinished tail");
-    uint64_t offset = begin;
-    for (auto& bytes : offsets) { auto const next = offset + bytes; bytes = offset; offset = next; }
-    if (check_cancelled) check_cancelled();
-    return index;
+    return PlotGroupFile::open(group_grow::file_io::path_text(plot_storage_path(filename)));
 }
 bool valid_group_structure(std::string const& filename, BatchEntry const* expected)
 {
-    try { (void)read_canonical_group_index(filename, UINT64_MAX, {}, expected); return true; }
+    try {
+        auto file = open_group_file(filename);
+        if (expected && !group_identity_matches(file.getInfo(), *expected, file.readMemo())) return false;
+        (void)verification_detail::GroupProofIndex(file, UINT64_MAX, {});
+        return true;
+    }
     catch (std::exception const&) { return false; }
+}
+uint64_t proof_reader_memory(uint64_t index_memory, uint64_t largest_chunk, uint16_t members)
+{
+    auto const sets = calibration_product(NUM_CHALLENGE_SETS, calibration_add(
+        calibration_product(largest_chunk, 24),
+        calibration_product(members, sizeof(std::vector<ProofFragment>))));
+    return calibration_add(1024 * 1024, calibration_add(index_memory, sets));
 }
 } // namespace
 
@@ -1016,7 +973,9 @@ void check_plot_file_structure_bounded(std::string const& filename, uint64_t mem
     std::function<void()> const& check_cancelled)
 {
     if (!memory_bytes) throw std::invalid_argument("invalid structural plot verification memory cap");
-    (void)read_canonical_group_index(filename, memory_bytes, check_cancelled);
+    if (check_cancelled) check_cancelled();
+    auto file = open_group_file(filename);
+    (void)verification_detail::GroupProofIndex(file, memory_bytes, check_cancelled);
 }
 
 VerifyResult verify_plot_file_bounded(std::string const& filename, BoundedVerifyBudget const& budget,
@@ -1025,19 +984,13 @@ VerifyResult verify_plot_file_bounded(std::string const& filename, BoundedVerify
     if (!budget.max_challenges || !budget.full_proofs || budget.full_proofs > budget.max_challenges)
         throw std::invalid_argument("invalid bounded plot verification challenge or solve budget");
     if (check_cancelled) check_cancelled();
-    // Release the shared structural probe before the reader allocates its index.
-    {
-        auto const index = read_canonical_group_index(filename, memory_bytes, check_cancelled);
-        auto const index_memory = calibration_add(index.index_bytes, calibration_product(index.chunks, 32));
-        auto const sets_memory = calibration_product(NUM_CHALLENGE_SETS, calibration_add(
-            calibration_product(index.largest_chunk_bytes, 24),
-            calibration_product(index.header.group_size, sizeof(std::vector<ProofFragment>))));
-        if (calibration_add(1024 * 1024, calibration_add(index_memory, sets_memory)) > memory_bytes)
-            throw std::runtime_error("group reader buffers exceed the worker memory cap");
-    }
     GroupProver group(group_grow::file_io::path_text(plot_storage_path(filename)));
-    auto const& info = group.getPlotGroup().getInfo();
-    PlotGroupParams const params(info.group_id, info.k, info.strength, info.meta_group);
+    auto& file = group.getPlotGroup();
+    verification_detail::GroupProofIndex verified(file, memory_bytes, check_cancelled);
+    if (proof_reader_memory(verified.memory_bytes(), verified.largest_chunk_bytes(), file.getInfo().group_size) > memory_bytes)
+        throw std::runtime_error("group reader buffers exceed the worker memory cap");
+    file.setChunkLocator(std::move(verified));
+    auto const params = file.getGroupProofParams();
     std::random_device entropy;
     std::mt19937_64 random(entropy());
     return verification_detail::sample(budget, random,
@@ -1074,25 +1027,22 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
     { require(bytes <= memory_bytes && bytes <= SIZE_MAX, "reader calibration buffers exceed the worker memory cap"); };
     auto check = [&] { if (check_cancelled) check_cancelled(); };
     check(); ReaderCalibrationResult result;
-    PlotGroupFile::Header header{};
-    std::vector<uint64_t> offsets;
-    constexpr uint64_t fixed_bytes = 1024 * 1024;
+    std::optional<verification_detail::GroupProofIndex> index;
     calibration_measure(result.index_probe, [&]
     {
-        auto index = read_canonical_group_index(filename, memory_bytes, check_cancelled);
-        header = index.header; offsets = std::move(index.offsets);
-        result.k = header.k; result.strength = header.strength; result.members = header.group_size;
-        result.chunks = index.chunks; result.index_bytes = index.index_bytes; result.largest_chunk_bytes = index.largest_chunk_bytes;
+        auto file = open_group_file(filename);
+        index.emplace(file, memory_bytes, check_cancelled);
+        auto const& info = file.getInfo();
+        result.k = info.k; result.strength = info.strength; result.members = info.group_size;
+        result.chunks = file.getChunkCount(); result.index_bytes = info.chunk_index_compressed_size;
+        result.largest_chunk_bytes = index->largest_chunk_bytes();
     });
-    result.index_probe.logical_requested_bytes = calibration_add(sizeof(header), result.index_bytes);
-    // The same per-chunk encoded-size bound used by the reference verifier,
-    // retained across every selected set. Chainer itself is bounded by the OS
-    // worker cap/deadline, not by average or sampled fragment counts.
-    auto const index_memory = calibration_add(result.index_bytes, calibration_product(result.chunks, 32));
-    auto const sets_memory = calibration_product(NUM_CHALLENGE_SETS, calibration_add(
-        calibration_product(result.largest_chunk_bytes, 24),
-        calibration_product(header.group_size, sizeof(std::vector<ProofFragment>))));
-    room(calibration_add(fixed_bytes, calibration_add(index_memory, sets_memory)));
+    result.index_probe.logical_requested_bytes = calibration_add(sizeof(PlotGroupFile::Header), result.index_bytes);
+    // Preserve the reference reader's cold and retained measurements. The
+    // independent storage probe keeps its own validated, packed index.
+    auto const reference_memory = calibration_add(result.index_bytes, calibration_product(result.chunks, sizeof(uint64_t)));
+    room(proof_reader_memory(calibration_add(index->memory_bytes(), reference_memory),
+        result.largest_chunk_bytes, result.members));
     std::vector<uint8_t> transfer(65536);
     auto const path = plot_storage_path(filename);
     auto const storage_name = group_grow::file_io::path_text(path);
@@ -1108,19 +1058,19 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
     };
     // At most 16 KiB of samples inside the fixed worker reservation.
     std::vector<uint64_t> fresh_times(samples), distinct_times(samples);
-    uint64_t const range_per_chunk = uint64_t(1) << (header.k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
+    uint64_t const range_per_chunk = uint64_t(1) << (result.k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
     auto requested_bytes = [&](auto const& selected)
     {
         uint64_t requested = 0;
         for (auto const& range : selected.fragment_set_ranges)
         {
-            require(range.end > range.start, "invalid calibration challenge range");
-            auto const first = range.start / range_per_chunk, last = (range.end - 1) / range_per_chunk;
+            require(range.end >= range.start, "invalid calibration challenge range");
+            auto const first = range.start / range_per_chunk, last = range.end / range_per_chunk;
             require(last < result.chunks, "calibration challenge range exceeds plot");
             for (auto chunk = first; chunk <= last; ++chunk)
             {
-                auto const end = chunk + 1 == result.chunks ? header.chunk_index_offset : offsets[size_t(chunk + 1)];
-                requested = calibration_add(requested, end - offsets[size_t(chunk)]);
+                auto const [offset, end] = (*index)(chunk);
+                requested = calibration_add(requested, end - offset);
             }
         }
         return requested;
@@ -1131,7 +1081,7 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
         auto const challenge = next_challenge(fresh_random);
         std::unique_ptr<GroupProver> prover;
         auto const open_ns = calibration_measure(result.fresh_open, [&] { prover = std::make_unique<GroupProver>(storage_name); });
-        result.fresh_open.logical_requested_bytes = calibration_add(result.fresh_open.logical_requested_bytes, sizeof(header));
+        result.fresh_open.logical_requested_bytes = calibration_add(result.fresh_open.logical_requested_bytes, sizeof(PlotGroupFile::Header));
         auto const params = prover->getPlotGroup().getGroupProofParams();
         auto const selected = ChallengeSetSelector::selectChallengeSets(params, challenge);
         auto const requested = requested_bytes(selected);
@@ -1157,11 +1107,10 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
         // across ranges. OS caching is deliberately left uncontrolled.
         for (auto const& range : selected.fragment_set_ranges)
         {
-            auto const first = range.start / range_per_chunk, last = (range.end - 1) / range_per_chunk;
+            auto const first = range.start / range_per_chunk, last = range.end / range_per_chunk;
             for (auto chunk = first; chunk <= last; ++chunk)
             {
-                check(); auto const offset = offsets[size_t(chunk)];
-                auto const end = chunk + 1 == result.chunks ? header.chunk_index_offset : offsets[size_t(chunk + 1)];
+                check(); auto const [offset, end] = (*index)(chunk);
                 calibration_measure(result.storage_reads, [&]
                 {
                     storage.seekg(std::streamoff(offset));

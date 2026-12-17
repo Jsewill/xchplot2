@@ -7,7 +7,10 @@
 // This shim sequences PoS2 1.0 identity hashing, the V2 taproot contract in
 // chia-blockchain PR #21500, and the existing memo layout.
 
-use chia_bls::{PublicKey, SecretKey};
+mod plot_identity;
+
+use chia_bls::PublicKey;
+use plot_identity::{CONTRACT_BYTES, PUBLIC_KEY_BYTES};
 use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
@@ -27,73 +30,34 @@ pub const POS2_BAD_HASH_INPUT: i32 = -8;
 pub const POS2_POOL_PK: i32 = 0; // pool_key_or_ph points to 48 bytes (G1)
 pub const POS2_POOL_PH: i32 = 1; // pool_key_or_ph points to 32 bytes (hash)
 
-fn master_sk_to_local_sk(master: &SecretKey) -> SecretKey {
-    // Mirrors chia-blockchain's chia/wallet/derive_keys.py::master_sk_to_local_sk,
-    // which is the hardened path m/12381/8444/3/0. chia-bls has hardened wallet
-    // and pool helpers but not this specific "local" (plot-key) path, so
-    // inline the four derive_hardened steps.
-    master
-        .derive_hardened(12381)
-        .derive_hardened(8444)
-        .derive_hardened(3)
-        .derive_hardened(0)
-}
-
-fn generate_taproot_sk(local_pk: &PublicKey, farmer_pk: &PublicKey) -> SecretKey {
-    // V2 taproot: SHA256((local_pk + farmer_pk) || farmer_pk).
-    // chia-blockchain PR #21500 deliberately omits the standalone local key.
-    let sum = local_pk + farmer_pk;
-    let mut msg = Vec::with_capacity(48 * 2);
-    msg.extend_from_slice(&sum.to_bytes());
-    msg.extend_from_slice(&farmer_pk.to_bytes());
-
-    let mut hasher = Sha256::new();
-    hasher.update(&msg);
-    let seed: [u8; 32] = hasher.finalize().into();
-    SecretKey::from_seed(&seed)
-}
-
-fn generate_plot_public_key(local_pk: &PublicKey, farmer_pk: &PublicKey) -> PublicKey {
-    // Every V2 plot includes taproot, including pool-public-key plots.
-    let taproot_pk = generate_taproot_sk(local_pk, farmer_pk).public_key();
-    local_pk + farmer_pk + &taproot_pk
-}
-
-// Chia's protocol crate also requires the CLVM runtime. Keep only the plot-ID
-// encoding here and compare it with that crate in tests. Integers in Chia's
-// streamable format are big-endian, unlike the subseed index below.
-#[cfg(test)]
-fn compute_plot_id_v2(
+/// Recompute a group ID from the serialized public data reported by a
+/// harvester. This checks field lengths, not membership in the BLS group.
+///
+/// # Safety
+/// Each input must point to the specified number of readable bytes.
+/// `out_group_id` must point to 32 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pos2_keygen_group_id(
+    plot_pk: *const u8,
+    plot_pk_len: usize,
+    pool: *const u8,
+    pool_len: usize,
     strength: u8,
-    plot_pk: &PublicKey,
-    pool_key: &[u8],
-    plot_index: u16,
-    collection: u8,
-) -> [u8; 32] {
-    let mut id = Sha256::new();
-    id.update(compute_plot_group_id_v2(strength, plot_pk, pool_key));
-    id.update(plot_index.to_be_bytes());
-    id.update([collection]);
-    id.finalize().into()
-}
-
-fn compute_plot_group_id_v2(strength: u8, plot_pk: &PublicKey, pool_key: &[u8]) -> [u8; 32] {
-    let mut group = Sha256::new();
-    group.update([strength]);
-    group.update(plot_pk.to_bytes());
-    group.update(pool_key);
-    group.finalize().into()
-}
-
-fn group_id_for_master(
-    master: &SecretKey,
-    farmer_pk: &PublicKey,
-    pool_key: &[u8],
-    strength: u8,
-) -> [u8; 32] {
-    let local_pk = master_sk_to_local_sk(master).public_key();
-    let plot_pk = generate_plot_public_key(&local_pk, farmer_pk);
-    compute_plot_group_id_v2(strength, &plot_pk, pool_key)
+    out_group_id: *mut u8,
+) -> bool {
+    if plot_pk.is_null()
+        || pool.is_null()
+        || out_group_id.is_null()
+        || plot_pk_len != PUBLIC_KEY_BYTES
+        || !matches!(pool_len, CONTRACT_BYTES | PUBLIC_KEY_BYTES)
+    {
+        return false;
+    }
+    let key = unsafe { &*plot_pk.cast::<[u8; PUBLIC_KEY_BYTES]>() };
+    let pool = unsafe { std::slice::from_raw_parts(pool, pool_len) };
+    let group = plot_identity::group_id(strength, key, pool);
+    unsafe { out_group_id.cast::<[u8; 32]>().write(group) };
+    true
 }
 
 /// Check that a saved farming memo contains the keys for its recorded group.
@@ -107,46 +71,35 @@ pub unsafe extern "C" fn pos2_keygen_matches_memo(
     strength: u8,
     group_id: *const u8,
 ) -> bool {
-    if memo.is_null() || group_id.is_null() || !matches!(memo_len, 112 | 128) {
+    if memo.is_null() || group_id.is_null() || !plot_identity::valid_memo_size(memo_len) {
         return false;
     }
     let memo = unsafe { std::slice::from_raw_parts(memo, memo_len) };
-    let (pool, keys) = memo.split_at(memo_len - 80);
-    if pool.len() == 48 && PublicKey::from_bytes(pool.try_into().unwrap()).is_err() {
-        return false;
-    }
-    let Ok(farmer) = PublicKey::from_bytes(keys[..48].try_into().unwrap()) else {
-        return false;
-    };
-    let Ok(master) = SecretKey::from_bytes(keys[48..].try_into().unwrap()) else {
-        return false;
-    };
-    group_id_for_master(&master, &farmer, pool, strength)
-        == unsafe { *(group_id as *const [u8; 32]) }
+    plot_identity::matches_memo(memo, strength, unsafe { &*group_id.cast::<[u8; 32]>() })
 }
 
 /// Derives a v2 plot's plot_id and memo from caller-supplied keys.
 ///
 /// Inputs:
 /// - `seed_ptr` / `seed_len`: the random entropy that becomes the master
-///    secret key (>= 32 bytes). Caller is responsible for generating it
-///    (e.g. `/dev/urandom` or RDRAND); we do not touch the system RNG so
-///    the caller fully controls determinism.
+///   secret key (>= 32 bytes). Caller is responsible for generating it
+///   (e.g. `/dev/urandom` or RDRAND); we do not touch the system RNG so
+///   the caller fully controls determinism.
 /// - `farmer_pk_ptr`: 48-byte G1 (compressed) public key of the farmer.
 /// - `pool_key_ptr` / `pool_kind`: either a 48-byte pool public key
-///    (`pool_kind = POS2_POOL_PK`) or a 32-byte pool contract puzzle hash
-///    (`pool_kind = POS2_POOL_PH`). Both forms use the V2 taproot term.
+///   (`pool_kind = POS2_POOL_PK`) or a 32-byte pool contract puzzle hash
+///   (`pool_kind = POS2_POOL_PH`). Both forms use the V2 taproot term.
 /// - `strength`, `plot_index`, `collection`: v2 proof-of-space parameters
-///    that feed compute_plot_id_v2.
+///   that feed compute_plot_id_v2.
 ///
 /// Outputs:
 /// - `out_plot_id`: exactly 32 bytes of the computed v2 plot id.
 /// - `out_memo_buf` / `*inout_memo_len`: memo bytes are
-///    `pool_key_or_ph || farmer_pk || master_sk_bytes` — 112 bytes in
-///    pool-PH mode, 128 bytes in pool-PK mode. Caller passes the buffer
-///    size in `*inout_memo_len`; on success it's overwritten with the
-///    bytes written. Returns `POS2_MEMO_BUF_TOO_SMALL` if the caller's
-///    buffer is too small.
+///   `pool_key_or_ph || farmer_pk || master_sk_bytes` — 112 bytes in
+///   pool-PH mode, 128 bytes in pool-PK mode. Caller passes the buffer
+///   size in `*inout_memo_len`; on success it's overwritten with the
+///   bytes written. Returns `POS2_MEMO_BUF_TOO_SMALL` if the caller's
+///   buffer is too small.
 ///
 /// # Safety
 /// All pointers must be non-null and point to readable/writable memory of
@@ -182,12 +135,9 @@ pub unsafe extern "C" fn pos2_keygen_derive_plot(
     if rc != POS2_OK {
         return rc;
     }
-    let mut id = Sha256::new();
-    id.update(group_id);
-    id.update(plot_index.to_be_bytes());
-    id.update([collection]);
+    let id = plot_identity::member_id(&group_id, plot_index, collection);
     unsafe {
-        std::ptr::copy_nonoverlapping(id.finalize().as_ptr(), out_plot_id, 32);
+        std::ptr::copy_nonoverlapping(id.as_ptr(), out_plot_id, 32);
     }
     POS2_OK
 }
@@ -209,15 +159,16 @@ pub unsafe extern "C" fn pos2_keygen_derive_group(
     out_memo_buf: *mut u8,
     inout_memo_len: *mut usize,
 ) -> i32 {
-    if seed_len < 32 {
+    if seed_ptr.is_null() || seed_len < 32 {
         return POS2_BAD_SEED;
     }
     let seed: &[u8] = unsafe { std::slice::from_raw_parts(seed_ptr, seed_len) };
 
-    let farmer_pk_bytes: &[u8; 48] = match unsafe { (farmer_pk_ptr as *const [u8; 48]).as_ref() } {
-        Some(b) => b,
-        None => return POS2_BAD_FARMER_PK,
-    };
+    let farmer_pk_bytes: &[u8; PUBLIC_KEY_BYTES] =
+        match unsafe { (farmer_pk_ptr as *const [u8; PUBLIC_KEY_BYTES]).as_ref() } {
+            Some(b) => b,
+            None => return POS2_BAD_FARMER_PK,
+        };
     let farmer_pk = match PublicKey::from_bytes(farmer_pk_bytes) {
         Ok(pk) => pk,
         Err(_) => return POS2_BAD_FARMER_PK,
@@ -225,50 +176,38 @@ pub unsafe extern "C" fn pos2_keygen_derive_group(
 
     let pool_key_slice: &[u8] = match pool_kind {
         x if x == POS2_POOL_PK => {
-            let bytes: &[u8; 48] = match unsafe { (pool_key_ptr as *const [u8; 48]).as_ref() } {
-                Some(b) => b,
-                None => return POS2_BAD_POOL_KEY,
-            };
+            let bytes: &[u8; PUBLIC_KEY_BYTES] =
+                match unsafe { (pool_key_ptr as *const [u8; PUBLIC_KEY_BYTES]).as_ref() } {
+                    Some(b) => b,
+                    None => return POS2_BAD_POOL_KEY,
+                };
             if PublicKey::from_bytes(bytes).is_err() {
                 return POS2_BAD_POOL_KEY;
             }
             &bytes[..]
         }
         x if x == POS2_POOL_PH => {
-            let bytes: &[u8; 32] = match unsafe { (pool_key_ptr as *const [u8; 32]).as_ref() } {
-                Some(b) => b,
-                None => return POS2_BAD_POOL_KEY,
-            };
+            let bytes: &[u8; CONTRACT_BYTES] =
+                match unsafe { (pool_key_ptr as *const [u8; CONTRACT_BYTES]).as_ref() } {
+                    Some(b) => b,
+                    None => return POS2_BAD_POOL_KEY,
+                };
             &bytes[..]
         }
         _ => return POS2_BAD_POOL_KIND,
     };
 
-    let master_sk = SecretKey::from_seed(seed);
-    let group_id = group_id_for_master(&master_sk, &farmer_pk, pool_key_slice, strength);
-
-    let master_sk_bytes = master_sk.to_bytes();
-    let memo_len = pool_key_slice.len() + 48 /* farmer_pk */ + master_sk_bytes.len();
-
-    let capacity = unsafe { *inout_memo_len };
-    if capacity < memo_len {
+    let memo_len = plot_identity::memo_size(pool_key_slice.len());
+    if unsafe { *inout_memo_len } < memo_len {
         unsafe { *inout_memo_len = memo_len };
         return POS2_MEMO_BUF_TOO_SMALL;
     }
-
+    let (group_id, memo) = plot_identity::derive_group(seed, &farmer_pk, pool_key_slice, strength);
     unsafe {
-        std::ptr::copy_nonoverlapping(group_id.as_ptr(), out_group_id, 32);
-        let dst = out_memo_buf;
-        std::ptr::copy_nonoverlapping(pool_key_slice.as_ptr(), dst, pool_key_slice.len());
-        std::ptr::copy_nonoverlapping(farmer_pk_bytes.as_ptr(), dst.add(pool_key_slice.len()), 48);
-        std::ptr::copy_nonoverlapping(
-            master_sk_bytes.as_ptr(),
-            dst.add(pool_key_slice.len() + 48),
-            master_sk_bytes.len(),
-        );
+        out_group_id.cast::<[u8; 32]>().write(group_id);
+        std::ptr::copy_nonoverlapping(memo.as_ptr(), out_memo_buf, memo_len);
         *inout_memo_len = memo_len;
     }
-
     POS2_OK
 }
 
@@ -574,6 +513,7 @@ pub unsafe extern "C" fn pos2_sha256_state_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chia_bls::SecretKey;
 
     #[test]
     fn plot_ids_match_chia_protocol() {
@@ -594,12 +534,23 @@ mod tests {
                             index,
                             group,
                         );
+                        let mut id = [0; 32];
+                        assert!(unsafe {
+                            pos2_keygen_group_id(
+                                plot_pk.to_bytes().as_ptr(),
+                                PUBLIC_KEY_BYTES,
+                                key.as_ptr(),
+                                key.len(),
+                                strength,
+                                id.as_mut_ptr(),
+                            )
+                        });
                         assert_eq!(
-                            compute_plot_id_v2(strength, &plot_pk, key, index, group),
+                            plot_identity::member_id(&id, index, group),
                             expected.to_bytes()
                         );
                         assert_eq!(
-                            compute_plot_group_id_v2(strength, &plot_pk, key),
+                            id,
                             chia_protocol::compute_plot_group_id_v2(
                                 strength,
                                 &plot_pk,
@@ -619,11 +570,30 @@ mod tests {
         // chia-blockchain PR #21500, test_v2_plot_loading.py.
         let master = SecretKey::from_seed(&[b'1'; 32]);
         let farmer = SecretKey::from_seed(&[b'2'; 32]).public_key();
-        let local = master_sk_to_local_sk(&master).public_key();
         assert_eq!(
-            hex::encode(generate_plot_public_key(&local, &farmer).to_bytes()),
+            hex::encode(plot_identity::plot_public_key(&master, &farmer).to_bytes()),
             "8144c8ef9f89911efdc979145ef674978e5158d6afa818942aa48b183d9a863a6e7535258b3e95e34087598e3476c798"
         );
+    }
+
+    #[test]
+    fn invalid_harvester_fields_leave_the_group_id_untouched() {
+        let key = [0x11; 48];
+        let mut id = [0xaa; 32];
+        for (pk, pk_len, pool, pool_len) in [
+            (key.as_ptr(), 47, key.as_ptr(), 32),
+            (key.as_ptr(), 48, key.as_ptr(), 33),
+            (std::ptr::null(), 48, key.as_ptr(), 32),
+            (key.as_ptr(), 48, std::ptr::null(), 48),
+        ] {
+            assert!(!unsafe {
+                pos2_keygen_group_id(pk, pk_len, pool, pool_len, 2, id.as_mut_ptr())
+            });
+            assert_eq!(id, [0xaa; 32]);
+        }
+        assert!(!unsafe {
+            pos2_keygen_group_id(key.as_ptr(), 48, key.as_ptr(), 32, 2, std::ptr::null_mut())
+        });
     }
 
     #[test]
@@ -667,8 +637,14 @@ mod tests {
                 pos2_keygen_matches_memo(damaged.as_ptr(), group_len, 2, group_id.as_ptr())
             });
             let master = SecretKey::from_seed(&seed);
-            let plot_pk =
-                generate_plot_public_key(&master_sk_to_local_sk(&master).public_key(), &farmer);
+            assert_eq!(
+                &group_memo[..group_len],
+                [pool_key, &farmer.to_bytes(), &master.to_bytes()].concat()
+            );
+            assert!(!unsafe {
+                pos2_keygen_matches_memo(group_memo.as_ptr(), group_len, 3, group_id.as_ptr())
+            });
+            let plot_pk = plot_identity::plot_public_key(&master, &farmer);
             assert_eq!(
                 group_id,
                 chia_protocol::compute_plot_group_id_v2(
@@ -703,7 +679,7 @@ mod tests {
                 );
                 assert_eq!(len, group_len);
                 assert_eq!(memo, group_memo);
-                assert_eq!(id, compute_plot_id_v2(2, &plot_pk, pool_key, index, 7));
+                assert_eq!(id, plot_identity::member_id(&group_id, index, 7));
             }
         }
     }

@@ -26,8 +26,7 @@ inline FarmingConfig farming_configuration(Arguments const& args)
     using Order = FarmingCollectionOrder;
     config.collection_order = !args.collection ? Order::automatic : args.fixed_collection ? Order::fixed : Order::consecutive;
     config.collection_override = uint8_t(args.collection.value_or(0));
-    if (args.farming_reader) config.reader = *args.farming_reader == "cached" ?
-        FarmingReader::cached : FarmingReader::stateless;
+    if (args.farming_reader) config.reader = farming_reader(*args.farming_reader).value();
     if (args.farming_objective) config.objective = farming_objective(*args.farming_objective).value();
     else if (config.k == 28 && (!args.farming_profile || args.farming_profile->observation_only) &&
         (args.command == "plan" || args.command == "fill"))
@@ -55,11 +54,14 @@ inline FarmingConfig farming_configuration(Arguments const& args)
 inline void restore_observed_farming_policy(Arguments& args, FarmingConfig const& saved)
 {
     if (!args.farming_profile || !args.farming_profile->observation_only) return;
-    // Local detection measures the reader. Refreshing it cannot establish
-    // the user's standby settings or replace the reviewed filter horizon.
+    // Local detection can observe concurrency, but cannot tell which
+    // index the harvester retains or how much memory it budgets for it.
+    // Preserve those choices along with standby and the filter horizon.
     auto profile = std::make_shared<FarmingProfile>(*args.farming_profile);
     profile->observation_only = false;
     auto& config = profile->config;
+    config.reader = saved.reader;
+    config.index_cache_bytes = saved.index_cache_bytes;
     config.objective = saved.objective;
     config.max_eligible_families_per_resource = saved.max_eligible_families_per_resource;
     config.standby_seconds = saved.standby_seconds;
@@ -73,7 +75,7 @@ inline void farming_requested(Arguments const& args, FarmingConfig const& saved)
 {
     require(!args.k || *args.k == saved.k, "--k differs from the saved farming plan");
     require(!args.strength || *args.strength == saved.strength, "--strength differs from the saved farming plan");
-    require(!args.farming_reader || (*args.farming_reader == "cached") == (saved.reader == FarmingReader::cached),
+    require(!args.farming_reader || *args.farming_reader == farming_reader_name(saved.reader),
         "--farming-reader differs from the saved farming plan");
     require(!args.farming_objective || *args.farming_objective == farming_objective_name(saved.objective),
         "--farming-objective differs from the saved farming plan");

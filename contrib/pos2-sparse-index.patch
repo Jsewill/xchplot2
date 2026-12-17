@@ -1,0 +1,102 @@
+--- a/plot/PlotFile.hpp
++++ b/plot/PlotFile.hpp
+@@ -6,4 +6,6 @@
+ #include <cstring>
+ #include <fstream>
++#include <functional>
++#include <filesystem>
+ #include <optional>
+ #include <span>
+@@ -454,5 +456,5 @@
+     static PlotGroupFile open(std::string const& path)
+     {
+-        std::ifstream in(path, std::ios::binary);
++        std::ifstream in(std::filesystem::path(reinterpret_cast<char8_t const*>(path.c_str())), std::ios::binary);
+         if (!in) {
+             throw std::runtime_error("Failed to open plot group file at " + path);
+@@ -768,4 +770,17 @@
+     }
+
++    // Verification can reuse the validated index from this open file.
++    void readPackedIndex(std::span<uint64_t> buffer)
++    {
++        if (buffer.size_bytes() < info_.chunk_index_compressed_size) {
++            throw std::runtime_error("Chunk index buffer is too small");
++        }
++        file_.seekg(info_.chunk_index_offset, std::ifstream::beg);
++        file_.read(reinterpret_cast<char*>(buffer.data()), info_.chunk_index_compressed_size);
++    }
++
++    using ChunkLocator = std::function<std::pair<uint64_t, uint64_t>(uint64_t)>;
++    void setChunkLocator(ChunkLocator locate) { chunk_locator_ = std::move(locate); }
++
+     void readChunk(const uint64_t chunk_index, std::span<std::vector<ProofFragment>> out_fragments, std::optional<Range> target_range = std::nullopt)
+     {
+@@ -776,9 +791,6 @@
+         out_fragments = out_fragments.subspan(0, info_.group_size);
+
+-        if (chunk_offsets_.empty()) {
+-            readChunkOffsets();
+-        }
+-
+-        if (chunk_index >= chunk_offsets_.size()) {
++        uint64_t const chunk_count = getChunkCount();
++        if (chunk_index >= chunk_count) {
+             throw std::runtime_error("Chunk index is out of range");
+         }
+@@ -787,13 +799,9 @@
+         uint64_t const ENTRIES_PER_REGION = 1ull << PROOFS_PER_CHUNK_BITS;
+
+-        uint64_t const chunk_count  = getChunkCount();
+-        uint64_t const chunk_offset = chunk_offsets_[chunk_index];
+-
+-        size_t chunk_size = 0;
+-        if (chunk_index == chunk_count - 1) {
+-            chunk_size = size_t(info_.chunk_index_offset - chunk_offset);
+-        } else {
+-            chunk_size = size_t(chunk_offsets_[chunk_index+1] - chunk_offset);
+-        }
++        auto const [chunk_offset, end] = chunkBounds(chunk_index);
++        if (chunk_offset < info_.chunks_pos || end <= chunk_offset || end > info_.chunk_index_offset) {
++            throw std::runtime_error("Invalid chunk bounds");
++        }
++        size_t const chunk_size = size_t(end - chunk_offset);
+
+         file_.seekg(chunk_offset, std::ifstream::beg);
+@@ -1033,4 +1041,5 @@
+     inline void clearChunkOffsets()
+     {
++        chunk_locator_ = {};
+         chunk_offsets_.resize(0);
+         chunk_offsets_.shrink_to_fit();
+@@ -1043,4 +1052,12 @@
+     {}
+
++    std::pair<uint64_t, uint64_t> chunkBounds(uint64_t chunk)
++    {
++        if (chunk_locator_) return chunk_locator_(chunk);
++        if (chunk_offsets_.empty()) readChunkOffsets();
++        return {chunk_offsets_[chunk], chunk + 1 < chunk_offsets_.size()
++            ? chunk_offsets_[chunk + 1] : info_.chunk_index_offset};
++    }
++
+     static inline uint64_t getRangePerChunkForK(uint8_t k)
+     {
+@@ -1060,10 +1077,6 @@
+         }
+
+-        file_.seekg(info_.chunk_index_offset, std::ifstream::beg);
+-
+-        // Must be uint64s as we will read as a bitfield stored in 64-bit fields
+         std::vector<uint64_t> read_buffer(cdiv(info_.chunk_index_compressed_size, 8));
+-
+-        file_.read(reinterpret_cast<char*>(read_buffer.data()), info_.chunk_index_compressed_size);
++        readPackedIndex(read_buffer);
+
+         BitReader reader(read_buffer, (size_t)info_.chunk_index_compressed_size * 8);
+@@ -1159,4 +1172,5 @@
+     std::ifstream file_;
+     Info info_;
++    ChunkLocator chunk_locator_;
+     std::vector<uint64_t> chunk_offsets_;
+ };

@@ -134,16 +134,21 @@ struct FarmingState
 inline constexpr std::string_view farming_storage_schema_prefix = "ordinary-group-farming-v11-policy-";
 inline constexpr std::string_view farming_collection_schema_prefix = "ordinary-group-farming-v12-policy-";
 inline constexpr std::string_view farming_standby_schema_prefix = "ordinary-group-farming-v13-policy-";
-inline bool farming_standby_policy(FarmingState const& state)
+template<class Predicate>
+inline bool farming_uses_policy(FarmingState const& state, Predicate matches)
 {
-    if (farming_standby_policy(state.config)) return true;
+    if (matches(state.config)) return true;
     for (auto const& d : state.directories)
     {
-        if (d.grant_config && farming_standby_policy(*d.grant_config)) return true;
+        if (d.grant_config && matches(*d.grant_config)) return true;
         for (auto const& cohort : d.cohorts)
-            if (farming_standby_policy(cohort.config)) return true;
+            if (matches(cohort.config)) return true;
     }
     return false;
+}
+inline bool farming_standby_policy(FarmingState const& state)
+{
+    return farming_uses_policy(state, [](FarmingConfig const& c) { return farming_standby_policy(c); });
 }
 inline bool farming_opaque_storage(FarmingState const& state)
 {
@@ -173,7 +178,11 @@ inline char const* farming_state_model(unsigned policy, bool opaque, bool consec
     return policy >= 8 ? farming_current_model_identity : policy >= 7 ? farming_cohort_model_identity : farming_model_identity;
 }
 inline char const* farming_state_model(FarmingState const& state)
-{ return farming_state_model(state.version, farming_opaque_storage(state), farming_consecutive_collections(state), farming_standby_policy(state)); }
+{
+    if (farming_uses_policy(state, [](FarmingConfig const& c) { return c.reader == FarmingReader::sparse; }))
+        return farming_sparse_model_identity;
+    return farming_state_model(state.version, farming_opaque_storage(state), farming_consecutive_collections(state), farming_standby_policy(state));
+}
 inline bool farming_control_valid(std::string_view value)
 { return value == "active" || value == "paused" || value == "draining" || value == "retired"; }
 inline char const* farming_state_keys(unsigned policy, bool consecutive)
@@ -201,6 +210,27 @@ inline FarmingCohort farming_cohort(FarmingState const& state, FarmingDirectory 
 }
 inline uint64_t farming_layout_files(FarmingDirectory const& d)
 { return grow_add(d.layout_first, d.layout.files); }
+// Retained files keep their original k after the user updates a job.
+inline uint64_t farming_layout_index_bytes(FarmingState const& state)
+{
+    uint64_t bytes = 0;
+    auto count = [&](uint64_t files, FarmingConfig const& shape)
+    {
+        auto const per_file = farming_index_bytes(state.config.reader, shape.k);
+        bytes = grow_add(bytes, farming_detail::product(files, per_file));
+    };
+    for (auto const& d : state.directories)
+    {
+        count(d.layout.files, d.grant_config ? *d.grant_config : state.config);
+        auto end = d.layout_first;
+        for (auto it = d.cohorts.rbegin(); it != d.cohorts.rend(); ++it)
+        {
+            count(end - it->first_file, it->config);
+            end = it->first_file;
+        }
+    }
+    return bytes;
+}
 inline uint64_t farming_layout_families(FarmingDirectory const& d)
 {
     uint64_t result = d.layout.occupied_families(d.layout.files), end = d.layout_first;
@@ -435,7 +465,7 @@ inline FarmingProfileMetadata farming_profile_metadata_read(std::istream& in, un
                 for (auto& sample : scope.storage)
                     in >> std::quoted(sample.device_key) >> sample.read_bytes_per_second >> sample.access_ns >> sample.concurrency;
             }
-            require(in && k <= UINT8_MAX && strength <= UINT8_MAX && reader <= 1,
+            require(in && k <= UINT8_MAX && strength <= UINT8_MAX && reader <= unsigned(FarmingReader::sparse),
                 "invalid saved reader calibration scope");
             scope.k = uint8_t(k); scope.strength = uint8_t(strength); scope.reader = FarmingReader(reader);
             validate_reader_calibration_scope(scope); profile.reader_calibration = std::move(scope);
@@ -593,7 +623,7 @@ inline FarmingConfig farming_config_read(std::istream& in, bool allow_consecutiv
         c.compressed_index_bytes_per_entry >> c.lookup_memory_per_member >> c.cpu_work_weight >> c.io_work_weight >>
         c.max_eligible_families_per_resource;
     if (standby) in >> c.standby_seconds >> c.wake_ms;
-    require(in && k <= 255 && strength <= 255 && filter <= 255 && future <= 255 && reader <= 1 &&
+    require(in && k <= 255 && strength <= 255 && filter <= 255 && future <= 255 && reader <= unsigned(FarmingReader::sparse) &&
         objective <= unsigned(standby ? FarmingObjective::idle : FarmingObjective::latency) && (c.standby_seconds || !c.wake_ms) &&
         members <= 65535 && slots <= 256 && collection <= 255 &&
         order <= unsigned(allow_consecutive ? FarmingCollectionOrder::consecutive : FarmingCollectionOrder::fixed) &&
@@ -694,7 +724,7 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
             opaque ? farming_storage_schema_prefix : "ordinary-group-farming-v")
         << state.version << (opening ? "-opening" : "") << (standby && consecutive ? "-consecutive" : "")
         << ((standby || consecutive) && opaque ? "-opaque" : "") << '\n'
-        << std::quoted(state.producer_build) << '\n' << std::quoted(farming_state_model(state.version, opaque, consecutive, standby)) << '\n';
+        << std::quoted(state.producer_build) << '\n' << std::quoted(farming_state_model(state)) << '\n';
     if (state.version >= 6) out << std::quoted(farming_state_keys(state.version, consecutive)) << ' '
         << std::numeric_limits<long double>::radix << ' ' << std::numeric_limits<long double>::digits << ' '
         << std::numeric_limits<long double>::max_exponent << '\n';
@@ -891,7 +921,9 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     if (state.version < 6 && mode != FarmingStateLoad::metadata_only && build != GROW_IDENTITY)
         throw LegacyFarmingPlanBuildError(build);
     state.producer_build = std::move(build);
-    in >> std::quoted(model); require(model == farming_state_model(state.version, opaque, consecutive, standby), "saved farming model differs from this build");
+    in >> std::quoted(model);
+    require(model == farming_sparse_model_identity || model == farming_state_model(state.version, opaque, consecutive, standby),
+        "saved farming model differs from this build");
     if (state.version >= 6)
     {
         std::string keys; int radix = 0, digits = 0, exponent = 0;
@@ -1167,6 +1199,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
         "saved first-group layout omitted its first assignment");
     require(opaque == farming_opaque_storage(state), "saved farming storage schema differs from its directory profiles");
     require(consecutive == farming_consecutive_collections(state), "saved farming schema differs from its collection schedules");
+    require(model == farming_state_model(state), "saved farming model differs from its reader");
     require(standby == farming_standby_policy(state), "saved farming schema differs from its standby policy");
     in >> std::ws; require(in.eof(), "unexpected saved farming plan data");
     return state;

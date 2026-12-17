@@ -109,7 +109,7 @@ find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 add_custom_command(OUTPUT "${keygen_lib}"
     COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${keygen_target}"
         "${CARGO_EXECUTABLE}" build --release --locked --manifest-path "${keygen_dir}/Cargo.toml"
-    DEPENDS "${keygen_dir}/src/lib.rs" "${keygen_dir}/Cargo.toml" "${keygen_dir}/Cargo.lock"
+    DEPENDS "${keygen_dir}/src/lib.rs" "${keygen_dir}/src/plot_identity.rs" "${keygen_dir}/Cargo.toml" "${keygen_dir}/Cargo.lock"
     VERBATIM)
 add_custom_target(xchplot2_keygen_build DEPENDS "${keygen_lib}")
 if(TARGET xchplot2_grow)

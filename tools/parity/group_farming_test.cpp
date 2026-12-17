@@ -1123,6 +1123,21 @@ void test_cohort_costs()
               warm.cpu_work_seconds_per_sp < envelope.cpu_work_seconds_per_sp &&
               warm.reader_memory_bytes + shared.index_cache_bytes == cold.reader_memory_bytes,
           "shared cache did not use the cohorts' actual expanded index sizes");
+    shared.reader = FarmingReader::sparse;
+    shared.index_cache_bytes = 16400 + 3 * 32; // One k28 and three k18 files.
+    auto const checkpoints = forecast_cohorts(shared, drives, plans, configs);
+    --shared.index_cache_bytes;
+    auto const evicted = forecast_cohorts(shared, drives, plans, configs);
+    shared.index_cache_bytes = 0;
+    auto const automatic = forecast_cohorts(shared, drives, plans, configs);
+    check(checkpoints.feasible && checkpoints.reader_memory_bytes == automatic.reader_memory_bytes &&
+              checkpoints.response_bound_seconds == automatic.response_bound_seconds &&
+              checkpoints.reader_memory_bytes < warm.reader_memory_bytes &&
+              checkpoints.cpu_work_seconds_per_sp > warm.cpu_work_seconds_per_sp &&
+              checkpoints.io_work_seconds_per_sp > warm.io_work_seconds_per_sp &&
+              checkpoints.response_bound_seconds < evicted.response_bound_seconds &&
+              checkpoints.io_work_seconds_per_sp < evicted.io_work_seconds_per_sp,
+          "sparse checkpoint budget did not account for mixed shapes or cold misses");
     // Different metas in one identity schedule remain mutually exclusive
     // when their declared service costs differ at the same plot parameters.
     drives.resize(2); plans.resize(2); configs.resize(2);
@@ -1589,6 +1604,35 @@ void test_small_exhaustive()
         drives[1] = drive;
     }
 }
+void test_sparse_reader()
+{
+    FarmingConfig config;
+    config.group_members_override = 16;
+    auto drive = hdd(90000000000ull);
+    drive.max_total_members = 32;
+    auto const cold = farming_plan(config, {drive});
+    config.reader = FarmingReader::sparse;
+    auto const sparse = farming_plan(config, {drive});
+    check(sparse.feasible && sparse.destinations[0].files == 2 && sparse.index_bytes == 16400 &&
+              sparse.reader_memory_bytes < cold.reader_memory_bytes &&
+              sparse.cpu_work_seconds_per_sp < cold.cpu_work_seconds_per_sp &&
+              sparse.io_work_seconds_per_sp < cold.io_work_seconds_per_sp,
+          "sparse reader failed to model a warm k28 checkpoint cache");
+    auto tiny = config;
+    tiny.k = 18;
+    auto const one = farming_detail::index_service(tiny.reader, {32, true}, tiny);
+    check(one.reads == 6 && one.transfer == 4096 * tiny.compressed_index_bytes_per_entry,
+          "four challenges sharing a single index window were charged four reads");
+    config.index_cache_bytes = 2 * sparse.index_bytes;
+    auto const fit = farming_assess(config, {drive}, sparse.destinations, extents(sparse.destinations));
+    --config.index_cache_bytes;
+    auto const miss = farming_assess(config, {drive}, sparse.destinations, extents(sparse.destinations));
+    check(fit.response_bound_seconds == sparse.response_bound_seconds &&
+              fit.reader_memory_bytes == sparse.reader_memory_bytes &&
+              miss.cpu_work_seconds_per_sp > cold.cpu_work_seconds_per_sp &&
+              miss.io_work_seconds_per_sp > cold.io_work_seconds_per_sp,
+          "sparse reader ignored checkpoint reloading or extra window reads");
+}
 void test_joint_cache_assignment()
 {
     FarmingConfig config;
@@ -1997,6 +2041,7 @@ int main()
         test_large_frozen_expansion();
         test_wide_resource_schedule();
         test_small_exhaustive();
+        test_sparse_reader();
         test_joint_cache_assignment();
         test_cached_search_boundary();
         test_cached_comparison_bound();

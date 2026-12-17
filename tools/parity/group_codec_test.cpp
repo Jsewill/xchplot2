@@ -1,4 +1,5 @@
 #include "host/GroupEngine.hpp"
+#include "host/GroupProofIndex.hpp"
 #include "host/GroupWriter.hpp"
 
 #include <iostream>
@@ -1847,6 +1848,19 @@ void indexed_members()
     require(contents(name + "/cached-recovery.gplot") == canonical,
             "immutable member digest recovery changed canonical bytes");
     auto group = PlotGroupFile::open(name + "/staged.gplot");
+    pos2gpu::verification_detail::GroupProofIndex index(group, config.memory_limit_bytes, {});
+    require(index.memory_bytes() < chunks * sizeof(uint64_t), "sampled index expanded every offset");
+    rejects([&] { index(chunks); });
+    // Visit every chunk in reverse order, including each checkpoint edge.
+    auto end = group.getInfo().chunk_index_offset;
+    for (auto chunk = chunks; chunk-- > 0;)
+    {
+        auto const bounds = index(chunk);
+        require(bounds.second == end && bounds.first < end, "sparse chunk bounds leave a gap");
+        end = bounds.first;
+    }
+    require(end == group.getInfo().chunks_pos, "sparse lookup skipped the start of the payload");
+    group.setChunkLocator(std::move(index));
     for (uint64_t chunk = 0; chunk < chunks; ++chunk)
     {
         std::vector<std::vector<ProofFragment>> decoded(members.size());
@@ -1861,6 +1875,44 @@ void indexed_members()
             require(decoded[member] == expected, "indexed member decoded into the wrong chunk");
         }
     }
+}
+
+// The signed GSZ representation has two encodings of zero. A decoder alone
+// cannot tell them apart. Only positive zero is emitted by the writer.
+void canonical_zero_delta()
+{
+    PlotGroupFile::Header header{};
+    header.magic = PlotGroupFile::MAGIC; header.version = PlotGroupFile::FORMAT_VERSION;
+    header.k = 18; header.strength = 2; header.group_size = 1;
+    auto const chunks = PlotGroupFile::getChunkCountForK(header.k);
+    auto const expected = gsz_expected_for_g(header.group_size);
+    header.chunk_index_offset = sizeof(header) + chunks * expected;
+    BitWriter encoded;
+    std::vector<uint64_t> sizes(chunks, expected);
+    gsz_encode(sizes, header.group_size, encoded);
+    auto bytes = copy(encoded.asBytes());
+    auto path = (std::filesystem::temp_directory_path() / "grow-index-XXXXXX").string();
+    auto const fd = ::mkstemp(path.data());
+    require(fd >= 0, "cannot create index fixture");
+    ::close(fd);
+    struct Cleanup {
+        std::string path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+    } cleanup{path};
+    auto check = [&]
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<char const*>(&header), sizeof(header));
+        out.seekp(header.chunk_index_offset);
+        out.write(reinterpret_cast<char const*>(bytes.data()), bytes.size());
+        out.close();
+        auto file = PlotGroupFile::open(path);
+        pos2gpu::verification_detail::GroupProofIndex index(file, UINT64_MAX, {});
+        require(index(chunks - 1).second == header.chunk_index_offset, "wrong final index boundary");
+    };
+    check();
+    bytes[0] |= 1;
+    rejects(check);
 }
 
 // Optional saved fixtures exercise the actual pinned writer/reader boundary.
@@ -1892,12 +1944,15 @@ void fixture(std::string const& path)
     offsets.back() = position;
     require(position == header.chunk_index_offset, "invalid fixture chunk coverage");
     auto upstream = PlotGroupFile::open(path);
+    pos2gpu::verification_detail::GroupProofIndex sparse(upstream, UINT64_MAX, {});
     ChunkCodec codec(header.k, 1ull << 28);
     std::vector<std::vector<ProofFragment>> members(header.group_size);
     std::vector<std::span<uint64_t const>> spans(header.group_size);
     std::array<size_t, 5> const samples{0, count / 4, count / 2, count * 3 / 4, count - 1};
     for (size_t chunk : samples)
     {
+        require(sparse(chunk) == std::pair{offsets[chunk], offsets[chunk + 1]},
+                "sparse chunk bounds differ from the pinned GSZ decoder");
         for (auto& member : members) member.clear();
         upstream.readChunk(chunk, members);
         for (size_t i = 0; i < members.size(); ++i) spans[i] = members[i];
@@ -2266,6 +2321,7 @@ int main(int argc, char** argv) try
     batch_hashing();
     adaptive_overlap();
     indexed_members();
+    canonical_zero_delta();
     for (int i = 1; i < argc; ++i) fixture(argv[i]);
     std::cout << "group growth codec checks passed\n";
 }

@@ -101,7 +101,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'cmake/{GroupPlotter,GroupTests,ComputePool,ComputeWorker,PatchedHeaders,RegisterTests}.cmake'
               - 'contrib/pos2-reference/{CMakeLists.txt,*.cpp,plot-index-base.patch}'
-              - 'contrib/pos2-{plotter-output-move,solver-*,worker-thread-limit}.patch'
+              - 'contrib/pos2-{plotter-output-move,solver-*,sparse-index,inclusive-range,worker-thread-limit}.patch'
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
               - 'src/host/{Group*,Compute*,BatchPlotter,BenchStats,CpuPlotMemory,CpuTables,GpuBufferPool,GpuCleanup,GpuPipeline,GpuPlotter,Json,MultiGpuPipelineParallel,NumaTopology,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,StreamingHostSort,Utf8,VramBudget,WindowsFile,WorkerGpuProcess}.hpp'
               - 'src/host/{Compute*,GroupPlotter,NumaTopology}.cpp'

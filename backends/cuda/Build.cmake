@@ -78,6 +78,7 @@ xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}"
     ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
     PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
             "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-sparse-index.patch"
             "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")
 # CCCL 2.x uses long2 for 64-bit PTX operands; Windows long is only 32 bits.
 # Backport NVIDIA's fix to a build-local header, as with the solver below.

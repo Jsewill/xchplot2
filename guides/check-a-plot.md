@@ -21,6 +21,10 @@ will not be valid on Chia mainnet**, even when every sampled proof passes.
 
 The count can differ between runs. One challenge can yield several proofs or none. Success confirms that the sampled proofs in this file were valid. To check that a **copy** contains exactly the same bytes as its original, compare their checksums.
 
+`verify` checks the file's compressed index once and reuses it in memory for
+all the challenges in that run. It releases the index when it closes the
+file. No cache directory or harvester setting is required.
+
 `verify` cannot confirm your Plot NFT version or pool membership. A legacy OG
 file can pass a proof check. For PoS2, [check that the NFT is v2](plot.md#choose-the-right-plot-nft)
 before plotting, even for self-pooling.

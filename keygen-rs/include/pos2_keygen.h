@@ -3,7 +3,7 @@
 // Derives the plot_id, shared group identity, and memo for a v2
 // Chia plot from caller-supplied farmer + pool keys. Wraps chia-rs
 // (chia-bls + chia-protocol), using PoS2 1.0 identities and the V2 taproot
-// derivation in chia-blockchain PR #21484.
+// derivation in chia-blockchain PR #21500.
 
 #pragma once
 
@@ -29,6 +29,14 @@ extern "C" {
 // pool_kind values
 #define POS2_POOL_PK  0  // pool_key_ptr points to 48 bytes (G1 public key)
 #define POS2_POOL_PH  1  // pool_key_ptr points to 32 bytes (puzzle hash)
+
+#define POS2_CONTRACT_MEMO_BYTES 112
+#define POS2_POOL_KEY_MEMO_BYTES 128
+
+// Reconstruct a group ID from a harvester's serialized public fields.
+// Checks field lengths only. No secret keys or memo are needed.
+bool pos2_keygen_group_id(const uint8_t* plot_pk, size_t plot_pk_len,
+    const uint8_t* pool, size_t pool_len, uint8_t strength, uint8_t out_group_id[32]);
 
 // Derive a v2 plot's plot_id + memo from caller-supplied keys and seed.
 //

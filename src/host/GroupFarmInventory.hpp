@@ -5,6 +5,7 @@
 #include "host/GroupFarmState.hpp"
 #include "host/GroupStorage.hpp"
 #include "host/GroupFarmResources.hpp"
+#include "pos2_keygen.h"
 #include <functional>
 #ifndef _WIN32
 #include <dirent.h>
@@ -376,8 +377,11 @@ inline uint64_t number(std::span<uint8_t const> data, size_t position, size_t by
 }
 inline void memo(InventoryPlot& plot, std::span<uint8_t const> data)
 {
-    require(data.size() == 112 || data.size() == 128, "unsupported public plot memo layout");
-    size_t const pool = data.size() - 80;
+    // Chiapos and testnet11 groups share this BLS memo layout. Only call
+    // this after identifying the container and checking its version.
+    require(data.size() == POS2_CONTRACT_MEMO_BYTES || data.size() == POS2_POOL_KEY_MEMO_BYTES,
+        "unsupported public plot memo layout");
+    size_t const pool = data.size() == POS2_CONTRACT_MEMO_BYTES ? 32 : 48;
     if (pool == 32) plot.pool_contract_puzzle_hash = group_tools::hex(data.first(pool));
     else plot.pool_public_key = group_tools::hex(data.first(pool));
     plot.farmer_public_key = group_tools::hex(data.subspan(pool, 48));

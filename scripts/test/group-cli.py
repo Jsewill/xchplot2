@@ -2778,6 +2778,17 @@ def check_farming_policies(run, root):
     default = json.loads(run("plan", *options, "--json").stdout)
     assert (default["objective"], default["standby_seconds"], default["wake_ms"]) == ("auto", 900, 0)
     assert "Farming policy: auto" in run("plan", *options).stdout
+    assert default["reader"] == "stateless" and default["index_bytes"] == (32 << 20)
+    sparse_plan = root / "sparse.plan"
+    fresh = json.loads(run("plan", *options, "--farming-reader", "sparse", "--save-plan", sparse_plan, "--json").stdout)
+    replay = json.loads(run("fill", "--plan-only", "--from-plan", sparse_plan, *runtime, "--json").stdout)
+    for report in (fresh, replay):
+        assert report["reader"] == report["farming_profile"]["reader"] == "sparse"
+        assert report["index_bytes"] == report["reader_checkpoint_bytes"] == 16400
+        assert report["reader_memory_bytes"] < default["reader_memory_bytes"]
+    assert "--farming-reader" in run("plan", sparse_plan, "--farming-reader", "cached", code=2).stderr
+    assert "cannot hold every index" in run("plan", *options, "--farming-reader", "sparse",
+                                             "--farming-index-cache-bytes", 16399).stdout
     # Three single-member files need two independent IDs at one filter bit.
     limited = [destination, *runtime, "-k", 28, "--group-members", 1, "--max-total-members", 3,
                "--leave-free", 0, "--capacity-bytes", "4G", "--harvester", "off",
@@ -2809,7 +2820,7 @@ def check_farming_policies(run, root):
     rejected = run("plan", *options, "--farming-standby-seconds", 0, "--farming-wake-ms", 1, code=2)
     assert "--farming-wake-ms" in rejected.stderr
     # A local reader can refresh hardware data, but cannot tell us which
-    # standby policy or filter horizon was chosen for a saved job.
+    # reader cache, standby policy or filter horizon was chosen for a saved job.
     chia = root / "policy reader"
     (chia / "config").mkdir(parents=True)
     (chia / "config/config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 2\n", encoding="utf-8")
@@ -2818,11 +2829,14 @@ def check_farming_policies(run, root):
     observed = [destination, *runtime, *local, "--leave-free", 0, "--capacity-bytes", "2G", "--max-groups", 1, "--json"]
     assert json.loads(run("plan", *observed).stdout)["objective"] == "auto"
     run("plan", *observed, "--farming-objective", "idle", "--farming-wake-ms", 750,
-        "--farming-standby-seconds", 600, "--farming-filter-bits", 6, "--save-plan", plan)
+        "--farming-standby-seconds", 600, "--farming-filter-bits", 6, "--farming-reader", "sparse",
+        "--farming-index-cache-bytes", 32768, "--save-plan", plan)
     replay = ["--from-plan", plan, *runtime, *local, "--json"]
     result = json.loads(run("fill", "--plan-only", *replay).stdout)
     assert (result["objective"], result["standby_seconds"], result["wake_ms"], result["filter_bits"]) == ("idle", 600, 750, 6)
-    for flag, value in (("--farming-objective", "auto"), ("--farming-wake-ms", 0), ("--farming-standby-seconds", 900)):
+    assert result["reader"] == "sparse" and result["index_cache_bytes"] == 32768
+    for flag, value in (("--farming-objective", "auto"), ("--farming-wake-ms", 0), ("--farming-standby-seconds", 900),
+                        ("--farming-reader", "stateless"), ("--farming-index-cache-bytes", 16384)):
         assert flag in run("plan", *replay, flag, value, code=2).stderr
     assert not list(destination.iterdir()) and not (root / "policy pool").exists()
 

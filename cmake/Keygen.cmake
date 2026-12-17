@@ -37,7 +37,7 @@ if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded")
 endif()
 
 # Collect the sources so CMake knows when to rebuild.
-file(GLOB_RECURSE POS2_KEYGEN_SRCS
+file(GLOB_RECURSE POS2_KEYGEN_SRCS CONFIGURE_DEPENDS
     "${POS2_KEYGEN_CRATE_DIR}/src/*.rs"
     "${POS2_KEYGEN_CRATE_DIR}/Cargo.toml"
     "${POS2_KEYGEN_CRATE_DIR}/Cargo.lock"

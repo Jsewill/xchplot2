@@ -315,7 +315,7 @@ Defaults are deliberately independent of the plotting host:
 | Concurrent CPU work | 4 cores | `--farming-cores N` |
 | Synchronous lookups | 4 workers | `--farming-lookup-workers N` |
 | Reader working memory | 512 MiB | `--farming-memory-bytes N` |
-| Index cache | Stateless reader, no cache | `--farming-reader stateless\|cached`, `--farming-index-cache-bytes N` |
+| Harvester index | `stateless`, no cache | `--farming-reader stateless\|cached\|sparse`, `--farming-index-cache-bytes N` |
 | Per-member CPU time | 4 ms for decoding, chaining and reader work | `--farming-chain-us-per-member N` |
 | Index/open CPU allowance | 50 ns per expanded entry | `--farming-index-ns-per-entry N` |
 | Hard modeled quality-response deadline | 8 seconds | `--farming-deadline-ms N` |
@@ -331,13 +331,31 @@ coefficients are assumed service envelopes, not measurements of the user's
 harvester. Deadline admission is conditional on those envelopes covering the
 reader and storage's actual service costs.
 
-Cold-reader admission reserves up to eight compressed bytes per index entry,
-the valid format's maximum codeword size. Capacity forecasting uses an expected
-index size separately. This avoids treating the average compressed index as a
-worst-case read bound. A fully cached reader skips index reads in the lookup
-time estimate. The memory limit still covers concurrent index loading at
-startup or after eviction, even though each reader frees its compressed
-buffer once it has expanded the index.
+### Match the estimate to your harvester
+
+Leave `--farming-reader` at `stateless` if you're unsure. This setting changes
+the plan's estimates. It doesn't configure your harvester or change plot files.
+
+| Reader | What the planner assumes |
+| --- | --- |
+| `stateless` | The harvester reads and decodes the index on every lookup. |
+| `cached` | It retains the full index (32 MiB per k28 file). Set `--farming-index-cache-bytes` to its cache budget. |
+| `sparse` | It retains checkpoints (16,400 bytes per k28 file) and reads up to four small sections of the index per challenge. |
+
+Use `sparse` only if your harvester implements a reader like
+[Chia's proposed sparse index](https://github.com/Chia-Network/pos2-chip/pull/132).
+It trades extra reads for lower memory use. On a hard drive, seek time can
+still limit performance. With `sparse`, a zero or omitted cache budget reserves
+room for all checkpoints within the reader memory limit. The Farm view and
+plan summary show the total for the planned files. In `plan --json`, look
+for `reader_checkpoint_bytes`.
+
+If the cache can't hold every file's index or checkpoints, the estimate
+includes a full index read per lookup. The memory estimate always covers
+concurrent index loading at startup. The planner allows up to eight compressed
+bytes per entry for these reads and uses expected sizes separately for capacity.
+Reader calibration samples the bundled reference reader. It can't confirm
+which cache your external harvester uses.
 
 ### Model HDDs, SSDs and NVMe
 

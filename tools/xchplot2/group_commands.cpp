@@ -193,7 +193,7 @@ void command_help_all(std::string_view command, std::string_view program)
         "  --farming-objective auto|idle|latency|energy  choose layout (default auto for k28)\n"
         "  --farming-standby-seconds N  model HDD idle time before standby (default 900, 0 disables)\n"
         "  --farming-wake-ms N       remaining wake time at lookup (default 0)\n"
-        "  --farming-reader stateless|cached  final harvester reader profile\n"
+        "  --farming-reader stateless|cached|sparse  model the harvester (default stateless)\n"
         "  --farming-cores N --farming-lookup-workers N  final harvester CPU/concurrency\n"
         "  --farming-memory-bytes N --farming-index-cache-bytes N\n"
         "  --farming-deadline-ms N   modeled lookup deadline (default 8000)\n"

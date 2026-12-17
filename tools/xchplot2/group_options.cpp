@@ -184,8 +184,8 @@ void load_harvester_profile(pos2gpu::GroupOptions& result, bool migration = fals
 }
 void validate_harvester_options(pos2gpu::GroupOptions const& result)
 {
-    require(!result.farming_reader || *result.farming_reader == "stateless" || *result.farming_reader == "cached",
-        "--farming-reader requires stateless or cached");
+    require(!result.farming_reader || group_grow::farming_reader(*result.farming_reader),
+        "--farming-reader requires stateless, cached or sparse");
     require(!result.farming_objective || group_grow::farming_objective(*result.farming_objective),
         "--farming-objective requires auto, idle, latency or energy");
     require(result.farming_standby_seconds.value_or(0) <= UINT32_MAX, "--farming-standby-seconds exceeds the supported range");
@@ -218,7 +218,7 @@ void reference_help(char const* program)
         "  --group-id HEX --memo HEX  identity for a new group (memo may be empty)\n"
         "  --group-members auto|N    maximum members per file (default auto, based on drive and harvester)\n"
         "  --plan-only               preview directory farming layout without writing files\n"
-        "  --farming-reader stateless|cached  final farming reader profile\n"
+        "  --farming-reader stateless|cached|sparse  model the harvester (default stateless)\n"
         "  --farming-objective auto|idle|latency|energy  k28 plan and fill default to auto\n"
         "  --farming-standby-seconds N  model an HDD idle timer (default 900, 0 disables)\n"
         "  --farming-wake-ms N       HDD wake delay left at lookup (default 0)\n"

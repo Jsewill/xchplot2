@@ -3279,7 +3279,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 }
 
                 uint8_t group_id[32];
-                std::vector<uint8_t> memo(128);
+                std::vector<uint8_t> memo(pool_kind == POS2_POOL_PH ? POS2_CONTRACT_MEMO_BYTES : POS2_POOL_KEY_MEMO_BYTES);
                 size_t memo_len = memo.size();
                 int rc = pos2_keygen_derive_group(
                     seed, sizeof(seed), farmer_pk.data(), pool_key.data(), pool_kind,

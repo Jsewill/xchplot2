@@ -241,8 +241,10 @@ Keep SYCL headers and runtime dependencies out of the native CUDA build.
 | Report job state | `GroupDashboard`, `GroupDashboardFeed`, `GroupDashboardWeb` | Live and attached views, waiting states and missing telemetry |
 
 The named components live in `src/host/`. Start with [the CLI](tools/xchplot2/cli.cpp)
-for command handling and [keygen-rs](keygen-rs/src/lib.rs) for key and identity
-derivation. The [host and parity tests](#building-and-running-tests) live in
+for command handling. The [Rust interface](keygen-rs/src/lib.rs) checks inputs.
+[Plot identity](keygen-rs/src/plot_identity.rs) defines the testnet11 key,
+group ID, member ID and memo rules used by plotting and recovery.
+The [host and parity tests](#building-and-running-tests) live in
 `tools/parity/`.
 
 Memory responsibilities are split between [VramBudget.hpp](src/host/VramBudget.hpp)

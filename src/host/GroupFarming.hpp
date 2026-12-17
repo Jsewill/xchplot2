@@ -24,7 +24,36 @@ namespace group_grow
 {
 inline constexpr char farming_model_identity[] = "group-farming-3";
 inline constexpr char farming_standby_model_identity[] = "group-farming-7";
-enum class FarmingReader : uint8_t { stateless, cached };
+inline constexpr char farming_sparse_model_identity[] = "group-farming-8-sparse";
+// Preserve the numeric values in existing plans.
+enum class FarmingReader : uint8_t { stateless, cached, sparse };
+inline char const* farming_reader_name(FarmingReader reader)
+{
+    switch (reader)
+    {
+    case FarmingReader::stateless: return "stateless";
+    case FarmingReader::cached: return "cached";
+    case FarmingReader::sparse: return "sparse";
+    }
+    throw std::runtime_error("invalid farming reader");
+}
+inline std::optional<FarmingReader> farming_reader(std::string_view value)
+{
+    for (auto reader : {FarmingReader::stateless, FarmingReader::cached, FarmingReader::sparse})
+        if (value == farming_reader_name(reader)) return reader;
+    return {};
+}
+
+// The sparse harvester in Chia-Network/pos2-chip#132 keeps two 64-bit
+// positions per 4096 chunks, plus a final boundary. This describes the
+// external harvester, independently of xchplot2's short-lived verifier.
+inline constexpr uint64_t farming_sparse_stride = 4096;
+inline uint64_t farming_index_bytes(FarmingReader reader, unsigned k)
+{
+    if (k < 18 || k > 28) throw std::runtime_error("invalid farming index size");
+    auto const entries = uint64_t(1) << (k - 6);
+    return reader == FarmingReader::sparse ? 16 * (entries / farming_sparse_stride + 1) : entries * 8;
+}
 // The first two values are part of saved farming plans.
 enum class FarmingObjective : uint8_t { energy, latency, automatic, idle };
 inline char const* farming_objective_name(FarmingObjective objective)
@@ -492,6 +521,7 @@ inline void validate(FarmingConfig const& config, std::vector<FarmingDestination
         std::isfinite(config.compressed_index_bytes_per_entry) && config.lookup_memory_per_member &&
         config.cpu_work_weight > 0 && std::isfinite(config.cpu_work_weight) && config.io_work_weight > 0 &&
         std::isfinite(config.io_work_weight), "invalid farming reader constraints");
+    farming_require(config.reader <= FarmingReader::sparse, "invalid farming reader");
     farming_require(config.objective <= FarmingObjective::idle, "invalid farming objective");
     farming_require(config.standby_seconds || !config.wake_ms,
         "--farming-wake-ms needs a nonzero --farming-standby-seconds");
@@ -721,6 +751,54 @@ inline void assessment_intervals(FarmingConfig const& config, FarmingDrivePlan c
         first += count;
     }
 }
+struct ReaderCache
+{
+    long double bytes;
+    bool warm;
+};
+inline ReaderCache reader_cache(FarmingConfig const& config, long double indexes)
+{
+    if (config.reader == FarmingReader::stateless) return {0, false};
+    bool const sparse = config.reader == FarmingReader::sparse;
+    // A sparse reader normally retains all checkpoints. A smaller declared
+    // cache cannot guarantee hits for any particular eligible family.
+    long double const bytes = sparse && !config.index_cache_bytes ? indexes :
+        std::min(static_cast<long double>(config.index_cache_bytes), indexes);
+    return {bytes, bytes >= indexes};
+}
+struct IndexService
+{
+    long double cpu, transfer, header, largest_read, temporary, compressed;
+    unsigned reads;
+
+    long double scratch(uint16_t members, FarmingConfig const& cost) const
+    {
+        // Budget simultaneous cold starts even when lookups are modeled warm.
+        return temporary + std::max(compressed, static_cast<long double>(members) *
+            cost.lookup_memory_per_member) + 1024 * 1024;
+    }
+};
+inline IndexService index_service(FarmingReader reader, ReaderCache cache, FarmingConfig const& cost)
+{
+    auto const entries = std::ldexp(1.0L, cost.k - 6);
+    auto const compressed = entries * cost.compressed_index_bytes_per_entry;
+    auto const cold = cache.warm ? 0.0L : compressed;
+    auto const temporary = cache.warm ? 0 : farming_index_bytes(reader, cost.k);
+    if (reader != FarmingReader::sparse)
+        return {cache.warm ? 0 : entries * cost.index_seconds_per_entry, cold,
+            cache.warm ? 0.0L : 306.0L, cold, static_cast<long double>(temporary), compressed, cache.warm ? 4u : 6u};
+
+    // Four payload reads can need four distinct windows, except when the
+    // whole index fits in one checkpoint interval. Allow a straddling byte.
+    auto const windows = std::min(4u, unsigned(entries / farming_sparse_stride));
+    auto const window = std::min(compressed, farming_sparse_stride * cost.compressed_index_bytes_per_entry + 1);
+    auto const decoded = (cache.warm ? 0 : entries) + windows * farming_sparse_stride;
+    // The sparse reader reopens the header even when warm. A cold lookup
+    // first opens and scans the index to build the checkpoints.
+    return {decoded * cost.index_seconds_per_entry, cold + windows * window,
+        cache.warm ? 306.0L : 612.0L, std::max(cold, window), static_cast<long double>(temporary), compressed,
+        windows + (cache.warm ? 5u : 7u)};
+}
 inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector<FarmingDestination> const& destinations,
     std::vector<FarmingDrivePlan> const& layouts, std::vector<std::vector<uint16_t>> const* extents,
     PlanningMemory& memory, AssessmentTopology const* prepared, CohortServices services)
@@ -730,12 +808,14 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     struct Work
     {
         uint64_t files = 0, members = 0;
-        long double expanded, compressed, index_cpu, chunk_per_member;
+        IndexService index;
+        long double chunk_per_member;
     };
     struct Demand
     {
         uint64_t count; size_t resource;
         long double cpu = 0, stage = 0, transfer = 0, read = 0, scratch = 0;
+        unsigned reads = 0;
     };
     uint64_t event_count = 0;
     long double indexes = 0;
@@ -744,7 +824,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
         validate(services.configs[lane], {});
         uint64_t const count = extents ? (*extents)[lane].size() : layouts[lane].files;
         add(event_count, assessment_events(layouts[lane], count, extents != nullptr));
-        indexes += count * std::ldexp(8.0L, services.cost(lane).k - 6);
+        indexes += static_cast<long double>(count) * farming_index_bytes(config.reader, services.cost(lane).k);
     }
     uint64_t bytes = 64 * 1024;
     add(bytes, product(event_count, sizeof(CohortEvent) + sizeof(Demand) + sizeof(Active)));
@@ -754,10 +834,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     auto resources = prepared->physical.resources;
     std::vector<Work> work(layouts.size());
     std::vector<CohortEvent> events; events.reserve(size_t(event_count));
-    long double const cache = config.reader == FarmingReader::cached ?
-        std::min(static_cast<long double>(config.index_cache_bytes), indexes) : 0;
-    bool const warm = config.reader == FarmingReader::cached && cache >= indexes;
-    unsigned const reads = warm ? 4 : 6;
+    auto const cache = reader_cache(config, indexes);
     for (size_t lane = 0; lane < layouts.size(); ++lane)
     {
         auto const& plan = layouts[lane]; auto const& parameters = services.configs[lane];
@@ -781,9 +858,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
         auto const resource = prepared->physical.resource[lane];
         auto& item = work[lane];
         auto const& cost = services.cost(lane);
-        long double const entries = std::ldexp(1.0L, cost.k - 6);
-        item.expanded = entries * 8; item.compressed = entries * cost.compressed_index_bytes_per_entry;
-        item.index_cpu = warm ? 0 : entries * cost.index_seconds_per_entry;
+        item.index = index_service(config.reader, cache, cost);
         item.chunk_per_member = 4 * 64 * (cost.k + 1.45L) / 8;
         item.files = extents ? (*extents)[lane].size() : plan.files;
         add(resources[resource].files, item.files);
@@ -827,16 +902,16 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
                 auto const& item = work[entry.lane]; auto const& parameters = services.cost(entry.lane);
                 long double const chain = entry.members * parameters.chain_seconds_per_member;
                 long double const chunks = entry.members * item.chunk_per_member;
-                long double const index = warm ? 0 : item.compressed, header = warm ? 0 : 306;
+                auto const& index = item.index;
                 // A family contributes one eligible lookup. Different cohort
                 // shapes can win different costs, so retain each component's
                 // maximum within the family rather than across the farm.
-                demand.cpu = std::max(demand.cpu, item.index_cpu + chain);
-                demand.stage = std::max({demand.stage, item.index_cpu, chain});
-                demand.transfer = std::max(demand.transfer, index + header + chunks);
-                demand.read = std::max({demand.read, index, header, chunks / 4});
-                demand.scratch = std::max(demand.scratch, item.expanded * !warm +
-                    std::max(item.compressed, static_cast<long double>(entry.members) * parameters.lookup_memory_per_member) + 1024 * 1024);
+                demand.reads = std::max(demand.reads, index.reads);
+                demand.cpu = std::max(demand.cpu, index.cpu + chain);
+                demand.stage = std::max({demand.stage, index.cpu, chain});
+                demand.transfer = std::max(demand.transfer, index.transfer + index.header + chunks);
+                demand.read = std::max({demand.read, index.largest_read, index.header, chunks / 4});
+                demand.scratch = std::max(demand.scratch, index.scratch(entry.members, parameters));
             }
             add(resources[resource].families, demand.count);
             total_cpu += demand.count * demand.cpu; largest_stage = std::max(largest_stage, demand.stage);
@@ -856,6 +931,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
     for (auto const& demand : demands)
     {
         auto const& device = resources[demand.resource].reads;
+        auto const reads = demand.reads;
         uint64_t const outstanding = std::min<uint64_t>(workers, device.families);
         // FIFO waits cannot exceed either the outstanding-operation bound or
         // all other families' work in this finite signage-point batch.
@@ -877,17 +953,17 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
         auto const& item = work[lane]; auto const& parameters = services.cost(lane);
         auto const& storage = resources[prepared->physical.resource[lane]].storage;
         long double const eligibility = std::ldexp(1.0L, -int(std::min(filter(parameters, false), filter(parameters, true))));
-        long double const index = warm ? 0 : item.compressed, header = warm ? 0 : 306;
-        result.cpu_work_seconds_per_sp += eligibility * (item.members * parameters.chain_seconds_per_member + item.files * item.index_cpu);
-        result.io_work_seconds_per_sp += eligibility * (item.files * (reads * storage.read_latency_seconds +
-            (index + header) / storage.read_bytes_per_second) + item.members * item.chunk_per_member / storage.read_bytes_per_second);
+        auto const& index = item.index;
+        result.cpu_work_seconds_per_sp += eligibility * (item.members * parameters.chain_seconds_per_member + item.files * index.cpu);
+        result.io_work_seconds_per_sp += eligibility * (item.files * (index.reads * storage.read_latency_seconds +
+            (index.transfer + index.header) / storage.read_bytes_per_second) + item.members * item.chunk_per_member / storage.read_bytes_per_second);
     }
     result.dynamic_work_seconds_per_sp = config.cpu_work_weight * result.cpu_work_seconds_per_sp +
         config.io_work_weight * result.io_work_seconds_per_sp;
     // The common worker pool can hold only this many family lookups. Charge
     // their largest possible workspaces, plus the shared resident cache.
     std::sort(demands.begin(), demands.end(), [](Demand const& a, Demand const& b) { return a.scratch > b.scratch; });
-    long double scratch = cache; uint64_t remaining = workers;
+    long double scratch = cache.bytes; uint64_t remaining = workers;
     for (auto const& demand : demands)
     {
         uint64_t const count = std::min(remaining, demand.count);
@@ -1026,21 +1102,12 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     }
     result.max_eligible_families_per_resource = reader_contention(resources);
     if (!jobs) { result.feasible = true; result.planning_memory_bytes = memory.peak; return result; }
-    long double const entries = std::ldexp(1.0L, config.k - 6), expanded = entries * 8;
-    long double const compressed = entries * config.compressed_index_bytes_per_entry;
-    long double const cache = config.reader == FarmingReader::cached ?
-        std::min(static_cast<long double>(config.index_cache_bytes), files * expanded) : 0;
-    bool const warm = config.reader == FarmingReader::cached && cache >= files * expanded;
-    // Cold open reads the header before the index. Each selected chunk is
-    // decoded before the next read, so CPU admission can recur at every read.
-    // The declared index CPU allowance also covers header/open CPU work.
-    unsigned const reads = warm ? 4 : 6, cpu_stages = reads;
-    long double const index_cpu = warm ? 0 : entries * config.index_seconds_per_entry;
-    long double const index_read = warm ? 0 : compressed;
-    long double const header_read = warm ? 0 : 306;
+    auto const cache = reader_cache(config, static_cast<long double>(files) * farming_index_bytes(config.reader, config.k));
+    auto const index = index_service(config.reader, cache, config);
+    unsigned const reads = index.reads, cpu_stages = reads;
+    long double const index_cpu = index.cpu, index_read = index.transfer, header_read = index.header;
     unsigned const workers = unsigned(std::min<uint64_t>(config.lookup_workers, jobs));
-    result.reader_memory_bytes = size(cache + workers * (expanded * !warm +
-        std::max(compressed, static_cast<long double>(largest_members) * config.lookup_memory_per_member) + 1024 * 1024));
+    result.reader_memory_bytes = size(cache.bytes + workers * index.scratch(uint16_t(largest_members), config));
     long double const cpu_stage = std::max(index_cpu, largest_members * config.chain_seconds_per_member);
     // FIFO CPU admission: at most workers-1 earlier outstanding operations.
     // Each occupies a core for at most cpu_stage. The last of these waves
@@ -1063,7 +1130,7 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
         // A long request can meet replacement workers at each read stage.
         // Bound these independently, and also cap the interference by all
         // other families' complete transfer work in this finite SP batch.
-        long double const interference = std::min(reads * (outstanding - 1) * std::max({index_read, header_read, chunk_max / 4}),
+        long double const interference = std::min(reads * (outstanding - 1) * std::max({index.largest_read, header_read, chunk_max / 4}),
             (device.families - 1) * (index_read + header_read + chunk_max));
         long double const fixed = wake_delay(config, resource) + index_cpu + cpu_stages * cpu_wait +
             reads * ceiling(outstanding, device.queues) * device.latency +
@@ -1743,7 +1810,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     // complete coordinate pass. Joint/shared-resource sweeps still need
     // the ordinary individual refinement.
     if (initial_improved || !initial_coordinates) coordinates();
-    if (config.reader == FarmingReader::cached)
+    if (config.reader != FarmingReader::stateless && config.index_cache_bytes)
     {
         auto seed = selected; uint64_t files = 0;
         for (size_t lane = 0; lane < destinations.size(); ++lane)
@@ -1760,7 +1827,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
         // A descent from the minimum nonempty file counts can cross the warm
         // boundary that single-lane moves from a cold layout cannot reach.
         // This additional bounded descent does not establish a global optimum.
-        if (seed != selected && files && files * std::ldexp(8.0L, config.k - 6) <= config.index_cache_bytes &&
+        if (seed != selected && files && static_cast<long double>(files) * farming_index_bytes(config.reader, config.k) <= config.index_cache_bytes &&
             result.candidates_evaluated < maximum_candidates)
         {
             auto original = selected; auto previous = best;
@@ -1855,7 +1922,7 @@ inline FarmingPlan farming_plan(FarmingConfig const& config, std::vector<Farming
     }
     static_cast<FarmingAssessment&>(result) = best;
     result.destinations = std::move(selected);
-    result.index_bytes = (uint64_t(1) << (config.k - 6)) * 8;
+    result.index_bytes = farming_index_bytes(config.reader, config.k);
     result.cpu_utilization = best.cpu_work_seconds_per_sp / (config.harvester_cores * config.challenge_seconds);
     result.worker_utilization = (best.cpu_work_seconds_per_sp + best.io_work_seconds_per_sp) /
         (config.lookup_workers * config.challenge_seconds);

@@ -77,7 +77,7 @@ struct ReaderCalibrationScope
 inline void validate_reader_calibration_scope(ReaderCalibrationScope const& scope)
 {
     if (!pos2gpu::supported_plot_parameters(scope.k, scope.strength) ||
-        (scope.reader != FarmingReader::stateless && scope.reader != FarmingReader::cached) ||
+        scope.reader > FarmingReader::sparse ||
         scope.method != reader_calibration_method || !std::isfinite(scope.margin) || scope.margin < 1 ||
         bool(scope.sampled_min_members) != bool(scope.sampled_max_members) || scope.sampled_min_members > scope.sampled_max_members)
         throw std::runtime_error("unsupported or invalid reader calibration scope");
@@ -424,7 +424,8 @@ inline FarmingProfile parse_farming_profile(Json const& document)
     auto const* schema = field(object, "schema_version");
     profile_require(schema && integer(*schema) >= 1 && integer(*schema) <= 4, "unsupported or missing farming profile schema_version");
     auto const* model = field(object, "model");
-    profile_require(model && (text(*model) == farming_model_identity || text(*model) == farming_standby_model_identity),
+    profile_require(model && (text(*model) == farming_model_identity || text(*model) == farming_standby_model_identity ||
+        text(*model) == farming_sparse_model_identity),
         "farming profile model differs from this build");
     auto set_integer = [&](char const* name, auto& target)
     {
@@ -438,7 +439,13 @@ inline FarmingProfile parse_farming_profile(Json const& document)
     auto set_real = [&](char const* name, long double& target) { if (auto p = field(object, name)) target = real(*p); };
     auto set_text = [&](char const* name, std::string& target) { if (auto p = field(object, name)) target = text(*p); };
     if (auto p = field(object, "reader"))
-    { auto const value = text(*p); profile_require(value == "stateless" || value == "cached", "invalid farming profile reader"); c.reader = value == "cached" ? FarmingReader::cached : FarmingReader::stateless; }
+    {
+        auto const value = farming_reader(text(*p));
+        profile_require(value.has_value(), "invalid farming profile reader");
+        c.reader = *value;
+    }
+    profile_require((c.reader == FarmingReader::sparse) == (text(*model) == farming_sparse_model_identity),
+        "farming profile model differs from the selected reader");
     if (auto p = field(object, "objective"))
     {
         auto const objective = farming_objective(text(*p));
@@ -483,9 +490,9 @@ inline FarmingProfile parse_farming_profile(Json const& document)
         auto const k = integer(*field(*calibration, "k")), strength = integer(*field(*calibration, "strength"));
         profile_require(k <= UINT8_MAX && strength <= UINT8_MAX, "reader calibration parameters overflow");
         scope.k = uint8_t(k); scope.strength = uint8_t(strength);
-        auto const reader = text(*field(*calibration, "reader"));
-        profile_require(reader == "stateless" || reader == "cached", "invalid calibrated reader");
-        scope.reader = reader == "cached" ? FarmingReader::cached : FarmingReader::stateless;
+        auto const reader = farming_reader(text(*field(*calibration, "reader")));
+        profile_require(reader.has_value(), "invalid calibrated reader");
+        scope.reader = *reader;
         scope.method = text(*field(*calibration, "method")); scope.margin = real(*field(*calibration, "margin"));
         scope.host_name = text(*field(*calibration, "host_name")); scope.captured_at = text(*field(*calibration, "captured_at"));
         auto const* range = field(*calibration, "sampled_members");
@@ -561,8 +568,9 @@ inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& 
     auto const schema = !value.reader_calibration ? 1 : !value.reader_calibration->storage.empty() ? 4 :
         value.reader_calibration->sampled_min_members ? 3 : 2;
     text << "{\"schema_version\":" << schema
-        << ",\"model\":"; quote(text, farming_standby_policy(c) ? farming_standby_model_identity : farming_model_identity);
-    text << ",\"reader\":"; quote(text, c.reader == FarmingReader::cached ? "cached" : "stateless");
+        << ",\"model\":"; quote(text, c.reader == FarmingReader::sparse ? farming_sparse_model_identity :
+            farming_standby_policy(c) ? farming_standby_model_identity : farming_model_identity);
+    text << ",\"reader\":"; quote(text, farming_reader_name(c.reader));
     text << ",\"objective\":"; quote(text, farming_objective_name(c.objective));
     if (farming_standby_policy(c)) text << ",\"standby_seconds\":" << c.standby_seconds << ",\"wake_ms\":" << c.wake_ms;
     text << ",\"harvester_cores\":" << c.harvester_cores << ",\"lookup_workers\":" << c.lookup_workers
@@ -582,7 +590,7 @@ inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& 
     {
         auto const& scope = *value.reader_calibration;
         text << ",\"reader_calibration\":{\"k\":" << unsigned(scope.k) << ",\"strength\":" << unsigned(scope.strength)
-            << ",\"reader\":"; quote(text, scope.reader == FarmingReader::cached ? "cached" : "stateless");
+            << ",\"reader\":"; quote(text, farming_reader_name(scope.reader));
         text << ",\"method\":"; quote(text, scope.method); text << ",\"margin\":" << scope.margin << ",\"host_name\":";
         quote(text, scope.host_name); text << ",\"captured_at\":"; quote(text, scope.captured_at);
         if (scope.sampled_min_members) text << ",\"sampled_members\":{\"min\":" << scope.sampled_min_members

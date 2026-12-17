@@ -295,6 +295,14 @@ void calibration_scope_tests()
     check(static_cast<FarmingProfileMetadata const&>(copied) == static_cast<FarmingProfileMetadata const&>(scoped),
         "reader calibration relabeled an imported host/configuration/inventory snapshot");
     validate_reader_calibration_scope(copied, copied.config);
+    auto sparse = scoped;
+    sparse.config.reader = sparse.reader_calibration->reader = FarmingReader::sparse;
+    std::ostringstream sparse_json; write_farming_profile_json(sparse_json, sparse);
+    auto const imported = profile(sparse_json.str());
+    check(imported.config.reader == FarmingReader::sparse && imported.reader_calibration == sparse.reader_calibration,
+        "sparse reader changed during profile export");
+    rejects([&] { validate_reader_calibration_scope(imported, copied.config); },
+        "sparse reader calibration was reused for an expanded cache");
     auto changed = scoped.config; changed.k = 28;
     rejects([&] { validate_reader_calibration_scope(copied, changed); }, "calibration accepted another k");
     changed = scoped.config; changed.strength = 4;
@@ -307,6 +315,7 @@ void calibration_scope_tests()
         text.replace(at, from.size(), to); return text;
     };
     for (auto const& bad : {replace("\"schema_version\":2", "\"schema_version\":1"),
+             replace(farming_model_identity, farming_sparse_model_identity),
              replace("\"k\":18", "\"k\":256"), replace("\"k\":18", "\"k\":19"),
              replace("\"strength\":3", "\"strength\":63"),
              replace(reader_calibration_method, "unknown-reader-method"),

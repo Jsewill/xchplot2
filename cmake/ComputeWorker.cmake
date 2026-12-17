@@ -21,6 +21,7 @@ function(pos2_worker_prepare upstream_dir output_include)
                 plot/PlotFile.hpp
         ARM_PATCH "${repo_dir}/contrib/pos2-arm-cuda.patch"
         PATCHES "${repo_dir}/contrib/pos2-plotter-output-move.patch" "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
+                "${repo_dir}/contrib/pos2-sparse-index.patch"
                 "${repo_dir}/contrib/pos2-inclusive-range.patch")
     configure_file("${repo_dir}/src/host/ComputeThreads.hpp"
         "${worker_dir}/common/grow-worker-threads.hpp" COPYONLY)
@@ -63,6 +64,7 @@ function(pos2_worker_identity target upstream_dir)
     set(local_sources
         "${repo_dir}/cmake/ComputeWorker.cmake"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
+        "${repo_dir}/contrib/pos2-sparse-index.patch"
         "${repo_dir}/contrib/pos2-inclusive-range.patch"
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-arm-cuda.patch")

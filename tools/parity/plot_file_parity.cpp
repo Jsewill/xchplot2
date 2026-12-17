@@ -339,7 +339,9 @@ bool file_safety(bool raw)
     if (verification.proofs_found == 0 || verification.full_proofs_validated != verification.proofs_found) return false;
     if (!raw) {
         constexpr uint64_t memory_bytes = uint64_t(512) << 20;
-        pos2gpu::check_plot_file_structure_bounded(path.string(), memory_bytes);
+        // k18 fits its validated index in 64 KiB beyond the fixed reader
+        // reservation, below the old full expansion/re-encoding budget.
+        pos2gpu::check_plot_file_structure_bounded(path.string(), (1 << 20) + (64 << 10));
         auto const bounded = pos2gpu::verify_plot_file_bounded(path.string(), {100, 1}, memory_bytes);
         if (bounded.full_proofs_validated != 1 || !bounded.trials || bounded.trials > 100) return false;
         auto rejects = [](auto operation) {

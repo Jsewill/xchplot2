@@ -864,7 +864,7 @@ struct Keys
         std::array<uint8_t, 32> subseed{}, group{};
         require(pos2_keygen_derive_subseed(seed.data(), ordinal, subseed.data()) == POS2_OK,
                 "subseed derivation failed");
-        std::vector<uint8_t> memo(128);
+        std::vector<uint8_t> memo(pool_kind == POS2_POOL_PH ? POS2_CONTRACT_MEMO_BYTES : POS2_POOL_KEY_MEMO_BYTES);
         size_t length = memo.size();
         int const rc = pos2_keygen_derive_group(subseed.data(), subseed.size(), farmer.data(),
             pool.data(), pool_kind, strength, group.data(), memo.data(), &length);
@@ -10986,7 +10986,7 @@ group_grow::FarmingDestination farming_destination_profile(group_grow::StorageDe
     return group_grow::farming_device_profile(device, destination, ceiling);
 }
 Identity farming_bound_identity(group_grow::FarmingConfig const& config)
-{ return {PlotGroupParams(PlotGroupId(std::string(64, '0')), config.k, config.strength, 0), std::vector<uint8_t>(128)}; }
+{ return {PlotGroupParams(PlotGroupId(std::string(64, '0')), config.k, config.strength, 0), std::vector<uint8_t>(POS2_POOL_KEY_MEMO_BYTES)}; }
 uint64_t farming_new_file_bound(fs::path const& path, group_grow::FarmingConfig const& config)
 {
     auto const singleton = group_grow::farming_detail::size(group_grow::farming_detail::member_bytes(config) +
@@ -12390,7 +12390,7 @@ void revise_farming_policy(Arguments const& args, FarmingJob const& job, Farming
         require(run.metadata < args.max_ram, "farming allocation grants exceed --max-host-ram");
         auto k = state.config.k;
         for (auto const& d : state.directories) for (auto const& cohort : d.cohorts) k = std::max(k, cohort.config.k);
-        state.estimate.index_bytes = (uint64_t(1) << (k - 6)) * 8;
+        state.estimate.index_bytes = group_grow::farming_index_bytes(state.config.reader, k);
         state.estimate.cpu_utilization = state.estimate.cpu_work_seconds_per_sp /
             (state.config.harvester_cores * state.config.challenge_seconds);
         state.estimate.worker_utilization = (state.estimate.cpu_work_seconds_per_sp + state.estimate.io_work_seconds_per_sp) /
@@ -13457,7 +13457,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             // Check the first grant before saving a preview or publishing
             // a new job. Recovered groups already own their scratch grants.
             auto identity = farming_bound_identity(run->state.config);
-            if (!args.pool_pk) identity.memo.resize(112); // Pool contract, also the minimum for a keyless preview.
+            if (!args.pool_pk) identity.memo.resize(POS2_CONTRACT_MEMO_BYTES); // Minimum for a keyless preview.
             for (size_t i = 0; i < run->lanes.size(); ++i)
             {
                 if (!run->available[i] || !run->lanes[i].reserved_members) continue;
@@ -14202,7 +14202,7 @@ group_grow::farm::FarmInventory inspect_farm_inventory(Arguments const& args)
                 auto const& scope = *profile.reader_calibration;
                 inventory.resource_preparation->facts.push_back({"farming_profile.reader_calibration", scope.method, "observed",
                     profile.source, "Saved quality-reader sample at k=" + std::to_string(scope.k) + ", strength=" + std::to_string(scope.strength) +
-                    ", reader=" + (scope.reader == group_grow::FarmingReader::cached ? "cached" : "stateless") + ", host=" + scope.host_name +
+                    ", reader=" + group_grow::farming_reader_name(scope.reader) + ", host=" + scope.host_name +
                     "; does not establish worst-case queues, full proofs or a spare-resource grant."});
             }
         }
@@ -14396,7 +14396,7 @@ group_grow::farm::FarmInventory prepare_replot_setup(Arguments& args)
     if (!native.k) native.k = config.k;
     if (!native.strength) native.strength = config.strength;
     if (native.host.empty()) native.host = inventory.host;
-    if (native.reader.empty()) native.reader = config.reader == FarmingReader::cached ? "cached" : "stateless";
+    if (native.reader.empty()) native.reader = farming_reader_name(config.reader);
     if (native.backend.empty() && args.backend != "auto") native.backend = args.backend;
     if (native.engine.empty() && args.construction != "auto") native.engine = args.construction;
     if (!native.max_ram_bytes) native.max_ram_bytes = args.max_ram_set ? args.max_ram : profile_detail::physical_memory();
@@ -16807,14 +16807,17 @@ void print_farming_profile(std::ostream& out, group_grow::FarmingProfile const& 
         {
             auto const& scope = *profile.reader_calibration;
             out << "\nReader calibration: " << scope.method << "; k=" << unsigned(scope.k) << ", strength=" << unsigned(scope.strength)
-                << ", reader=" << (scope.reader == group_grow::FarmingReader::cached ? "cached" : "stateless");
+                << ", reader=" << group_grow::farming_reader_name(scope.reader);
             if (!scope.host_name.empty()) out << "; on " << scope.host_name;
             if (!scope.captured_at.empty()) out << "; observed " << scope.captured_at;
             if (!scope.storage.empty()) out << "\nStorage measurements available for " << scope.storage.size()
                 << (scope.storage.size() == 1 ? " filesystem" : " filesystems") << " on the calibration host";
         }
-        out << "\nReader: " << (c.reader == group_grow::FarmingReader::cached ? "cached" : "stateless") << "; "
-            << c.lookup_workers << " lookup workers, " << farming_size(c.index_cache_bytes) << " index cache\n";
+        out << "\nReader: " << group_grow::farming_reader_name(c.reader) << "; "
+            << c.lookup_workers << " lookup workers, ";
+        if (c.reader == group_grow::FarmingReader::sparse && !c.index_cache_bytes)
+            out << "automatic checkpoint cache\n";
+        else out << farming_size(c.index_cache_bytes) << " index cache\n";
         if (profile.inventory_available)
             out << "Loaded-plot snapshot: " << profile.inventory_v1_files << " v1 files, " << profile.inventory_v2_files
                 << " v2 files (" << profile.inventory_v2_members << " members), " << profile.inventory_failed_files
@@ -19166,6 +19169,16 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
     using Order = group_grow::FarmingCollectionOrder;
     auto const collection_order = c.collection_order == Order::consecutive ? "consecutive" :
         c.collection_order == Order::fixed ? "fixed" : "automatic";
+    uint64_t checkpoint_bytes = 0;
+    std::string checkpoint_summary;
+    if (c.reader == group_grow::FarmingReader::sparse)
+    {
+        checkpoint_bytes = group_grow::farming_layout_index_bytes(run.state);
+        checkpoint_summary = farming_size(checkpoint_bytes) + " of checkpoints for the planned files. ";
+        checkpoint_summary += group_grow::farming_detail::reader_cache(c, checkpoint_bytes).warm ?
+            "Assumes the harvester retains all checkpoints." :
+            "The cache cannot hold every index, so the estimate includes reloading them.";
+    }
     std::string collection_summary;
     bool const shared_sequence = c.collection_order == Order::consecutive &&
         std::any_of(run.state.directories.begin(), run.state.directories.end(), [](auto const& d) { return d.layout.resource_lanes > 1; });
@@ -19350,6 +19363,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
             frame.add(Frame::overview, "Folders share a collection sequence", collection_summary +
                 (run.previous_destinations ? "" : " Check Resources for the first numbers in each folder."));
         if (!collection_summary.empty()) frame.add(Frame::farm, "Collection numbering", collection_summary, Frame::Section::farm_plan);
+        if (!checkpoint_summary.empty()) frame.add(Frame::farm, "Sparse harvester estimate", checkpoint_summary, Frame::Section::farm_plan);
         if (c.k == 28) frame.add(Frame::farm, "Farming filter", farming_filter_summary(c), Frame::Section::farm_plan);
         standby.add_to(frame, args.compare);
         sizing.add_to(frame);
@@ -19419,6 +19433,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         if (run.state.max_total_members != UINT64_MAX && run.state.directories.size() > 1)
             out << "Member limit per destination: " << member_limit << " (--max-total-members).\n";
         if (!collection_summary.empty()) out << collection_summary << '\n';
+        if (!checkpoint_summary.empty()) out << "Sparse harvester estimate: " << checkpoint_summary << '\n';
         for (auto const& [path, bytes] : args.full_destinations)
             out << "Skipped " << file_io::path_text(path) << " (" << farming_size(bytes) << " available, "
                 << farming_size(args.headroom) << " reserved by --leave-free). To include it later, free space and supply it to plan again.\n";
@@ -19579,6 +19594,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         return;
     }
     std::cout << "{\"farming_plan\":true";
+    if (!checkpoint_summary.empty()) std::cout << ",\"reader_checkpoint_bytes\":" << checkpoint_bytes;
     if (run.repair_only) std::cout << ",\"repair_only\":true";
     if (run.damaged) std::cout << ",\"repair_damaged\":" << json_string(file_io::path_text(run.damaged->path))
         << ",\"repair_backup\":" << json_string(file_io::path_text(run.damaged->backup));
@@ -19597,7 +19613,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args)
         << ",\"collection_order\":" << json_string(collection_order)
         << ",\"collection_start\":" << (c.collection_order == Order::consecutive ? std::to_string(c.collection_override) : "null")
         << ",\"required_destinations\":" << group_grow::farming_member_count(run.state)
-        << ",\"reader\":" << json_string(c.reader == group_grow::FarmingReader::cached ? "cached" : "stateless")
+        << ",\"reader\":" << json_string(group_grow::farming_reader_name(c.reader))
         << ",\"objective\":" << json_string(group_grow::farming_objective_name(c.objective))
         << ",\"energy_model\":\"expected_dynamic_work\""
         << ",\"cpu_work_weight\":" << json_estimate(c.cpu_work_weight)
@@ -20098,7 +20114,7 @@ int calibrate_harvester_reader(Arguments const& args)
         << ",\"sampled_members\":{\"min\":" << smallest << ",\"max\":" << largest << '}'
         << ",\"measurement\":{\"method\":" << json_string(group_grow::reader_calibration_method)
         << ",\"cpu\":\"foreground reader thread CPU; unavailable observations are marked and do not raise envelopes\""
-        << ",\"index_probe\":\"pinned GSZ decode, canonical validation and offset prefix; includes preflight open/read work, not an isolated GroupProver index hook\""
+        << ",\"index_probe\":\"GSZ validation and sparse offset construction including file open and index read\""
         << ",\"fresh\":\"new GroupProver for each challenge: open and first lazy-index lookup reported separately\""
         << ",\"retained\":\"the maximum measured CPU time across repeated and distinct challenges on a retained reader informs the per-member CPU estimate\""
         << ",\"latency\":\"per-file nearest-rank wall times for fresh open plus first lookup and for a second deterministic challenge on the retained reader\""

@@ -149,7 +149,7 @@ inline void configure_adaptive_resources(Profile& profile, pos2gpu::GroupOptions
     }
     require(cpus && ram, "cannot observe local CPU and RAM limits for automatic migration");
     native.k = config.k; native.strength = config.strength;
-    native.reader = config.reader == FarmingReader::cached ? "cached" : "stateless";
+    native.reader = farming_reader_name(config.reader);
     native.backend = args.backend == "auto" ? "cpu" : args.backend;
     native.engine = args.construction;
     native.max_ram_bytes = std::min(args.max_ram, ram / 2);
@@ -440,7 +440,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     auto const cpus = profile_detail::cgroup_cpu_limit(unsigned(result.cpu_affinity_lanes));
     require(cpus, "cannot establish the available migration CPU capacity");
     result.k = state.config.k; result.strength = state.config.strength;
-    result.reader = state.config.reader == FarmingReader::stateless ? "stateless" : "cached";
+    result.reader = farming_reader_name(state.config.reader);
     result.backend = args.backend; result.engine = args.construction;
     result.ram_bytes = args.max_ram;
     result.cpu_threads = args.workers ? args.workers : std::min<uint64_t>(native.max_cpu_threads, cpus);

@@ -7418,6 +7418,23 @@ void farming_reader_scope()
     auto const text = farming_state_text(state);
     auto const restored = parse_farming_state(text);
     auto const recovered = farming_state_profile(restored);
+    auto sparse = state;
+    auto sparse_profile = profile;
+    sparse.config.reader = sparse_profile.config.reader = sparse_profile.reader_calibration->reader = FarmingReader::sparse;
+    sparse.estimate.index_bytes = farming_index_bytes(sparse.config.reader, sparse.config.k);
+    set_farming_state_profile(sparse, sparse_profile);
+    auto sparse_text = farming_state_text(sparse);
+    auto const sparse_copy = parse_farming_state(sparse_text);
+    require(sparse_copy.config.reader == FarmingReader::sparse && farming_state_text(sparse_copy) == sparse_text,
+        "saved sparse reader changed during recovery");
+    auto& directory = sparse.directories.front();
+    directory.layout_first = 1;
+    directory.cohorts.push_back({0, sparse.config, directory.layout});
+    directory.cohorts.front().config.k = 28;
+    require(farming_layout_index_bytes(sparse) == 16400 + 4 * 32,
+        "sparse cache forecast lost a retained cohort's original plot size");
+    sparse_text.replace(sparse_text.find(farming_sparse_model_identity), std::strlen(farming_sparse_model_identity),
+        farming_state_model(state));
     require(recovered && recovered->reader_calibration == profile.reader_calibration &&
         recovered->source == profile.source &&
         recovered->host_name == profile.host_name && recovered->captured_at == profile.captured_at &&
@@ -7460,6 +7477,7 @@ void farming_reader_scope()
         try { operation(); } catch (std::runtime_error const&) { rejected = true; }
         require(rejected, message);
     };
+    reject([&] { (void)parse_farming_state(sparse_text); }, "legacy model accepted a sparse reader");
     auto legacy = state; legacy.version = 5;
     reject([&] { (void)farming_state_text(legacy); }, "legacy farming serialization discarded a reader scope");
     reject([&] { (void)farming_state_profile(legacy); }, "legacy farming reconstruction accepted a reader scope");

@@ -5,6 +5,7 @@
 #include "host/GroupFarmService.hpp"
 #include "host/GroupFarmAdapterProcess.hpp"
 #include "host/GroupStorage.hpp"
+#include "pos2_keygen.h"
 #include <charconv>
 #include <cctype>
 #include <ctime>
@@ -333,11 +334,11 @@ inline char const* name(HarvesterAdapterKind kind)
 inline std::string group_id_from_loaded_key(std::string const& public_key, std::string const& pool, uint8_t strength)
 {
     require(inventory_detail::hex(public_key, 48) && (inventory_detail::hex(pool, 32) || inventory_detail::hex(pool, 48)), "invalid loaded plot public key/route");
-    // Same streamable encoding as the pinned keygen-rs group identity; its
-    // protocol-crate parity tests cover this exact order and strength byte.
-    auto key = group_tools::hex(public_key), route = group_tools::hex(pool);
-    std::vector<uint8_t> input; input.reserve(1 + key.size() + route.size()); input.push_back(strength);
-    input.insert(input.end(), key.begin(), key.end()); input.insert(input.end(), route.begin(), route.end()); return group_tools::hex(grow_digest(input));
+    auto const key = group_tools::hex(public_key), route = group_tools::hex(pool);
+    std::array<uint8_t, 32> group{};
+    require(pos2_keygen_group_id(key.data(), key.size(), route.data(), route.size(), strength, group.data()),
+        "unsupported loaded plot key or pool identity");
+    return group_tools::hex(group);
 }
 inline std::string legacy_id_from_loaded_key(std::string const& public_key, std::string const& pool)
 {
