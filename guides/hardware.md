@@ -288,9 +288,9 @@ sort implementations can raise the requirement.
 | Pool | 5,393 MiB | 5,397 MiB | 5,525 MiB |
 | Plain | 5,393 MiB | 5,397 MiB | 5,525 MiB |
 | Compact | 4,646 MiB | 4,650 MiB | 4,778 MiB |
-| Minimal | 2,797 MiB | 2,797 MiB | 2,925 MiB |
-| Tiny | 717 MiB | 717 MiB | 845 MiB |
-| Pinned (manual) | 717 MiB | 717 MiB | — |
+| Minimal | 2,668 MiB | 2,668 MiB | 2,796 MiB |
+| Tiny | 588 MiB | 588 MiB | 716 MiB |
+| Pinned (manual) | 588 MiB | 588 MiB | — |
 
 The table models the packed layout on one discrete GPU with HIP, Level Zero
 or CUDA. Software limits on larger cards let us test the thresholds.
@@ -304,7 +304,11 @@ and the [packed workspace calculation](../src/host/ResidentSizing.hpp).
 On a 4 GiB GPU, leave the tier on automatic. If the driver and other
 applications leave enough free memory, k28 can use Minimal. Tiny can work
 with less VRAM if you have enough host RAM. A larger GPU can use more
-memory for speed. [How the layouts work](development/gpu-memory.md)
+memory for speed. A tighter VRAM cap can increase host memory use.
+For example, one k28 strength 2 GPU worker completed Tiny with a
+6 GiB host RAM budget and Minimal with 4 GiB at the limits above.
+Those tests used one output slot. Leave additional RAM for the OS,
+group assembly and other applications. [How the layouts work](development/gpu-memory.md)
 
 In the wider k28 Pool layout, xchplot2 times two ways to match rows in tables
 2 and 3 while producing the first member. Each table keeps its faster method
@@ -345,9 +349,11 @@ GPU worker. Both choices are automatic.
 | Tiny or Pinned | 4,160–5,200 MiB |
 
 These tables must stay accessible to the GPU. The worker also needs RAM for
-compression, output and other buffers. Allow additional memory for your OS,
-other workers and group assembly. If both RAM and VRAM are tight, try
-freeing VRAM first so a higher tier can keep more on the GPU.
+compression, output and other buffers. At the lowest VRAM settings above,
+a single k28 strength-2 batch worker ran with a **4 GiB host RAM limit on
+Minimal** and **6 GiB on Tiny**. Allow extra memory for your OS, other
+applications and group assembly. If the worker runs short of RAM, freeing
+VRAM can let it keep more data on the GPU.
 
 **Regular layouts.** The spill options below apply when the wider
 tables fit in VRAM.
@@ -387,10 +393,10 @@ The diagnostic `--sycl-cpu-test on` runs a device implementation on host
 memory and requires an uncapped test run. Use the native CPU backend for a
 RAM-limited CPU job.
 
-An output slot holds a member in host RAM until its file is published. On
-the Pool tier, the GPU can generate the next member while the writer still
-holds that slot. This also works on streaming tiers that use a transfer
-window, including k28 on discrete Intel GPUs on Linux.
+An output slot holds the generated rows until the writer finishes reading
+them. The GPU can then reuse that memory while the writer publishes the
+file. The plot counts as complete only after publication.
+
 At transfer time, an automatic batch reuses a free slot.
 If the writer is still busy, the batch can use another slot within its RAM
 budget. If that allocation fails for lack of RAM, the member waits for an
@@ -398,8 +404,8 @@ existing slot and finishes. Verbose output reports the slots used. A k28
 pool that compares matching algorithms also reports its preferences for
 tables T2 and T3.
 
-On streaming tiers, two slots let generation overlap with publication. A
-third can absorb variation in write time. Under memory pressure, xchplot2
+Two slots let generation continue while the writer reads the previous
+member. A third can absorb variation in write time. Under memory pressure, xchplot2
 compares the scratch traffic needed at each depth. It can start with one
 slot to keep an active table in RAM when a second slot would push its pages
 to disk. A long batch can adjust the depth using measured generation,

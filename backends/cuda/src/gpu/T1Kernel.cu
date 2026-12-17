@@ -40,10 +40,11 @@ T1MatchParams make_t1_params(int k, int strength)
 
 namespace {
 
-template<class Offset>
+template<bool SeparateLeft, class Offset>
 __global__ __launch_bounds__(256, 4) void match_all_buckets(
     AesHashKeys keys,
     XsCandidateGpu const* __restrict__ sorted_xs,
+    uint32_t const* __restrict__ left_xs,
     uint64_t const* __restrict__ d_offsets, // [num_buckets+1]
     Offset const* __restrict__ index,
     uint32_t num_match_keys,
@@ -96,7 +97,7 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     };
 
     for (; l < l_end; l += uint64_t(gridDim.x) * blockDim.x) {
-        uint32_t x_l = sorted_xs[l].x;
+        uint32_t const x_l = SeparateLeft ? left_xs[l - l_start] : sorted_xs[l].x;
 
         // Only T1 scales AES rounds with strength.
         auto const target_l = matching_target_smem<banks>(
@@ -136,20 +137,26 @@ cudaError_t launch_t1_match_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream)
+    cudaStream_t stream, uint32_t const* d_left_xs)
 {
     if (!plot_id_bytes || !d_sorted_xs || !d_out_meta || !d_out_mi || !d_out_count ||
-        bucket_begin >= bucket_end) return cudaErrorInvalidValue;
+        bucket_begin >= bucket_end || (d_left_xs && bucket_end - bucket_begin != 1)) return cudaErrorInvalidValue;
     auto const keys = make_keys(plot_id_bytes);
     return launch_match_batches(params, d_sorted_xs, 0, d_temp_storage,
         bucket_begin, bucket_end, stream,
         [&](dim3 grid, auto* offsets, auto* index, uint32_t first, uint32_t) {
-            match_all_buckets<<<grid, 256, 0, stream>>>(
-                keys, d_sorted_xs, offsets, index, 1u << params.num_match_key_bits, first,
-                params.k, params.num_section_bits, params.num_match_target_bits, params.fine_bits,
-                params.strength - 2, (1u << params.num_match_target_bits) - 1,
-                params.num_match_key_bits, params.k, d_out_meta, d_out_mi,
-                reinterpret_cast<unsigned long long*>(d_out_count), capacity);
+            // Select the input format once per launch. Testing the buffer
+            // inside the row loop also slows full-table matches.
+            auto launch = [&]<bool SeparateLeft>() {
+                match_all_buckets<SeparateLeft><<<grid, 256, 0, stream>>>(
+                    keys, d_sorted_xs, d_left_xs, offsets, index, 1u << params.num_match_key_bits, first,
+                    params.k, params.num_section_bits, params.num_match_target_bits, params.fine_bits,
+                    params.strength - 2, (1u << params.num_match_target_bits) - 1,
+                    params.num_match_key_bits, params.k, d_out_meta, d_out_mi,
+                    reinterpret_cast<unsigned long long*>(d_out_count), capacity);
+            };
+            if (d_left_xs) launch.template operator()<true>();
+            else launch.template operator()<false>();
         });
 }
 

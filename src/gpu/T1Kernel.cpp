@@ -90,7 +90,7 @@ void launch_t1_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets)
+    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs)
 {
     (void)total;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
@@ -101,6 +101,8 @@ void launch_t1_match_range(
     auto const d = match_layout(params, 2);
     if (bucket_end > d.num_buckets) throw std::invalid_argument("invalid argument to launch wrapper");
     if (bucket_end <= bucket_begin) return;
+    if (d_left_xs && bucket_end - bucket_begin != 1)
+        throw std::invalid_argument("separate left X values require a single match bucket");
 
     constexpr int kThreads = 256;
     uint64_t const blocks_x_u64 = (d.l_count_max + kThreads - 1) / kThreads;
@@ -126,7 +128,7 @@ void launch_t1_match_range(
                 extra_rounds_bits, d.target_mask,
                 num_test_bits, num_info_bits,
                 d_out_meta, d_out_mi, d_out_count, capacity,
-                left_group, groups, first, end, q, d_targets);
+                left_group, groups, first, end, q, d_targets, d_left_xs);
         });
 }
 

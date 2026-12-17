@@ -818,14 +818,14 @@ struct ResidentDevice {
                                       counter, scratch, &space, stream));
     }
     uint64_t first_range(uint64_t* src, uint64_t n, uint64_t* meta, uint32_t* mi, uint32_t cap,
-                         uint32_t bucket, uint32_t width = 1, uint32_t left_rows = 0)
+                         uint32_t bucket, uint32_t width = 1, std::span<uint32_t const> left_xs = {})
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
-        p.left_rows = left_rows;
+        p.left_rows = uint32_t(left_xs.size());
         select_match_index(p, bytes);
         zero(counter, sizeof(*counter));
         CHECK(launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), n,
-                                    meta, mi, counter, cap, scratch, bucket, bucket + width, stream));
+                                    meta, mi, counter, cap, scratch, bucket, bucket + width, stream, left_xs.data()));
         return read_match_count(counter, stream);
     }
     void xs(uint64_t* b, uint64_t* a, uint32_t cap)

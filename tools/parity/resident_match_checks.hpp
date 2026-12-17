@@ -137,6 +137,22 @@ void check_resident_match()
         } catch (Overflow const&) {}
     }
 
+    // Each T2/T3 pass must cover the entire left half. If a slice
+    // survives a turn, the next right permutation needs its own room.
+    for (auto arena : band_arenas) {
+        for (uint32_t stage : {1u, 2u}) {
+            auto const [runs, words, keep] = left_slice(arena, stage);
+            assert(runs && (2 * producers) % runs == 0);
+            if (arena >= arena_bytes) {
+                assert(runs == 2 * producers && !words && !keep);
+                continue;
+            }
+            assert(words >= band && words >= (stage + 1) * runs * rows_per_run);
+            assert((5 * band + words) * sizeof(uint32_t) <= arena);
+            if (keep) assert(((5 + stage) * band + words) * sizeof(uint32_t) <= arena);
+        }
+    }
+
     // Empty runs do not contribute padding or shift the next nonempty
     // run's source. The prefix includes both bands of the left slice.
     Bins bins;
@@ -149,6 +165,25 @@ void check_resident_match()
     assert(!read.locate(rows_per_run + 2, dst));
     assert(read.locate(band, dst) && dst == 2);
     assert(read.starts[2 * producers] == 3);
+
+    // The unsorted side of T1 keeps just X. The lower word in
+    // each input belongs to the right-side lookup key.
+    uint64_t input[] = {0x1234567800000011, 0x1234567900000012};
+    uint32_t values[2]{};
+    bins.rows[0][0] = 2;
+    LoadXs load{ReadBand(bins, 0, 1), {nullptr, input, nullptr, nullptr}, values};
+    load(0);
+    load(1);
+    assert(values[0] == 0x12345678 && values[1] == 0x12345679);
+
+    // Split a band after run 15. Keep the source row in the second
+    // half, but compact its first nonempty run to destination zero.
+    bins.rows[producers / 2 + 1][8] = 2;
+    ReadBand split(bins, 8, 1);
+    assert(!split.locate(page, dst, producers / 2));
+    assert(split.locate(page + rows_per_run, dst, producers / 2) && dst == 0);
+    assert(split.locate(page + rows_per_run + 1, dst, producers / 2) && dst == 1);
+    assert(!split.locate(page + rows_per_run + 2, dst, producers / 2));
 
     uint32_t right[] = {0, 0, 7, 8, 8, 16};
     uint64_t bounds[5]{};
@@ -215,20 +250,40 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
             [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
         assert(reduced.peak == allocated);
         assert(buffers.work_size == work_bytes(tier));
-        auto const small = plan(28, tier, strength, wide, reduced.peak + margin - 1, margin, radix, true);
-        if (whole_table(tier)) {
-            assert(small.peak == reduced.peak);
-            continue;
+        auto small = reduced;
+        for (auto arena : {turn_arena_bytes, narrow_arena_bytes, slice_arena_bytes, minimum_arena_bytes}) {
+            auto const next = plan(28, tier, strength, wide, small.peak + margin - 1, margin, radix, true);
+            if (whole_table(tier)) {
+                assert(next.peak == reduced.peak);
+                break;
+            }
+            assert(next.peak < small.peak);
+            assert(plan(28, tier, strength, wide, next.peak + margin, margin, radix, true).peak == next.peak);
+            assert(!vram_fits(next.peak + margin - 1, next.peak, margin));
+            allocated = 0;
+            Buffers narrow(tier, strength, next.workspace, nullptr,
+                [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
+            assert(next.peak == allocated && narrow.work_size == arena);
+            assert(narrow.index_size >= index);
+            if (arena == minimum_arena_bytes) assert(narrow.index_size >= band * sizeof(uint32_t));
+            small = next;
         }
-        assert(small.peak + arena_bytes - narrow_arena_bytes == reduced.peak);
-        assert(plan(28, tier, strength, wide, reduced.peak + margin, margin, radix, true).peak == reduced.peak);
-        assert(vram_fits(small.peak + margin, small.peak, margin));
-        assert(!vram_fits(small.peak + margin - 1, small.peak, margin));
-        allocated = 0;
-        Buffers narrow(tier, strength, small.workspace, nullptr,
-            [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
-        assert(small.peak == allocated);
-        assert(narrow.work_size == narrow_arena_bytes && narrow.index_size == buffers.index_size);
+        if (whole_table(tier)) continue;
+
+        // Reject stale layouts before allocating or touching GPU data.
+        auto invalid = [&](Workspace w) {
+            try {
+                Buffers bad(tier, strength, w, nullptr,
+                    [](auto*&, size_t, char const*) { assert(false && "allocated an invalid window"); });
+                assert(false && "accepted an invalid window");
+            } catch (std::logic_error const&) {}
+        };
+        auto damaged = small.workspace;
+        damaged.arena -= sizeof(uint32_t);
+        invalid(damaged);
+        damaged = small.workspace;
+        damaged.index = band * sizeof(uint32_t) - 1;
+        invalid(damaged);
 
         // Every auxiliary column on the device replaces an equal amount
         // of pinned memory. Admission must exactly pay for both layouts.

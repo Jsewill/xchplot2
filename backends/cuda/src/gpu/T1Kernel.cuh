@@ -84,6 +84,8 @@ cudaError_t launch_t1_match_prepare(
     size_t* temp_bytes,
     cudaStream_t stream = nullptr);
 
+// A single bucket can supply its left X values separately, beginning
+// at row zero. In that case d_sorted_xs holds only the right rows.
 cudaError_t launch_t1_match_range(
     uint8_t const* plot_id_bytes,
     T1MatchParams const& params,
@@ -96,6 +98,6 @@ cudaError_t launch_t1_match_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, uint32_t const* d_left_xs = nullptr);
 
 } // namespace pos2gpu

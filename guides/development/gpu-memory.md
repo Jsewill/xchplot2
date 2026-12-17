@@ -46,11 +46,19 @@ only its own band sorted. The last stage sorts fragments within each band
 and joins the bands in key order, eliminating a separate merge. Minimal
 keeps one table in VRAM. Tiny and Pinned keep both working tables in RAM.
 
-The worker selects a window of 8, 13 or 19 columns of 65 MiB each. The
-smallest keeps the sorted right band and reloads one left band at a time.
-The largest retains both left halves, so neither side needs a second load.
-The intermediate layout keeps one left half. The allocation is fixed for
-the member, even if another process releases memory.
+The worker selects a window in units of 65 MiB. It keeps that allocation
+for the member, even if another process releases memory. In T1 the GPU
+loads just the X values for the unsorted side. In T2 and T3 each extra
+column can save another read over PCIe.
+
+| Columns | What fits |
+|---:|---|
+| 6 | T2 reads half a left band at a time and T3 reads a quarter. The sort workspace holds the right X-bits between the T3 sort and index build. |
+| 7 | T2 reads a full band and T3 reads half. T2 stores output in the retired permutation indices. |
+| 8 | T3 reads a full band. T2 can keep the last left slice when the right band changes. |
+| 10 | T1 keeps the full left section. T2 can keep one left half and T3 one band across right-side sorts. |
+| 13 | T2 and T3 keep a left half while processing its right bands. |
+| 19 | Both left halves stay in VRAM. Neither input needs a second load. |
 
 The T2 keys replace T1 keys after their last read. Half of the X-bits fit
 in retired metadata. The remaining X-bits and short keys can each use
@@ -78,6 +86,16 @@ producer can lend a finished host table to one reader at a time. It
 cannot reuse the table until the reader releases it. Both paths keep
 the sorted fragments in place. A pageable writer uses a bounded transfer
 window instead.
+
+Tiny and Pinned can download a finished band while the GPU sorts the
+next one. The writer waits for the last transfer. If generation fails,
+the plotter waits for pending transfers before releasing their buffers.
+
+When a worker streams a member in tiles, the packed Compact, Minimal,
+Tiny and Pinned layouts reuse the first metadata table as the transfer
+window. An isolated worker writes directly into a shared result buffer.
+Its RAM grant includes that buffer once, the worker's own peak and the
+small header used to hand over the result.
 
 See the [measurements with VRAM caps](../measurements/gpus.md#december-16-packed-k28-matching)
 and [memory requirements](../hardware.md#memory-requirements).
@@ -108,7 +126,7 @@ This leaves room for the exact target index in both matches.
 See [the measurements](../measurements/gpus.md#december-16-limited-vram)
 and [current memory requirements](../hardware.md#memory-requirements).
 
-## Targets for k28 at strength 2
+## Original targets for k28 at strength 2
 
 These are design targets for the GPU working set in GiB, before driver
 and safety margins. They are **not measured requirements**. Use the

@@ -2,6 +2,9 @@
 
 #include "host/VramBudget.hpp"
 
+#include <algorithm>
+#include <array>
+
 namespace pos2gpu {
 
 // A reduced k28 pool keeps two pairs of metadata columns and one key
@@ -60,10 +63,29 @@ constexpr uint32_t rows_per_run = page / 16;
 constexpr size_t arena_bytes = size_t{13} * band * sizeof(uint32_t);
 // Keeping the other left half as well avoids reloading either input.
 constexpr size_t full_arena_bytes = size_t{19} * band * sizeof(uint32_t);
+// Ten columns can keep one T2 half or one T3 band while sorting
+// the next right input. The left side of T1 fits in full.
+constexpr size_t turn_arena_bytes = size_t{10} * band * sizeof(uint32_t);
 // Under a tighter cap, sort one right band before loading the left.
 // Four columns hold the sorted rows, four hold the left slice and output.
 constexpr size_t narrow_arena_bytes = size_t{8} * band * sizeof(uint32_t);
+// Seven columns are sufficient to permute one T3 right band. Slice
+// the left input more finely to keep the match in that same space.
+constexpr size_t slice_arena_bytes = size_t{7} * band * sizeof(uint32_t);
+// Six columns fit the keys, indices and metadata. The radix scratch
+// holds one band of X values between sorting and building the index.
+constexpr size_t minimum_arena_bytes = size_t{6} * band * sizeof(uint32_t);
 constexpr size_t column_bytes = size_t{capacity} * sizeof(uint32_t);
+inline constexpr std::array band_arenas{
+    full_arena_bytes, arena_bytes, turn_arena_bytes, narrow_arena_bytes, slice_arena_bytes, minimum_arena_bytes
+};
+
+inline constexpr size_t band_index_bytes(size_t index, size_t arena)
+{
+    // In the smallest window the retired sort workspace also stages
+    // a full band of X-bits before each T3 permutation.
+    return arena == minimum_arena_bytes ? std::max(index, band * sizeof(uint32_t)) : index;
+}
 
 inline constexpr bool whole_table(StreamingTier tier)
 {
@@ -135,7 +157,7 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
     size_t const radix = std::max(sort_bytes, target_bytes);
     size_t const index = resident_index_prefix(strength) + ((radix + 255) & ~size_t{255});
     auto layout = [&](size_t arena, unsigned arrays) {
-        Workspace w{index, arena, arrays};
+        Workspace w{band_index_bytes(index, arena), arena, arrays};
         return Plan{device_bytes(tier, w), w};
     };
     if (whole_table(tier)) {
@@ -146,9 +168,9 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
     // Prefer keeping both left slices in VRAM. If RAM is the limiting
     // resource, trade a smaller device window for another host array.
     bool const minimize = preference == Preference::MinimumHost;
-    auto best = layout(narrow_arena_bytes, 0);
+    auto best = layout(minimum_arena_bytes, 0);
     best.workspace.reuse_xbits = minimize;
-    for (auto arena : {full_arena_bytes, arena_bytes, narrow_arena_bytes}) {
+    for (auto arena : band_arenas) {
         if (regular && arena == full_arena_bytes) continue;
         for (unsigned arrays : {2u, 1u, 0u}) {
             if (regular && arrays) continue;
