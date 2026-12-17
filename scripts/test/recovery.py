@@ -113,14 +113,6 @@ def check_public_plot_names(binary, root, farmer):
 
     initial = check_scan()
     assert initial["verified"] == 2 and initial["inventory_status"] == "recorded"
-    # A public name sharing the prefix must not hide a relocated plot.
-    public = scan / ".xchplot2-farm"
-    public.mkdir()
-    moved = first.rename(public / first.name)
-    relocated = check_scan()
-    assert not relocated["missing_members"] and relocated["cached"] + relocated["verified"] == 2
-    moved.rename(first)
-    check_scan()
     repeat = check_scan()
     assert repeat["cached"] == 2 and repeat["inventory_status"] == "compared"
     run("verify", scan, "--recursive", "--incremental", cache, *config, error="0 missing members")
@@ -163,6 +155,16 @@ def check_public_plot_names(binary, root, farmer):
     assert check_scan("--full")["verified"] == 2
     assert check_scan("--full", "-n", 120)["verified"] == 2
     assert inventory.read_bytes() == inventory_bytes
+    # Rename after the corruption checks. A rename can change ctime and
+    # leave obsolete verification records alongside the two active ones.
+    public = scan / ".xchplot2-farm"
+    public.mkdir()
+    moved = first.rename(public / first.name)
+    relocated = check_scan()
+    assert not relocated["missing_members"] and relocated["cached"] + relocated["verified"] == 2
+    moved.rename(first)
+    check_scan()
+    assert check_scan()["cached"] == 2
     missing_disk = parent / "offline"
     first.parent.rename(missing_disk)
     for _ in range(2):
