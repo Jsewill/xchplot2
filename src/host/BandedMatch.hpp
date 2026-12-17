@@ -58,12 +58,23 @@ POS2_HOST_DEVICE_INLINE constexpr FragmentPage fragment_page(uint32_t pass, bool
     return {true, pass - 28};
 }
 
+// Minimal can put the last T3 runs in retired T2 sections of B.
+// Each output band covers two T2 pages. Use their section 2 after
+// step two and section 1 after step three. Keeping each bin inside
+// its own band lets the final sort compact B from left to right.
+POS2_HOST_DEVICE_INLINE constexpr uint32_t device_fragment_start(uint32_t pass, uint32_t bin)
+{
+    auto const section = pass < 24 ? 2u : 1u;
+    return bin * band + (pass / 4 % 2) * page + (section * 4 + pass % 4) * rows_per_run;
+}
+
 struct Storage {
     uint64_t* a;
     uint64_t* b;
     uint16_t* low;
     uint32_t* x;
     bool reused_right = false;
+    uint32_t first_device_page = producers;
 
     POS2_HOST_DEVICE_INLINE uint32_t* last_x(uint32_t pass, uint32_t bin) const
     {
@@ -78,10 +89,11 @@ struct Storage {
         return reinterpret_cast<uint32_t*>(a + 3 * capacity / 4) + (start - aux_words);
     }
 
-    POS2_HOST_DEVICE_INLINE uint64_t* fragments(uint32_t pass) const
+    POS2_HOST_DEVICE_INLINE uint64_t* fragments(uint32_t pass, uint32_t bin) const
     {
+        if (pass >= first_device_page) return b + device_fragment_start(pass, bin);
         auto const dst = fragment_page(pass, reused_right);
-        return (dst.in_x ? reinterpret_cast<uint64_t*>(x) : a) + dst.offset * page;
+        return (dst.in_x ? reinterpret_cast<uint64_t*>(x) : a) + dst.offset * page + bin * rows_per_run;
     }
 
     POS2_HOST_DEVICE_INLINE Run run(uint32_t table, uint32_t pass, uint32_t bin) const
@@ -90,7 +102,7 @@ struct Storage {
         if (table == 0) return {b + start, nullptr, nullptr};
         if (table == 1) return {a + first_meta_start(pass, bin), nullptr, low + first_low_start(pass, bin)};
         if (table == 2) return {b + start, x_run(pass, bin), low + start};
-        return {fragments(pass) + bin * rows_per_run, nullptr, nullptr};
+        return {fragments(pass, bin), nullptr, nullptr};
     }
 };
 
@@ -130,29 +142,12 @@ struct StoreX {
     }
 };
 
-struct Bins {
-    uint32_t rows[producers][16]{};
-
-    template<class Device>
-    void finish(Device& gpu, uint32_t* counts, ExtraRow* extra, Storage data, uint32_t table)
-    {
-        gpu.read(rows, counts, sizeof(rows));
-        rebalance(gpu, rows, rows_per_run, extra, [&](unsigned i, unsigned bin) {
-            return data.run(table, i, bin);
-        });
-    }
-};
-
-// Adjacent threads read adjacent source rows. The prefix array skips
-// each run's unused tail so no padding reaches the match or final sort.
+// Upload one prefix per table. All band and slice loads use this same
+// immutable index. Passing 65 dynamically indexed offsets by value
+// can make a SYCL kernel copy the array into every thread's local memory.
 struct ReadBand {
-    uint32_t starts[2 * producers + 1]{};
+    uint32_t const* starts;
     uint32_t first;
-    ReadBand(Bins const& layout, uint32_t bin, unsigned width) : first(bin)
-    {
-        for (uint32_t i = 0; i < width * producers; ++i)
-            starts[i + 1] = starts[i] + layout.rows[i % producers][bin + i / producers];
-    }
     POS2_DEVICE_INLINE bool locate(uint32_t i, uint32_t& dst, uint32_t first_run = 0) const
     {
         auto const run = i / rows_per_run, row = i % rows_per_run;
@@ -167,15 +162,55 @@ struct ReadBand {
     }
 };
 
+struct Bins {
+    using Counts = uint32_t[producers][16];
+
+    uint32_t* device;
+    uint32_t starts[band_offsets]{};
+
+    ReadBand read(uint32_t bin) const { return {device + bin * producers, bin}; }
+
+    uint32_t size(uint32_t bin, uint32_t runs = producers, uint32_t first = 0) const
+    {
+        auto const i = bin * producers + first;
+        return starts[i + runs] - starts[i];
+    }
+
+    template<class Device>
+    void publish(Device& gpu, Counts const& rows)
+    {
+        // The scatter writes by producer. The match reads one or two
+        // adjacent bands, skipping every run's unused tail.
+        for (uint32_t i = 0; i < producers * 16; ++i)
+            starts[i + 1] = starts[i] + rows[i % producers][i / producers];
+        gpu.write(device, starts, sizeof(starts));
+    }
+
+    template<class Device>
+    void finish(Device& gpu, uint32_t* counts, ExtraRow* extra, Storage data, uint32_t table)
+    {
+        Counts rows;
+        gpu.read(rows, counts, sizeof(rows));
+        rebalance(gpu, rows, rows_per_run, extra, [&](unsigned i, unsigned bin) {
+            return data.run(table, i, bin);
+        });
+        publish(gpu, rows);
+    }
+};
+
 struct LoadWords {
     ReadBand map;
     Storage data;
     uint32_t table;
     uint64_t* out;
+    uint32_t* next_left = nullptr;
     POS2_DEVICE_INLINE void operator()(uint32_t i) const
     {
         uint32_t dst;
-        if (map.locate(i, dst)) out[dst] = map.source(data, table, i).meta[i % rows_per_run];
+        if (!map.locate(i, dst)) return;
+        auto const word = map.source(data, table, i).meta[i % rows_per_run];
+        out[dst] = word;
+        if (next_left) next_left[dst] = uint32_t(word >> 32);
     }
 };
 
@@ -250,6 +285,7 @@ struct ScatterWords {
     uint64_t const* fragments;
     uint32_t* counts;
     ExtraRow* extra;
+    uint32_t stride = rows_per_run;
     POS2_DEVICE_INLINE uint32_t bin(uint32_t i) const
     {
         return fragments ? uint32_t(fragments[i] >> 52) & 15 : key[i] >> 24;
@@ -257,7 +293,7 @@ struct ScatterWords {
     POS2_DEVICE_INLINE void store(uint32_t i, uint32_t bin, uint32_t slot) const
     {
         auto const word = fragments ? fragments[i] : (uint64_t(value[i]) << 32) | key[i];
-        if (slot < rows_per_run) output[bin * rows_per_run + slot] = word;
+        if (slot < rows_per_run) output[bin * stride + slot] = word;
         else if (slot - rows_per_run < extra_per_run)
             extra[bin * extra_per_run + slot - rows_per_run] = {word, 0, 0};
     }
@@ -292,7 +328,7 @@ void set_offsets(Device& gpu, uint64_t* offsets, uint32_t l, uint32_t right,
     gpu.apply(width, BandOffsets{{sorted, offsets, nr, gpu.target_bits(), right * width, 0}, l, nl, keys});
 }
 
-static_assert(sizeof(Bins) == producers * 16 * sizeof(uint32_t));
+static_assert(sizeof(Bins::Counts) == producers * 16 * sizeof(uint32_t));
 
 struct BandVisit {
     uint32_t half;
@@ -325,10 +361,14 @@ uint64_t first_bands(Device& gpu, Storage data, uint64_t* raw, uint64_t* offsets
     auto* left = reinterpret_cast<uint32_t*>(raw + band);
     auto* out = raw + (narrow ? 2 : 3) * band;
     auto* keys = reinterpret_cast<uint32_t*>(out + (narrow ? page : band));
+    // In the section cycle each right input becomes the next left.
+    // Nine columns hold both inputs and the match result. With four
+    // more, retain the X values and avoid rereading them over PCIe.
+    uint32_t* next_left = !device_b && work_size >= arena_bytes ? keys + band : nullptr;
+    uint32_t staged = 0;
     auto load = [&](uint32_t start, uint32_t* dst) {
-        ReadBand map(layout, start, 2);
-        gpu.apply(2 * band, LoadXs{map, data, dst});
-        return map.starts[2 * producers];
+        gpu.apply(2 * band, LoadXs{layout.read(start), data, dst});
+        return layout.size(start, 2 * producers);
     };
     bool waiting = true;
     uint64_t total = 0;
@@ -340,8 +380,14 @@ uint64_t first_bands(Device& gpu, Storage data, uint64_t* raw, uint64_t* offsets
         auto const [half, part] = visit(order, reuse_right, !narrow);
         auto const l = cycle[half / 2], r = cycle[half / 2 + 1];
         auto const bin = 4 * r + part;
-        ReadBand right(layout, bin, 1);
-        auto const nr = right.starts[producers];
+        auto const right = layout.read(bin);
+        auto const nr = layout.size(bin);
+        if (next_left && !(order % 8) && staged) {
+            std::swap(left, next_left);
+            nl = staged;
+            staged = 0;
+            loaded = half;
+        }
         if (!nr) continue;
         if (loaded != half) {
             nl = load(4 * l + 2 * (half % 2), left);
@@ -350,7 +396,9 @@ uint64_t first_bands(Device& gpu, Storage data, uint64_t* raw, uint64_t* offsets
         }
         if (!nl) continue;
         if (last_bin != bin) {
-            gpu.apply(band, LoadWords{right, data, 0, out});
+            auto* retain = next_left && r ? next_left + staged : nullptr;
+            gpu.apply(band, LoadWords{right, data, 0, out, retain});
+            if (retain) staged += nr;
             auto* chosen = gpu.sort_words(out, raw, nr, 24);
             if (chosen != raw) gpu.copy(raw, chosen, nr * sizeof(uint64_t));
             last_bin = bin;
@@ -422,11 +470,11 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
     bool const full = work_size == full_arena_bytes;
     constexpr uint32_t xs_page = (1u << 28) / producers;
     auto* raw = reinterpret_cast<uint64_t*>(work);
-    Bins layout;
     auto* extra = reinterpret_cast<ExtraRow*>(counts + producers * 16);
+    Bins layout{reinterpret_cast<uint32_t*>(extra + producers * 16 * extra_per_run)};
     auto reserve = [&](uint32_t pass) { return extra + pass * 16 * extra_per_run; };
     gpu.begin("Xs partition");
-    gpu.zero(counts, sizeof(layout));
+    gpu.zero(counts, sizeof(Bins::Counts));
     for (uint32_t pass = 0; pass < producers; ++pass) {
         // The generator and scatter use one page. Alternate the next
         // two so a host-bound page can drain during the next pass.
@@ -443,16 +491,18 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
     // start in right section 0 of B. It is the last T2 section produced.
     bool const fold = !data.x;
     if (fold) data.x = reinterpret_cast<uint32_t*>(data.b);
+    // A folded X column still needs section 2 until the end of T3.
+    if (device_b) data.first_device_page = fold ? 24 : 16;
     uint64_t totals[3]{};
     gpu.begin("T1 bands");
-    gpu.zero(counts, sizeof(layout));
+    gpu.zero(counts, sizeof(Bins::Counts));
     totals[0] = first_bands(gpu, data, raw, offsets, counts, extra, layout, work_size, device_b);
     layout.finish(gpu, counts, extra, data, 1);
     if (!totals[0]) throw std::runtime_error("empty k28 match table");
 
     for (uint32_t stage = 1; stage < 3; ++stage) {
         gpu.begin(stage == 1 ? "T2 bands" : "T3 bands");
-        gpu.zero(counts, sizeof(layout));
+        gpu.zero(counts, sizeof(Bins::Counts));
         // When B is on the device, a second left load costs less than
         // sorting the right band twice. Keep a host left slice staged for
         // all four parts when it would otherwise cross PCIe repeatedly.
@@ -500,8 +550,8 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             auto const l = cycle[half / 2], r = cycle[half / 2 + 1];
             auto const bin = 4 * r + part;
             uint32_t const pass = stage == 1 ? 2 * bin + half % 2 : half * 4 + part;
-            ReadBand right(layout, bin, 1);
-            auto const nr = right.starts[producers];
+            auto const right = layout.read(bin);
+            auto const nr = layout.size(bin);
             if (!nr) continue;
             if (last_bin != bin) {
                 if (stage == 2) release_page();
@@ -535,11 +585,11 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             for (uint32_t i = 0; i < 2 * producers; i += runs) {
                 auto const first = i % producers;
                 auto const slice = 2 * half + (i / producers ^ (keep_left && !two_bands ? part % 2 : 0));
-                ReadBand left(layout, l * 4 + slice % 4, two_bands ? 2 : 1);
-                auto const nl = left.starts[first + runs] - left.starts[first];
+                auto const left = l * 4 + slice % 4;
+                auto const nl = layout.size(left, runs, first);
                 if (!nl) continue;
                 if (runs < producers || loaded[slot] != slice) {
-                    gpu.apply(slice_rows, LoadSlice{left, data, left_meta, lx, first});
+                    gpu.apply(slice_rows, LoadSlice{layout.read(left), data, left_meta, lx, first});
                     loaded[slot] = slice;
                 }
                 set_offsets(gpu, offsets, l, bin, nl, nr, keys, sorted);
@@ -561,8 +611,11 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             auto* bins = counts + pass * 16;
             auto const base = pass * page;
             if (stage == 2) {
-                gpu.scatter(made, ScatterWords{dest, nullptr, nullptr, out, bins, reserve(pass)});
-                store_page(data.fragments(pass), dest);
+                auto* target = data.fragments(pass, 0);
+                bool const direct = pass >= data.first_device_page;
+                gpu.scatter(made, ScatterWords{direct ? target : dest, nullptr, nullptr, out, bins,
+                                               reserve(pass), direct ? band : rows_per_run});
+                if (!direct) store_page(target, dest);
             } else {
                 // The last match has retired its index. Six columns
                 // put the scatter keys and X values there until the next
@@ -604,10 +657,9 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
     auto* previous = raw + 2 * band;
     uint32_t length = 0;
     for (uint32_t i = 0; i < 16; ++i) {
-        ReadBand map(layout, i, 1);
-        uint32_t const n = map.starts[producers];
+        uint32_t const n = layout.size(i);
         if (!n) continue;
-        gpu.apply(band, LoadWords{map, data, 3, input});
+        gpu.apply(band, LoadWords{layout.read(i), data, 3, input});
         auto* ordered = gpu.sort_words(input, alternate, n, 52);
         if (device_b) {
             gpu.copy(data.b + length, ordered, n * sizeof(uint64_t));

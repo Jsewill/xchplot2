@@ -43,10 +43,13 @@ uint64_t host_peak(int k, int strength, std::string_view tier, pos2gpu::resident
     return tiled || packed.can_lend_output(selected) ? peak - inputs.cap_entries * sizeof(uint64_t) : peak;
 }
 
-pos2gpu::resident::Workspace group_workspace(int k, int strength, std::string_view tier,
-    pos2gpu::resident::Workspace packed, uint64_t budget)
+pos2gpu::resident::Plan group_layout(int k, int strength, std::string_view tier, uint64_t room, uint64_t budget)
 {
-    return packed.for_host_budget(native_tier(tier), budget, [&] {
+    auto const selected = native_tier(tier);
+    auto select = [&](auto preference) {
+        return pos2gpu::streaming_plan(k, selected, strength, room, preference);
+    };
+    return pos2gpu::group_streaming_plan(selected, budget, select, [&](auto packed) {
         return host_peak(k, strength, tier, packed);
     });
 }
@@ -289,11 +292,11 @@ struct GpuProducer::Impl
             if (selected == name) eligible = true;
             if (!eligible) continue;
             if (options.tier != "auto" && options.tier != name) continue;
-            auto const layout = pos2gpu::streaming_plan(k, tier, strength, room);
+            auto const layout = group_layout(k, strength, name, room, options.host_workspace_budget);
             auto const peak = layout.peak;
             if (!pos2gpu::vram_fits(room, peak, margin)) continue;
             selected = name;
-            packed_workspace = group_workspace(k, strength, name, layout.workspace, options.host_workspace_budget);
+            packed_workspace = layout.workspace;
             base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
             return true;
         }
@@ -540,8 +543,11 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     {
         auto const name = pos2gpu::native_tier_name(tier);
         if (options.tier != "auto" && options.tier != name) continue;
-        pos2gpu::streaming_profiles(k, tier, strength, room, margin, current, [&](auto const& layout) {
-            auto const packed = group_workspace(k, strength, name, layout.workspace, options.host_workspace_budget);
+        auto select = [&](uint64_t available) {
+            return group_layout(k, strength, name, available, options.host_workspace_budget);
+        };
+        pos2gpu::streaming_profiles(k, room, margin, current, select, [&](auto const& layout) {
+            auto const packed = layout.workspace;
             auto const host = host_peak(k, strength, name, packed);
             auto const tiled = host_peak(k, strength, name, packed, true);
             append(name, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)),

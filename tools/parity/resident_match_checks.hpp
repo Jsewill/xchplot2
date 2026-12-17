@@ -3,11 +3,13 @@
 #include "host/BandedMatch.hpp"
 
 #include <cassert>
+#include <cstring>
 #include <vector>
 
 namespace {
 
 struct HostDispatch {
+    void write(void* dst, void const* src, size_t bytes) { std::memcpy(dst, src, bytes); }
     uint32_t target_bits() const { return 3; }
 
     template<class F>
@@ -70,6 +72,26 @@ void check_resident_match()
             if (pass < 16) assert(slot < 16);
             if (pass >= 16 && pass < 24 && reuse) assert(slot >= 16 && slot % 8 >= 4);
             if (pass >= 24) assert(slot >= 16 && slot % 8 < 4);
+        }
+    }
+    // A direct T3 scatter can only write a retired right section.
+    // The preceding compacted bands can never overlap its unread rows.
+    for (uint32_t first : {16u, 24u}) {
+        bool seen[producers][16]{};
+        for (uint32_t order = first; order < producers; ++order) {
+            auto const [half, part] = visit(order, true);
+            auto const pass = half * 4 + part;
+            for (uint32_t bin = 0; bin < 16; ++bin) {
+                auto const start = device_fragment_start(pass, bin);
+                assert(start == device_fragment_start(pass, 0) + bin * band);
+                assert(start >= bin * band && start + rows_per_run <= (bin + 1) * band);
+                auto const row = start / page, run = start % page / rows_per_run;
+                assert(!seen[row][run]);
+                seen[row][run] = true;
+                if (first == 24) assert(run / 4 != 2);
+                for (auto i = order / 8; i < 4; ++i)
+                    assert(run / 4 != cycle[i] && run / 4 != cycle[i + 1]);
+            }
         }
     }
     for (uint32_t pass = 0; pass < producers; ++pass) {
@@ -155,31 +177,50 @@ void check_resident_match()
 
     // Empty runs do not contribute padding or shift the next nonempty
     // run's source. The prefix includes both bands of the left slice.
-    Bins bins;
-    bins.rows[1][8] = 2;
-    bins.rows[0][9] = 1;
-    ReadBand read(bins, 8, 2);
+    Bins::Counts band_rows{};
+    band_rows[0][0] = 2;
+    band_rows[1][8] = 2;
+    band_rows[0][9] = 1;
+    band_rows[producers - 1][15] = 7;
+    uint32_t device_starts[band_offsets]{};
+    Bins bins{device_starts};
+    bins.publish(host, band_rows);
+    assert(device_starts[band_offsets - 1] == 12);
+    auto const read = bins.read(8);
     uint32_t dst;
     assert(!read.locate(0, dst));
     assert(read.locate(rows_per_run + 1, dst) && dst == 1);
     assert(!read.locate(rows_per_run + 2, dst));
     assert(read.locate(band, dst) && dst == 2);
-    assert(read.starts[2 * producers] == 3);
+    assert(bins.size(8, 2 * producers) == 3);
 
     // The unsorted side of T1 keeps just X. The lower word in
     // each input belongs to the right-side lookup key.
     uint64_t input[] = {0x1234567800000011, 0x1234567900000012};
     uint32_t values[2]{};
-    bins.rows[0][0] = 2;
-    LoadXs load{ReadBand(bins, 0, 1), {nullptr, input, nullptr, nullptr}, values};
+    LoadXs load{bins.read(0), {nullptr, input, nullptr, nullptr}, values};
     load(0);
     load(1);
     assert(values[0] == 0x12345678 && values[1] == 0x12345679);
 
+    // The right load also supplies the next left section. Append
+    // only live X values at the existing offset, without padding.
+    uint64_t right_rows[2]{};
+    uint32_t retained[4] = {42, 0, 0, 43};
+    LoadWords both{load.map, load.data, 0, right_rows, retained + 1};
+    host.apply(3, both);
+    assert(retained[0] == 42 && retained[3] == 43);
+    for (int i = 0; i < 2; ++i) {
+        assert(right_rows[i] == input[i]);
+        assert(retained[i + 1] == values[i]);
+    }
+
     // Split a band after run 15. Keep the source row in the second
     // half, but compact its first nonempty run to destination zero.
-    bins.rows[producers / 2 + 1][8] = 2;
-    ReadBand split(bins, 8, 1);
+    band_rows[producers / 2 + 1][8] = 2;
+    bins.publish(host, band_rows);
+    auto const split = bins.read(8);
+    assert(bins.size(8, producers / 2, producers / 2) == 2);
     assert(!split.locate(page, dst, producers / 2));
     assert(split.locate(page + rows_per_run, dst, producers / 2) && dst == 0);
     assert(split.locate(page + rows_per_run + 1, dst, producers / 2) && dst == 1);
@@ -293,6 +334,32 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         damaged = small.workspace;
         damaged.index = band * sizeof(uint32_t) - 1;
         invalid(damaged);
+
+        // A wide window fits without device keys. To save the
+        // last host column, choose a smaller window with device keys.
+        auto const one = aux_words * sizeof(uint32_t);
+        auto const room = small.peak + one + margin;
+        auto const cost = [&](Workspace w) { return staging_bytes(tier, w); };
+        auto const limited = [&](uint64_t available, uint64_t host) {
+            return group_streaming_plan(tier, host, [&](Preference preference) {
+                return plan(28, tier, strength, wide, available, margin, radix, true, preference);
+            }, cost);
+        };
+        auto const staged = limited(room, before - one);
+        auto const narrower = limited(room, before - one - 1);
+        assert(staged.workspace.reuse_xbits && !staged.workspace.device_keys());
+        assert(narrower.workspace.arena < staged.workspace.arena && narrower.workspace.device_keys());
+        assert(narrower.peak + margin == room && cost(narrower.workspace) == before - 2 * one);
+        auto const tighter = limited(room - 1, before - one - 1);
+        assert(!tighter.workspace.device_keys() && cost(tighter.workspace) == before - one);
+        std::vector<uint64_t> thresholds;
+        streaming_profiles(28, room, margin, false, [&](uint64_t available) {
+            return limited(available, before - 2 * one);
+        }, [&](auto const& layout) {
+            assert(thresholds.empty() || thresholds.back() > layout.peak + margin);
+            thresholds.push_back(layout.peak + margin);
+        });
+        assert(thresholds.size() >= 2 && thresholds.front() == room && thresholds.back() == small.peak + margin);
 
         // Every auxiliary column on the device replaces an equal amount
         // of pinned memory. Admission must exactly pay for both layouts.

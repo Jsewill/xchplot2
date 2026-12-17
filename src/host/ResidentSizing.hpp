@@ -55,6 +55,7 @@ constexpr uint32_t capacity = match_phase_capacity(28, 2);
 constexpr size_t aux_words = capacity / 2;
 constexpr uint32_t band = capacity / 16;
 constexpr uint32_t producers = 32;
+constexpr uint32_t band_offsets = producers * 16 + 1;
 constexpr uint32_t page = capacity / producers;
 constexpr uint32_t rows_per_run = page / 16;
 
@@ -94,7 +95,7 @@ inline constexpr bool whole_table(StreamingTier tier)
 
 inline constexpr size_t bin_bytes(StreamingTier tier)
 {
-    return scatter_bytes(whole_table(tier) ? 4 : producers);
+    return whole_table(tier) ? scatter_bytes(4) : scatter_bytes(producers) + band_offsets * sizeof(uint32_t);
 }
 
 inline constexpr size_t work_bytes(StreamingTier tier)
@@ -204,14 +205,28 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
 resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available,
                               resident::Preference preference = resident::Preference::Automatic);
 
+// Keep the selected window if sharing the X column suffices. If
+// the remaining keys still exceed the host grant, try a narrower
+// window that leaves room for them on the device. Always report the
+// selected window's device floor when enumerating worker offers.
+template<class Select, class Peak>
+resident::Plan group_streaming_plan(StreamingTier tier, uint64_t host_budget, Select select, Peak peak)
+{
+    auto plan = select(resident::Preference::Automatic);
+    auto& w = plan.workspace;
+    w = w.for_host_budget(tier, host_budget, [&] { return peak(w); });
+    if (w.reuse_xbits && !w.device_keys() && peak(w) > host_budget)
+        return select(resident::Preference::MinimumHost);
+    return plan;
+}
+
 // Enumerate the reserve thresholds in descending order. Workers use
 // these profiles to revise an offer when another job releases memory.
-template<class Offer>
-void streaming_profiles(int k, StreamingTier tier, int strength, uint64_t room, uint64_t margin,
-                        bool current, Offer offer)
+template<class Select, class Offer>
+void streaming_profiles(int k, uint64_t room, uint64_t margin, bool current, Select select, Offer offer)
 {
     for (;;) {
-        auto const layout = streaming_plan(k, tier, strength, room);
+        auto const layout = select(room);
         if (!vram_fits(room, layout.peak, margin)) return;
         offer(layout);
         if (current || k != 28) return;
