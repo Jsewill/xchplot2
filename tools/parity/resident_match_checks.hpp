@@ -417,6 +417,17 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         // One byte less VRAM keeps one more complete key band on the
         // host. No T1 run or T2 scatter page crosses an allocation.
         constexpr auto bytes = key_band_words * sizeof(uint32_t);
+        // Even with ample host RAM, use the space below the next
+        // sorting window. Reserve a whole band or leave it on the host.
+        auto const extra = small.peak + margin + bytes;
+        auto const idle = limited(extra, UINT64_MAX);
+        auto const short_by_one = limited(extra - 1, UINT64_MAX);
+        assert(short_by_one.peak == small.peak && idle.peak + margin == extra);
+        assert(idle.workspace.arena == small.workspace.arena && idle.workspace.host_xbits());
+        assert(idle.workspace.device_key_words() == key_band_words && cost(idle.workspace) == before - bytes);
+        auto const tighter = limited(extra, before - bytes - 1);
+        assert(tighter.peak == idle.peak && tighter.workspace.reuse_xbits);
+        assert(cost(tighter.workspace) == before - bytes - one);
         auto const partial = limited(room, before - one - 1);
         assert(partial.workspace.arena > narrower.workspace.arena);
         assert(cost(partial.workspace) < before - one && cost(partial.workspace) > before - 2 * one);

@@ -203,9 +203,11 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
             if ((regular && arrays) || (split_meta && arrays == 2)) continue;
             auto candidate = layout(arena, arrays * aux_words);
             if (!vram_fits(available, candidate.peak, margin)) continue;
-            if (!minimize) return candidate;
+            // Preserve the widest window. Even if a whole key column
+            // cannot fit, spare device bands avoid repeated host reads.
+            if (!minimize && (regular || arrays)) return candidate;
             auto& w = candidate.workspace;
-            w.reuse_xbits = !w.device_xbits();
+            w.reuse_xbits = minimize && !w.device_xbits();
             auto const free = available - margin - candidate.peak;
             if (w.device_keys()) {
                 if (!split_meta) return candidate;
@@ -218,7 +220,7 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
             }
             candidate.peak = device_bytes(tier, w);
             // Keep the widest window that meets the host grant.
-            if (w.auxiliary_bytes() >= required_saving) return candidate;
+            if (!minimize || w.auxiliary_bytes() >= required_saving) return candidate;
             if (w.auxiliary_bytes() > best.workspace.auxiliary_bytes() ||
                 (w.auxiliary_bytes() == best.workspace.auxiliary_bytes() && arena > best.workspace.arena))
                 best = candidate;
