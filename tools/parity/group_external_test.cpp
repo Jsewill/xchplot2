@@ -8,6 +8,7 @@ namespace fs = std::filesystem;
 #ifdef GROW_TEST_WRAP_PWRITE
 std::atomic<bool> reject_native_reservation{false}, fuse_lookup_ids{false};
 std::atomic<int> extent_error{0};
+std::atomic<uint32_t> extent_filesystem{V9FS_MAGIC};
 std::atomic<bool> low_copy_space{false}, queried_existing_extents{false};
 extern "C" int __real_ioctl(int, unsigned long, void*);
 extern "C" int __wrap_ioctl(int fd, unsigned long request, void* value)
@@ -22,7 +23,7 @@ extern "C" int __real_fstatfs(int, struct statfs*);
 extern "C" int __wrap_fstatfs(int fd, struct statfs* filesystem)
 {
     int const result = __real_fstatfs(fd, filesystem);
-    if (!result && extent_error) filesystem->f_type = V9FS_MAGIC;
+    if (!result && extent_error) filesystem->f_type = extent_filesystem;
     if (!result && fuse_lookup_ids) filesystem->f_type = file_io::fuse_magic;
     return result;
 }
@@ -3221,6 +3222,15 @@ try
         extent_error = 0; low_copy_space = false;
         auto const segment = root / "portable-segment";
         external_detail::Descriptor file(file_io::open_file(segment, file_io::create | file_io::exclusive | file_io::read_write));
+        extent_error = EOPNOTSUPP;
+        for (auto const type : {uint32_t(TMPFS_MAGIC), uint32_t(RAMFS_MAGIC)})
+        {
+            extent_filesystem = type;
+            require(!growth_needs_cow_headroom(file.fd) &&
+                !possible_shared_prefix(file.fd, 4096, "shared", "unavailable"),
+                "a RAM filesystem reserved a second copy of the group");
+        }
+        extent_filesystem = V9FS_MAGIC;
         extent_error = EINVAL;
         require(growth_needs_cow_headroom(file.fd), "reopened construction missed an unreported backing filesystem");
         extent_error = EIO;

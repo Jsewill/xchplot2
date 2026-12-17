@@ -78,7 +78,7 @@ inline uint64_t replot_reclaimable_bytes(int fd, uint64_t allocation)
         uint64_t(file.st_blocks) > UINT64_MAX / 512) return 0;
     allocation = std::min(allocation, uint64_t(file.st_blocks) * 512);
     auto const type = uint32_t(fs.f_type);
-    if (type == EXT4_SUPER_MAGIC || type == TMPFS_MAGIC || type == RAMFS_MAGIC || !filesystem_can_share_extents(type))
+    if (type == EXT4_SUPER_MAGIC || !filesystem_can_share_extents(type))
         return allocation;
     // ZFS snapshots, overlay lower layers and remote filesystems can retain
     // the underlying allocation after unlink. Only these local CoW formats

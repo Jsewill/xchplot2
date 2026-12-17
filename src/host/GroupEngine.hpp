@@ -749,7 +749,12 @@ inline uint32_t growth_filesystem(int fd)
     return uint32_t(fs.f_type);
 }
 inline bool filesystem_can_share_extents(uint32_t type)
-{ return type != MSDOS_SUPER_MAGIC && type != file_io::exfat_magic; }
+{
+    // Local RAM filesystems cannot reflink an extent. Missing FIEMAP
+    // support there does not imply a second copy of the entire group.
+    return type != TMPFS_MAGIC && type != RAMFS_MAGIC &&
+        type != MSDOS_SUPER_MAGIC && type != file_io::exfat_magic;
+}
 
 inline bool growth_needs_cow_headroom(int fd)
 {
