@@ -14,9 +14,9 @@ and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting
 
 ### December 17, 2026
 
-Start with the default, `--tier auto`. It selected Pool on all three GPUs without a VRAM
-limit. The other columns show how fast each GPU plotted when we forced
-a lower-memory tier and limited VRAM with `--max-vram`.
+Start with the default, `--tier auto`. With no VRAM limit, it selected
+Pool on every GPU tested. The other columns show how fast each GPU
+plotted when we forced a lower-memory tier and limited VRAM with `--max-vram`.
 
 | GPU | Build | Auto | Compact at 5,700 MiB | Minimal at 4,140 MiB | Tiny at 1,800 MiB |
 |---|---|---:|---:|---:|---:|
@@ -30,6 +30,11 @@ Each number averages two runs of five plots after one warmup per run.
 One GPU wrote one file per plot with one output slot, CPU plotting off
 and host RAM on automatic. See [before and after timings](guides/measurements/gpus.md#december-17-k28-plotting-with-less-memory)
 for tighter limits, Pinned and the trade between host RAM and VRAM.
+
+On the **Intel Arc B580**, the 0.17.0 Linux SYCL release averaged
+**4.414 s/plot** on Auto across two ten-plot runs. The faster run
+averaged **4.412 s/plot**. We tested the Arc separately without a VRAM
+limit. See [Arc B580 tier timings and the Tiny fix](guides/measurements/gpus.md#december-17-intel-arc-b580).
 
 ### December 13, 2026
 

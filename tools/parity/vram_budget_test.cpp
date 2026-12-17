@@ -1,4 +1,5 @@
 #undef NDEBUG
+#include "host/BandTransfer.hpp"
 #include "host/VramBudget.hpp"
 #include "resident_match_checks.hpp"
 #include "host/GpuBufferPool.hpp"
@@ -7,6 +8,93 @@
 #include <cstdint>
 #include <limits>
 #include <iostream>
+#include <memory>
+
+namespace {
+
+void check_band_transfers()
+{
+    using namespace pos2gpu;
+    using namespace pos2gpu::resident;
+    constexpr uint64_t mib = 1U << 20, margin = 128 * mib;
+    for (auto tier : {StreamingTier::Minimal, StreamingTier::Tiny, StreamingTier::Pinned}) {
+        auto const wide = streaming_base_peak_bytes(28, tier, 2);
+        auto const limit = (tier == StreamingTier::Minimal ? 2675 : 595) * mib;
+        auto const layout = plan(28, tier, 2, wide, limit, margin, 0, true, Preference::Packed, UINT64_MAX, true);
+        assert(layout.workspace.stage_runs && vram_fits(limit, layout.peak, margin));
+        assert(!vram_fits(limit - mib, layout.peak, margin));
+    }
+
+    std::vector<uint64_t> window(run_window_bytes / 8), device(window.size() + 3), host(device.size());
+    std::vector<uint32_t> xs(rows_per_run, 17);
+    std::vector<uint16_t> low(rows_per_run, 19);
+    std::map<void*, size_t> allocations{{device.data(), device.size() * sizeof(uint64_t)},
+                                       {xs.data(), xs.size() * sizeof(uint32_t)}};
+    struct Transfers {
+        BandTransfer transfer;
+        size_t submissions = 0;
+        void copy(void* dst, void const* src, size_t n)
+        {
+            transfer.copy(dst, src, n, [&](void* to, void const* from, size_t size) {
+                assert(size <= run_window_bytes);
+                assert(transfer.device(to) || to == transfer.window);
+                assert(transfer.device(from) || from == transfer.window);
+                std::memcpy(to, from, size);
+                ++submissions;
+            });
+        }
+    } gpu{{window.data(), &allocations, device.data()}};
+    // Host and device columns may coexist in the same row. Only the two
+    // host columns move. Compaction must ignore the unused tail.
+    host[0] = (uint64_t{5} << 56) | 9;
+    host[rows_per_run - 1] = 31;
+    auto const run = gpu.transfer.stage(gpu, {host.data(), xs.data(), low.data()});
+    assert(gpu.submissions == 2 && run.xs == xs.data());
+    assert(gpu.transfer.device(run.meta) && gpu.transfer.device(run.low));
+    assert(run.meta[rows_per_run - 1] == 31 && run.low[rows_per_run - 1] == 19);
+    uint32_t prefix[] = {4, 5}, bits[2]{}, keys[2]{}, indices[2]{};
+    uint64_t meta[2] = {0, 42};
+    LoadRight load{{prefix, 7}, {}, 2, meta, bits, keys, indices};
+    load.load(0, run);
+    load.load(1, run);
+    assert(meta[0] == 9 && bits[0] == 17 && keys[0] == 0x07050013 && meta[1] == 42);
+    assert(indices[0] == 0);
+
+    // Cross the window boundary in both directions, preserving guards.
+    host[window.size() + 1] = 83;
+    auto const length = run_window_bytes + sizeof(uint64_t);
+    gpu.copy(device.data() + 1, host.data() + 1, length);
+    host[window.size() + 1] = 0;
+    host.back() = 97;
+    gpu.copy(host.data() + 1, device.data() + 1, length);
+    assert(gpu.submissions == 6 && host[window.size() + 1] == 83 && host.back() == 97);
+    ExtraRow const extra{73, 37, 11};
+    BandTransfer::restore(gpu, {{host.data(), xs.data(), low.data()}, &extra, 1}, 1);
+    assert(gpu.submissions == 7 && host[1] == 73 && xs[1] == 37 && low[1] == 11);
+    try {
+        gpu.transfer.copy(host.data() + 1, device.data(), sizeof(uint64_t),
+                          [](void*, void const*, size_t) { throw std::runtime_error("failed transfer"); });
+        assert(false);
+    } catch (std::runtime_error const&) {}
+    assert(host[1] == 73);
+
+    // For bin 12 the rotated metadata and the host part of a split
+    // short-key column both start at zero. Reproduce the T1 store
+    // without allocating the full k28 host tables.
+    constexpr auto bin = 12u, start = bin * rows_per_run;
+    auto rows = std::make_unique_for_overwrite<uint64_t[]>(page);
+    auto keys_in = std::make_unique_for_overwrite<uint16_t[]>(page);
+    allocations.emplace(rows.get(), page * sizeof(uint64_t));
+    allocations.emplace(keys_in.get(), page * sizeof(uint16_t));
+    std::fill_n(rows.get() + start, rows_per_run, 91);
+    std::fill_n(keys_in.get() + start, rows_per_run, 13);
+    Storage const storage{host.data(), nullptr, nullptr, low.data(), bin * band, nullptr, nullptr, 0};
+    BandTransfer::store(gpu, StoreFirst{storage, rows.get(), keys_in.get(), 0}, bin);
+    assert(gpu.submissions == 9 && host.front() == 91 && host[rows_per_run - 1] == 91);
+    assert(low.front() == 13 && low.back() == 13);
+}
+
+} // namespace
 
 int main()
 {
@@ -29,6 +117,7 @@ int main()
     std::array tiers{StreamingTier::Plain, StreamingTier::Compact,
                      StreamingTier::Minimal, StreamingTier::Tiny, StreamingTier::Pinned};
     check_resident_match();
+    check_band_transfers();
     for (auto tier : tiers) check_resident_budget(tier, buffer);
 
     struct MatchParams {

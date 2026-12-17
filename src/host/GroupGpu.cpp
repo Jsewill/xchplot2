@@ -454,9 +454,7 @@ struct GpuProducer::Impl
     void check_backend_result() const
     {
         pos2gpu::sycl_backend::deliver_async_errors(*queue);
-        if (pos2gpu::async_error_count())
-            throw std::runtime_error("GPU member generation reported an asynchronous backend error: " +
-                                     pos2gpu::first_async_error());
+        pos2gpu::check_gpu_output("member generation");
     }
 
     uint64_t next_profile_member() { return profile ? ++profile_member : 0; }
@@ -511,9 +509,7 @@ struct GpuProducer::Impl
             if (validation.checked_count != count ||
                 (validation.flags & (PackedMemberValidation::out_of_range | PackedMemberValidation::unsorted)))
                 throw std::runtime_error("GPU compact fragments are unsorted or out of range");
-            if (pos2gpu::async_error_count())
-                throw std::runtime_error("GPU compact validation reported an asynchronous backend error: " +
-                                         pos2gpu::first_async_error());
+            pos2gpu::check_gpu_output("compact validation");
             {
                 AddWallTime const timing(wall.consume_ns, wall.enabled);
                 consume_packed({{reinterpret_cast<uint32_t const*>(transfer_data()),
@@ -546,9 +542,7 @@ struct GpuProducer::Impl
                 wall.bytes += tile.size_bytes();
                 return TimedCopyEvent{queue, std::move(event), wall, profile_events};
             }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
-            if (pos2gpu::async_error_count())
-                throw std::runtime_error("GPU compact output reported an asynchronous backend error: " +
-                                         pos2gpu::first_async_error());
+            pos2gpu::check_gpu_output("compact output");
         }
         catch (...)
         {
@@ -897,6 +891,9 @@ std::string GpuProducer::device_loss(std::exception_ptr failure, std::string_vie
         return std::string(message.substr(message.size() > 240 ? message.size() - 240 : 0));
     };
     try { if (failure) std::rethrow_exception(failure); }
+    catch (pos2gpu::GpuOutputError const& e) {
+        return device_error(e.device_loss.c_str());
+    }
     catch (sycl::exception const& e) {
         return device_error(e.what());
     }
@@ -1190,9 +1187,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
             }, [&] { pos2gpu::sycl_backend::finish_queue(queue); });
             // The production handler records asynchronous errors rather than
             // throwing from the callback. Never publish completion after one.
-            if (pos2gpu::async_error_count())
-                throw std::runtime_error("GPU member output reported an asynchronous backend error: " +
-                                         pos2gpu::first_async_error());
+            pos2gpu::check_gpu_output("member output");
             wall.complete = true;
             return count;
         });

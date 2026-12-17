@@ -203,9 +203,9 @@ public:
 
 bool batch_device_lost(std::exception const& error)
 {
+    if (auto const* output = dynamic_cast<GpuOutputError const*>(&error))
+        return !output->device_loss.empty() || !async_device_loss().empty();
     std::string_view message(error.what());
-    if (message.starts_with("GPU output reported an asynchronous backend error: "))
-        return is_gpu_device_loss(message) || !async_device_loss().empty();
     return (dynamic_cast<sycl::exception const*>(&error) || dynamic_cast<InsufficientVramError const*>(&error)) &&
         is_gpu_device_loss(message);
 }
@@ -1298,9 +1298,12 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
     inputs.tier_tiled_gather = tier == StreamingTier::Minimal || inputs.tier_tiny;
     if (packed) {
         inputs.resident_tables = true;
-        inputs.host_required = streaming_plain_host_bytes(k) + writer_window + resident::staging_bytes(tier, packed);
+        // Matching can borrow the pageable writer's window before handoff.
+        // A shared output slot still needs one registered run.
+        inputs.writer_window_bytes = writer_window - std::min(writer_window, packed.transfer_bytes());
+        inputs.host_required = streaming_plain_host_bytes(k) + inputs.writer_window_bytes +
+            resident::staging_bytes(tier, packed);
         inputs.shared_t3 = inputs.tier_tiny;
-        inputs.writer_window_bytes = writer_window;
         // The HIP pageable path copies every fragment a second time.
         // Prefer a retired registered table when timings do not decide.
         inputs.prefer_shared_output = writer_window &&
@@ -2565,13 +2568,16 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             } catch (BatchOutputSlots::Stopped const&) {
                 break;
             } catch (std::exception const& e) {
-                if (cancel_requested()) break;
+                // A reset can reach the driver before the queue reports it.
+                // Cancellation during that wait must not hide a lost device.
+                bool const lost = !is_cpu_device(device_id) && batch_device_lost(e);
+                if (cancel_requested() && !lost) break;
                 ++producer_failed;
                 live_fail(live, worker_id, progress_prefix, opts, t_start);
                 std::fprintf(stderr,
                     "%s plot %zu FAILED (%s): %s\n",
                     log_prefix.c_str(), index, is_cpu_device(device_id) ? "SYCL CPU" : "GPU", e.what());
-                if (!is_cpu_device(device_id) && batch_device_lost(e)) device_lost = true;
+                if (lost) device_lost = true;
                 if (!opts.continue_on_error) stop_claiming();
                 if (!opts.continue_on_error || device_lost) break;
                 continue;

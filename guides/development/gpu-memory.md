@@ -56,6 +56,16 @@ After each table, the host sums the lengths of its 512 runs. It sends the
 513 resulting offsets to the GPU once. Every loader uses the same offsets
 to skip unused rows, even when it reads only part of a band.
 
+On discrete Level Zero GPUs, the [transfer code](../../src/host/BandTransfer.hpp)
+keeps the matching kernels in device memory. A run of 532,480 rows fits
+in 7.11 MiB of VRAM, including metadata, X values and short keys. Columns
+already on the GPU stay in place. The CPU moves the other columns between
+the host tables and one fixed transfer window. Each copy finishes before
+the window is reused. This avoids writing to scattered addresses across
+several GiB of host memory, which triggered compute engine resets on an
+Arc B580. A pageable batch writer lends its window during matching.
+Other paths reserve an additional 7.11 MiB of host RAM.
+
 Minimal writes the last half of the fragments directly into retired
 sections of the second table. If X-bits still occupy a section, only the
 last quarter goes directly to the GPU. Each bin stays within its own band.

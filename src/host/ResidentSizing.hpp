@@ -66,6 +66,9 @@ constexpr size_t page_bytes = page * sizeof(uint64_t);
 // Keep one contiguous host page for the group writer's transfer window.
 constexpr uint32_t max_device_meta_pages = producers - 1;
 constexpr uint32_t rows_per_run = page / 16;
+// One registered run holds metadata, X values and short keys, with
+// aligned columns. Only staged Level Zero matching needs this space.
+constexpr size_t run_window_bytes = rows_per_run * (sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint16_t));
 
 // Peak at T3 right-side sort. Six band-sized columns for the left,
 // three for the right and four for pairs of keys and indices.
@@ -124,6 +127,9 @@ struct Workspace {
     size_t device_words = 0;
     bool reuse_xbits = false;
     uint32_t device_meta_pages = 0;
+    bool stage_runs = false;
+
+    constexpr size_t transfer_bytes() const { return stage_runs ? run_window_bytes : 0; }
 
     constexpr explicit operator bool() const { return index != 0; }
     // A synchronous producer may lend the final table until the caller
@@ -158,7 +164,8 @@ struct Plan {
 inline constexpr size_t device_bytes(StreamingTier tier, Workspace w)
 {
     auto const columns = whole_table(tier) ? 4 : tier == StreamingTier::Minimal ? 2 : 0;
-    return columns * column_bytes + w.index + w.arena + w.auxiliary_bytes() + bin_bytes(tier) + sizeof(uint64_t);
+    return columns * column_bytes + w.index + w.arena + w.auxiliary_bytes() +
+           w.transfer_bytes() + bin_bytes(tier) + sizeof(uint64_t);
 }
 
 inline constexpr uint64_t staging_bytes(StreamingTier tier, Workspace w = {})
@@ -167,20 +174,21 @@ inline constexpr uint64_t staging_bytes(StreamingTier tier, Workspace w = {})
     if (tier == StreamingTier::Compact) return 2 * column_bytes;
     auto const columns = tier == StreamingTier::Minimal ? 2 : 4;
     auto const host_words = w.host_key_words() + w.host_xbits() * aux_words;
-    return columns * column_bytes + host_words * sizeof(uint32_t) - w.metadata_bytes();
+    return columns * column_bytes + host_words * sizeof(uint32_t) - w.metadata_bytes() + w.transfer_bytes();
 }
 
 enum class Preference { Automatic, Regular, Packed, MinimumHost };
 
 inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_t available,
                  uint64_t margin, size_t sort_bytes, bool supported, Preference preference = Preference::Regular,
-                 uint64_t required_saving = UINT64_MAX)
+                 uint64_t required_saving = UINT64_MAX, bool stage_runs = false)
 {
     bool const regular = preference == Preference::Regular;
     if (!supported || k != 28 || (regular && vram_fits(available, wide, margin))) return {wide};
     size_t const index = index_bytes(strength, sort_bytes);
     auto layout = [&](size_t arena, size_t words) {
         Workspace w{band_index_bytes(index, arena), arena, words};
+        w.stage_runs = stage_runs && !whole_table(tier);
         return Plan{device_bytes(tier, w), w};
     };
     if (whole_table(tier)) {

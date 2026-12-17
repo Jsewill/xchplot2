@@ -283,17 +283,18 @@ They round up to a whole MiB. They are limits for one worker, not
 recommended card sizes. Other applications, higher strengths and different
 sort implementations can raise the requirement.
 
-| Tier | SYCL, discrete AMD or Intel | SYCL, NVIDIA | Native CUDA |
-|---|---:|---:|---:|
-| Pool | 5,393 MiB | 5,397 MiB | 5,525 MiB |
-| Plain | 5,393 MiB | 5,397 MiB | 5,525 MiB |
-| Compact | 4,646 MiB | 4,650 MiB | 4,778 MiB |
-| Minimal | 2,668 MiB | 2,668 MiB | 2,796 MiB |
-| Tiny | 588 MiB | 588 MiB | 716 MiB |
-| Pinned (manual) | 588 MiB | 588 MiB | — |
+| Tier | SYCL, AMD | SYCL, Intel | SYCL, NVIDIA | Native CUDA |
+|---|---:|---:|---:|---:|
+| Pool | 5,393 MiB | 5,393 MiB | 5,397 MiB | 5,525 MiB |
+| Plain | 5,393 MiB | 5,393 MiB | 5,397 MiB | 5,525 MiB |
+| Compact | 4,646 MiB | 4,646 MiB | 4,650 MiB | 4,778 MiB |
+| Minimal | 2,668 MiB | 2,675 MiB | 2,668 MiB | 2,796 MiB |
+| Tiny | 588 MiB | 595 MiB | 588 MiB | 716 MiB |
+| Pinned (manual) | 588 MiB | 595 MiB | 588 MiB | — |
 
 The table models the packed layout on one discrete GPU with HIP, Level Zero
-or CUDA. Software limits on larger cards let us test the thresholds.
+or CUDA. The Intel figures include a fixed transfer window for Minimal,
+Tiny and Pinned. The plotter reserves that space automatically.
 A physical card also needs room for the driver, display and GPU context.
 OpenCL, integrated GPUs and a pipeline split across devices
 use the regular layout. On SYCL its k28 Tiny floor is 1,228 MiB with the

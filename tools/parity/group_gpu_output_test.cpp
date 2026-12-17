@@ -172,15 +172,41 @@ void match_readback()
                 pos2gpu::record_async_error(first);
                 pos2gpu::record_async_error(loss);
             });
-        } catch (std::runtime_error const& error) {
+        } catch (pos2gpu::GpuOutputError const& error) {
             std::string_view message(error.what());
             require(message.find(what) != message.npos && message.find(first) != message.npos &&
                     message.find(loss) != message.npos, "readback error lost its table or native cause");
-            require(pos2gpu::lost_gpu_backend(message) == "level_zero", "readback hid the lost device from its owner");
+            require(message.find("readback") != message.npos && message.find("engine reset") != message.npos,
+                    "readback did not identify the failed operation and recovery check");
+            require(error.device_loss == loss && pos2gpu::lost_gpu_backend(message) == "level_zero",
+                    "readback hid the lost device from its owner");
         }
         require(!consumed && pos2gpu::async_error_count() == 2,
                 "failed readback released its result or cleared its errors");
     }
+}
+
+void matching_device_loss()
+{
+    char const* loss = "ze_node_event: Could not wait for event (error code = ze:1879048193)";
+    auto writer = std::async(std::launch::async, [loss] {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        pos2gpu::record_async_error(loss);
+        pos2gpu::check_gpu_output("T1 bands", "writing matched rows");
+    });
+    try {
+        writer.get();
+    } catch (pos2gpu::GpuOutputError const& error) {
+        std::string_view message(error.what());
+        require(error.device_loss == loss && pos2gpu::async_device_loss().empty(),
+                "the native device loss did not travel with the worker exception");
+        require(message.find("T1 bands") != message.npos && message.find("writing matched rows") != message.npos,
+                "matching error lost the phase or pending operation");
+        require(message.find(loss) != message.npos && message.find(loss) == message.rfind(loss) &&
+                message.find("engine reset") != message.npos, "missing or repeated device-loss cause");
+        return;
+    }
+    throw std::runtime_error("matching continued after a lost device");
 }
 
 void overlapped_output(std::span<uint64_t const> source)
@@ -855,6 +881,7 @@ int main()
         pos2gpu::GpuFragmentSink no_consumer{window, &consumer, nullptr};
         rejects([&] { no_consumer.drain(source.size(), transfer); });
         match_readback();
+        matching_device_loss();
         overlapped_output(source);
         sorted_device_output();
         member_output(source);

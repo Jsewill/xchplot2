@@ -222,11 +222,13 @@ struct LoadWords {
     uint32_t table;
     uint64_t* out;
     uint32_t* next_left = nullptr;
-    POS2_DEVICE_INLINE void operator()(uint32_t i) const
+    POS2_DEVICE_INLINE Run input(uint32_t i) const { return map.source(data, table, i); }
+    POS2_DEVICE_INLINE void operator()(uint32_t i) const { load(i, input(i)); }
+    POS2_DEVICE_INLINE void load(uint32_t i, Run source) const
     {
         uint32_t dst;
         if (!map.locate(i, dst)) return;
-        auto const word = map.source(data, table, i).meta[i % rows_per_run];
+        auto const word = source.meta[i % rows_per_run];
         out[dst] = word;
         if (next_left) next_left[dst] = uint32_t(word >> 32);
     }
@@ -237,10 +239,12 @@ struct LoadXs {
     ReadBand map;
     Storage data;
     uint32_t* out;
-    POS2_DEVICE_INLINE void operator()(uint32_t i) const
+    POS2_DEVICE_INLINE Run input(uint32_t i) const { return map.source(data, 0, i); }
+    POS2_DEVICE_INLINE void operator()(uint32_t i) const { load(i, input(i)); }
+    POS2_DEVICE_INLINE void load(uint32_t i, Run source) const
     {
         uint32_t dst;
-        if (map.locate(i, dst)) out[dst] = uint32_t(map.source(data, 0, i).meta[i % rows_per_run] >> 32);
+        if (map.locate(i, dst)) out[dst] = uint32_t(source.meta[i % rows_per_run] >> 32);
     }
 };
 
@@ -250,12 +254,13 @@ struct LoadSlice {
     uint64_t* meta;
     uint32_t* xs;
     uint32_t first_run = 0;
-    POS2_DEVICE_INLINE void operator()(uint32_t i) const
+    POS2_DEVICE_INLINE Run input(uint32_t i) const { return map.source(data, xs ? 2 : 1, i + first_run * rows_per_run); }
+    POS2_DEVICE_INLINE void operator()(uint32_t i) const { load(i, input(i)); }
+    POS2_DEVICE_INLINE void load(uint32_t i, Run source) const
     {
         i += first_run * rows_per_run;
         uint32_t dst;
         if (!map.locate(i, dst, first_run)) return;
-        auto const source = map.source(data, xs ? 2 : 1, i);
         auto const row = i % rows_per_run;
         if (meta) meta[dst] = source.metadata(row);
         if (xs) xs[dst] = source.xs[row];
@@ -270,11 +275,12 @@ struct LoadRight {
     uint32_t* xs;
     uint32_t* keys;
     uint32_t* indices;
-    POS2_DEVICE_INLINE void operator()(uint32_t i) const
+    POS2_DEVICE_INLINE Run input(uint32_t i) const { return map.source(data, table, i); }
+    POS2_DEVICE_INLINE void operator()(uint32_t i) const { load(i, input(i)); }
+    POS2_DEVICE_INLINE void load(uint32_t i, Run source) const
     {
         uint32_t dst;
         if (!map.locate(i, dst)) return;
-        auto const source = map.source(data, table, i);
         auto const row = i % rows_per_run;
         meta[dst] = source.metadata(row);
         if (xs) xs[dst] = source.xs[row];
@@ -745,6 +751,7 @@ struct Buffers {
     size_t index_size;
     uint32_t device_key_count;
     uint64_t* device_meta = nullptr;
+    uint64_t* device_run = nullptr;
     uint32_t device_rows;
     bool reuse_xbits;
     BandWriter writer;
@@ -772,6 +779,7 @@ struct Buffers {
             output = host_output;
         if (whole_table(tier)) allocate(alternate, capacity * sizeof(uint64_t), "d_band_alternate");
         allocate(work, work_size, "d_band_arena");
+        if (w.stage_runs) allocate(device_run, w.transfer_bytes(), "d_band_transfer");
         if (device_rows) allocate(device_meta, w.metadata_bytes(), "d_band_meta");
         if (device_key_count) allocate(short_keys, w.device_key_words() * sizeof(uint32_t), "d_band_keys");
         if (w.device_xbits()) allocate(xbits, aux_words * sizeof(uint32_t), "d_band_xbits");

@@ -195,15 +195,26 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
   GPUs. Select `--devices cpu` for production on these systems. The numerical
   GPU index remains available for diagnostics.
 
-- **Intel Arc B580 on Linux**. On Fedora 44 with Intel compute-runtime
-  26.35, use the default driver settings. Tiny and Pinned partition
-  host-backed and spilled T1 and T2 tables in host RAM to avoid an
-  intermittent `xe` compute-engine timeout. The GPU still matches
-  entries and sorts each bucket. A device-memory handoff with
-  `--pipeline-peer-copy on` uses the GPU to partition T2.
-  Use a disk-backed `--temp-dir` when spilling. If the device reports
-  another reset, resume the batch with `--resume --devices cpu` to
-  generate the missing plots on the CPU.
+- **Intel Arc B580 on Linux**. Start with `--tier auto`. On Fedora 45
+  with Intel compute-runtime 26.40, Tiny completed a k28 warmup in
+  0.17.0. During matching on the next plot, the Linux `xe` driver
+  reported a job timeout and reset the compute engine. [Auto (Pool) and
+  Minimal completed the benchmark](measurements/gpus.md#december-17-intel-arc-b580).
+  If you need Tiny, use a build with the
+  [bounded Level Zero transfers](development/gpu-memory.md#minimal-tiny-and-pinned)
+  introduced after 0.17.0. The plotter selects them automatically.
+
+  If Level Zero reports device loss (`ze:1879048193`), check the kernel
+  journal for an engine reset. To finish a saved batch on the CPU, run
+  `xchplot2 batch /path/to/job.tsv --resume --devices cpu`. If you
+  disabled CPU workers in your config, add `--cpu-workers auto`.
+  Resume keeps validated files and generates the missing ones.
+
+  On Fedora 44 with Intel compute-runtime 26.35, use the default driver
+  settings. When spilling, use a disk-backed `--temp-dir`. The regular
+  Tiny and Pinned layouts can partition T1 and T2 in host RAM. The packed
+  layout uses the GPU. A device-memory handoff with
+  `--pipeline-peer-copy on` also uses the GPU to partition T2.
 
   With AdaptiveCpp 25.10 and Intel compute-runtime 26.22 on Fedora 44,
   a plot can hang during sorting. For that driver and symptom, disable
@@ -214,9 +225,8 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
       xchplot2 bench -k 28 --devices 0 -o /scratch
   ```
 
-  After a device loss, check the kernel journal and verify a completed k28
-  plot with `xchplot2 verify FILE --full` before using that configuration for
-  production.
+  After a device loss, verify a completed k28 plot with
+  `xchplot2 verify FILE --full` before using that configuration for production.
 
 - **Radeon RX 6700 XT on Linux**. Ordinary k26 and k28 plotting uses a 32 MiB
   pinned transfer window and pageable writer slots on `gfx1031`. The

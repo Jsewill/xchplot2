@@ -217,24 +217,34 @@ inline void clear_worker_allocation_error()
     log.count.store(0, std::memory_order_relaxed);
 }
 
-inline std::string first_async_error()
-{
-    auto& log = async_errors();
-    try {
-        std::lock_guard<std::mutex> lk(log.mu);
-        return log.first;
-    } catch (...) {
-        return {};
-    }
-}
+// A worker can receive the exception on a different thread. Preserve the
+// native device loss even when the first queue error was recoverable.
+struct GpuOutputError : std::runtime_error {
+    std::string device_loss;
+    GpuOutputError(std::string const& message, std::string const& loss)
+        : std::runtime_error(message), device_loss(loss) {}
+};
 
-inline void check_gpu_output(std::string_view operation = {})
+inline void check_gpu_output(std::string_view phase = {}, std::string_view operation = {})
 {
-    if (async_error_count()) {
-        std::string message = "GPU output reported an asynchronous backend error: " + first_async_error();
-        if (!operation.empty()) { message += " (while completing "; message += operation; message += ')'; }
-        throw std::runtime_error(message);
+    if (!async_error_count()) return;
+    auto& log = async_errors();
+    std::lock_guard lock(log.mu);
+    auto const count = log.count.load(std::memory_order_relaxed);
+    if (!count) return;
+    std::string message = "GPU output reported an asynchronous backend error";
+    if (!phase.empty()) {
+        message += " while completing ";
+        message += phase;
+        if (!operation.empty()) { message += " / "; message += operation; }
     }
+    if (count > 1) message += " (first of " + std::to_string(count) + ")";
+    message += ": " + log.first;
+    if (!log.device_loss.empty() && log.first.find(log.device_loss) == std::string::npos)
+        message += "\nDevice loss: " + log.device_loss;
+    if (log.loss_backend == "level_zero")
+        message += "\nLevel Zero lost the GPU. On Linux, check the xe or i915 kernel log for an engine reset.";
+    throw GpuOutputError(message, log.device_loss);
 }
 
 }  // namespace pos2gpu

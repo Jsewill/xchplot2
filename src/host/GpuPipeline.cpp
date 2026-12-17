@@ -17,7 +17,7 @@
 #include "host/HostPinnedPool.hpp"
 #include "host/PoolSizing.hpp"
 #include "host/ResidentSizing.hpp"
-#include "host/BandedMatch.hpp"
+#include "host/BandTransfer.hpp"
 #include "host/TempFile.hpp"   // P1 host-RAM disk-offload
 #include "host/SpillCoverage.hpp"  // spill read guard — see header
 #include "host/SpillEngine.hpp"   // SpillEngine / SpillBuffer — see header
@@ -55,6 +55,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <thread>
 #include <mutex>
@@ -580,12 +581,12 @@ struct PipelinePhases {
     using Clock = std::chrono::steady_clock;
     sycl::queue& queue;
     bool timing;
-    char const* guard_phase = "(pipeline start)";
+    char const* current_phase = "(pipeline start)";
     std::vector<std::pair<char const*, Clock::time_point>> starts;
     std::vector<std::pair<char const*, double>> records;
 
     int begin(char const* label) {
-        if (host_guard_on()) guard_phase = label;
+        current_phase = label;
         if (!timing) return -1;
         queue.wait();
         starts.emplace_back(label, Clock::now());
@@ -596,7 +597,7 @@ struct PipelinePhases {
         bool const guard = host_guard_on();
         if (index < 0 && !guard) return;
         queue.wait();
-        if (guard) host_guard_check(guard_phase);
+        if (guard) host_guard_check(current_phase);
         if (index < 0) return;
         auto const& [name, start] = starts[index];
         records.emplace_back(name, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
@@ -646,6 +647,7 @@ struct ResidentDevice {
     int phase = -1;
     resident::SharedWriter writer{};
     bool bounded_host = false;
+    resident::BandTransfer transfer{};
 
     void end() { phases.end(phase); phase = -1; }
     void begin(char const* name)
@@ -659,23 +661,29 @@ struct ResidentDevice {
         return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(scratch) + prefix);
     }
     uint32_t target_bits() const { return 26 - cfg.strength; }
-    void finish(sycl::event event)
+    void finish(sycl::event event, char const* operation)
     {
         // AdaptiveCpp events do not preserve the queue's error handler.
         // Deliver failures before another kernel consumes a partial table.
         sycl_backend::finish_copy(q, event);
-        check_gpu_output("k28 matching");
+        check_gpu_output(phases.current_phase, operation);
     }
     void read(void* dst, void const* src, size_t n)
     {
-        finish_match_readback("resident table", [&] {
+        finish_match_readback(phases.current_phase, [&] {
             auto copy = q.memcpy(dst, src, n);
             sycl_backend::finish_copy(q, copy);
         });
     }
-    void write(void* dst, void const* src, size_t n) { finish(q.memcpy(dst, src, n)); }
+    void write(void* dst, void const* src, size_t n) { finish(q.memcpy(dst, src, n), "copy"); }
     void copy(void* dst, void const* src, size_t n)
     {
+        if (transfer.window) {
+            transfer.copy(dst, src, n, [&](void* target, void const* from, size_t bytes) {
+                write(target, from, bytes);
+            });
+            return;
+        }
         // Bound individual Level Zero submissions to the same window as
         // the writer. A single multi-GiB host transfer can reset the engine.
         auto const window = bounded_host ? GpuFragmentSink::window_bytes : n;
@@ -685,7 +693,7 @@ struct ResidentDevice {
     void finish_download()
     {
         sycl_backend::finish_queue(q);
-        check_gpu_output("k28 band download");
+        check_gpu_output(phases.current_phase, "band download");
     }
     void download_band(void* dst, void const* src, size_t n)
     {
@@ -693,14 +701,44 @@ struct ResidentDevice {
         finish_download();
         q.memcpy(dst, src, n);
     }
-    void zero(void* dst, size_t n) { finish(q.memset(dst, 0, n)); }
+    void zero(void* dst, size_t n) { finish(q.memset(dst, 0, n), "counter reset"); }
     template<class F>
     void apply(uint32_t count, F fn)
     {
+        constexpr auto operation =
+            std::is_same_v<F, resident::StoreFirst> ? "writing matched rows" :
+            std::is_same_v<F, resident::StoreX> ? "writing X values" :
+            std::is_same_v<F, resident::ParkLastX> ? "moving X values" :
+            std::is_same_v<F, resident::BandOffsets> || std::is_same_v<F, resident::Offsets> ? "building offsets" :
+            std::is_same_v<F, resident::Permute> ? "reordering rows" :
+            std::is_same_v<F, resident::Restore> ? "restoring overflow rows" : "loading rows";
+        if (transfer.window) {
+            using namespace resident;
+            if constexpr (std::is_same_v<F, Restore>) {
+                transfer.restore(*this, fn, count);
+                return;
+            } else if constexpr (requires { fn.load(0, fn.input(0)); }) {
+                for (uint32_t i = 0; i < count; i += rows_per_run) {
+                    auto input = fn.input(i);
+                    if constexpr (std::is_same_v<F, LoadSlice>) {
+                        if (!fn.meta) input.meta = nullptr;
+                        input.low = nullptr;
+                    }
+                    auto const run = transfer.stage(*this, input);
+                    finish(q.parallel_for(sycl::range<1>(rows_per_run),
+                        [=](sycl::id<1> id) { fn.load(i + id[0], run); }), operation);
+                }
+                return;
+            } else if constexpr (requires { transfer.store(*this, fn, 0); }) {
+                for (uint32_t i = 0; i < count; i += rows_per_run)
+                    transfer.store(*this, fn, i / rows_per_run);
+                return;
+            }
+        }
         uint32_t const rows = bounded_host ? GpuFragmentSink::window_bytes / 16 : count;
         for (uint32_t i = 0; i < count; i += rows)
             finish(q.parallel_for(sycl::range<1>(std::min(rows, count - i)),
-                                  [=](sycl::id<1> id) { fn(i + id[0]); }));
+                                  [=](sycl::id<1> id) { fn(i + id[0]); }), operation);
     }
     template<class Op>
     void scatter(uint32_t count, Op op)
@@ -730,7 +768,7 @@ struct ResidentDevice {
                 item.barrier(sycl::access::fence_space::local_space);
                 if (i < count) op.store(i, bin, slots[bin] + index);
             });
-        }));
+        }), "scatter");
     }
     void generate(uint32_t* keys, uint32_t* values, uint32_t start, uint32_t length)
     {
@@ -1635,6 +1673,16 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
         ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
         gpu.bounded_host = tier != StreamingTier::Plain && q.get_device().get_backend() == sycl::backend::level_zero;
+        if (auto const bytes = packed.transfer_bytes()) {
+            // A pageable writer cannot consume its window until matching
+            // finishes. Other consumers can have a prior member in flight.
+            auto* window = pageable_output && sink && sink->pinned_window.size_bytes() >= bytes
+                ? sink->pinned_window.data()
+                : s_malloc_host<uint64_t>(stats, bytes, "h_band_transfer", q);
+            gpu.transfer = {window, &stats.sizes, buffers.device_run};
+            if (stats.verbose)
+                std::fprintf(stderr, "[resident] staging host bands through %zu bytes\n", bytes);
+        }
         if (tier == StreamingTier::Minimal && !sink && !scratch.share_writer_slot && acquire_output)
             buffers.writer.acquire = &acquire_output;
         if (scratch.share_writer_slot) {

@@ -353,6 +353,17 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
             [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
         assert(reduced.peak == allocated);
         assert(buffers.work_size == work_bytes(tier));
+        {
+            auto const staged = plan(28, tier, strength, wide, wide + margin - 1, margin, radix,
+                                     true, Preference::Regular, UINT64_MAX, true);
+            auto const extra = whole_table(tier) ? 0 : run_window_bytes;
+            assert(staged.peak == reduced.peak + extra);
+            assert(staging_bytes(tier, staged.workspace) == before + extra);
+            size_t reserved = 0;
+            Buffers(tier, strength, staged.workspace, nullptr,
+                [&](auto*&, size_t bytes, char const*) { reserved += bytes; });
+            assert(staged.peak == reserved);
+        }
         auto small = reduced;
         for (auto arena : {turn_arena_bytes, narrow_arena_bytes, slice_arena_bytes, minimum_arena_bytes}) {
             auto const next = plan(28, tier, strength, wide, small.peak + margin - 1, margin, radix, true);

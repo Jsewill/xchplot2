@@ -136,9 +136,45 @@ assembler read the output table directly.
 
 These are software limits tested on larger cards. Allow extra space for
 the driver, runtime and display. The host budget guides admission. Total
-process memory can be higher. The Arc B580 is absent from these comparisons
-because the baseline encountered GPU resets. See the
+process memory can be higher. We excluded the Arc B580 from these
+capped comparisons because the baseline encountered GPU resets. See the
 [GPU memory guide](../development/gpu-memory.md) for the layout choices.
+
+## December 17 Intel Arc B580
+
+Use `--tier auto` when the card is free. It chose Pool and averaged
+**4.414 seconds per plot** across two runs (4.416 and 4.412). Among the
+lower-memory tiers that completed, Minimal was faster than Compact and
+used slightly less VRAM.
+
+| Tier | Seconds per plot | Sampled VRAM increase (MiB) | Output slots | Measured plots |
+|---|---:|---:|---:|---:|
+| Auto (Pool) | 4.414 | 8,422 | 3 | 20 |
+| Plain | 4.640 | 8,450 | 3 | 10 |
+| Compact | 7.478 | 4,518 | 2 | 10 |
+| Minimal | 6.104 | 4,424 | 1 | 10 |
+
+The 0.17.0 Linux SYCL release used one 12 GiB Arc B580 with Level Zero,
+k28, strength 2 and no VRAM limit. Each run excluded one warmup and timed
+ten single-member files through compression and publication to RAM.
+CPU plotting and disk spill were off. We set one output slot for Minimal
+and Tiny and let the plotter choose for the other tiers. The VRAM column
+shows the largest sampled drop in driver-reported free memory.
+
+Tiny completed its warmup. During matching on the first measured plot,
+the Linux `xe` driver reported a job timeout and reset the compute
+engine. The sweep stopped before Pinned.
+Neither tier has a timing from this run. See
+[Intel Arc troubleshooting](../troubleshooting.md#troubleshoot-a-gpu).
+
+**Tiny follow-up on a development build.** After 0.17.0, the packed
+matcher began using a [fixed transfer window](../development/gpu-memory.md#minimal-tiny-and-pinned)
+on discrete Level Zero GPUs. Two consecutive k28 strength 2 plots
+matched the CPU references byte for byte. The batch took 26.37 seconds
+including startup and publication to RAM. The second member spent 8.77
+seconds in the GPU producer. The driver reported a peak increase of
+2,351 MiB of VRAM. This was a correctness check with an 8 GiB host RAM
+limit. It is separate from the ten-plot benchmarks above.
 
 ## December 16 packed k28 matching
 

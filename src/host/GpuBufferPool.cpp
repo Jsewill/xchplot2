@@ -157,7 +157,10 @@ resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t 
     }
     if (preference == Preference::Regular && vram_fits(available, wide, margin)) return {wide};
     auto const sort = resident::whole_table(tier) ? GpuBufferPool::sizing(k, false, strength).sort_scratch_bytes : 0;
-    return resident::plan(k, tier, strength, wide, available, margin, sort, true, preference, required_saving);
+    bool const stage_runs = device.get_backend() == sycl::backend::level_zero &&
+        !device.get_info<sycl::info::device::host_unified_memory>();
+    return resident::plan(k, tier, strength, wide, available, margin, sort, true, preference,
+                          required_saving, stage_runs);
 }
 
 GpuBufferPool::Sizing GpuBufferPool::sizing_for_budget(int k, bool testnet, int strength, uint64_t available)
