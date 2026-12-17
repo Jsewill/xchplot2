@@ -319,8 +319,10 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
         if (stage_keys) dest.xs = cache;
         for (uint32_t part = 0; part < 4; ++part) {
             auto const begin = l * keys + part * width;
-            auto const n = gpu.second(a + l * section, lo, a + r * section, k + ro, ro,
-                                      meta, mi, x, tile, begin, begin + width);
+            gpu.begin_matches();
+            gpu.second(a + l * section, lo, a + r * section, k + ro, ro,
+                       meta, mi, x, tile, begin, begin + width);
+            auto const n = gpu.match_count();
             if (n > tile) throw Overflow("T2 output exceeded its k28 tile");
             if (stage_keys) gpu.copy(before, bins, 16 * sizeof(uint32_t));
             gpu.scatter(n, Scatter{dest, meta, mi, x, bins, stride, extra + step * 16 * extra_per_run, staged, before});
@@ -400,8 +402,10 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
                 gpu.apply(width - 1, Offsets{sorted, offsets, n, gpu.target_bits(), bin * width + 1, prefix[bin]});
             auto const begin = l * keys + part * width;
             auto* out = step ? runs[part].meta + l * tile : a + 3 * section + part * tile;
-            auto const produced = gpu.third(a, left_xs, prefix[l * 4], other, xs, sorted, prefix[bin],
-                                            out, tile, begin, begin + width);
+            gpu.begin_matches();
+            gpu.third(a, left_xs, prefix[l * 4], other, xs, sorted, prefix[bin],
+                      out, tile, begin, begin + width);
+            auto const produced = gpu.match_count();
             if (produced > tile) throw Overflow("T3 output exceeded its k28 tile");
             result[step * 4 + part] = {out, uint32_t(produced)};
             total += produced;

@@ -398,7 +398,7 @@ void launch_t2_match_section_pair_split(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets)
+    sycl::queue& q, uint32_t* d_targets, bool reuse_targets)
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
@@ -457,7 +457,7 @@ void launch_t2_match_section_pair_split(
         };
         sycl::nd_range<2> grid{sycl::range<2>{count, size_t{blocks} * threads}, sycl::range<2>{1, threads}};
         submit_match_candidates<uint64_t, Replicated>(h, grid, compact, d_aes_tables, find_candidates, emit);
-    });
+    }, reuse_targets);
 }
 
 } // namespace pos2gpu

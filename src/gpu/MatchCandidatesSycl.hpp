@@ -4,6 +4,7 @@
 #include "gpu/MatchDispatch.hpp"
 #include "gpu/MatchKernelCommon.cuh"
 #include "host/PoolSizing.hpp"
+#include <optional>
 #include <type_traits>
 #include <sycl/sycl.hpp>
 #include <cstdint>
@@ -185,7 +186,8 @@ enum class MatchKernel { Tables, Replicated, Paired };
 template<class Row, class Submit>
 void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t left_groups,
                           Row const* rows, uint64_t row_start, uint64_t const* coarse, uint64_t const* fine,
-                          uint32_t* targets, uint32_t keys, int section_bits, int target_bits, Submit submit)
+                          uint32_t* targets, uint32_t keys, int section_bits, int target_bits,
+                          Submit submit, bool reuse_targets = false)
 {
     auto const device = q.get_device();
     bool const paired = supports_paired_matches(device);
@@ -205,19 +207,25 @@ void submit_match_buckets(sycl::queue& q, uint32_t begin, uint32_t end, uint32_t
         uint32_t const count = std::min({end - begin, keys / 4, keys - begin % keys, limits.buckets});
         uint32_t const base = bucket << target_bits;
         uint32_t const size = count << target_bits;
-        auto built = q.parallel_for(sycl::range<1>{size}, [=](sycl::id<1> tid) {
-            auto const lo = coarse[bucket], hi = coarse[bucket + count];
-            for (uint64_t j = lo + tid[0]; j <= hi; j += size) {
-                // Coarse offsets belong to the full table. The keys, metadata
-                // and exact offsets all use the start of this right slice.
-                auto const row = j - row_start;
-                auto const first = j == lo ? 0 : match_key_at(rows, row - 1) - base + 1;
-                auto const last = j == hi ? size : match_key_at(rows, row) - base;
-                for (uint32_t i = first; i <= last; ++i) targets[i] = static_cast<uint32_t>(row);
-            }
-        });
+        // Level Zero can split a wider left slice into several dispatches.
+        // Its final subrange cannot serve the next slice's entire band.
+        std::optional<sycl::event> built;
+        if (!reuse_targets || count != end - begin || device.get_backend() == sycl::backend::level_zero) {
+            built = q.parallel_for(sycl::range<1>{size}, [=](sycl::id<1> tid) {
+                auto const lo = coarse[bucket], hi = coarse[bucket + count];
+                for (uint64_t j = lo + tid[0]; j <= hi; j += size) {
+                    // Coarse offsets belong to the full table. The keys, metadata
+                    // and exact offsets all use the start of this right slice.
+                    auto const row = j - row_start;
+                    auto const first = j == lo ? 0 : match_key_at(rows, row - 1) - base + 1;
+                    auto const last = j == hi ? size : match_key_at(rows, row) - base;
+                    for (uint32_t i = first; i <= last; ++i) targets[i] = static_cast<uint32_t>(row);
+                }
+            });
+        }
+        reuse_targets = false;
         q.submit([&](sycl::handler& h) {
-            h.depends_on(built);
+            if (built) h.depends_on(*built);
             // Discrete Level Zero and HIP devices hash two inputs together
             // without AES tables. CUDA benefits from replicated tables.
             if (paired) submit.template operator()<MatchKernel::Paired>(h, begin, count, targets);

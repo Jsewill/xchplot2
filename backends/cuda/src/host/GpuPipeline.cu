@@ -865,17 +865,17 @@ struct ResidentDevice {
         size_t space = bytes;
         CHECK(launch_t2_match_prepare(cfg.plot_id.data(), p, k, n, counter, scratch, &space, stream));
     }
-    uint64_t second(uint64_t* l, uint64_t lo, uint64_t* r, uint32_t* keys, uint64_t ro,
+    void begin_matches() { zero(counter, sizeof(*counter)); }
+    uint64_t match_count() { return read_match_count(counter, stream); }
+    void second(uint64_t* l, uint64_t lo, uint64_t* r, uint32_t* keys, uint64_t ro,
                     uint64_t* meta, uint32_t* mi, uint32_t* x, uint32_t cap, uint32_t first, uint32_t last,
-                    uint32_t left_rows = 0)
+                    uint32_t left_rows = 0, bool reuse_targets = false)
     {
         auto p = make_t2_params(cfg.k, cfg.strength);
         p.left_rows = left_rows;
         select_match_index(p, bytes);
-        zero(counter, sizeof(*counter));
         CHECK(launch_t2_match_section_pair_split_range(cfg.plot_id.data(), p, l, lo, r, keys, ro,
-              meta, mi, x, counter, cap, scratch, first, last, stream));
-        return read_match_count(counter, stream);
+              meta, mi, x, counter, cap, scratch, first, last, stream, reuse_targets));
     }
     uint32_t* sort(uint32_t* in, uint32_t* out, uint32_t stride, uint32_t n)
     {
@@ -885,17 +885,15 @@ struct ResidentDevice {
                                               values, n, 0, 24, stream));
         return keys.Current();
     }
-    uint64_t third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
+    void third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
                    uint32_t* keys, uint64_t ro, uint64_t* out, uint32_t cap, uint32_t first, uint32_t last,
-                    uint32_t left_rows = 0)
+                    uint32_t left_rows = 0, bool reuse_targets = false)
     {
         auto p = make_t3_params(cfg.k, cfg.strength);
         p.left_rows = left_rows;
         select_match_index(p, bytes);
-        zero(counter, sizeof(*counter));
         CHECK(launch_t3_match_section_pair_split_range(cfg.plot_id.data(), p, l, lx, lo, r, rx, keys, ro,
-            reinterpret_cast<T3PairingGpu*>(out), counter, cap, scratch, first, last, stream));
-        return read_match_count(counter, stream);
+            reinterpret_cast<T3PairingGpu*>(out), counter, cap, scratch, first, last, stream, reuse_targets));
     }
 };
 
@@ -1592,12 +1590,14 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         };
         ResidentDevice<decltype(start), decltype(finish)> gpu{cfg, stream, start, finish, buffers.counter,
             buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
-        gpu.download = stats.download_stream(scratch.tiny_mode);
+        if (tier == StreamingTier::Minimal && !sink && !scratch.share_writer_slot && acquire_output)
+            buffers.writer.acquire = &acquire_output;
         if (scratch.share_writer_slot) {
             pinned_dst = scratch.shared_output();
             pinned_capacity = cap;
             gpu.writer = {&acquire_output, pinned_dst};
         }
+        gpu.download = stats.download_stream(scratch.tiny_mode || buffers.writer.acquire);
         auto const rows = buffers.run(gpu, tier, cfg.strength, scratch.h_meta, scratch.h_keys_merged,
                                       scratch.h_t2_xbits);
         validate_t1_count(rows.first, cfg.k);
@@ -1607,7 +1607,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         result.t2_count = rows.second;
         result.t3_count = rows.third;
         if (!scratch.share_writer_slot && acquire_output) {
-            auto const slot = acquire_output();
+            auto const slot = buffers.writer.acquire ? buffers.writer.slot : acquire_output();
             if (slot.empty()) throw std::runtime_error("empty streaming output slot");
             pinned_dst = slot.data();
             pinned_capacity = slot.size();
@@ -1625,7 +1625,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
             auto* dst = pinned_dst ? pinned_dst : result.t3_fragments_storage.data();
             if (scratch.tiny_mode) {
                 if (dst != buffers.output) std::copy_n(buffers.output, rows.third, dst);
-            } else {
+            } else if (!buffers.writer.acquire) {
                 gpu.read(dst, buffers.output, rows.third * sizeof(uint64_t));
             }
             if (pinned_dst) {

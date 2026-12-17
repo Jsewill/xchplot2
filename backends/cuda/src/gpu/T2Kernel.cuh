@@ -136,6 +136,6 @@ cudaError_t launch_t2_match_section_pair_split_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, bool reuse_targets = false);
 
 } // namespace pos2gpu

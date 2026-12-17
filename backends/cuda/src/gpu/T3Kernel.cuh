@@ -144,7 +144,7 @@ cudaError_t launch_t3_match_section_pair_split_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr, bool reuse_targets = false);
 
 // Mirrors pos2-chip/src/pos/ProofCore.hpp matching_section. Exposed for
 // the streaming caller to compute section_r from section_l on the host

@@ -143,6 +143,6 @@ void launch_t3_match_section_pair_split_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets = nullptr);
+    sycl::queue& q, uint32_t* d_targets = nullptr, bool reuse_targets = false);
 
 } // namespace pos2gpu

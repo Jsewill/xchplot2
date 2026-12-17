@@ -108,7 +108,7 @@ __global__ void index_targets(Row const* sorted, uint64_t row_start, uint64_t co
 template<class Params, class Row, class Launch>
 cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t row_start,
                                  void* storage, uint32_t begin, uint32_t end,
-                                 cudaStream_t stream, Launch launch)
+                                 cudaStream_t stream, Launch launch, bool reuse_targets = false)
 {
     if (!storage || !valid_match_params(p) || end > match_buckets(p)) return cudaErrorInvalidValue;
     if (begin >= end) return cudaSuccess;
@@ -127,10 +127,13 @@ cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t ro
         uint32_t const section = begin / keys;
         uint32_t const right = matching_section(section, p.num_section_bits) * keys + begin % keys;
         uint32_t const count = std::min({end - begin, keys / 4, keys - begin % keys});
-        unsigned const groups = (count << p.num_match_target_bits) / 256 + 1;
-        index_targets<<<groups, 256, 0, stream>>>(
-            sorted, row_start, offsets, right, count, p.num_match_target_bits, exact);
-        if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        if (!reuse_targets || count != end - begin) {
+            unsigned const groups = (count << p.num_match_target_bits) / 256 + 1;
+            index_targets<<<groups, 256, 0, stream>>>(
+                sorted, row_start, offsets, right, count, p.num_match_target_bits, exact);
+            if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
+        }
+        reuse_targets = false;
         launch(dim3(blocks, count), offsets, exact, begin, begin + count);
         if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
         begin += count;

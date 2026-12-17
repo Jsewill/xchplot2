@@ -24,6 +24,7 @@ namespace
 {
 constexpr uint64_t runtime_host_bytes = uint64_t(1300) << 20;
 constexpr uint64_t transfer_window_bytes = uint64_t(64) << 20;
+static_assert(transfer_window_bytes <= pos2gpu::resident::page_bytes);
 
 pos2gpu::StreamingTier native_tier(std::string_view name)
 {

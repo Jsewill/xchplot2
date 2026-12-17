@@ -36,6 +36,7 @@ constexpr uint64_t runtime_host_bytes = uint64_t(1300) << 20;
 // Match the production spill engine's aggregate pinned staging allocation.
 // The device drain splits it into alternating windows without growing the budget.
 constexpr uint64_t transfer_window_bytes = pos2gpu::GpuFragmentSink::window_bytes;
+static_assert(transfer_window_bytes <= pos2gpu::resident::page_bytes);
 
 bool locked_host_allocations(sycl::queue const& queue)
 {

@@ -791,17 +791,17 @@ struct ResidentDevice {
         size_t space = prefix;
         launch_t2_match_prepare(cfg.plot_id.data(), p, k, n, counter, scratch, &space, q);
     }
-    uint64_t second(uint64_t* l, uint64_t lo, uint64_t* r, uint32_t* keys, uint64_t ro,
+    void begin_matches() { zero(counter, sizeof(*counter)); }
+    uint64_t match_count() { return read_match_count(q, counter, "resident match count"); }
+    void second(uint64_t* l, uint64_t lo, uint64_t* r, uint32_t* keys, uint64_t ro,
                     uint64_t* meta, uint32_t* mi, uint32_t* x, uint32_t cap, uint32_t first, uint32_t last,
-                    uint32_t left_rows = 0)
+                    uint32_t left_rows = 0, bool reuse_targets = false)
     {
         auto p = make_t2_params(cfg.k, cfg.strength);
         p.left_rows = left_rows;
         p.fine_bits = 0;
-        zero(counter, sizeof(*counter));
         launch_t2_match_section_pair_split_range(cfg.plot_id.data(), p, l, lo, r, keys, ro,
-            meta, mi, x, counter, cap, scratch, first, last, q, targets());
-        return read_match_count(q, counter, "T2 match count");
+            meta, mi, x, counter, cap, scratch, first, last, q, targets(), reuse_targets);
     }
     uint32_t* sort(uint32_t* in, uint32_t* out, uint32_t stride, uint32_t n)
     {
@@ -809,17 +809,15 @@ struct ResidentDevice {
         launch_sort_pairs_u32_u32(targets(), space, in, out, in + stride, out + stride, n, 0, 24, q);
         return out;
     }
-    uint64_t third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
+    void third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
                    uint32_t* keys, uint64_t ro, uint64_t* out, uint32_t cap, uint32_t first, uint32_t last,
-                    uint32_t left_rows = 0)
+                    uint32_t left_rows = 0, bool reuse_targets = false)
     {
         auto p = make_t3_params(cfg.k, cfg.strength);
         p.left_rows = left_rows;
         p.fine_bits = 0;
-        zero(counter, sizeof(*counter));
         launch_t3_match_section_pair_split_range(cfg.plot_id.data(), p, l, lx, lo, r, rx, keys, ro,
-            reinterpret_cast<T3PairingGpu*>(out), counter, cap, scratch, first, last, q, targets());
-        return read_match_count(q, counter, "T3 match count");
+            reinterpret_cast<T3PairingGpu*>(out), counter, cap, scratch, first, last, q, targets(), reuse_targets);
     }
 };
 
@@ -1637,6 +1635,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
         ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
         gpu.bounded_host = tier != StreamingTier::Plain && q.get_device().get_backend() == sycl::backend::level_zero;
+        if (tier == StreamingTier::Minimal && !sink && !scratch.share_writer_slot && acquire_output)
+            buffers.writer.acquire = &acquire_output;
         if (scratch.share_writer_slot) {
             pinned_dst = scratch.shared_output();
             pinned_capacity = cap;
@@ -1644,7 +1644,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
         // A failed stage must still join the previous page's transfer
         // before the scratch or host tables can be released.
-        TileTransfers transfers{q, scratch.tiny_mode};
+        TileTransfers transfers{q, scratch.tiny_mode || buffers.writer.acquire};
         auto const rows = buffers.run(gpu, tier, cfg.strength, scratch.h_meta, keys, x);
         validate_t1_count(rows.first, cfg.k, q);
         sycl_backend::finish_queue(q);
@@ -1655,7 +1655,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         result.t3_count = rows.third;
         auto const handoff = phases.begin("fragment handoff");
         if (!scratch.share_writer_slot && acquire_output) {
-            auto const slot = acquire_output();
+            auto const slot = buffers.writer.acquire ? buffers.writer.slot : acquire_output();
             if (slot.empty()) throw std::runtime_error("empty streaming output slot");
             pinned_dst = slot.data();
             pinned_capacity = slot.size();
@@ -1672,7 +1672,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
             auto* dst = pinned_dst ? pinned_dst : result.t3_fragments_storage.data();
             if (scratch.tiny_mode) {
                 if (dst != buffers.output) std::copy_n(buffers.output, rows.third, dst);
-            } else {
+            } else if (!buffers.writer.acquire) {
                 copy_pinned_fragments(q, dst, buffers.output, rows.third, cfg.k, tier);
             }
             if (pinned_dst) {

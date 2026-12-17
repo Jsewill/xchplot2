@@ -51,10 +51,11 @@ struct FragmentPage {
 POS2_HOST_DEVICE_INLINE constexpr FragmentPage fragment_page(uint32_t pass, bool reused_right)
 {
     if (reused_right && pass >= 16 && pass < 24) {
-        if (pass < 20) return {true, pass - 12};
+        if (pass < 20) return {false, pass + 4};
         return {false, pass + 8};
     }
     if (pass < 28) return {false, pass};
+    if (reused_right) return {false, pass - 12};
     return {true, pass - 28};
 }
 
@@ -99,8 +100,10 @@ struct Storage {
     {
         if (reused_right && (bin < 4 || bin >= 12)) return last_x(pass, bin);
         auto const start = x_start(pass, bin);
-        if (start < aux_words) return x + start;
-        return reinterpret_cast<uint32_t*>(first(3 * capacity / 4)) + (start - aux_words);
+        if (x && start < aux_words) return x + start;
+        // With no separate X column both halves occupy retired A pages.
+        // Resolve the run, not its whole column, across the host boundary.
+        return reinterpret_cast<uint32_t*>(first(capacity / 2 + start / 2));
     }
 
     POS2_HOST_DEVICE_INLINE uint64_t* fragments(uint32_t pass, uint32_t bin) const
@@ -476,9 +479,27 @@ constexpr LeftSlice left_slice(size_t arena, uint32_t stage)
     return {runs, words, words + band * row_words <= available};
 }
 
+// Only a separate pinned batch slot can receive the sorted bands
+// immediately. Shared metadata still has readers until the last band.
+struct BandWriter {
+    std::function<std::span<uint64_t>()> const* acquire = nullptr;
+    std::span<uint64_t> slot{};
+
+    uint64_t* begin(size_t count, uint64_t const* metadata)
+    {
+        if (!acquire) return nullptr;
+        if (!*acquire) throw std::logic_error("missing streaming output provider");
+        slot = (*acquire)();
+        if (!slot.data() || slot.data() == metadata)
+            throw std::logic_error("direct band output needs a separate writer slot");
+        if (slot.size() < count) throw std::runtime_error("streaming output slot too small");
+        return slot.data();
+    }
+};
+
 template<class Device>
 Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
-                    uint64_t* offsets, uint32_t* counts, bool device_b, size_t work_size)
+                    uint64_t* offsets, uint32_t* counts, bool device_b, size_t work_size, BandWriter& writer)
 {
     bool const minimum = work_size == minimum_arena_bytes;
     bool const narrow = work_size < arena_bytes;
@@ -535,6 +556,9 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
         auto* out = reinterpret_cast<uint64_t*>(cols + 4 * band + left_words);
         uint32_t loaded[2] = {16, 16};
         uint32_t last_bin = 16;
+        // The right permutation and its exact target index are shared
+        // across all left slices until a sort or scatter reuses that space.
+        bool indexed = false;
         uint32_t* sorted = nullptr;
         uint64_t* other = nullptr;
         // The narrow layout reuses its scatter page for the next left
@@ -556,9 +580,12 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             if (fold && stage == 1 && order == 24) {
                 // Section 1 of A just lost its second reader. Move the
                 // X-bits there before overwriting the start of B.
-                auto* released = reinterpret_cast<uint32_t*>(data.first(16 * page));
-                gpu.copy(released, data.x, aux_words * sizeof(uint32_t));
-                data.x = released;
+                auto const start = capacity / 2;
+                auto const n = data.device_rows > start ? std::min(data.device_rows - start, capacity / 4) : 0;
+                if (n) gpu.copy(data.first(start), data.x, n * sizeof(uint64_t));
+                if (n < capacity / 4)
+                    gpu.copy(data.first(start + n), data.x + 2 * n, (capacity / 4 - n) * sizeof(uint64_t));
+                data.x = nullptr;
             }
             if (fold && stage == 2 && order == 16) {
                 // After the second T3 step, section 2 has no readers.
@@ -588,6 +615,7 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
                 }
                 gpu.apply(nr, Permute{meta, xs, other, sorted + band});
                 last_bin = bin;
+                indexed = false;
             }
             // T2 has no right X-bits. Its permutation indices can
             // hold both output columns when the window is tight.
@@ -603,7 +631,9 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             if (stage == 2)
                 lx = narrow ? reinterpret_cast<uint32_t*>(left_meta + slice_rows)
                             : work + (4 * slots + slot * 2) * band;
-            uint32_t made = 0;
+            // Each left slice appends into the same bounded page. Check
+            // the combined count once before the scatter can read it.
+            gpu.begin_matches();
             for (uint32_t i = 0; i < 2 * producers; i += runs) {
                 auto const first = i % producers;
                 auto const slice = 2 * half + (i / producers ^ (keep_left && !two_bands ? part % 2 : 0));
@@ -615,16 +645,15 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
                     loaded[slot] = slice;
                 }
                 set_offsets(gpu, offsets, l, bin, nl, nr, keys, sorted);
-                auto const room = page - made;
-                if (!room) throw Overflow("match exceeded its k28 page");
-                uint64_t const n = stage == 1
-                    ? gpu.second(left_meta, nr, other, sorted, 0, out + made, mi + made, x + made,
-                                 room, begin, begin + keys / 4, nl)
-                    : gpu.third(left_meta, lx, nr, other, sorted + band, sorted, 0, out + made,
-                                room, begin, begin + keys / 4, nl);
-                if (n > room) throw Overflow("match exceeded its k28 page");
-                made += n;
+                if (stage == 1)
+                    gpu.second(left_meta, nr, other, sorted, 0, out, mi, x, page, begin, begin + keys / 4, nl, indexed);
+                else
+                    gpu.third(left_meta, lx, nr, other, sorted + band, sorted, 0, out, page,
+                              begin, begin + keys / 4, nl, indexed);
+                indexed = true;
             }
+            auto const made = gpu.match_count();
+            if (made > page) throw Overflow("match exceeded its k28 page");
             totals[stage] += made;
             release_page();
             bool const keep = keep_left && order % 2;
@@ -636,13 +665,15 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             if (stage == 2) {
                 auto* target = data.fragments(pass, 0);
                 bool const in_b = pass >= data.first_device_page;
-                bool const direct = in_b || base < data.device_rows;
+                auto const dst = fragment_page(pass, data.reused_right);
+                bool const direct = in_b || (!dst.in_x && dst.offset * page < data.device_rows);
                 gpu.scatter(made, ScatterWords{direct ? target : dest, nullptr, nullptr, out, bins,
                                                reserve(pass), in_b ? band : rows_per_run});
                 if (!direct) store_page(target, dest);
             } else {
                 // The last match has retired its index. Use it for
                 // keys and X when there is no spare scatter column.
+                if (minimum || resident_t2) indexed = false;
                 auto* low = reinterpret_cast<uint16_t*>(minimum || resident_t2 ? offsets : dest + page);
                 auto* bits = reinterpret_cast<uint32_t*>(low + page);
                 gpu.scatter(made, Scatter{{dest, bits, low}, out, mi, x, bins, rows_per_run, reserve(pass)});
@@ -669,12 +700,13 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
         if (!totals[stage]) throw std::runtime_error("empty k28 match table");
     }
 
-    // Compact the sorted bands into B (retired T2). The writer can
-    // consume the ordered runs directly, without a CPU merge.
+    // B is retired after T2 has been matched. Compact the bands there
+    // unless they can go straight to the writer during the next sort.
     gpu.begin("T3 band sort");
     // The smallest arena has room for three bands. Leave the previous
     // result alone until its download finishes, and sort the next band
     // in two of the remaining buffers. Radix sort may return either one.
+    auto* host_output = device_b ? writer.begin(totals[2], data.a) : data.b;
     auto* input = raw;
     auto* alternate = raw + band;
     auto* previous = raw + 2 * band;
@@ -684,16 +716,16 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
         if (!n) continue;
         gpu.apply(band, LoadWords{layout.read(i), data, 3, input});
         auto* ordered = gpu.sort_words(input, alternate, n, 52);
-        if (device_b) {
+        if (!host_output) {
             gpu.copy(data.b + length, ordered, n * sizeof(uint64_t));
         } else {
-            gpu.download_band(data.b + length, ordered, n * sizeof(uint64_t));
+            gpu.download_band(host_output + length, ordered, n * sizeof(uint64_t));
             if (ordered == input) std::swap(input, previous);
             else std::swap(alternate, previous);
         }
         length += n;
     }
-    if (!device_b) gpu.finish_download();
+    if (host_output) gpu.finish_download();
     gpu.end();
     if (length != totals[2]) throw std::runtime_error("incomplete k28 fragment bands");
     return {totals[0], totals[1], totals[2]};
@@ -715,6 +747,7 @@ struct Buffers {
     uint64_t* device_meta = nullptr;
     uint32_t device_rows;
     bool reuse_xbits;
+    BandWriter writer;
 
     template<class Allocate>
     Buffers(StreamingTier tier, int strength, Workspace w, uint64_t* host_output, Allocate allocate)
@@ -726,7 +759,7 @@ struct Buffers {
             throw std::logic_error("invalid k28 band window");
         if (device_key_count % band || (w.device_words > aux_words && !w.device_xbits()))
             throw std::logic_error("invalid k28 key window");
-        if (w.device_meta_pages && (w.device_meta_pages > producers / 2 || !reuse_xbits ||
+        if (w.device_meta_pages && (w.device_meta_pages > max_device_meta_pages || !reuse_xbits ||
             w.device_words != aux_words || whole_table(tier) || tier == StreamingTier::Minimal))
             throw std::logic_error("invalid k28 metadata window");
         if (index_size < band_index_bytes(resident_index_prefix(strength) + counters_offset, work_size))
@@ -769,7 +802,7 @@ struct Buffers {
         Storage data{meta, output, reinterpret_cast<uint16_t*>(short_keys),
                      reinterpret_cast<uint16_t*>(keys), device_key_count, bits, device_meta, device_rows};
         return banded_match(gpu, data, work, 1u << strength, offsets, counts,
-                            tier == StreamingTier::Minimal, work_size);
+                            tier == StreamingTier::Minimal, work_size, writer);
     }
 };
 

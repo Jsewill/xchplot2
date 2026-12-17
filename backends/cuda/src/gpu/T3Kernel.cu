@@ -133,7 +133,7 @@ cudaError_t match_t3_rows(
     uint32_t bucket_begin,
     uint32_t bucket_end,
     int64_t meta_l_index_bias, int64_t meta_r_index_bias,
-    cudaStream_t stream)
+    cudaStream_t stream, bool reuse_targets = false)
 {
     if (!plot_id_bytes || !d_meta_l_slice || !d_xbits_l_slice || !d_meta_r_slice ||
         !d_xbits_r_slice || !d_mi_r_slice || !d_out_pairings || !d_out_count ||
@@ -152,7 +152,7 @@ cudaError_t match_t3_rows(
                 (1u << params.num_match_target_bits) - 1, params.num_match_key_bits,
                 d_out_pairings,
                 reinterpret_cast<unsigned long long*>(d_out_count), capacity, first, last);
-        });
+        }, reuse_targets);
 }
 
 } // namespace
@@ -231,12 +231,12 @@ cudaError_t launch_t3_match_section_pair_split_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream)
+    cudaStream_t stream, bool reuse_targets)
 {
     return match_t3_rows(plot_id_bytes, params, d_meta_l_slice, d_xbits_l_slice, section_l_row_start,
                          d_meta_r_slice, d_xbits_r_slice, d_mi_r_slice, section_r_row_start,
                          d_out_pairings, d_out_count, capacity, d_temp_storage,
-                         bucket_begin, bucket_end, 0, 0, stream);
+                         bucket_begin, bucket_end, 0, 0, stream, reuse_targets);
 }
 
 cudaError_t launch_t3_match(

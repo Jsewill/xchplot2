@@ -168,7 +168,7 @@ cudaError_t launch_t2_match_section_pair_split_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream)
+    cudaStream_t stream, bool reuse_targets)
 {
     if (!plot_id_bytes || !d_meta_l_slice || !d_meta_r_slice || !d_mi_r_slice ||
         !d_out_meta || !d_out_mi || !d_out_xbits || !d_out_count) return cudaErrorInvalidValue;
@@ -184,7 +184,7 @@ cudaError_t launch_t2_match_section_pair_split_range(
                 (1u << params.num_match_target_bits) - 1, params.num_match_key_bits,
                 params.k, params.k / 2, d_out_meta, d_out_mi, d_out_xbits,
                 reinterpret_cast<unsigned long long*>(d_out_count), capacity, first, last);
-        });
+        }, reuse_targets);
 }
 
 cudaError_t launch_t2_match(

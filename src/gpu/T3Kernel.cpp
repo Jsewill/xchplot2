@@ -201,7 +201,7 @@ void launch_t3_match_section_pair_split_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets)
+    sycl::queue& q, uint32_t* d_targets, bool reuse_targets)
 {
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
     if (!d_temp_storage)                throw std::invalid_argument("invalid argument to launch wrapper");
@@ -237,7 +237,7 @@ void launch_t3_match_section_pair_split_range(
         d_out_pairings, d_out_count,
         capacity, d.l_count_max,
         bucket_begin, bucket_end,
-        q, d_targets);
+        q, d_targets, reuse_targets);
 }
 
 void launch_t3_match(

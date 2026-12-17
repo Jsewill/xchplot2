@@ -73,7 +73,8 @@ void check_resident_match()
         for (unsigned pass = 0; pass < producers; ++pass) {
             auto const dst = fragment_page(pass, reuse);
             assert(dst.offset < (dst.in_x ? 8u : 32u));
-            auto const slot = dst.offset + (dst.in_x ? (reuse ? 16 : 32) : 0);
+            assert(!dst.in_x || !reuse);
+            auto const slot = dst.offset + (dst.in_x ? 32 : 0);
             assert(!used[slot]);
             used[slot] = true;
             if (pass < 16) assert(slot < 16);
@@ -127,6 +128,30 @@ void check_resident_match()
     provider = [&] { return std::span(&row, 1); };
     reject_slot(nullptr);
     reject_slot(&row);
+
+    // Direct band output must leave the still-live input alone.
+    assert(!BandWriter{}.begin(1, &row));
+    uint64_t output = 0;
+    provider = {};
+    BandWriter direct{&provider};
+    try {
+        direct.begin(1, &row);
+        assert(false && "accepted an empty writer provider");
+    } catch (std::logic_error const&) {}
+    provider = [&] { return std::span(&row, 1); };
+    try {
+        direct.begin(1, &row);
+        assert(false && "accepted a metadata alias for direct output");
+    } catch (std::logic_error const&) {}
+    provider = [&] { return std::span(&output, 1); };
+    try {
+        direct.begin(2, &row);
+        assert(false && "accepted a short direct writer slot");
+    } catch (std::runtime_error const&) {}
+    size_t claims = 0;
+    provider = [&] { ++claims; return std::span(&output, 1); };
+    assert(direct.begin(1, &row) == &output);
+    assert(direct.slot.data() == &output && claims == 1);
 
     // Retain identical keys with different metadata and X-bits. Force
     // the last row out of its producer's run and into another producer.
@@ -371,7 +396,7 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         damaged.device_meta_pages = 1;
         invalid(damaged);
         damaged.reuse_xbits = true;
-        damaged.device_meta_pages = producers / 2 + 1;
+        damaged.device_meta_pages = max_device_meta_pages + 1;
         invalid(damaged);
 
         // A wide window fits without device keys. To save the
@@ -424,10 +449,10 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         assert(thresholds.size() == 17 && thresholds.front() == room && thresholds.back() == small.peak + margin);
 
         if (tier != StreamingTier::Minimal) {
-            // A retains two X slices in its last half. The first half
-            // can be split only at page boundaries. Check each exact
-            // grant and the profile immediately below it.
-            for (unsigned pages = 1; pages <= producers / 2; ++pages) {
+            // Every X-bit run and every scatter must stay within one
+            // allocation, even when A is split partway through either X
+            // slice. Check each exact grant and the byte below it.
+            for (unsigned pages = 1; pages <= max_device_meta_pages; ++pages) {
                 auto const available = room + pages * page_bytes;
                 auto const budget = before - 2 * one - pages * page_bytes;
                 auto const placed = limited(available, budget);
@@ -444,8 +469,12 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
                     for (uint32_t bin = 0; bin < 16; ++bin) {
                         auto const start = first_meta_start(pass, bin);
                         assert(start + rows_per_run <= parts.device_rows || start >= parts.device_rows);
+                        auto const x = x_start(pass, bin);
+                        assert(x % 2 == 0);
+                        auto const row = capacity / 2 + x / 2;
+                        assert(row + rows_per_run / 2 <= parts.device_rows || row >= parts.device_rows);
                         auto const dst = fragment_page(pass, true);
-                        assert((pass < pages) == (!dst.in_x && dst.offset < pages));
+                        assert(!dst.in_x && dst.offset < producers);
                     }
             }
         }

@@ -63,6 +63,8 @@ constexpr uint32_t producers = 32;
 constexpr uint32_t band_offsets = producers * 16 + 1;
 constexpr uint32_t page = capacity / producers;
 constexpr size_t page_bytes = page * sizeof(uint64_t);
+// Keep one contiguous host page for the group writer's transfer window.
+constexpr uint32_t max_device_meta_pages = producers - 1;
 constexpr uint32_t rows_per_run = page / 16;
 
 // Peak at T3 right-side sort. Six band-sized columns for the left,
@@ -190,7 +192,7 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
     // resource, trade a smaller device window for another host array.
     bool const minimize = preference == Preference::MinimumHost;
     // Tiny and Pinned always keep B contiguous for the writer. Once
-    // the short keys fit, A can lend its first half to the device.
+    // the short keys fit, A can lend whole pages to the device.
     constexpr auto key_bytes = aux_words * sizeof(uint32_t);
     bool const split_meta = minimize && tier != StreamingTier::Minimal && required_saving > key_bytes;
     auto best = layout(minimum_arena_bytes, 0);
@@ -207,9 +209,9 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
             auto const free = available - margin - candidate.peak;
             if (w.device_keys()) {
                 if (!split_meta) return candidate;
-                // The second half of A must hold the two X-bit slices.
+                // Both the X-bit runs and fragment scatters fit within a page.
                 auto const pages = 1 + (required_saving - key_bytes - 1) / page_bytes;
-                w.device_meta_pages = std::min<uint64_t>({producers / 2, pages, free / page_bytes});
+                w.device_meta_pages = std::min<uint64_t>({max_device_meta_pages, pages, free / page_bytes});
             } else {
                 // A run or scatter page must not straddle allocations.
                 w.device_words = (free / (key_band_words * sizeof(uint32_t))) * key_band_words;
@@ -233,7 +235,7 @@ resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t 
                               uint64_t required_saving = UINT64_MAX);
 
 // Preserve the preferred layout when possible. Reuse the retired X
-// column first, then move enough key bands to meet the host grant.
+// column first, then move key bands and metadata to meet the host grant.
 // Workers must advertise the device floor of that same layout.
 template<class Select, class Peak>
 resident::Plan host_streaming_plan(StreamingTier tier, uint64_t host_budget, Select select, Peak peak)
