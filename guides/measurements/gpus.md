@@ -4,6 +4,142 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 17 k28 plotting with less memory
+
+**For a shared GPU**, leave `--tier auto` on and set
+[`--max-vram`](../hardware.md#memory-requirements) if you need to reserve
+memory for other applications. Under the tight limits below, Compact,
+Minimal and Tiny took **17–39% less time per member**. With
+enough VRAM for Pool, the RTX 4090 took about one second per member
+on both builds.
+
+The first three tables show **seconds per published member before → after**.
+The earlier build already included the [December 16 packed matcher](#december-16-packed-k28-matching).
+Each pair ran twice in opposite order on Linux at k28, strength 2.
+Each `bench` average covers ten measured plots, five after one warmup in
+each run. One GPU generated the members with CPU plotting off and one
+output slot. Times include compression and writing a separate file for
+each member to RAM, with disk spill disabled.
+[How to compare two runs](../verify-and-bench.md#compare-two-runs)
+
+### Tight VRAM and host RAM limits
+
+| GPU | Backend | Compact | Minimal | Tiny |
+|---|---|---:|---:|---:|
+| RTX 4090 | Native CUDA | 1.89 → 1.41 | 2.56 → 1.82 | 3.36 → 2.44 |
+| RTX 4090 | SYCL | 1.95 → 1.45 | 2.81 → 1.84 | 3.31 → 2.48 |
+| RTX 3070 | Native CUDA | 4.80 → 3.81 | 5.61 → 4.21 | 6.47 → 4.91 |
+| RTX 3070 | SYCL | 5.07 → 3.91 | 7.03 → 4.27 | 7.26 → 4.99 |
+| RX 6700 XT | SYCL | 5.05 → 4.20 | 6.14 → 4.45 | 6.73 → 5.30 |
+
+Host RAM limits were 4 GiB for Compact, 6 GiB for Minimal and 8 GiB for
+Tiny. The respective VRAM limits were 4,690, 3,175 and 1,100 MiB on SYCL
+and 4,850, 3,300 and 1,200 MiB on native CUDA. They include each backend's
+default VRAM buffer.
+
+On the RTX 3070 with native CUDA, Compact spent 1.01 seconds per
+member waiting for the writer to release its buffer. The GPU can now
+start the next member while the writer finishes. The measured wait
+fell below 1 ms. This matters most when only one output buffer fits.
+
+### More room for staging
+
+| GPU | Backend | Compact at 5,700 MiB | Minimal at 4,140 MiB | Tiny at 1,800 MiB |
+|---|---|---:|---:|---:|
+| RTX 4090 | Native CUDA | 2.09 → 1.37 | 2.81 → 1.56 | 3.50 → 2.02 |
+| RTX 4090 | SYCL | 2.11 → 1.42 | 2.64 → 1.61 | 3.58 → 2.02 |
+| RTX 3070 | Native CUDA | 4.59 → 3.81 | 5.48 → 3.88 | 6.77 → 4.32 |
+| RTX 3070 | SYCL | 4.67 → 3.90 | 5.37 → 4.04 | 6.82 → 4.38 |
+| RX 6700 XT | SYCL | 5.06 → 4.20 | 5.70 → 4.32 | 8.15 → 4.66 |
+
+These runs left host RAM on automatic. Each column forces a specific
+tier to measure its change at the same VRAM limit. At 5,700 MiB an
+automatic job can also choose Pool.
+
+### Automatic tier selection
+
+Every run below selected Pool. The first comparison limited VRAM to
+5,480 MiB on SYCL and 5,600 MiB on native CUDA. The second let xchplot2
+use available VRAM. Host RAM was automatic in both.
+
+| GPU | Backend | VRAM limited | No VRAM limit |
+|---|---|---:|---:|
+| RTX 4090 | Native CUDA | 1.11 → 1.11 | 1.023 → 1.026 |
+| RTX 4090 | SYCL | 1.18 → 1.17 | 0.994 → 0.996 |
+| RTX 3070 | Native CUDA | 3.50 → 3.50 | 3.396 → 3.401 |
+| RTX 3070 | SYCL | 3.81 → 3.63 | 3.463 → 3.465 |
+| RX 6700 XT | SYCL | 4.27 → 4.23 | 3.761 → 3.764 |
+
+### Time to publish a plot group
+
+These `batch` runs include generating every member, assembling one
+`.gplot` file and publishing it to RAM. Compare the two builds within
+a row. The machines ran different group sizes. Each time averages two
+complete jobs, with the order reversed on the second pair.
+
+| GPU | Backend | Members | Host limit | Seconds per group | Seconds per member |
+|---|---|---:|---:|---:|---:|
+| RTX 4090 | Native CUDA | 2 | 10 GiB | 9.45 → 5.04 | 4.72 → 2.52 |
+| RX 6700 XT | SYCL | 4 | 12 GiB | 29.46 → 24.48 | 7.37 → 6.12 |
+| RTX 3070 | SYCL | 10 | 17 GiB | 68.55 → 50.47 | 6.86 → 5.05 |
+
+All three used Minimal, a 4,140 MiB VRAM limit and compact member
+storage. The first two jobs allowed up to two members per batch.
+The ten-member job left batching on automatic.
+
+- The RTX 4090 fit two members in RAM together, up from one. The RTX
+  3070 fit all ten, up from nine. Both avoided a second assembly pass.
+- The Radeon processed two members at a time on both builds. Its peak
+  process memory fell from 7.67 to 6.10 GiB.
+
+The files matched byte for byte within each row and passed CPU proof
+checks. Disk and network destinations also depend on their write speeds.
+
+### Minimum tested VRAM budgets
+
+These separate runs used the updated build, one excluded warmup and
+five measured plots. Times are seconds per published member.
+
+| GPU | Backend | Tiny | Minimal | Pinned |
+|---|---|---:|---:|---:|
+| RTX 4090 | Native CUDA | 2.96 | 2.19 | — |
+| RTX 4090 | SYCL | 3.01 | 2.20 | 3.01 |
+| RTX 3070 | Native CUDA | 5.25 | 4.56 | — |
+| RTX 3070 | SYCL | 5.33 | 4.61 | 5.34 |
+| RX 6700 XT | SYCL | 5.59 | 4.87 | 5.59 |
+
+The VRAM limits were 588 MiB for Tiny and Pinned and 2,668 MiB for
+Minimal on SYCL. Native CUDA used 716 MiB for Tiny and 2,796 MiB for
+Minimal. The host limits were 8 GiB for Tiny and Pinned and 5 GiB for
+Minimal.
+
+### Trading VRAM for host RAM
+
+When RAM is scarce, Tiny and Pinned can move metadata to the GPU.
+These columns use **different** VRAM limits. Each averages
+five measured Tiny plots after one warmup.
+
+| GPU | Backend | 4,576 MiB host limit | 3,601 MiB host limit |
+|---|---|---:|---:|
+| RTX 4090 | Native CUDA | 2.69 | 2.23 |
+| RTX 4090 | SYCL | 2.75 | 2.28 |
+| RTX 3070 | Native CUDA | 5.06 | 4.61 |
+| RTX 3070 | SYCL | 5.20 | 4.76 |
+| RX 6700 XT | SYCL | 5.42 | 5.01 |
+
+For the smaller host budget we gave the GPU another 975 MiB. The VRAM
+limit went from 2,148 to 3,123 MiB on SYCL and from 2,276 to 3,251 MiB
+on native CUDA. A separate group worker test needed a host reservation
+of 3,573 MiB when it moved 31 metadata pages to the GPU. With the
+standard Tiny layout it needed 6,628 MiB. Both layouts let the group
+assembler read the output table directly.
+
+These are software limits tested on larger cards. Allow extra space for
+the driver, runtime and display. The host budget guides admission. Total
+process memory can be higher. The Arc B580 is absent from these comparisons
+because the baseline encountered GPU resets. See the
+[GPU memory guide](../development/gpu-memory.md) for the layout choices.
+
 ## December 16 packed k28 matching
 
 A smaller working set let automatic selection use Pool where the previous

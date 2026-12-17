@@ -32,6 +32,11 @@ the unused byte above the 56-bit metadata and the final 16 in a separate
 column. Keep the X-bits in aligned 32-bit words. This lets the GPU
 reconstruct exact keys, including duplicate keys with distinct values.
 
+For T3, each section reads four runs. The host writes their addresses and
+starting offsets once per section, reusing the retired T2 counters.
+GPU threads share that descriptor. The sort workspace and the exact
+match index end before it on both backends.
+
 Compact stages one section at a time. On CUDA and HIP it reads the
 mapped keys to count and distribute rows, then sorts each bucket in a
 retired tile on the GPU. If a bucket would overflow the tile, the input
@@ -44,7 +49,17 @@ Split a table into 16 bands. Each of 32 producers writes a run in each
 band. The left side of a match can be read directly. The right side needs
 only its own band sorted. The last stage sorts fragments within each band
 and joins the bands in key order, eliminating a separate merge. Minimal
-keeps one table in VRAM. Tiny and Pinned keep both working tables in RAM.
+keeps one table in VRAM. Tiny and Pinned keep the output table in host
+RAM and can split the other table between RAM and VRAM.
+
+After each table, the host sums the lengths of its 512 runs. It sends the
+513 resulting offsets to the GPU once. Every loader uses the same offsets
+to skip unused rows, even when it reads only part of a band.
+
+Minimal writes the last half of the fragments directly into retired
+sections of the second table. If X-bits still occupy a section, only the
+last quarter goes directly to the GPU. Each bin stays within its own band.
+The final sort packs rows from the front without overwriting a later bin.
 
 The worker selects a window in units of 65 MiB. It keeps that allocation
 for the member, even if another process releases memory. In T1 the GPU
@@ -57,8 +72,16 @@ column can save another read over PCIe.
 | 7 | T2 reads a full band and T3 reads half. T2 stores output in the retired permutation indices. |
 | 8 | T3 reads a full band. T2 can keep the last left slice when the right band changes. |
 | 10 | T1 keeps the full left section. T2 can keep one left half and T3 one band across right-side sorts. |
-| 13 | T2 and T3 keep a left half while processing its right bands. |
+| 13 | Minimal keeps both left halves in T2. Tiny and Pinned save the right input’s X values for the next T1 section. All three keep one left half in T3. |
 | 19 | Both left halves stay in VRAM. Neither input needs a second load. |
+
+With 13 columns, Minimal borrows both output pages of a T2 band to sort
+its right input once. The permutation frees both pages before the first
+scatter. T2 reuses the match index for the scatter keys and X values
+until the next match rebuilds the index. When the right input and its
+index are intact, CUDA and HIP can reuse the index for the next left
+slice. All slices share one bounded output page. The host checks its row
+count before scattering the results.
 
 The T2 keys replace T1 keys after their last read. Half of the X-bits fit
 in retired metadata. The remaining X-bits and short keys can each use
@@ -67,11 +90,23 @@ the producer can move the X-bits between retired sections instead.
 This saves 520 MiB of host RAM at the cost of two transfers. The VRAM
 reservation stays the same.
 
-A batch, grouped job or compute worker checks how much RAM remains after
-reserving the caller's buffers. A worker uses the same layout when it
-advertises and accepts work. A replot review and the corresponding
-migration both use the smaller workspace. A worker recovering from a GPU
-failure also probes with that layout.
+A batch, group producer or compute worker subtracts the caller's buffers
+from its RAM allowance. Spare VRAM below the next sorting window can
+hold short keys in 32.5 MiB bands, up to 520 MiB. If host RAM still
+runs short after reusing the X-bits, the plotter tests smaller windows.
+It keeps the widest one that covers the shortfall.
+
+Tiny and Pinned can then move the beginning of the first metadata table
+to VRAM in 65 MiB pages. Every run stays within one allocation, including
+the X-bits in the last 16 pages. At least one page stays in RAM so the
+group writer can borrow its 64 MiB transfer window. The second table
+stays contiguous for the writer. With unequal tables the producer waits
+for the writer before partitioning the next member's input into that
+second table.
+
+Workers advertise the VRAM needed for the selected layout and check
+the grant again when accepting work. Replot review, migration and GPU
+recovery use the same calculation.
 
 A bounded reserve holds rows that exceed one run's capacity. Other runs
 in the same bin can take those rows. If the bin or reserve is exhausted,
@@ -88,16 +123,15 @@ It waits before reusing the shared table. Compression releases the slot
 after its final read. The job counts a member as durable only after the
 writer finishes publishing it.
 
-With separate pinned output slots, Tiny and Pinned can hand the sorted
-table to the writer and take an empty slot for the next member. A group
-producer can lend a finished host table to one reader at a time. It
-cannot reuse the table until the reader releases it. Both paths keep
-the sorted fragments in place. A pageable writer uses a bounded transfer
-window instead.
+With a separate pinned output slot, Minimal can copy each sorted band
+to the writer while the GPU sorts the next band. Tiny and Pinned can
+hand the sorted table to the writer and take an empty slot for the
+next member. A group producer can lend a finished host table to one
+reader at a time. It waits for the reader to release the table before
+reusing it. A pageable writer uses a bounded transfer window.
 
-Tiny and Pinned can download a finished band while the GPU sorts the
-next one. The writer waits for the last transfer. If generation fails,
-the plotter waits for pending transfers before releasing their buffers.
+The writer waits for the last transfer. If generation fails, the
+plotter waits for pending transfers before releasing their buffers.
 
 When a worker streams a member in tiles, the packed Compact, Minimal,
 Tiny and Pinned layouts reuse the first metadata table as the transfer
@@ -105,7 +139,7 @@ window. An isolated worker writes directly into a shared result buffer.
 Its RAM grant includes that buffer once, the worker's own peak and the
 small header used to hand over the result.
 
-See the [measurements with VRAM caps](../measurements/gpus.md#december-16-packed-k28-matching)
+See the [measurements with VRAM caps](../measurements/gpus.md#december-17-k28-plotting-with-less-memory)
 and [memory requirements](../hardware.md#memory-requirements).
 
 ### Regular layouts

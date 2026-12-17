@@ -244,7 +244,7 @@ The pool reuses table storage across stages. Its minimum depends on the
 GPU backend, sort workspace and plot strength. When the usual seven
 columns do not fit, a k28 pool can use five. With more room, the wider
 layout can overlap work and use extra matching buffers.
-[Timings with a VRAM limit](measurements/gpus.md#december-16-packed-k28-matching)
+[Timings with a VRAM limit](measurements/gpus.md#december-17-k28-plotting-with-less-memory)
 
 At k28, Pool, Plain and Compact on discrete Intel (Level Zero) and AMD
 (HIP) GPUs can keep an extra 1,040 MiB column in VRAM to sort related
@@ -342,14 +342,22 @@ your OS, other applications and group assembly.
 |---|---:|
 | Compact | 2,080 MiB |
 | Minimal | 2,080–3,120 MiB |
-| Tiny or Pinned | 4,160–5,200 MiB |
+| Tiny or Pinned | 2,145–5,200 MiB |
 
-These tables must stay accessible to the GPU. The worker also needs RAM
-for compression, output and other buffers. When possible, the group
-assembler reads directly from a finished table, saving 2,080 MiB per GPU
-worker. If RAM is tight, Minimal, Tiny and Pinned can reuse another
-520 MiB at the cost of two extra transfers. Both choices are automatic.
-Freeing VRAM can also let the worker keep more data on the GPU.
+The lower end of each range needs more free VRAM. Allow extra host RAM
+for compression, output and other buffers. The group assembler can read
+a finished table directly, saving a separate 2,080 MiB output buffer.
+
+The plotter uses spare VRAM for keys in 32.5 MiB steps. If host RAM
+is tight, it can reuse space in the working tables and sort fewer rows
+at a time. Tiny and Pinned can also move up to 31 pages of metadata to
+VRAM, 65 MiB each. These choices are automatic. Smaller sorting windows
+can slow plotting, so leave the limits on automatic unless you need to
+reserve memory for other work.
+
+If a job stops at your host RAM limit, the message shows the shortfall
+and suggests a new `--max-host-ram` value. Check that the machine has
+enough free memory before raising the limit.
 [How the layouts work](development/gpu-memory.md)
 
 **Regular layouts.** The spill options below apply when the wider
@@ -379,8 +387,11 @@ working set. If the remaining working set still does not fit, it refuses the plo
 | Spill all tables the selected tier supports | `--max-host-ram min` |
 | Keep automatic plotting in RAM | `--no-auto-spill` |
 
-A numeric `--max-host-ram` applies to the whole work queue. Native CPU workers
-share that budget with GPU workers. The persistent GPU pool can use fewer
+A numeric `--max-host-ram` sets the memory budget for the whole work
+queue. CPU and GPU workers share it. Leave some headroom. The driver,
+runtime and file buffers can make process memory exceed the estimate.
+
+The persistent GPU pool can use fewer
 drain buffers, and streaming GPU tiers can also spill tables.
 With `--max-host-ram min`, the work queue uses one plotting worker. If a
 GPU's tier cannot use the selected scratch directory, the queue can use the

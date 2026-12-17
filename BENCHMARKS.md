@@ -2,26 +2,39 @@
 
 <a name="benchmarks"></a>
 
-**December 13, 2026** · k28 · strength 2 · Linux · RAM output
+**k28 · strength 2 · Linux · RAM output · seconds per completed plot**
 
-These are steady-state **seconds per completed plot**. Lower is faster.
-Each single-worker run measured ten plots after one warmup. For a farm
-`fill`, compare **seconds per newly published member** instead. That
-includes transfer, group assembly and the wait for the destination drive.
-See the [December 15 grouped plotting results](guides/measurements/gpus.md#december-15-grouped-plotting)
-for ten-member comparisons and multi-group `fill` timings.
-
-For GPUs sharing memory with other applications, see the
-[December 16 tests with VRAM limits](guides/measurements/gpus.md#december-16-packed-k28-matching).
-Those tests compare two builds under the same limit. The table below
-shows performance without a user-imposed limit.
+Lower is faster. For a farm `fill`, compare **seconds per newly published
+member**. That includes group assembly, transfers and the wait for the
+destination drive. See [timings through group publication](guides/measurements/gpus.md#time-to-publish-a-plot-group)
+and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting).
 
 ## Single-GPU plotting
 
-The table uses the latest runs from the December 13 development builds, including
-warm-cache repeats. Automatic selection chose Pool on every GPU.
-Leave `--tier auto` on and set `--max-vram` if another application needs
-GPU memory. Pinned is available only in the SYCL build.
+### December 17, 2026
+
+Start with the default, `--tier auto`. It selected Pool on all three GPUs without a VRAM
+limit. The other columns show how fast each GPU plotted when we forced
+a lower-memory tier and limited VRAM with `--max-vram`.
+
+| GPU | Build | Auto | Compact at 5,700 MiB | Minimal at 4,140 MiB | Tiny at 1,800 MiB |
+|---|---|---:|---:|---:|---:|
+| RTX 4090 | Native CUDA | 1.026 | 1.372 | 1.559 | 2.020 |
+| RTX 4090 | SYCL | 0.996 | 1.423 | 1.606 | 2.025 |
+| RTX 3070 | Native CUDA | 3.401 | 3.809 | 3.880 | 4.322 |
+| RTX 3070 | SYCL | 3.465 | 3.902 | 4.043 | 4.384 |
+| RX 6700 XT | SYCL | 3.764 | 4.199 | 4.325 | 4.664 |
+
+Each number averages two runs of five plots after one warmup per run.
+One GPU wrote one file per plot with one output slot, CPU plotting off
+and host RAM on automatic. See [before and after timings](guides/measurements/gpus.md#december-17-k28-plotting-with-less-memory)
+for tighter limits, Pinned and the trade between host RAM and VRAM.
+
+### December 13, 2026
+
+This earlier comparison measured ten plots after one warmup in each
+run, with no VRAM limit. Automatic selection chose Pool on every GPU.
+Pinned is available only in the SYCL build.
 
 | GPU | Build | Auto (Pool) | Plain | Compact | Minimal | Tiny | Pinned |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -33,9 +46,10 @@ GPU memory. Pinned is available only in the SYCL build.
 | Arc B580 | SYCL | 4.419 | 4.628 | 5.351 | 7.439 | 10.074 | 10.077 |
 
 The **RTX 4090** averaged **0.956 s/plot** with native CUDA in the
-final sweep. Its fastest earlier ten-plot run averaged **0.951 s/plot**.
-SYCL was faster on Minimal on both NVIDIA cards. The faster build
-depends on the available memory and tier.
+December 13 sweep. Its fastest earlier ten-plot run averaged **0.951 s/plot**.
+On that date, SYCL was faster on Minimal on both NVIDIA cards. In the
+December 17 test with a 4,140 MiB limit, native CUDA was faster on both.
+Use the same build and memory limits when comparing devices.
 
 ### Fastest runs and later comparisons
 
@@ -43,7 +57,7 @@ These are complete ten-plot averages from the same day. They show how
 much individual runs can vary across development builds. The fastest
 single interval in a run is never used as the average.
 
-| GPU | Build | Tier | Best observed (s/plot) | Latest comparison (s/plot) |
+| GPU | Build | Tier | Best observed (s/plot) | Later on December 13 (s/plot) |
 |---|---|---|---:|---:|
 | RTX 4090 | Native CUDA | Pool | 0.951 | 0.956 |
 | RTX 4090 | Native CUDA | Plain | 1.164 | 1.165 |
@@ -158,6 +172,7 @@ The archived build that originally reached **1.633 s/plot** and a later developm
 
 ### GPU plotting measurements
 
+- [Plotting with less memory](guides/measurements/gpus.md#december-17-k28-plotting-with-less-memory)
 - [Ten-plot GPU tier benchmarks at k28 strength 2](guides/measurements/gpus.md#ten-plot-gpu-tier-benchmarks-at-k28-strength-2)
 - [Choosing GPU output buffers with 14 GiB of host RAM](guides/measurements/gpus.md#rtx-4090-with-a-14-gib-host-ram-limit)
 - [Matching time by GPU at k28 strength 2](guides/measurements/gpus.md#matching-time-by-gpu-at-k28-strength-2)
