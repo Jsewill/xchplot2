@@ -68,7 +68,8 @@ __global__ void project_rows(uint64_t const* rows, uint32_t* out, uint32_t count
 } // namespace
 
 cudaError_t launch_indexed_k28_sort(void* scratch, size_t& bytes, uint32_t* keys, uint64_t* rows,
-                                    uint32_t* host_keys, uint32_t count, bool& sorted, cudaStream_t stream)
+                                    uint32_t* host_keys, uint32_t count, bool& sorted, cudaStream_t stream,
+                                    std::span<uint64_t> alternate)
 {
     sorted = false;
     if (count < 2) {
@@ -105,10 +106,12 @@ cudaError_t launch_indexed_k28_sort(void* scratch, size_t& bytes, uint32_t* keys
     if (err != cudaSuccess) return err;
     if ((err = cudaStreamSynchronize(stream)) != cudaSuccess) return err;
     starts.back() = count;
-    // Each bucket needs an alternate packed row per entry. The old key
-    // column holds count / 2 such rows. Check before consuming any input.
+    // Check before consuming any input. The sort size query above
+    // accounts for at most half the table even with a larger alternate.
+    if (alternate.empty()) alternate = {reinterpret_cast<uint64_t*>(keys), count / 2};
+    auto const limit = std::min<size_t>(count / 2, alternate.size());
     for (unsigned i = 0; i < radix_bins; ++i)
-        if (starts[i + 1] - starts[i] > count / 2) return cudaSuccess;
+        if (starts[i + 1] - starts[i] > limit) return cudaSuccess;
 
     high_scatter<<<tiles, radix_threads, 0, stream>>>(keys, count, offsets, rows);
     if ((err = cudaGetLastError()) != cudaSuccess) return err;
@@ -116,7 +119,7 @@ cudaError_t launch_indexed_k28_sort(void* scratch, size_t& bytes, uint32_t* keys
         auto const len = starts[i + 1] - starts[i];
         if (len < 2) continue;
         auto* dest = rows + starts[i];
-        cub::DoubleBuffer<uint64_t> bucket(dest, reinterpret_cast<uint64_t*>(keys));
+        cub::DoubleBuffer<uint64_t> bucket(dest, alternate.data());
         size_t available = temp_bytes;
         err = cub::DeviceRadixSort::SortKeys(scratch, available, bucket, len, 0, radix_shift, stream);
         if (err != cudaSuccess) return err;

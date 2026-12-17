@@ -35,7 +35,7 @@ void launch_sort_keys_u64_cub(
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
     int begin_bit, int end_bit,
-    sycl::queue& q);
+    sycl::queue& q, uint64_t** selected);
 
 void launch_sort_pairs_u32_u64_cub(
     void* d_temp_storage,
@@ -134,7 +134,7 @@ static void sort_keys_u64(
         launch_sort_keys_u64_cub(
             d_temp_storage, temp_bytes,
             keys_in, keys_out,
-            count, begin_bit, end_bit, q);
+            count, begin_bit, end_bit, q, selected);
         return;
     }
 #endif
@@ -157,7 +157,7 @@ void launch_sort_fragment_buffers(
     uint64_t*& spare, uint64_t*& sorted, uint64_t count,
     int end_bit, sycl::queue& q)
 {
-    auto* selected = sorted; // CUB always writes the requested output.
+    auto* selected = sorted;
     sort_keys_u64(d_temp_storage, temp_bytes, spare, sorted, count, 0, end_bit, q, &selected, nullptr);
     if (selected == spare) std::swap(spare, sorted);
 }

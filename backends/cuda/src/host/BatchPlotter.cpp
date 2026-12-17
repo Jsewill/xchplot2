@@ -1940,6 +1940,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     auto& scratch = workspace->scratch();
                     item.result = run_gpu_pipeline_streaming(cfg, scratch, [&] {
                         auto const next = acquire_slot();
+                        if (!share_writer_slot && scratch.packed_workspace && scratch.tiny_mode)
+                            workspace->exchange_sorted_table(stream_pinned[next]);
                         return std::span<uint64_t>(share_writer_slot ? scratch.shared_output()
                                                                     : stream_pinned[next].get(), stream_pinned_cap);
                     });

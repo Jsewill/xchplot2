@@ -55,14 +55,20 @@ public:
     T* get() const noexcept { return ptr_.get(); }
 };
 
-// Per-producer scratch. The batch writer and grouped consumer own their output
-// windows separately, so neither can overwrite a borrowed output on reuse.
+// Per-producer scratch. A packed producer can lend a retired table
+// or exchange it with an equally sized, idle writer allocation.
 class NativeStreamingWorkspace {
 public:
     NativeStreamingWorkspace(int k, int strength, StreamingTier tier,
                              HostRamSpillPlan const& spill, std::uint64_t device_limit,
                              bool quiet = true, pos2gpu::resident::Workspace packed_workspace = {});
     StreamingPinnedScratch& scratch() noexcept { return scratch_; }
+
+    void exchange_sorted_table(NativePinnedBuffer<std::uint64_t>& slot) noexcept
+    {
+        std::swap(stage_meta_, slot);
+        scratch_.h_stage_meta = stage_meta_.get();
+    }
 
 private:
     NativePinnedBuffer<std::uint64_t> meta_, stage_meta_;

@@ -25,9 +25,9 @@ Plan choose_gpu_drain_layout(Inputs const& in, uint64_t temp_space, unsigned tab
     // Keep the lowest reachable peak when a grant cannot be met. Among plans
     // that fit, prefer measured completion time. Until there are measurements
     // avoid spilling working tables just to get another output slot.
-    using Score = std::tuple<uint64_t, bool, double, double, uint64_t, int, uint64_t>;
+    using Score = std::tuple<uint64_t, bool, double, double, uint64_t, bool, int, uint64_t>;
     Score best_score{UINT64_MAX, true, std::numeric_limits<double>::infinity(),
-                     std::numeric_limits<double>::infinity(), UINT64_MAX, 0, UINT64_MAX};
+                     std::numeric_limits<double>::infinity(), UINT64_MAX, true, 0, UINT64_MAX};
     for (unsigned mask = 0; mask < (1u << tables); ++mask) {
         for (int slots = fewest; slots <= most; ++slots) {
             Plan plan{};
@@ -52,7 +52,8 @@ Plan choose_gpu_drain_layout(Inputs const& in, uint64_t temp_space, unsigned tab
                 plan.reclaimable - std::min(plan.reclaimable, available_for_mapping) : 0;
             bool const evicts_pages = paging != 0;
             Score const score{excess, evicts_pages, in.budget ? seconds : 0,
-                in.budget ? traffic : -double(plan.released_bytes), paging, in.budget ? -slots : slots,
+                in.budget ? traffic : -double(plan.released_bytes), paging,
+                in.prefer_shared_output && !plan.share_writer_slot, in.budget ? -slots : slots,
                 plan.spilled_bytes};
             if (score < best_score) { best_score = score; best = plan; }
         }

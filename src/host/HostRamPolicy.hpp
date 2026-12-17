@@ -81,6 +81,9 @@ struct HostRamSpillInputs {
 
     // The packed matcher accesses every live table from device kernels.
     bool resident_tables = false;
+    // A shared slot also bypasses the pageable writer's transfer window.
+    uint64_t writer_window_bytes = 0;
+    bool prefer_shared_output = false;
 };
 
 struct HostRamSpillPlan {

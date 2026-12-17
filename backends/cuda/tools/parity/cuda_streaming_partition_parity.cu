@@ -49,7 +49,7 @@ bool host_buckets(unsigned lanes, unsigned bits, uint32_t count, bool skewed, bo
     return true;
 }
 
-bool indexed(uint32_t count, bool skewed, bool park_keys)
+bool indexed(uint32_t count, bool skewed, bool park_keys, bool mapped = false)
 {
     std::mt19937 random(17);
     std::vector<uint32_t> keys(count), order(count), parked(count), result(count);
@@ -63,17 +63,30 @@ bool indexed(uint32_t count, bool skewed, bool park_keys)
     bool sorted = false;
     CHECK(pos2gpu::launch_indexed_k28_sort(nullptr, bytes, nullptr, nullptr, nullptr, count, sorted));
     if (count < 2) return !sorted && !bytes;
-    CHECK(cudaMalloc(&input, count * sizeof(uint32_t)));
+    uint64_t* alternate = nullptr;
+    if (mapped) {
+        CHECK(cudaMallocHost(&input, count * sizeof(uint32_t)));
+        CHECK(cudaMalloc(&alternate, (count / 8) * sizeof(uint64_t)));
+    } else {
+        CHECK(cudaMalloc(&input, count * sizeof(uint32_t)));
+    }
     CHECK(cudaMalloc(&rows, count * sizeof(uint64_t)));
     CHECK(cudaMalloc(&scratch, bytes));
-    CHECK(cudaMemcpy(input, keys.data(), count * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(input, keys.data(), count * sizeof(uint32_t), cudaMemcpyDefault));
     auto short_bytes = bytes - 1;
     bool ok = pos2gpu::launch_indexed_k28_sort(scratch, short_bytes, input, rows, nullptr, count, sorted)
         == cudaErrorInvalidValue;
+    std::span<uint64_t> tile;
+    if (mapped) {
+        tile = {alternate, count / 8};
+        CHECK(pos2gpu::launch_indexed_k28_sort(scratch, bytes, input, rows, nullptr,
+                                               count, sorted, nullptr, tile.first(1)));
+        ok &= !sorted;
+    }
     CHECK(pos2gpu::launch_indexed_k28_sort(scratch, bytes, input, rows, park_keys ? parked.data() : nullptr,
-                                            count, sorted));
+                                            count, sorted, nullptr, tile));
     if (skewed || park_keys) {
-        CHECK(cudaMemcpy(result.data(), input, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(result.data(), input, count * sizeof(uint32_t), cudaMemcpyDefault));
         if (skewed) ok &= !sorted && result == keys;
         else {
             ok &= sorted && result == order;
@@ -88,7 +101,13 @@ bool indexed(uint32_t count, bool skewed, bool park_keys)
     }
     CHECK(cudaFree(scratch));
     CHECK(cudaFree(rows));
-    CHECK(cudaFree(input));
+    if (mapped) {
+        ok &= std::equal(keys.begin(), keys.end(), input);
+        CHECK(cudaFreeHost(input));
+        CHECK(cudaFree(alternate));
+    } else {
+        CHECK(cudaFree(input));
+    }
     return ok;
 }
 
@@ -113,6 +132,10 @@ int main()
                 return 1;
             }
         }
+    }
+    if (!indexed(131083, false, false, true) || !indexed(4097, true, false, true)) {
+        std::fprintf(stderr, "indexed sort mismatch using a mapped key column\n");
+        return 1;
     }
     std::puts("Streaming partitions match stable CPU row order");
 }

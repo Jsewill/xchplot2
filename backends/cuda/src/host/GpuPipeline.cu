@@ -837,11 +837,11 @@ struct ResidentDevice {
         validate_t1_count(count, cfg.k);
         return count;
     }
-    bool indexed(uint32_t* k, uint64_t* b, uint64_t n)
+    bool indexed(uint32_t* k, uint64_t* b, uint64_t n, std::span<uint64_t> alternate = {})
     {
         size_t space = bytes;
         bool sorted = false;
-        CHECK(launch_indexed_k28_sort(scratch, space, k, b, nullptr, n, sorted, stream));
+        CHECK(launch_indexed_k28_sort(scratch, space, k, b, nullptr, n, sorted, stream, alternate));
         return sorted;
     }
     void prepare(uint32_t* k, uint64_t n)

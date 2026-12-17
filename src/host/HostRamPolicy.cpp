@@ -111,7 +111,7 @@ HostRamSpillPlan plan_host_ram_spill(HostRamSpillInputs const& in, uint64_t temp
             if (mask & (1u << routes.size())) {
                 if (plan.pinned_slots != 1 || plan.tables.h_t1_meta) return false;
                 plan.share_writer_slot = true;
-                plan.released_bytes += full;
+                plan.released_bytes += full + in.writer_window_bytes;
             }
             return true;
         });

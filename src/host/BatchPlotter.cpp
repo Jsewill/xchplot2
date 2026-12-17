@@ -1300,6 +1300,11 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
         inputs.resident_tables = true;
         inputs.host_required = streaming_plain_host_bytes(k) + writer_window + resident::staging_bytes(tier, packed);
         inputs.shared_t3 = inputs.tier_tiny;
+        inputs.writer_window_bytes = writer_window;
+        // The HIP pageable path copies every fragment a second time.
+        // Prefer a retired registered table when timings do not decide.
+        inputs.prefer_shared_output = writer_window &&
+            sycl_backend::queue().get_device().get_backend() == sycl::backend::hip;
     } else if (inputs.tier_tiled_gather && k == 28 &&
         sycl_backend::supports_host_partition(sycl_backend::queue().get_device(), k)) {
         // Minimal borrows T3 for the temporary and merged keys and
@@ -2529,6 +2534,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 } else {
                     item.result = run_gpu_pipeline_streaming(cfg, stream_scratch, [&] {
                         auto const next = acquire_slot();
+                        // The final sorted table and a free registered
+                        // output slot have the same size and allocator.
+                        if (!stream_scratch.share_writer_slot && stream_scratch.packed_workspace && stream_scratch.tiny_mode)
+                            std::swap(stream_scratch.h_t2_meta, stream_pinned[next]);
                         return std::span<uint64_t>(stream_scratch.share_writer_slot
                             ? stream_scratch.shared_output() : stream_pinned[next], stream_pinned_cap);
                     });

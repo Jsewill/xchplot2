@@ -48,12 +48,13 @@ void cub_sort_pairs_u32_u32(
     uint64_t count,
     int begin_bit, int end_bit);
 
+// A caller owning both buffers can take the selected one directly.
 void cub_sort_keys_u64(
     void* d_temp_storage,
     size_t& temp_bytes,
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
-    int begin_bit, int end_bit);
+    int begin_bit, int end_bit, uint64_t** selected);
 
 // CUB radix sort of (uint32 key, uint64 value) pairs. Same contract
 // as cub_sort_pairs_u32_u32 except for the value width.

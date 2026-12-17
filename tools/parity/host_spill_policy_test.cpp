@@ -131,6 +131,21 @@ void test_tier_gating()
           "packed minimal: one writer can share retired metadata");
     --shared.budget;
     check(!pos2gpu::plan_host_ram_spill(shared).meets_budget, "packed minimal: one byte below the shared floor");
+    auto windowed = shared;
+    windowed.writer_window_bytes = 32u << 20;
+    windowed.host_required += windowed.writer_window_bytes;
+    windowed.prefer_shared_output = true;
+    windowed.budget = windowed.host_required;
+    windowed.pending = 10;
+    auto const direct = pos2gpu::plan_host_ram_spill(windowed);
+    check(direct.share_writer_slot && direct.pinned_slots == 1 && direct.resident == single.resident,
+          "packed: prefer the shared table and release the pageable window");
+    windowed.forced_slots = true;
+    windowed.pinned_slots = 2;
+    auto const forced = pos2gpu::plan_host_ram_spill(windowed);
+    check(!forced.share_writer_slot && forced.pinned_slots == 2 &&
+          forced.resident == reuse.resident + kTable8 + windowed.writer_window_bytes,
+          "packed: explicit multi-slot writers still include the transfer window");
     shared.pinned_slots = 2;
     shared.forced_slots = true;
     auto const separate = pos2gpu::plan_host_ram_spill(shared);

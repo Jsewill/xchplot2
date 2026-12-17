@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <span>
 
 #include <sycl/sycl.hpp>
 
@@ -80,8 +81,10 @@ bool supports_indexed_match_sort(sycl::device const& device);
 // On success, rows contain (original index << 32) | key. The input
 // column doubles as aligned sort workspace. A false return leaves it
 // intact for the tiled fallback. Use the u32 pair sort's scratch size.
+// Supply a device alternate for mapped keys to avoid sorting on the host.
 bool try_sort_indexed_k28_sycl(void* storage, size_t bytes, uint32_t* keys,
-                               uint64_t* rows, uint64_t count, sycl::queue& q);
+                               uint64_t* rows, uint64_t count, sycl::queue& q,
+                               std::span<uint64_t> alternate = {});
 
 void launch_sort_match_columns_sycl(
     void* d_temp_storage, size_t& temp_bytes,

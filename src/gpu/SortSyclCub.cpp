@@ -49,13 +49,13 @@ void launch_sort_keys_u64_cub(
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
     int begin_bit, int end_bit,
-    sycl::queue& q)
+    sycl::queue& q, uint64_t** selected)
 {
     if (d_temp_storage != nullptr) {
         q.wait();
     }
     cub_sort_keys_u64(d_temp_storage, temp_bytes,
-        keys_in, keys_out, count, begin_bit, end_bit);
+        keys_in, keys_out, count, begin_bit, end_bit, selected);
 }
 
 void launch_sort_pairs_u32_u64_cub(

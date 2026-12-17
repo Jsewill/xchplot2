@@ -77,7 +77,11 @@ private:
 
 // Only grouped generation can use the pool. Keep the streaming choices
 // identical for per-device overrides, benchmarks and the command interface.
+#ifdef XCHPLOT2_NATIVE_CUDA
+inline constexpr std::string_view gpu_tier_names = "pool plain compact minimal tiny auto";
+#else
 inline constexpr std::string_view gpu_tier_names = "pool plain compact minimal tiny pinned auto";
+#endif
 inline constexpr auto streaming_tier_names = gpu_tier_names.substr(std::string_view("pool ").size());
 
 inline constexpr bool valid_gpu_tier(std::string_view tier)
@@ -121,6 +125,7 @@ struct GpuProducerPreflight
     uint64_t borrowed_host_bytes = 0, owning_host_bytes = 0;
     uint64_t device_bytes = 0;
     std::string physical_identity;
+    // Native CUDA includes all match scratch in device_bytes.
     uint64_t match_bytes = 0, staged_match_bytes = 0;
 };
 
@@ -177,8 +182,8 @@ public:
     // the returned vector. Count other resident members separately. Outside
     // generation, count retained_host_bytes() alongside every resident member.
     uint64_t host_generation_peak_bytes() const;
-    // Same generation peak without an owning output copy. The borrowed span
-    // is already included in the producer's retained host buffers.
+    // Same generation peak without an owning output copy. A packed
+    // streaming producer can lend its retired metadata table directly.
     uint64_t host_borrowed_generation_peak_bytes() const;
     // Bounded output transfer; count the consumer's compact destination
     // separately. Existing host-sort scratch remains in the tier estimate.

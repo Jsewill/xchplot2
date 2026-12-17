@@ -22,6 +22,12 @@ void check_resident_match()
     using namespace pos2gpu;
     using namespace pos2gpu::resident;
     static_assert(staging_bytes(StreamingTier::Plain) == 0);
+    constexpr Workspace packed{256, arena_bytes};
+    static_assert(!Workspace{}.can_lend_output(StreamingTier::Minimal));
+    static_assert(!packed.can_lend_output(StreamingTier::Plain));
+    static_assert(packed.can_lend_output(StreamingTier::Compact));
+    static_assert(packed.can_lend_output(StreamingTier::Minimal));
+    static_assert(packed.can_lend_output(StreamingTier::Tiny));
     static_assert(staging_bytes(StreamingTier::Compact) == sizeof(uint64_t) * size_t{capacity});
     static_assert(aux_words * sizeof(uint32_t) == capacity * sizeof(uint16_t));
     static_assert(staging_bytes(StreamingTier::Minimal) == 12 * size_t{capacity});

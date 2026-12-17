@@ -255,16 +255,18 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
         if (t1 > cap) throw std::runtime_error("T1 overflow");
     }
     gpu.begin("T1 sort");
-    // Compact parks its key column in mapped RAM. Radix passes should
-    // still operate on device memory, so borrow half of the metadata
-    // allocation and restore it before the permutation.
-    auto* radix = cache ? reinterpret_cast<uint32_t*>(a) : k;
-    if (cache) {
-        gpu.copy(backup, a, cap * sizeof(uint32_t));
-        gpu.copy(radix, k, t1 * sizeof(uint32_t));
+    // Compact can read mapped keys twice (histogram and scatter), then
+    // keep all low-bit radix passes on the GPU in the retired T1 tile.
+    // If a bin is too large, the input is intact for the full-column path.
+    if (!cache || !gpu.indexed(k, b, t1, {reinterpret_cast<uint64_t*>(cache), section / 2})) {
+        auto* radix = cache ? reinterpret_cast<uint32_t*>(a) : k;
+        if (cache) {
+            gpu.copy(backup, a, cap * sizeof(uint32_t));
+            gpu.copy(radix, k, t1 * sizeof(uint32_t));
+        }
+        if (!gpu.indexed(radix, b, t1)) throw Overflow("T1 index does not fit the retired key column");
+        if (cache) gpu.copy(a, backup, cap * sizeof(uint32_t));
     }
-    if (!gpu.indexed(radix, b, t1)) throw Overflow("T1 index does not fit the retired key column");
-    if (cache) gpu.copy(a, backup, cap * sizeof(uint32_t));
     gpu.apply(t1, GatherFirst{b, a, k});
     gpu.prepare(k, t1);
     std::vector<uint64_t> coarse(4 * keys + 1);

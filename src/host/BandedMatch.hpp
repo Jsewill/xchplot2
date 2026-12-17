@@ -315,6 +315,7 @@ uint64_t first_bands(Device& gpu, Storage data, uint64_t* raw, uint64_t* offsets
         gpu.apply(2 * band, LoadWords{map, data, 0, dst});
         return map.starts[2 * producers];
     };
+    bool waiting = true;
     uint64_t total = 0;
     for (uint32_t step = 0; step < 4; ++step) {
         auto const l = cycle[step], r = cycle[step + 1];
@@ -344,6 +345,12 @@ uint64_t first_bands(Device& gpu, Storage data, uint64_t* raw, uint64_t* offsets
                     auto const producer = 2 * bin + half;
                     gpu.scatter(n, Scatter{{dest, nullptr, low}, out + start, keys + start, nullptr,
                                 counts + producer * 16, rows_per_run, extra + producer * 16 * extra_per_run});
+                    // Until the first scatter is staged the GPU needs
+                    // only Xs and its own arena, never the writer's table.
+                    if (waiting) {
+                        gpu.writer.wait();
+                        waiting = false;
+                    }
                     gpu.apply(page, StoreFirst{data, dest, low, producer});
                 };
                 if (narrow) {
@@ -378,7 +385,6 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
         gpu.copy(data.b + pass * page, staged, page * sizeof(uint64_t));
     }
     layout.finish(gpu, counts, extra, data, 0);
-    gpu.writer.wait();
 
     // With no independent X column, the first half of the X-bits can
     // start in right section 0 of B. It is the last T2 section produced.

@@ -334,7 +334,9 @@ For boundary tests and the limits of software caps, see
 
 **Packed k28 layouts.** Leave the tier on automatic. More free VRAM lets
 xchplot2 keep more of the working tables on the GPU and transfer less data.
-With a tight RAM limit, a batch can also reuse a table for output.
+With a tight RAM limit, a batch can reuse a table for output. When the
+group assembler reads directly from that table, it saves 2,080 MiB per
+GPU worker. Both choices are automatic.
 
 | Tier | Working tables in host RAM |
 |---|---:|

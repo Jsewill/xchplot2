@@ -168,7 +168,7 @@ bool share_tiny_tables(int k, sycl::queue const& queue)
     return k == 28 && pos2gpu::sycl_backend::supports_host_partition(queue.get_device(), k);
 }
 
-uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capacity, sycl::queue const& queue, pos2gpu::resident::Workspace packed)
+uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capacity, sycl::queue const& queue, pos2gpu::resident::Workspace packed, bool tiled = false)
 {
     uint64_t baseline;
     if (tier == "pool" || tier == "plain") baseline = pos2gpu::streaming_plain_host_bytes(k);
@@ -185,9 +185,13 @@ uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capaci
         baseline = pos2gpu::streaming_tiny_host_bytes(k, strength);
         if (share_tiny_tables(k, queue)) baseline -= pos2gpu::streaming_table_reuse_bytes(capacity, true);
     }
-    // A group producer owns one output at most. Keep the tier's working
-    // tables and writer allowance when removing the two batch-only slots.
-    return pos2gpu::host_bytes_with_drain_slots(baseline, capacity, pos2gpu::GpuBufferPool::kNumPinnedBuffers, 1);
+    // A tiled consumer normally uses just the transfer window. A lease
+    // on a packed host table also removes the last batch output slot.
+    bool const lend = packed && packed.can_lend_output(stream_tier(tier));
+    bool const window_only = tiled && (tier == "plain" || tier == "compact" ||
+        tier == "minimal" || share_tiny_tables(k, queue));
+    return pos2gpu::host_bytes_with_drain_slots(baseline, capacity, pos2gpu::GpuBufferPool::kNumPinnedBuffers,
+                                               lend || window_only ? 0 : 1);
 }
 bool packed_window_fits(int k, uint64_t capacity, uint64_t window)
 {
@@ -565,7 +569,7 @@ struct GpuProducer::Impl
         return result;
     }
 
-    pos2gpu::StreamingPinnedScratch scratch(bool full_output = true)
+    pos2gpu::StreamingPinnedScratch scratch(bool full_output)
     {
         if (full_output && !output) output.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
         pos2gpu::StreamingPinnedScratch result{};
@@ -617,6 +621,11 @@ struct GpuProducer::Impl
         // All host tables remain in RAM. Device match scratch is bounded by
         // the production grant above; an insufficient grant falls back in-place.
         return result;
+    }
+
+    bool can_lend_output() const
+    {
+        return packed_workspace && packed_workspace.can_lend_output(stream_tier(selected));
     }
 
     uint64_t output_bytes() const
@@ -775,6 +784,7 @@ bool GpuProducer::use_lower_streaming_tier(uint64_t available)
     pos2gpu::sycl_backend::set_twophase_budget(*p.queue, scratch);
     p.check_backend_result();
     p.selected = tier;
+    if (p.can_lend_output()) p.release_full_output();
     p.base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
     p.twophase_budget_bytes = scratch;
     return true;
@@ -788,7 +798,8 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
 {
     auto const retained = impl_->retained() -
         (impl_->transfer ? impl_->transfer_capacity() * sizeof(uint64_t) : 0);
-    auto const planned = retained + (impl_->output_bytes() ? 0 : impl_->capacity * sizeof(uint64_t));
+    bool const need_output = !impl_->output_bytes() && !impl_->can_lend_output();
+    auto const planned = retained + (need_output ? impl_->capacity * sizeof(uint64_t) : 0);
     if (impl_->pool)
     {
         // run_pipeline borrows only pinned slot zero here. The production
@@ -796,7 +807,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
         // the grow engine accounts for its own buffers separately.
         return planned;
     }
-    // Include the complete single-output tier model as well as any larger retained allocation.
+    // Include all working tables, even before the first allocation.
     return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue, impl_->packed_workspace), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
@@ -806,12 +817,7 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
-    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue, impl_->packed_workspace);
-    // Plain and Compact leave the final sort on the GPU. The tiled tiers
-    // hand off their resident T3 table. Neither needs a raw writer slot.
-    if (impl_->selected == "plain" || impl_->selected == "compact" || impl_->selected == "minimal" ||
-        share_tiny_tables(impl_->k, *impl_->queue))
-        peak -= impl_->capacity * sizeof(uint64_t);
+    auto const peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->capacity, *impl_->queue, impl_->packed_workspace, true);
     return std::max(peak, retained) + window;
 }
 uint64_t GpuProducer::retained_host_bytes() const { return impl_->retained(); }
@@ -904,8 +910,13 @@ GpuProducer::BorrowedFragments GpuProducer::generate_borrowed(std::array<uint8_t
         result = pos2gpu::run_gpu_pipeline(config, *impl_->pool, 0);
     else
     {
-        auto const scratch = impl_->scratch();
-        result = pos2gpu::run_gpu_pipeline_streaming(config, impl_->output.get(), impl_->capacity, scratch);
+        // The lease excludes new generation until the reader is done.
+        // Tiny already sorts into this table.
+        bool const lend = impl_->can_lend_output();
+        auto const scratch = impl_->scratch(!lend);
+        auto* output = lend ? scratch.shared_output() : impl_->output.get();
+        if (!output) throw std::logic_error("GPU producer has no host output table");
+        result = pos2gpu::run_gpu_pipeline_streaming(config, output, impl_->capacity, scratch);
     }
     impl_->check_backend_result();
     auto const fragments = result.fragments();

@@ -657,7 +657,7 @@ void sort_tiles(void* storage, size_t& temp_bytes,
 // overwriting the input, so even a single very hot key can fall back.
 template<class Tile>
 bool sort_indexed_k28(void* storage, size_t bytes, uint32_t* keys, uint64_t* rows,
-                      uint64_t count, sycl::queue& q)
+                      uint64_t count, sycl::queue& q, std::span<uint64_t> alternate)
 {
     constexpr unsigned buckets = 16;
     constexpr int low_bits = 24;
@@ -673,19 +673,19 @@ bool sort_indexed_k28(void* storage, size_t bytes, uint32_t* keys, uint64_t* row
     std::array<uint32_t, buckets + 1> starts{};
     q.memcpy(starts.data(), hist, buckets * sizeof(uint32_t)).wait_and_throw();
     starts[buckets] = static_cast<uint32_t>(count);
+    if (alternate.empty()) alternate = {reinterpret_cast<uint64_t*>(keys), count / 2};
     for (unsigned i = 0; i < buckets; ++i)
-        if (starts[i + 1] - starts[i] > count / 2) return false;
+        if (starts[i + 1] - starts[i] > alternate.size()) return false;
 
-    // Attach row numbers during the stable scatter. The old key column
-    // now holds up to count/2 packed rows for each low-bit sort.
+    // Attach row numbers during the stable scatter. Only this pass and
+    // the histogram need to read the original keys.
     uint32_t* unused = nullptr;
     scatter_ranked_bands<Tile, false, true>(q, keys, unused, nullptr, rows, unused, nullptr,
                                             offsets, count, tiles, low_bits, buckets - 1);
-    auto* alternate = reinterpret_cast<uint64_t*>(keys);
     for (unsigned i = 0; i < buckets; ++i) {
         auto const length = starts[i + 1] - starts[i];
         if (length < 2) continue;
-        sort_tiles<Tile, false>(storage, bytes, rows + starts[i], alternate, unused, unused,
+        sort_tiles<Tile, false>(storage, bytes, rows + starts[i], alternate.data(), unused, unused,
                                 length, 0, low_bits, q, true, nullptr, nullptr, /*in_place=*/true);
     }
     return true;
@@ -725,7 +725,8 @@ void sort_radix(void* storage, size_t& temp_bytes,
 } // namespace
 
 bool try_sort_indexed_k28_sycl(void* storage, size_t bytes, uint32_t* keys,
-                               uint64_t* rows, uint64_t count, sycl::queue& q)
+                               uint64_t* rows, uint64_t count, sycl::queue& q,
+                               std::span<uint64_t> alternate)
 {
     if (!count) return true;
     auto const device = q.get_device();
@@ -733,10 +734,10 @@ bool try_sort_indexed_k28_sycl(void* storage, size_t bytes, uint32_t* keys,
         reinterpret_cast<uintptr_t>(keys) % alignof(uint64_t) != 0) return false;
     if (supports_wide_tile(device)) {
         if (coalesce_wide_tile(device))
-            return sort_indexed_k28<CoalescedTile>(storage, bytes, keys, rows, count, q);
-        return sort_indexed_k28<WideTile>(storage, bytes, keys, rows, count, q);
+            return sort_indexed_k28<CoalescedTile>(storage, bytes, keys, rows, count, q, alternate);
+        return sort_indexed_k28<WideTile>(storage, bytes, keys, rows, count, q, alternate);
     }
-    return sort_indexed_k28<StandardTile>(storage, bytes, keys, rows, count, q);
+    return sort_indexed_k28<StandardTile>(storage, bytes, keys, rows, count, q, alternate);
 }
 
 void launch_sort_pairs_u32_u32_sycl(

@@ -99,7 +99,7 @@ void cub_sort_keys_u64(
     size_t& temp_bytes,
     uint64_t* keys_in, uint64_t* keys_out,
     uint64_t count,
-    int begin_bit, int end_bit)
+    int begin_bit, int end_bit, uint64_t** selected)
 {
     if (d_temp_storage == nullptr) {
         cub::DoubleBuffer<uint64_t> d_keys(keys_in, keys_out);
@@ -118,7 +118,9 @@ void cub_sort_keys_u64(
         static_cast<int>(count), begin_bit, end_bit, /*stream=*/nullptr),
         "SortKeys");
 
-    if (d_keys.Current() != keys_out) {
+    if (selected) {
+        *selected = d_keys.Current();
+    } else if (d_keys.Current() != keys_out) {
         cuda_check_or_throw(cudaMemcpyAsync(keys_out, d_keys.Current(),
             count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, nullptr),
             "memcpy keys_out");

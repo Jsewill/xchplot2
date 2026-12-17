@@ -94,6 +94,9 @@ struct Workspace {
     bool reuse_xbits = false;
 
     constexpr explicit operator bool() const { return index != 0; }
+    // A synchronous producer may lend the final table until the caller
+    // releases its lease. Plain has no host table to lend.
+    constexpr bool can_lend_output(StreamingTier tier) const { return index && tier != StreamingTier::Plain; }
     constexpr bool device_keys() const { return device_arrays >= 1; }
     constexpr bool device_xbits() const { return device_arrays >= 2; }
     constexpr bool host_xbits() const { return !device_xbits() && !reuse_xbits; }

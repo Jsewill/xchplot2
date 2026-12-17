@@ -63,7 +63,7 @@ bool run_merge(uint32_t left, uint32_t right)
     return ok;
 }
 
-bool run_indexed(uint32_t count, bool skewed)
+bool run_indexed(uint32_t count, bool skewed, bool mapped = false)
 {
     auto& q = pos2gpu::sycl_backend::queue();
     std::vector<uint32_t> keys(count);
@@ -77,26 +77,37 @@ bool run_indexed(uint32_t count, bool skewed)
     std::stable_sort(reference.begin(), reference.end(), [](uint64_t a, uint64_t b) {
         return uint32_t(a) < uint32_t(b);
     });
-    auto* input = sycl::malloc_device<uint32_t>(count, q);
+    auto* input = mapped ? sycl::malloc_host<uint32_t>(count, q) : sycl::malloc_device<uint32_t>(count, q);
     auto* output = sycl::malloc_device<uint64_t>(count, q);
     size_t bytes = 0;
     pos2gpu::launch_sort_pairs_u32_u32(nullptr, bytes, nullptr, nullptr, nullptr, nullptr, count, 0, 28, q);
     auto* scratch = sycl::malloc_device<unsigned char>(bytes, q);
     q.memcpy(input, keys.data(), count * sizeof(uint32_t)).wait_and_throw();
-    bool const sorted = pos2gpu::try_sort_indexed_k28_sycl(scratch, bytes, input, output, count, q);
-    bool ok = sorted != skewed;
+    std::span<uint64_t> alternate;
+    bool ok = true;
+    if (mapped) {
+        // Six occupied bins. A tile sized for eight must decline before
+        // the retry with room for the largest bin, including its tail.
+        auto const size = (count + 5) / 6;
+        alternate = {sycl::malloc_device<uint64_t>(size, q), size};
+        ok &= !pos2gpu::try_sort_indexed_k28_sycl(scratch, bytes, input, output, count, q, alternate.first(count / 8));
+    }
+    bool const sorted = pos2gpu::try_sort_indexed_k28_sycl(scratch, bytes, input, output, count, q, alternate);
+    ok &= sorted != skewed;
     if (sorted) {
         q.memcpy(rows.data(), output, count * sizeof(uint64_t)).wait_and_throw();
         ok &= rows == reference;
-    } else {
+    }
+    if (mapped || !sorted) {
         std::vector<uint32_t> preserved(count);
         q.memcpy(preserved.data(), input, count * sizeof(uint32_t)).wait_and_throw();
         ok &= preserved == keys;
     }
+    if (mapped) sycl::free(alternate.data(), q);
     sycl::free(scratch, q);
     sycl::free(output, q);
     sycl::free(input, q);
-    std::printf("%s  k28 indexed sort count=%u skewed=%d\n", ok ? "PASS" : "FAIL", count, skewed);
+    std::printf("%s  k28 indexed sort count=%u skewed=%d mapped=%d\n", ok ? "PASS" : "FAIL", count, skewed, mapped);
     return ok;
 }
 
@@ -403,6 +414,10 @@ int main(int argc, char** argv)
     if (pos2gpu::supports_indexed_match_sort(q.get_device())) {
         all_pass &= run_indexed(131073, false);
         all_pass &= run_indexed(4097, true);
+        if (q.get_device().get_backend() != sycl::backend::level_zero) {
+            all_pass &= run_indexed(131073, false, true);
+            all_pass &= run_indexed(4097, true, true);
+        }
     }
     for (auto [left, right] : {std::pair{0u, 0u}, {0u, 2053u}, {1031u, 0u},
                                {9u, 3113u}, {1768u, 1875u}})

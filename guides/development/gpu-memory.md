@@ -31,8 +31,12 @@ The high four bits of a key determine its bin. Store the next eight in
 the unused byte above the 56-bit metadata and the final 16 in a separate
 column. Keep the X-bits in aligned 32-bit words. This lets the GPU
 reconstruct exact keys, including duplicate keys with distinct values.
-Compact stages a section at a time and temporarily borrows part of the
-metadata allocation for the first radix sort.
+
+Compact stages one section at a time. On CUDA and HIP it reads the
+mapped keys to count and distribute rows, then sorts each bucket in a
+retired tile on the GPU. If a bucket would overflow the tile, the input
+is still intact. The sorter can borrow half the metadata allocation for
+a full key column and restore the metadata before the next stage.
 
 ### Minimal, Tiny and Pinned
 
@@ -67,6 +71,13 @@ the CPU compresses that member, the GPU can start generating the next one.
 It waits before reusing the shared table. Compression releases the slot
 after its final read. The job counts a member as durable only after the
 writer finishes publishing it.
+
+With separate pinned output slots, Tiny and Pinned can hand the sorted
+table to the writer and take an empty slot for the next member. A group
+producer can lend a finished host table to one reader at a time. It
+cannot reuse the table until the reader releases it. Both paths keep
+the sorted fragments in place. A pageable writer uses a bounded transfer
+window instead.
 
 See the [measurements with VRAM caps](../measurements/gpus.md#december-16-packed-k28-matching)
 and [memory requirements](../hardware.md#memory-requirements).
