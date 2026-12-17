@@ -923,6 +923,13 @@ uint64_t fragment_bound(PlotGroupParams const& group)
     return product(pos2gpu::cpu::member_bound(group.get_k()), sizeof(uint64_t));
 }
 
+uint64_t member_storage_bound(Arguments const& args, Identity const& identity)
+{
+    uint64_t const raw = fragment_bound(identity.params);
+    return args.member_storage == "compact" ? group_grow::Member::compact_bytes(
+        uint8_t(identity.params.get_k()), size_t(raw / sizeof(uint64_t))) : raw;
+}
+
 struct RawPlan
 {
     struct Chunk { uint64_t offset, bytes, count; };
@@ -2512,6 +2519,13 @@ struct Backend
             options.member_overlap = args.generation_overlap && args.member_storage == "compact";
             options.preserve_match_scratch = args.generation_overlap_auto;
             options.compact_transfer = args.member_storage == "compact";
+            // A raw lease needs no destination copy. Compact results
+            // and explicitly overlapped raw members own their buffers.
+            bool const owned = options.compact_transfer || (generation_overlap && !args.generation_overlap_auto);
+            auto const output = input || !owned ? 0 : member_storage_bound(args, identity);
+            auto room = args.max_ram - std::min(args.max_ram, fixed);
+            if (auto live = available_host_bytes()) room = std::min(room, *live);
+            options.host_workspace_budget = args.migration_stage ? 0 : room - std::min(room, output);
             gpu = std::make_unique<group_grow::GpuProducer>(identity.params.get_k(),
                 identity.params.get_strength(), options);
             auto const available = available_host_bytes();
@@ -5923,13 +5937,6 @@ std::optional<AutomaticSelection> automatic_selection(Construction const& engine
                     sum(sum(producer.fixed - incoming_metadata, other_retained), std::max(generation, held)))) / storage}), false};
     }
     return best;
-}
-
-uint64_t member_storage_bound(Arguments const& args, Identity const& identity)
-{
-    uint64_t const raw = fragment_bound(identity.params);
-    return args.member_storage == "compact" ? group_grow::Member::compact_bytes(
-        uint8_t(identity.params.get_k()), size_t(raw / sizeof(uint64_t))) : raw;
 }
 
 uint16_t external_batch_size(ExternalBatchHistory& history,
@@ -15589,6 +15596,9 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
             return graph.names.contains(identity) && graph.find(identity) == reviewed;
         });
         group_grow::GpuProducerOptions options; options.device_id = int(effective.device); options.tier = effective.tier;
+        // Keep the reviewed and live migration on the same workspace.
+        // The review budgets the destination and engine separately below.
+        options.host_workspace_budget = 0;
         options.max_vram_bytes = native.max_gpu_bytes; options.host_threads = unsigned(effective.workers ? effective.workers : native.max_cpu_threads);
         options.member_overlap = effective.generation_overlap && effective.member_storage == "compact";
         options.preserve_match_scratch = effective.generation_overlap_auto; options.compact_transfer = effective.member_storage == "compact";

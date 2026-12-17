@@ -62,8 +62,16 @@ column can save another read over PCIe.
 
 The T2 keys replace T1 keys after their last read. Half of the X-bits fit
 in retired metadata. The remaining X-bits and short keys can each use
-520 MiB of spare VRAM to reduce host traffic. A batch short of host RAM can
-instead move the X-bits between retired sections as each one becomes free.
+520 MiB of spare VRAM to reduce host traffic. When host RAM is tight,
+the producer can move the X-bits between retired sections instead.
+This saves 520 MiB of host RAM at the cost of two transfers. The VRAM
+reservation stays the same.
+
+A batch, grouped job or compute worker checks how much RAM remains after
+reserving the caller's buffers. A worker uses the same layout when it
+advertises and accepts work. A replot review and the corresponding
+migration both use the smaller workspace. A worker recovering from a GPU
+failure also probes with that layout.
 
 A bounded reserve holds rows that exceed one run's capacity. Other runs
 in the same bin can take those rows. If the bin or reserve is exhausted,

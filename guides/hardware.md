@@ -304,11 +304,8 @@ and the [packed workspace calculation](../src/host/ResidentSizing.hpp).
 On a 4 GiB GPU, leave the tier on automatic. If the driver and other
 applications leave enough free memory, k28 can use Minimal. Tiny can work
 with less VRAM if you have enough host RAM. A larger GPU can use more
-memory for speed. A tighter VRAM cap can increase host memory use.
-For example, one k28 strength 2 GPU worker completed Tiny with a
-6 GiB host RAM budget and Minimal with 4 GiB at the limits above.
-Those tests used one output slot. Leave additional RAM for the OS,
-group assembly and other applications. [How the layouts work](development/gpu-memory.md)
+memory for speed. A tighter VRAM cap can increase
+[host RAM use](#use-host-ram-and-disk-spill).
 
 In the wider k28 Pool layout, xchplot2 times two ways to match rows in tables
 2 and 3 while producing the first member. Each table keeps its faster method
@@ -336,11 +333,10 @@ For boundary tests and the limits of software caps, see
 
 ## Use host RAM and disk spill
 
-**Packed k28 layouts.** Leave the tier on automatic. More free VRAM lets
-xchplot2 keep more of the working tables on the GPU and transfer less data.
-With a tight RAM limit, a batch can reuse a table for output. When the
-group assembler reads directly from that table, it saves 2,080 MiB per
-GPU worker. Both choices are automatic.
+**Packed k28 layouts.** At the lowest VRAM settings above, a single
+strength-2 worker with one output slot completed k28 plots with a **4 GiB
+host RAM limit on Minimal** and **6 GiB on Tiny**. Leave extra RAM for
+your OS, other applications and group assembly.
 
 | Tier | Working tables in host RAM |
 |---|---:|
@@ -348,12 +344,13 @@ GPU worker. Both choices are automatic.
 | Minimal | 2,080–3,120 MiB |
 | Tiny or Pinned | 4,160–5,200 MiB |
 
-These tables must stay accessible to the GPU. The worker also needs RAM for
-compression, output and other buffers. At the lowest VRAM settings above,
-a single k28 strength-2 batch worker ran with a **4 GiB host RAM limit on
-Minimal** and **6 GiB on Tiny**. Allow extra memory for your OS, other
-applications and group assembly. If the worker runs short of RAM, freeing
-VRAM can let it keep more data on the GPU.
+These tables must stay accessible to the GPU. The worker also needs RAM
+for compression, output and other buffers. When possible, the group
+assembler reads directly from a finished table, saving 2,080 MiB per GPU
+worker. If RAM is tight, Minimal, Tiny and Pinned can reuse another
+520 MiB at the cost of two extra transfers. Both choices are automatic.
+Freeing VRAM can also let the worker keep more data on the GPU.
+[How the layouts work](development/gpu-memory.md)
 
 **Regular layouts.** The spill options below apply when the wider
 tables fit in VRAM.

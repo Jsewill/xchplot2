@@ -246,6 +246,15 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         assert(!vram_fits(reduced.peak + margin - 1, reduced.peak, margin));
 
         size_t allocated = 0;
+        auto const before = staging_bytes(tier, reduced.workspace);
+        auto peak = [&] { return before + 1; };
+        auto const exact = reduced.workspace.for_host_budget(tier, peak(), peak);
+        auto const shared = reduced.workspace.for_host_budget(tier, peak() - 1, peak);
+        assert(!exact.reuse_xbits && shared.reuse_xbits == !whole_table(tier));
+        assert(device_bytes(tier, shared) == reduced.peak);
+        assert(staging_bytes(tier, shared) + (whole_table(tier) ? 0 : aux_words * sizeof(uint32_t)) == before);
+        assert(!Workspace{}.for_host_budget(tier, 0, peak).reuse_xbits);
+
         Buffers buffers(tier, strength, reduced.workspace, nullptr,
             [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
         assert(reduced.peak == allocated);
@@ -294,6 +303,9 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
             assert(lean.workspace.device_keys() == (arrays > 0));
             assert(!lean.workspace.host_xbits() && lean.peak + margin <= limit);
             assert(fast.workspace.host_xbits() == !fast.workspace.device_xbits());
+            auto const reuse = fast.workspace.for_host_budget(tier, 0, peak);
+            assert(reuse.reuse_xbits == !fast.workspace.device_xbits());
+            assert(!reuse.host_xbits() && device_bytes(tier, reuse) == fast.peak);
             assert(fast.workspace.arena >= lean.workspace.arena && fast.peak + margin <= limit);
             assert(staging_bytes(tier, lean.workspace) + (arrays ? 2 : 1) * aux_words * sizeof(uint32_t)
                    == staging_bytes(tier));

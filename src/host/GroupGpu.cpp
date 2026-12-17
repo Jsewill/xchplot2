@@ -168,7 +168,7 @@ bool share_tiny_tables(int k, sycl::queue const& queue)
     return k == 28 && pos2gpu::sycl_backend::supports_host_partition(queue.get_device(), k);
 }
 
-uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capacity, sycl::queue const& queue, pos2gpu::resident::Workspace packed, bool tiled = false)
+uint64_t host_peak(int k, int strength, std::string_view tier, uint64_t capacity, sycl::queue const& queue, pos2gpu::resident::Workspace packed, bool tiled = false)
 {
     uint64_t baseline;
     if (tier == "pool" || tier == "plain") baseline = pos2gpu::streaming_plain_host_bytes(k);
@@ -193,6 +193,15 @@ uint64_t host_peak(int k, int strength, std::string const& tier, uint64_t capaci
     return pos2gpu::host_bytes_with_drain_slots(baseline, capacity, pos2gpu::GpuBufferPool::kNumPinnedBuffers,
                                                lend || window_only ? 0 : 1);
 }
+
+pos2gpu::resident::Workspace group_workspace(int k, int strength, std::string_view tier, uint64_t capacity,
+    sycl::queue const& queue, pos2gpu::resident::Workspace packed, uint64_t budget)
+{
+    return packed.for_host_budget(stream_tier(tier), budget, [&] {
+        return host_peak(k, strength, tier, capacity, queue, packed);
+    });
+}
+
 bool packed_window_fits(int k, uint64_t capacity, uint64_t window)
 {
     return capacity <= UINT32_MAX && detail::PackedTransferLayout(k, capacity).metadata_words <= window / 2;
@@ -382,7 +391,8 @@ struct GpuProducer::Impl
             selected = tier.empty() ? "tiny" : tier;
         }
         auto const layout = pos2gpu::streaming_plan(k, stream_tier(selected), strength, memory.free_bytes);
-        packed_workspace = layout.workspace;
+        packed_workspace = group_workspace(k, strength, selected, capacity, *queue, layout.workspace,
+            options.host_workspace_budget);
         auto const required = layout.peak;
         if (!pos2gpu::vram_fits(memory.free_bytes, required, margin))
             throw pos2gpu::InsufficientVramError(selected + " tier needs " +
@@ -725,10 +735,12 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         {
             pos2gpu::streaming_profiles(k, stream_tier(tier), strength, room, margin, current, [&](auto const& layout) {
                 auto const& queue = pos2gpu::sycl_backend::queue();
-                auto const host = host_peak(k, strength, tier, capacity, queue, layout.workspace);
-                auto const tiled = host_peak(k, strength, tier, capacity, queue, layout.workspace, true);
+                auto const packed = group_workspace(k, strength, tier, capacity, queue, layout.workspace,
+                    options.host_workspace_budget);
+                auto const host = host_peak(k, strength, tier, capacity, queue, packed);
+                auto const tiled = host_peak(k, strength, tier, capacity, queue, packed, true);
                 append(tier, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)),
-                       tiled, layout.workspace.can_lend_output(stream_tier(tier)));
+                       tiled, packed.can_lend_output(stream_tier(tier)));
             });
             if (current && !result.empty()) break;
         }
@@ -798,7 +810,8 @@ bool GpuProducer::use_lower_streaming_tier(uint64_t available)
     p.release(p.t2_meta);
     auto const layout = pos2gpu::streaming_plan(p.k, stream_tier(tier), p.strength, available);
     auto const peak = layout.peak;
-    p.packed_workspace = layout.workspace;
+    p.packed_workspace = group_workspace(p.k, p.strength, tier, p.capacity, *p.queue, layout.workspace,
+        p.options.host_workspace_budget);
     auto const scratch = pos2gpu::vram_scratch_budget(available, peak, margin);
     pos2gpu::sycl_backend::set_twophase_budget(*p.queue, scratch);
     p.check_backend_result();

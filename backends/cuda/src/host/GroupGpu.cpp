@@ -43,6 +43,14 @@ uint64_t host_peak(int k, int strength, std::string_view tier, pos2gpu::resident
     return tiled || packed.can_lend_output(selected) ? peak - inputs.cap_entries * sizeof(uint64_t) : peak;
 }
 
+pos2gpu::resident::Workspace group_workspace(int k, int strength, std::string_view tier,
+    pos2gpu::resident::Workspace packed, uint64_t budget)
+{
+    return packed.for_host_budget(native_tier(tier), budget, [&] {
+        return host_peak(k, strength, tier, packed);
+    });
+}
+
 int bind_device(int k, int strength, GpuProducerOptions const& options)
 {
     pos2gpu::validate_plot_parameters(k, strength);
@@ -285,7 +293,7 @@ struct GpuProducer::Impl
             auto const peak = layout.peak;
             if (!pos2gpu::vram_fits(room, peak, margin)) continue;
             selected = name;
-            packed_workspace = layout.workspace;
+            packed_workspace = group_workspace(k, strength, name, layout.workspace, options.host_workspace_budget);
             base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
             return true;
         }
@@ -533,10 +541,11 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         auto const name = pos2gpu::native_tier_name(tier);
         if (options.tier != "auto" && options.tier != name) continue;
         pos2gpu::streaming_profiles(k, tier, strength, room, margin, current, [&](auto const& layout) {
-            auto const host = host_peak(k, strength, name, layout.workspace);
-            auto const tiled = host_peak(k, strength, name, layout.workspace, true);
+            auto const packed = group_workspace(k, strength, name, layout.workspace, options.host_workspace_budget);
+            auto const host = host_peak(k, strength, name, packed);
+            auto const tiled = host_peak(k, strength, name, packed, true);
             append(name, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)),
-                   tiled, layout.workspace.can_lend_output(tier));
+                   tiled, packed.can_lend_output(tier));
         });
         if (current && !result.empty()) break;
     }

@@ -123,6 +123,17 @@ struct Workspace {
     constexpr bool device_xbits() const { return device_arrays >= 2; }
     constexpr bool host_xbits() const { return !device_xbits() && !reuse_xbits; }
     constexpr size_t auxiliary_bytes() const { return device_arrays * aux_words * sizeof(uint32_t); }
+
+    // The VRAM grant stays fixed. Only banded layouts with a host
+    // X-bit column can trade two transfers for a smaller pinned peak.
+    template<class Peak>
+    constexpr Workspace for_host_budget(StreamingTier tier, uint64_t budget, Peak peak) const
+    {
+        auto next = *this;
+        if (index && !whole_table(tier) && host_xbits() && peak() > budget)
+            next.reuse_xbits = true;
+        return next;
+    }
 };
 
 struct Plan {
@@ -219,14 +230,12 @@ resident::Plan batch_streaming_plan(int k, StreamingTier tier, int strength, uin
     if (k != 28 || tier == StreamingTier::Plain) return normal;
     bool const minimum = host_budget == 0;
     if (!minimum) {
-        if (floor(normal.workspace, false) <= host_budget) return normal;
+        auto const peak = floor(normal.workspace, false);
+        if (peak <= host_budget) return normal;
         // Preserve the fastest device layout when an X-bit column is
         // all that separates this grant from an in-memory run.
-        if (normal.workspace && !resident::whole_table(tier) && normal.workspace.host_xbits()) {
-            auto reuse = normal;
-            reuse.workspace.reuse_xbits = true;
-            if (floor(reuse.workspace, false) <= host_budget) return reuse;
-        }
+        auto const shared = normal.workspace.for_host_budget(tier, host_budget, [=] { return peak; });
+        if (shared.reuse_xbits && floor(shared, false) <= host_budget) return {normal.peak, shared};
     }
     auto const lean = streaming_plan(k, tier, strength, room, Preference::MinimumHost);
     if (!lean.workspace) return normal;

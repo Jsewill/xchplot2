@@ -1005,9 +1005,12 @@ int run_worker_gpu_child(char const* handle, char const* bytes)
         GpuProducerOptions options;
         options.device_id = device; options.host_threads = r.threads; options.tier = r.tier;
         options.max_vram_bytes = r.safe_gpu_bytes;
+        auto const output_bytes = mapping->output().size_bytes();
+        // A recovery probe advertises the smallest usable workspace.
+        // Real work may keep a separate column if the lease permits it.
+        options.host_workspace_budget = r.probe || output_bytes > r.host_bytes ? 0 : r.host_bytes - output_bytes;
         auto const preflight = GpuProducer::preflight(r.k, r.strength, options);
         if (r.probe) r.profiles.front().tiled = preflight.tiled_host_bytes;
-        auto const output_bytes = mapping->output().size_bytes();
         if (output_bytes > r.host_bytes || preflight.tiled_host_bytes > r.host_bytes - output_bytes)
             throw pool::UnsupportedResources("isolated GPU generation exceeds its host grant");
         if (r.probe == worker_gpu::canary)
@@ -1204,11 +1207,14 @@ static uint64_t worker_gpu_limit(uint64_t offered, pos2gpu::GpuDeviceInfo const&
     auto const cap = pos2gpu::plot_runtime_options().max_vram;
     return cap ? std::min<uint64_t>(offered, cap) : offered;
 }
-static auto worker_gpu_tiers(WorkerConfig const& config, uint64_t capacity, uint8_t k, uint8_t strength)
+static auto worker_gpu_tiers(WorkerConfig const& config, uint64_t capacity, uint8_t k, uint8_t strength,
+    uint64_t baseline)
 {
     GpuProducerOptions options; options.device_id = config.device; options.tier = config.tier;
     options.max_vram_bytes = capacity; options.host_threads = config.generation_threads;
     options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
+    auto const fixed = add(baseline, add(boundary_bytes(k), config.max_task_bytes));
+    options.host_workspace_budget = config.capacity.host_bytes - std::min(config.capacity.host_bytes, fixed);
     auto tiers = GpuProducer::preflight_tiers(k, strength, options);
     std::erase_if(tiers, [&](auto const& tier) { return tier.device_bytes > capacity; });
     return tiers;
@@ -1235,7 +1241,7 @@ static uint64_t worker_gpu_task_bytes(WorkerConfig const& config, uint64_t basel
             for (uint8_t strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
                 try
                 {
-                    auto const tiers = worker_gpu_tiers(config, capacity, k, strength);
+                    auto const tiers = worker_gpu_tiers(config, capacity, k, strength, baseline);
                     if (tiers.empty()) continue;
                     auto const runtime = GpuProducer::runtime_host_allowance_bytes();
                     auto const task = add(runtime, gpu_singleton_bytes(config, tiers.front(), k, runtime));
@@ -1497,7 +1503,7 @@ struct WorkerService::Impl
                     {
                         try
                         {
-                            auto tiers = worker_gpu_tiers(config, config.capacity.gpu_bytes, k, strength);
+                            auto tiers = worker_gpu_tiers(config, config.capacity.gpu_bytes, k, strength, service_baseline);
                             if (!tiers.empty())
                             {
                                 if (tiers.front().tier == "pool") independent_k_mask |= 1u << k;
@@ -2730,6 +2736,7 @@ struct WorkerService::Impl
                         throw GenerationCapacityChanged("GPU generation no longer has a separate codec thread");
                     GpuProducerOptions options; options.device_id = config.device; options.tier = selected->tier;
                     options.max_vram_bytes = room;
+                    options.host_workspace_budget = selected->borrowed_host_bytes;
                     // Only the pooled tier overlaps a separate output consumer.
                     options.host_threads = selected->tier == "pool" ? std::max(1u, threads - 1) : threads;
                     options.member_overlap = threads > 1;

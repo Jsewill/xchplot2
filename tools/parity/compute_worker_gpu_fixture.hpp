@@ -13,7 +13,7 @@ inline std::atomic<int> usable_mib{32}, resident_mib{0}, probes{0}, setups{0};
 inline std::string active_tier;
 inline std::atomic<bool> fast_buffers{false}, fail_trim{false}, test_packed{false};
 inline std::atomic<bool> overlap_packed{false}, first_handoff{false}, second_handoff{false};
-inline std::atomic<uint64_t> scratch_limit{0};
+inline std::atomic<uint64_t> scratch_limit{0}, workspace_budget{0};
 inline std::atomic<int> tier_queries{0};
 inline std::atomic<bool> entered{false}, release{false};
 inline constexpr uint64_t failed_host_free = 1ull << 20, failed_device_free = 36ull << 20;
@@ -77,6 +77,7 @@ GpuProducer::GpuProducer(int k,int strength,GpuProducerOptions options)
     if (worker_gpu_test::shared_load) {
         auto profile = preflight(k,strength,options);
         worker_gpu_test::active_tier = profile.tier;
+        worker_gpu_test::workspace_budget = options.host_workspace_budget;
         worker_gpu_test::fast_buffers = worker_budget_class(k,strength,profile,options.max_vram_bytes);
         worker_gpu_test::resident_mib = int(profile.device_bytes >> 20) - 2 + (worker_gpu_test::fast_buffers ? 10 : 0);
         worker_gpu_test::scratch_limit = options.max_vram_bytes - profile.device_bytes - (worker_gpu_test::fast_buffers ? 10ull<<20 : 0);
@@ -652,6 +653,7 @@ inline void shared_capacity()
     control.cancel(session, initial_joint.task_id, initial_joint.attempt);
     generate(18);
     require(active_tier == "plain", "failed to use initial small tier");
+    require(workspace_budget == (22ull << 20), "producer lost its advertised host workspace");
     auto lower = worker.local_generation_offer(18, 2, 1);
     // No other tier or optional buffer threshold changes from 32 to 24.
     // The packed layout must still reprice the lease and replace the producer.
@@ -664,6 +666,7 @@ inline void shared_capacity()
     generate(18);
     require(active_tier == "plain" && setups > initial_setups && resident_mib == 10,
             "same-tier layout change reused the larger allocation");
+    require(workspace_budget == (20ull << 20), "changed layout retained the old host workspace");
     usable_mib = 32;
     require(eventually([&] {
         return worker.local_generation_offer(18, 2, 1).demand.host_bytes == lower.demand.host_bytes;

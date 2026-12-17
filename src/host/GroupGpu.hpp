@@ -117,6 +117,10 @@ struct GpuProducerOptions
     // Pack compact consumers' output on the device when its final sort is
     // device-resident. The independent overlap slot is optional.
     bool compact_transfer = false;
+    // Host room for the producer after reserving the caller's buffers.
+    // Zero requests minimum staging for a fixed grant. Admission still
+    // checks the complete peak, including the destination.
+    uint64_t host_workspace_budget = UINT64_MAX;
 };
 
 struct GpuProducerPreflight
