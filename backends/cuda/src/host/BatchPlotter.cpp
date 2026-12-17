@@ -1947,7 +1947,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     });
                     // Tiny sorted directly into the retired T2 table. The
                     // next Xs partition can use the other table immediately.
-                    if (share_writer_slot && scratch.tiny_mode)
+                    if (share_writer_slot && scratch.tiny_mode && !scratch.packed_workspace.device_meta_pages)
                         std::swap(scratch.h_meta, scratch.h_stage_meta);
                     match_extra = std::max(match_extra, item.result.match_extra_bytes);
                 }

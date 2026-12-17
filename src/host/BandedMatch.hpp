@@ -75,8 +75,15 @@ struct Storage {
     uint16_t* host_low;
     uint32_t device_key_count;
     uint32_t* x;
+    uint64_t* device_meta;
+    uint32_t device_rows;
     bool reused_right = false;
     uint32_t first_device_page = producers;
+
+    POS2_HOST_DEVICE_INLINE uint64_t* first(uint32_t start) const
+    {
+        return start < device_rows ? device_meta + start : a + (start - device_rows);
+    }
 
     POS2_HOST_DEVICE_INLINE uint16_t* low(uint32_t start) const
     {
@@ -93,21 +100,22 @@ struct Storage {
         if (reused_right && (bin < 4 || bin >= 12)) return last_x(pass, bin);
         auto const start = x_start(pass, bin);
         if (start < aux_words) return x + start;
-        return reinterpret_cast<uint32_t*>(a + 3 * capacity / 4) + (start - aux_words);
+        return reinterpret_cast<uint32_t*>(first(3 * capacity / 4)) + (start - aux_words);
     }
 
     POS2_HOST_DEVICE_INLINE uint64_t* fragments(uint32_t pass, uint32_t bin) const
     {
         if (pass >= first_device_page) return b + device_fragment_start(pass, bin);
         auto const dst = fragment_page(pass, reused_right);
-        return (dst.in_x ? reinterpret_cast<uint64_t*>(x) : a) + dst.offset * page + bin * rows_per_run;
+        auto const start = dst.offset * page + bin * rows_per_run;
+        return dst.in_x ? reinterpret_cast<uint64_t*>(x) + start : first(start);
     }
 
     POS2_HOST_DEVICE_INLINE Run run(uint32_t table, uint32_t pass, uint32_t bin) const
     {
         auto const start = pass * page + bin * rows_per_run;
         if (table == 0) return {b + start, nullptr, nullptr};
-        if (table == 1) return {a + first_meta_start(pass, bin), nullptr, low(first_low_start(pass, bin))};
+        if (table == 1) return {first(first_meta_start(pass, bin)), nullptr, low(first_low_start(pass, bin))};
         if (table == 2) return {b + start, x_run(pass, bin), low(start)};
         return {fragments(pass, bin), nullptr, nullptr};
     }
@@ -377,7 +385,7 @@ uint64_t first_bands(Device& gpu, Storage data, uint64_t* raw, uint64_t* offsets
         gpu.apply(2 * band, LoadXs{layout.read(start), data, dst});
         return layout.size(start, 2 * producers);
     };
-    bool waiting = true;
+    bool waiting = !data.device_rows;
     uint64_t total = 0;
     // Retain a host-backed left half across all four matches. With
     // device-local Xs, retaining the sorted right side is cheaper.
@@ -480,6 +488,9 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
     auto* extra = reinterpret_cast<ExtraRow*>(counts + producers * 16);
     Bins layout{reinterpret_cast<uint32_t*>(extra + producers * 16 * extra_per_run)};
     auto reserve = [&](uint32_t pass) { return extra + pass * 16 * extra_per_run; };
+    // A shortened A cannot swap with B. Reclaim the writer's full
+    // table before the Xs partition starts overwriting it.
+    if (data.device_rows) gpu.writer.wait();
     gpu.begin("Xs partition");
     gpu.zero(counts, sizeof(Bins::Counts));
     for (uint32_t pass = 0; pass < producers; ++pass) {
@@ -545,7 +556,7 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             if (fold && stage == 1 && order == 24) {
                 // Section 1 of A just lost its second reader. Move the
                 // X-bits there before overwriting the start of B.
-                auto* released = reinterpret_cast<uint32_t*>(data.a + 16 * page);
+                auto* released = reinterpret_cast<uint32_t*>(data.first(16 * page));
                 gpu.copy(released, data.x, aux_words * sizeof(uint32_t));
                 data.x = released;
             }
@@ -624,9 +635,10 @@ Tables banded_match(Device& gpu, Storage data, uint32_t* work, uint32_t keys,
             if (narrow && !keep) loaded[slot] = 16;
             if (stage == 2) {
                 auto* target = data.fragments(pass, 0);
-                bool const direct = pass >= data.first_device_page;
+                bool const in_b = pass >= data.first_device_page;
+                bool const direct = in_b || base < data.device_rows;
                 gpu.scatter(made, ScatterWords{direct ? target : dest, nullptr, nullptr, out, bins,
-                                               reserve(pass), direct ? band : rows_per_run});
+                                               reserve(pass), in_b ? band : rows_per_run});
                 if (!direct) store_page(target, dest);
             } else {
                 // The last match has retired its index. Use it for
@@ -700,17 +712,23 @@ struct Buffers {
     size_t work_size;
     size_t index_size;
     uint32_t device_key_count;
+    uint64_t* device_meta = nullptr;
+    uint32_t device_rows;
     bool reuse_xbits;
 
     template<class Allocate>
     Buffers(StreamingTier tier, int strength, Workspace w, uint64_t* host_output, Allocate allocate)
-        : work_size(w.arena), index_size(w.index), device_key_count(2 * w.device_key_words()), reuse_xbits(w.reuse_xbits)
+        : work_size(w.arena), index_size(w.index), device_key_count(2 * w.device_key_words()),
+          device_rows(w.device_meta_rows()), reuse_xbits(w.reuse_xbits)
     {
         if (!whole_table(tier) &&
             std::find(band_arenas.begin(), band_arenas.end(), work_size) == band_arenas.end())
             throw std::logic_error("invalid k28 band window");
         if (device_key_count % band || (w.device_words > aux_words && !w.device_xbits()))
             throw std::logic_error("invalid k28 key window");
+        if (w.device_meta_pages && (w.device_meta_pages > producers / 2 || !reuse_xbits ||
+            w.device_words != aux_words || whole_table(tier) || tier == StreamingTier::Minimal))
+            throw std::logic_error("invalid k28 metadata window");
         if (index_size < band_index_bytes(resident_index_prefix(strength) + counters_offset, work_size))
             throw std::logic_error("undersized k28 match index");
         allocate(counter, sizeof(uint64_t), "d_counter");
@@ -721,6 +739,7 @@ struct Buffers {
             output = host_output;
         if (whole_table(tier)) allocate(alternate, capacity * sizeof(uint64_t), "d_band_alternate");
         allocate(work, work_size, "d_band_arena");
+        if (device_rows) allocate(device_meta, w.metadata_bytes(), "d_band_meta");
         if (device_key_count) allocate(short_keys, w.device_key_words() * sizeof(uint32_t), "d_band_keys");
         if (w.device_xbits()) allocate(xbits, aux_words * sizeof(uint32_t), "d_band_xbits");
     }
@@ -743,12 +762,12 @@ struct Buffers {
             gpu.end();
             return rows;
         }
-        if (!meta || !output || (device_key_count && !short_keys) || (device_key_count < capacity && !keys) ||
+        if (!meta || !output || (device_rows && !device_meta) || (device_key_count && !short_keys) || (device_key_count < capacity && !keys) ||
             (!reuse_xbits && !xbits && !x))
             throw std::logic_error("missing k28 match table");
         auto* bits = reuse_xbits ? nullptr : (xbits ? xbits : x);
         Storage data{meta, output, reinterpret_cast<uint16_t*>(short_keys),
-                     reinterpret_cast<uint16_t*>(keys), device_key_count, bits};
+                     reinterpret_cast<uint16_t*>(keys), device_key_count, bits, device_meta, device_rows};
         return banded_match(gpu, data, work, 1u << strength, offsets, counts,
                             tier == StreamingTier::Minimal, work_size);
     }

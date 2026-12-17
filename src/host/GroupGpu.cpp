@@ -198,8 +198,8 @@ pos2gpu::resident::Plan group_layout(int k, int strength, std::string_view tier,
     sycl::queue const& queue, uint64_t room, uint64_t budget)
 {
     auto const selected = stream_tier(tier);
-    auto select = [&](auto preference, uint64_t key_bytes = UINT64_MAX) {
-        return pos2gpu::streaming_plan(k, selected, strength, room, preference, key_bytes);
+    auto select = [&](auto preference, uint64_t saving = UINT64_MAX) {
+        return pos2gpu::streaming_plan(k, selected, strength, room, preference, saving);
     };
     return pos2gpu::host_streaming_plan(selected, budget, select, [&](auto packed) {
         return host_peak(k, strength, tier, capacity, queue, packed);
@@ -617,7 +617,11 @@ struct GpuProducer::Impl
         }
         if (!result.plain_mode)
         {
-            if (!meta) meta.reset(pos2gpu::streaming_alloc_pinned_uint64(capacity));
+            if (!meta) {
+                auto const rows = capacity - packed_workspace.device_meta_rows();
+                meta.get_deleter().bytes = rows * sizeof(uint64_t);
+                meta.reset(pos2gpu::streaming_alloc_pinned_uint64(rows));
+            }
             bool const separate_keys = packed_workspace ? selected != "compact" : selected != "minimal";
             bool const allocate_t3 = !packed_workspace && !result.reuse_tiny_metadata;
             bool const need_keys = separate_keys && !packed_workspace.device_keys();

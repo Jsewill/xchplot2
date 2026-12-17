@@ -46,8 +46,8 @@ uint64_t host_peak(int k, int strength, std::string_view tier, pos2gpu::resident
 pos2gpu::resident::Plan group_layout(int k, int strength, std::string_view tier, uint64_t room, uint64_t budget)
 {
     auto const selected = native_tier(tier);
-    auto select = [&](auto preference, uint64_t key_bytes = UINT64_MAX) {
-        return pos2gpu::streaming_plan(k, selected, strength, room, preference, key_bytes);
+    auto select = [&](auto preference, uint64_t saving = UINT64_MAX) {
+        return pos2gpu::streaming_plan(k, selected, strength, room, preference, saving);
     };
     return pos2gpu::host_streaming_plan(selected, budget, select, [&](auto packed) {
         return host_peak(k, strength, tier, packed);
@@ -488,7 +488,7 @@ struct GpuProducer::Impl
         if (workspace)
         {
             auto const& buffers = workspace->scratch();
-            if (buffers.h_meta) bytes += capacity * sizeof(uint64_t);
+            if (buffers.h_meta) bytes += capacity * sizeof(uint64_t) - packed_workspace.metadata_bytes();
             if (buffers.h_keys_merged)
                 bytes += (packed_workspace ? packed_workspace.host_key_words() : capacity) * sizeof(uint32_t);
             if (buffers.h_t2_xbits)

@@ -367,6 +367,12 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         invalid(damaged);
         damaged.device_words = aux_words + key_band_words;
         invalid(damaged);
+        damaged.device_words = aux_words;
+        damaged.device_meta_pages = 1;
+        invalid(damaged);
+        damaged.reuse_xbits = true;
+        damaged.device_meta_pages = producers / 2 + 1;
+        invalid(damaged);
 
         // A wide window fits without device keys. To save the
         // last host column, choose a smaller window with device keys.
@@ -374,8 +380,8 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         auto const room = small.peak + one + margin;
         auto const cost = [&](Workspace w) { return staging_bytes(tier, w); };
         auto const limited = [&](uint64_t available, uint64_t host) {
-            return host_streaming_plan(tier, host, [&](Preference preference, uint64_t key_bytes = UINT64_MAX) {
-                return plan(28, tier, strength, wide, available, margin, radix, true, preference, key_bytes);
+            return host_streaming_plan(tier, host, [&](Preference preference, uint64_t saving = UINT64_MAX) {
+                return plan(28, tier, strength, wide, available, margin, radix, true, preference, saving);
             }, cost);
         };
         auto const staged = limited(room, before - one);
@@ -417,6 +423,33 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         });
         assert(thresholds.size() == 17 && thresholds.front() == room && thresholds.back() == small.peak + margin);
 
+        if (tier != StreamingTier::Minimal) {
+            // A retains two X slices in its last half. The first half
+            // can be split only at page boundaries. Check each exact
+            // grant and the profile immediately below it.
+            for (unsigned pages = 1; pages <= producers / 2; ++pages) {
+                auto const available = room + pages * page_bytes;
+                auto const budget = before - 2 * one - pages * page_bytes;
+                auto const placed = limited(available, budget);
+                auto const& w = placed.workspace;
+                assert(w.device_keys() && w.reuse_xbits && w.device_meta_pages == pages);
+                assert(cost(w) == budget && placed.peak + margin == available);
+                assert(limited(available - 1, budget).workspace.device_meta_pages == pages - 1);
+                assert(limited(available, budget + page_bytes - 1).workspace.device_meta_pages == pages);
+                allocated = 0;
+                Buffers parts(tier, strength, w, nullptr,
+                    [&](auto*&, size_t size, char const*) { allocated += size; });
+                assert(parts.device_rows == pages * page && allocated == placed.peak);
+                for (uint32_t pass = 0; pass < producers; ++pass)
+                    for (uint32_t bin = 0; bin < 16; ++bin) {
+                        auto const start = first_meta_start(pass, bin);
+                        assert(start + rows_per_run <= parts.device_rows || start >= parts.device_rows);
+                        auto const dst = fragment_page(pass, true);
+                        assert((pass < pages) == (!dst.in_x && dst.offset < pages));
+                    }
+            }
+        }
+
         // Every auxiliary column on the device replaces an equal amount
         // of pinned memory. Admission must exactly pay for both layouts.
         for (unsigned arrays = 0; arrays <= 2; ++arrays) {
@@ -430,8 +463,8 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
             assert(reuse.reuse_xbits == !fast.workspace.device_xbits());
             assert(!reuse.host_xbits() && device_bytes(tier, reuse) == fast.peak);
             assert(fast.workspace.arena >= lean.workspace.arena && fast.peak + margin <= limit);
-            assert(staging_bytes(tier, lean.workspace) + (arrays ? 2 : 1) * aux_words * sizeof(uint32_t)
-                   == staging_bytes(tier));
+            assert(staging_bytes(tier, lean.workspace) + lean.workspace.metadata_bytes() +
+                   (arrays ? 2 : 1) * aux_words * sizeof(uint32_t) == staging_bytes(tier));
             assert(staging_bytes(tier, fast.workspace) + fast.workspace.auxiliary_bytes() == staging_bytes(tier));
             allocated = 0;
             Buffers lean_buffers(tier, strength, lean.workspace, nullptr,

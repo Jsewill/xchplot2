@@ -147,7 +147,7 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
 }
 
 resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available,
-                              resident::Preference preference, uint64_t key_bytes_needed)
+                              resident::Preference preference, uint64_t required_saving)
 {
     auto const wide = streaming_base_peak_bytes(k, tier, strength);
     auto const margin = vram_safety_margin();
@@ -157,7 +157,7 @@ resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t 
         preference = tier == StreamingTier::Plain ? Preference::Regular : Preference::Packed;
     if (preference == Preference::Regular && vram_fits(available, wide, margin)) return {wide};
     auto const sort = resident::whole_table(tier) ? GpuBufferPool::sizing(k, false, strength).sort_scratch_bytes : 0;
-    return resident::plan(k, tier, strength, wide, available, margin, sort, true, preference, key_bytes_needed);
+    return resident::plan(k, tier, strength, wide, available, margin, sort, true, preference, required_saving);
 }
 
 GpuBufferPool::Sizing GpuBufferPool::sizing_for_budget(int k, bool testnet, int strength, uint64_t available)

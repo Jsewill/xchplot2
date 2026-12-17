@@ -66,7 +66,7 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         mapped_meta_ = std::make_unique<TempFile>();
         scratch_.h_meta = static_cast<std::uint64_t*>(mapped_meta_->map(cap * sizeof(std::uint64_t)));
     } else if (!spill.tables.h_meta) {
-        meta_ = NativePinnedBuffer<std::uint64_t>(cap);
+        meta_ = NativePinnedBuffer<std::uint64_t>(cap - packed_workspace.device_meta_rows());
         scratch_.h_meta = meta_.get();
     }
     if (!packed_workspace && tier == StreamingTier::Minimal && !spill.mmap_h_t2_xbits) {

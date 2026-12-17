@@ -62,6 +62,7 @@ constexpr size_t key_band_words = band / 2; // two short keys per word
 constexpr uint32_t producers = 32;
 constexpr uint32_t band_offsets = producers * 16 + 1;
 constexpr uint32_t page = capacity / producers;
+constexpr size_t page_bytes = page * sizeof(uint64_t);
 constexpr uint32_t rows_per_run = page / 16;
 
 // Peak at T3 right-side sort. Six band-sized columns for the left,
@@ -120,6 +121,7 @@ struct Workspace {
     size_t arena = 0;
     size_t device_words = 0;
     bool reuse_xbits = false;
+    uint32_t device_meta_pages = 0;
 
     constexpr explicit operator bool() const { return index != 0; }
     // A synchronous producer may lend the final table until the caller
@@ -130,7 +132,9 @@ struct Workspace {
     constexpr bool device_keys() const { return !host_key_words(); }
     constexpr bool device_xbits() const { return device_words == 2 * aux_words; }
     constexpr bool host_xbits() const { return !device_xbits() && !reuse_xbits; }
-    constexpr size_t auxiliary_bytes() const { return device_words * sizeof(uint32_t); }
+    constexpr uint32_t device_meta_rows() const { return device_meta_pages * page; }
+    constexpr size_t metadata_bytes() const { return device_meta_pages * page_bytes; }
+    constexpr size_t auxiliary_bytes() const { return device_words * sizeof(uint32_t) + metadata_bytes(); }
 
     // The VRAM grant stays fixed. Only banded layouts with a host
     // X-bit column can trade two transfers for a smaller pinned peak.
@@ -161,14 +165,14 @@ inline constexpr uint64_t staging_bytes(StreamingTier tier, Workspace w = {})
     if (tier == StreamingTier::Compact) return 2 * column_bytes;
     auto const columns = tier == StreamingTier::Minimal ? 2 : 4;
     auto const host_words = w.host_key_words() + w.host_xbits() * aux_words;
-    return columns * column_bytes + host_words * sizeof(uint32_t);
+    return columns * column_bytes + host_words * sizeof(uint32_t) - w.metadata_bytes();
 }
 
 enum class Preference { Automatic, Regular, Packed, MinimumHost };
 
 inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_t available,
                  uint64_t margin, size_t sort_bytes, bool supported, Preference preference = Preference::Regular,
-                 uint64_t key_bytes_needed = UINT64_MAX)
+                 uint64_t required_saving = UINT64_MAX)
 {
     bool const regular = preference == Preference::Regular;
     if (!supported || k != 28 || (regular && vram_fits(available, wide, margin))) return {wide};
@@ -185,31 +189,36 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
     // Prefer keeping both left slices in VRAM. If RAM is the limiting
     // resource, trade a smaller device window for another host array.
     bool const minimize = preference == Preference::MinimumHost;
+    // Tiny and Pinned always keep B contiguous for the writer. Once
+    // the short keys fit, A can lend its first half to the device.
+    constexpr auto key_bytes = aux_words * sizeof(uint32_t);
+    bool const split_meta = minimize && tier != StreamingTier::Minimal && required_saving > key_bytes;
     auto best = layout(minimum_arena_bytes, 0);
     best.workspace.reuse_xbits = minimize;
     for (auto arena : band_arenas) {
         if (regular && arena == full_arena_bytes) continue;
         for (unsigned arrays : {2u, 1u, 0u}) {
-            if (regular && arrays) continue;
+            if ((regular && arrays) || (split_meta && arrays == 2)) continue;
             auto candidate = layout(arena, arrays * aux_words);
             if (!vram_fits(available, candidate.peak, margin)) continue;
             if (!minimize) return candidate;
-            // Reusing the retired X-bit storage trades two transfers
-            // for half a host column. One device array is then enough.
-            candidate.workspace.reuse_xbits = !candidate.workspace.device_xbits();
-            if (candidate.workspace.device_keys()) return candidate;
-            // Below one full key column, move as many complete bands
-            // as the grant permits. A run or a scatter page never
-            // straddles the boundary between device and host memory.
+            auto& w = candidate.workspace;
+            w.reuse_xbits = !w.device_xbits();
             auto const free = available - margin - candidate.peak;
-            auto const bands = free / (key_band_words * sizeof(uint32_t));
-            candidate = layout(arena, bands * key_band_words);
-            candidate.workspace.reuse_xbits = true;
-            // A small RAM shortfall need not force the smallest arena.
-            // Keep the widest window whose device keys cover the gap.
-            if (candidate.workspace.auxiliary_bytes() >= key_bytes_needed) return candidate;
-            if (candidate.workspace.device_words > best.workspace.device_words ||
-                (candidate.workspace.device_words == best.workspace.device_words && arena > best.workspace.arena))
+            if (w.device_keys()) {
+                if (!split_meta) return candidate;
+                // The second half of A must hold the two X-bit slices.
+                auto const pages = 1 + (required_saving - key_bytes - 1) / page_bytes;
+                w.device_meta_pages = std::min<uint64_t>({producers / 2, pages, free / page_bytes});
+            } else {
+                // A run or scatter page must not straddle allocations.
+                w.device_words = (free / (key_band_words * sizeof(uint32_t))) * key_band_words;
+            }
+            candidate.peak = device_bytes(tier, w);
+            // Keep the widest window that meets the host grant.
+            if (w.auxiliary_bytes() >= required_saving) return candidate;
+            if (w.auxiliary_bytes() > best.workspace.auxiliary_bytes() ||
+                (w.auxiliary_bytes() == best.workspace.auxiliary_bytes() && arena > best.workspace.arena))
                 best = candidate;
             break;
         }
@@ -221,7 +230,7 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
 
 resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available,
                               resident::Preference preference = resident::Preference::Automatic,
-                              uint64_t key_bytes_needed = UINT64_MAX);
+                              uint64_t required_saving = UINT64_MAX);
 
 // Preserve the preferred layout when possible. Reuse the retired X
 // column first, then move enough key bands to meet the host grant.
@@ -237,8 +246,10 @@ resident::Plan host_streaming_plan(StreamingTier tier, uint64_t host_budget, Sel
     if (!w) return normal;
     w = w.for_host_budget(tier, host_budget, [&] { return peak(w); });
     auto const required = peak(w);
-    if (w.reuse_xbits && !w.device_keys() && required > host_budget)
-        return select(Preference::MinimumHost, required - host_budget);
+    if (required > host_budget && !resident::whole_table(tier)) {
+        auto const placed = w.device_key_words() * sizeof(uint32_t);
+        return select(Preference::MinimumHost, placed + (required - host_budget));
+    }
     return packed;
 }
 
@@ -263,8 +274,8 @@ resident::Plan batch_streaming_plan(int k, StreamingTier tier, int strength, uin
                                     uint64_t host_budget, Floor floor)
 {
     using resident::Preference;
-    auto select = [&](Preference preference, uint64_t key_bytes = UINT64_MAX) {
-        return streaming_plan(k, tier, strength, room, preference, key_bytes);
+    auto select = [&](Preference preference, uint64_t saving = UINT64_MAX) {
+        return streaming_plan(k, tier, strength, room, preference, saving);
     };
     if (k != 28 || tier == StreamingTier::Plain) return select(Preference::Automatic);
     bool const minimum = host_budget == 0;

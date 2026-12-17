@@ -2220,7 +2220,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             bool const separate_keys = packed ? stream_scratch.gather_tile_count > 1 : !stream_scratch.reuse_fragment_storage;
             bool const allocate_t3 = !packed && !spill_t3 && !stream_scratch.reuse_tiny_metadata;
             if (!spill_t1meta) {
-                stream_scratch.h_meta    = streaming_alloc_pinned_uint64(stream_pinned_cap);
+                stream_scratch.h_meta = streaming_alloc_pinned_uint64(stream_pinned_cap - packed.device_meta_rows());
             }
             if (separate_keys) {
                 if (!packed.device_keys())
@@ -2542,7 +2542,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     });
                     // The writer owns the sorted T2 table. Give the next
                     // Xs partition the other table without copying the output.
-                    if (stream_scratch.share_writer_slot && stream_scratch.packed_workspace && stream_scratch.tiny_mode)
+                    if (stream_scratch.share_writer_slot && stream_scratch.packed_workspace && stream_scratch.tiny_mode &&
+                        !stream_scratch.packed_workspace.device_meta_pages)
                         std::swap(stream_scratch.h_meta, stream_scratch.h_t2_meta);
                 }
                 if (time_producer) {
