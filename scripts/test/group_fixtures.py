@@ -1,4 +1,5 @@
 """Shared grouped-plot fixtures and the local Chia RPC test executable."""
+import codecs
 import hashlib
 import json
 import os
@@ -19,6 +20,55 @@ FARMING_PLOT_KEY = "8c31b3cca1d31b09bb0172b7654cb2ad9beaef7ae15d59a5e7131aa9162d
 # The same pinned derivation after compute_owner_seed for the fixture's
 # protected-migration-owner namespace; both public keys are checked by group ID.
 COMPUTE_FARMING_PLOT_KEY = "88485b2103714b3791ae725a4d3049de6cbf83fb6b56c5c788801fd5a4405a8e3b29e057024d59691cb755be061edd93"
+
+
+class DashboardScreen:
+    """Apply the cursor and erase sequences emitted by DashboardTerminal.present."""
+
+    def __init__(self):
+        self.rows = [""] * 24
+        self.row = self.column = 0
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.pending = ""
+
+    def update(self, data):
+        text = self.pending + self.decoder.decode(data)
+        self.pending = ""
+        index = 0
+        while index < len(text):
+            char = text[index]
+            index += 1
+            if char == "\x1b":
+                control = re.match(r"\[([?0-9;]*)([@-~])", text[index:])
+                if not control:
+                    self.pending = text[index - 1:]
+                    break
+                index += control.end()
+                params, command = control.groups()
+                if (params, command) == ("?1049", "h"):
+                    self.rows = [""] * len(self.rows)
+                    self.row = self.column = 0
+                elif command == "H":
+                    row, _, column = params.partition(";")
+                    self.row = min(len(self.rows), int(row or 1)) - 1
+                    self.column = int(column or 1) - 1
+                elif command == "G":
+                    self.column = int(params or 1) - 1
+                elif command in ("J", "K"):
+                    self.rows[self.row] = "" if params == "2" else self.rows[self.row][:self.column]
+                    if command == "J":
+                        self.rows[self.row + 1:] = [""] * (len(self.rows) - self.row - 1)
+            elif char == "\r":
+                self.column = 0
+            elif char == "\n":
+                self.row = min(len(self.rows) - 1, self.row + 1)
+            elif char.isprintable():
+                line = self.rows[self.row].ljust(self.column)
+                self.rows[self.row] = line[:self.column] + char + line[self.column + 1:]
+                self.column += 1
+
+    def visible(self):
+        return "\n".join(self.rows).encode()
 
 
 def header(path):

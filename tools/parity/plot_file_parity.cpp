@@ -74,7 +74,8 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
     entry.collection = 255;
     entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.collection);
     if (!lanes) lanes = seed % 3 + 1;
-    const auto memory = pos2gpu::cpu::Layout(k, lanes).peak_bytes(strength);
+    // A CPU quota can narrow the team. Some smaller teams need more RAM.
+    const auto memory = pos2gpu::cpu::member_peak(k, lanes, strength);
     auto fragments = pos2gpu::native_cpu_fragments(entry.plot_id.data(), k, strength, lanes, memory, {});
     if (fragments != real_fragments(entry.plot_id, k, strength)) {
         std::fprintf(stderr, "native CPU fragments differ from reference for %s seed=%u\n", label, seed);
@@ -414,7 +415,6 @@ int main()
 {
     bool all_ok = true;
     auto id = derive_group_id(123);
-    const auto ram = pos2gpu::cpu::Layout(18, 2).peak_bytes();
     try {
         (void)pos2gpu::cpu::Layout(28, 2).peak_bytes(18);
         return 1;
@@ -426,13 +426,14 @@ int main()
         return 1;
     } catch (std::length_error const&) {}
     try {
-        pos2gpu::native_cpu_fragments(id.data(), 18, 2, 2, ram - 1, {});
+        const auto too_small = pos2gpu::cpu::Layout(18, 2).peak_bytes() - 1;
+        pos2gpu::native_cpu_fragments(id.data(), 18, 2, 2, too_small, {});
         return 1;
     } catch (std::length_error const&) {}
     struct Cancelled {};
     unsigned polls = 0;
     try {
-        pos2gpu::native_cpu_fragments(id.data(), 18, 2, 2, ram, [&] {
+        pos2gpu::native_cpu_fragments(id.data(), 18, 2, 2, pos2gpu::cpu::member_peak(18, 2), [&] {
             if (++polls >= 6) throw Cancelled{};
         });
         return 1;

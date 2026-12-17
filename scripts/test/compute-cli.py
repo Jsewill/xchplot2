@@ -22,7 +22,9 @@ import xml.etree.ElementTree as ET
 
 
 sys.dont_write_bytecode = True
-header = runpy.run_path(str(Path(__file__).with_name("group_fixtures.py")))["header"]
+fixtures = runpy.run_path(str(Path(__file__).with_name("group_fixtures.py")))
+DashboardScreen = fixtures["DashboardScreen"]
+header = fixtures["header"]
 spec = importlib.util.spec_from_file_location("group_pool_test", Path(__file__).with_name("group-pool-test.py"))
 pool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pool)
@@ -128,16 +130,18 @@ def check_first_fill_compute_room(binary, root):
                "--capacity-bytes", "128M", "--leave-free", 0, "--batch-members", 1, "--backend", "cpu",
                "--workers", 1, "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--config", os.devnull,
                "--compute-directory", enrollment, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED]
-    for budget, status in (("360M", "minimum-fits"), ("300M", "local-insufficient")):
+    # The smaller grant leaves room for a broker but not a local k22 producer.
+    local_budget, remote_budget = "360M", "224M"
+    for budget, status in ((local_budget, "minimum-fits"), (remote_budget, "local-insufficient")):
         plan = json.loads(pool.run([binary, "plan", automatic, *options, "-M", budget, "--json"]).stdout)
         assert plan["feasible"] and plan["construction_ram"] == status, plan
         if status == "local-insufficient":
             assert not plan["infeasibility_reason"] and "compute join" in plan["construction_next"], plan
-    strict = json.loads(pool.run([binary, "plan", automatic, *options, "-M", "300M", "--compute-local", "off", "--json"]).stdout)
+    strict = json.loads(pool.run([binary, "plan", automatic, *options, "-M", remote_budget, "--compute-local", "off", "--json"]).stdout)
     assert strict["feasible"] and strict["construction_ram"] == "unassessed", strict
     assert not enrollment.exists() and not list(automatic.iterdir())
-    pool.run([binary, "fill", local, *options, "-M", "360M", "--compute", "off"])
-    result = pool.run([binary, "fill", automatic, *options, "-M", "360M", "--compute-timeout-ms", 5000, "--verbose"])
+    pool.run([binary, "fill", local, *options, "-M", local_budget, "--compute", "off"])
+    result = pool.run([binary, "fill", automatic, *options, "-M", local_budget, "--compute-timeout-ms", 5000, "--verbose"])
     assert "No local pool executor fits" in result.stderr and "Automatic broker on port" not in result.stderr, result
     path, = automatic.glob("*.gplot")
     reference, = local.glob("*.gplot")
@@ -380,61 +384,12 @@ def check(binary, root, service_manager=False):
         return display[1]
 
     if sys.platform == "linux":
-        import codecs
         import fcntl
         import pty
         import select
         import signal
         import struct
         import termios
-
-        class DashboardScreen:
-            """Apply the cursor and erase sequences emitted by DashboardTerminal.present."""
-
-            def __init__(self):
-                self.rows = [""] * 24
-                self.row = self.column = 0
-                self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
-                self.pending = ""
-
-            def update(self, data):
-                text = self.pending + self.decoder.decode(data)
-                self.pending = ""
-                index = 0
-                while index < len(text):
-                    char = text[index]
-                    index += 1
-                    if char == "\x1b":
-                        control = re.match(r"\[([?0-9;]*)([@-~])", text[index:])
-                        if not control:
-                            self.pending = text[index - 1:]
-                            break
-                        index += control.end()
-                        params, command = control.groups()
-                        if (params, command) == ("?1049", "h"):
-                            self.rows = [""] * len(self.rows)
-                            self.row = self.column = 0
-                        elif command == "H":
-                            row, _, column = params.partition(";")
-                            self.row = min(len(self.rows), int(row or 1)) - 1
-                            self.column = int(column or 1) - 1
-                        elif command == "G":
-                            self.column = int(params or 1) - 1
-                        elif command in ("J", "K"):
-                            self.rows[self.row] = "" if params == "2" else self.rows[self.row][:self.column]
-                            if command == "J":
-                                self.rows[self.row + 1:] = [""] * (len(self.rows) - self.row - 1)
-                    elif char == "\r":
-                        self.column = 0
-                    elif char == "\n":
-                        self.row = min(len(self.rows) - 1, self.row + 1)
-                    elif char.isprintable():
-                        line = self.rows[self.row].ljust(self.column)
-                        self.rows[self.row] = line[:self.column] + char + line[self.column + 1:]
-                        self.column += 1
-
-            def visible(self):
-                return "\n".join(self.rows).encode()
 
         screens = {}
 
@@ -1989,11 +1944,11 @@ def check(binary, root, service_manager=False):
         run("capped-fallback", "plotting", "add-pool", capped_id)
         run("capped-fallback", "configure", "--offer-cpus", 1, "--offer-ram", "256M")
 
-        # The fill's selected listener cannot run its own large member. It lends
-        # to another owner, drains, and advertises again after the standalone leaves.
+        # The listener's 256 MiB can produce k20 and k22, but not k24.
+        # It lends to another owner, drains, then advertises again.
         embedded_port = pool.port()
         embedded_address = f"127.0.0.1:{embedded_port}"
-        embedded = start_fill("embedded-handoff", "capped-fallback", 1, False, ("--backend", "cpu"), "-k", 22,
+        embedded = start_fill("embedded-handoff", "capped-fallback", 1, False, ("--backend", "cpu"), "-k", 24,
                               "--capacity-bytes", "128M", "-M", "1G", "-j", 2, "--compute-broker", capped_address,
                               "--compute-listen", embedded_address, "--compute-advertise", embedded_address,
                               "--offer-ram", "256M", "--offer-cpus", 1, "--offer-backend", "cpu", "--verbose")
@@ -2015,6 +1970,7 @@ def check(binary, root, service_manager=False):
             lender.finish()
             instance = until(lambda: embedded_worker(instance))
         embedded.stop()
+        assert "local_direct=1" not in embedded.log.read_text()
         capped_broker.stop()
         print("PASS bounded local fallback, inter-pool lending, embedded drain and local worker recovery", flush=True)
         blocked = root / "disabled-compute"
@@ -2197,7 +2153,7 @@ def check(binary, root, service_manager=False):
         assert "--max-host-ram" in rejected.stderr and not list(strict.glob("*.gplot"))
         print("PASS low-RAM enrolled fill, native seed parity, full proofs and remote-only refusal", flush=True)
         # A larger member fits the same worker while exceeding the owner's native allowance.
-        limited = ["-k", "22", "--workers", "1", "--max-host-ram", "256M", "--capacity-bytes", "128M",
+        limited = ["-k", "22", "--workers", "1", "--max-host-ram", "244M", "--capacity-bytes", "128M",
                    "--construction", "incremental", "--batch-members", "1"]
         cold, native, strict = (root / name for name in ("cold-large", "cold-large-native", "cold-large-remote"))
         for folder in (cold, native, strict):

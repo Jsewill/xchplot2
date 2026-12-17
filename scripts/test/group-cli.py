@@ -20,6 +20,7 @@ import time
 
 # Other test harnesses also load this script by its file path.
 fixtures = runpy.run_path(str(Path(__file__).with_name("group_fixtures.py")))
+DashboardScreen = fixtures["DashboardScreen"]
 FARMER = fixtures["FARMER"]
 POOL = fixtures["POOL"]
 SEED = fixtures["SEED"]
@@ -297,13 +298,19 @@ def check_dashboard(binary, root):
                                stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
                                preexec_fn=foreground)
     try:
-        def until(marker):
+        def until(marker, *, whole_frame=False):
+            screen = DashboardScreen() if whole_frame else None
             received = bytearray()
             deadline = time.monotonic() + 15
             while marker not in received:
                 left = deadline - time.monotonic()
                 assert left > 0 and select.select([primary], [], [], left)[0], (marker, bytes(received))
-                received.extend(os.read(primary, 8192))
+                data = os.read(primary, 8192)
+                if screen is None:
+                    received.extend(data)
+                else:
+                    screen.update(data)
+                    received = screen.visible()
             return received
 
         opening = until(b"q Close")
@@ -379,7 +386,7 @@ def check_dashboard(binary, root):
         ledger = until(b"Groups vs plan")
         assert b"Farm ledger" in ledger and b"Basis" in ledger, ledger
         os.write(primary, b"\r")
-        detail = until(b"Back to list")
+        detail = until(b"Back to list", whole_frame=True)
         assert b"Destination details" in detail and b"Captured on open" in detail, detail
         for label in (b"On disk", b"Planned"):
             assert re.search(label + rb" +1 group / 2 members", detail), detail
@@ -407,7 +414,7 @@ def check_dashboard(binary, root):
         issues = until(b"Local CPU")
         assert b"Checks and waits" in issues and b"No current issues" not in issues, issues
         os.write(primary, b"\r")
-        assert b"--max-host-ram" in until(b"Back to list")
+        assert b"--max-host-ram" in until(b"Back to list", whole_frame=True)
         os.write(primary, b"q")
         process.communicate(timeout=15)
         assert process.returncode == 2 and termios.tcgetattr(terminal) == initial and not list(blocked.iterdir())
