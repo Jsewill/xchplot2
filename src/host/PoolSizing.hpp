@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "host/MatchSizing.hpp"
 #include "host/PlotParameters.hpp"
 
 #include <algorithm>
@@ -11,37 +12,6 @@
 #include <cstdint>
 
 namespace pos2gpu {
-
-// Maximum L-side rows that can fall into any single (section, match_key)
-// bucket at the given (k, section_bits). Used to size the persistent
-// pool AND as the safe over-launch upper bound for the match kernels'
-// `blocks_x` dimension. Over-launched threads early-exit on the
-// `l >= l_end` guard at the top of the match body, so slight
-// over-launch is free on the GPU.
-//
-// Formula mirrors pos2-chip's TableConstructorGeneric.hpp:23.
-inline constexpr std::size_t max_pairs_per_section(int k, int num_section_bits) noexcept
-{
-    int const extra_margin_bits = 8 - ((28 - k) / 2);
-    return (1ULL << (k - num_section_bits)) + (1ULL << (k - extra_margin_bits));
-}
-
-// T1 / T2 / T3 match-output upper bound: max_pairs_per_section * num_sections.
-// Centralises the cap formula that the per-shard match phases use to size
-// d_t*_meta / d_t*_mi / d_t*_xbits scratch.
-inline constexpr std::uint64_t match_phase_capacity(int k, int num_section_bits) noexcept
-{
-    return static_cast<std::uint64_t>(
-        max_pairs_per_section(k, num_section_bits))
-        * (std::uint64_t{1} << num_section_bits);
-}
-
-// Match preparation stores one coarse offset per bucket and one per fine
-// bucket, plus the two end offsets. A zero-bit index still needs both tables.
-inline constexpr std::uint64_t match_index_bytes(std::uint64_t buckets, int fine_bits)
-{
-    return (buckets + (buckets << fine_bits) + 2) * sizeof(std::uint64_t);
-}
 
 // A size query, a full table and a sliced launch must agree about
 // the same offsets. Reject an inconsistent split before shifting.
@@ -66,7 +36,7 @@ inline MatchLayout match_layout(Params const& p, int key_bits)
     auto const keys = 1u << key_bits;
     auto const buckets = keys << p.num_section_bits;
     return {keys, buckets, match_index_bytes(buckets, p.fine_bits),
-            (1u << p.num_match_target_bits) - 1u, max_pairs_per_section(p.k, p.num_section_bits)};
+            (1u << p.num_match_target_bits) - 1u, match_left_rows(p)};
 }
 
 // A quarter section covers one T1 bucket and the same number of
@@ -87,15 +57,6 @@ inline constexpr std::uint64_t t3_bucket_stage_entries(std::uint64_t capacity, s
 inline constexpr std::uint64_t compact_t3_park_entries(std::uint64_t capacity)
 {
     return capacity / 2 + capacity % 2;
-}
-
-inline constexpr std::uint64_t match_index_budget = 8u << 20;
-
-inline constexpr int match_index_bits(std::uint64_t buckets, int desired, std::uint64_t budget)
-{
-    int bits = 0;
-    while (bits < desired && match_index_bytes(buckets, bits + 1) <= budget) ++bits;
-    return bits;
 }
 
 // The pooled SYCL match can use a deeper index when radix scratch has room.

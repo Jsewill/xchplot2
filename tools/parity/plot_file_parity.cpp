@@ -92,11 +92,13 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
     entry.out_name = tmp.filename().string();
     namespace io = group_grow::file_io;
     bool identified = false;
+    unsigned releases = 0;
     pos2gpu::write_plot_file_parallel(tmp.string(), fragments, entry, 0, {},
         [&](auto const&, pos2gpu::PublishedPlotFile file) {
             io::Stat named{};
-            identified = !io::inspect_link(tmp, &named, io::FileUse::ordinary) && file.matches(named);
-        });
+            identified = releases == 1 && !io::inspect_link(tmp, &named, io::FileUse::ordinary) && file.matches(named);
+        }, nullptr, [&] { ++releases; });
+    if (releases != 1) return false;
     if (!identified) { std::fprintf(stderr, "writer did not identify its published plot\n"); return false; }
     if (raw || seed == 2) {
         auto const streamed = tmp.parent_path() / ("cpu_" + entry.out_name);
@@ -203,6 +205,19 @@ bool file_safety(bool raw)
     catch (std::invalid_argument const&) {}
     if (std::filesystem::exists(path)) return false;
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);
+    // An inverted pair can fall inside a task or across a split. Reject
+    // either before handing the input back to the next GPU member.
+    for (auto index : {fragments.size() / 2, fragments.size() - 2}) {
+        auto broken = fragments;
+        broken[index] = 0;
+        bool consumed = false;
+        try {
+            pos2gpu::write_plot_file_parallel(path.string(), broken, entry, 2, {}, {}, nullptr,
+                                             [&] { consumed = true; });
+            return false;
+        } catch (std::invalid_argument const&) {}
+        if (consumed || std::filesystem::exists(path)) return false;
+    }
     // A failed D2H may leave all of the previous member's valid fragments
     // in a pinned slot. Compression and the resume header both accept them.
     auto stale = entry;

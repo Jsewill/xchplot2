@@ -619,7 +619,7 @@ def main():
                             trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
                             if f"streaming tier: {tier} (" not in trace:
                                 raise RuntimeError(f"{label}: requested GPU tier did not run")
-                            if shared and "sharing the T1 metadata buffer with the output writer" not in trace:
+                            if shared and "sharing a metadata buffer with the output writer" not in trace:
                                 raise RuntimeError(f"{label}: the packed writer did not share its host slot")
                             if spill:
                                 if native:

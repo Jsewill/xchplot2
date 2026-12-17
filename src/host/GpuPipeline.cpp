@@ -644,8 +644,9 @@ struct ResidentDevice {
     size_t bytes;
     size_t prefix;
     int phase = -1;
+    resident::SharedWriter writer{};
+    bool bounded_host = false;
 
-    bool reuse_sorted_band() const { return q.get_device().get_backend() != sycl::backend::cuda; }
     void end() { phases.end(phase); phase = -1; }
     void begin(char const* name)
     {
@@ -658,24 +659,44 @@ struct ResidentDevice {
         return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(scratch) + prefix);
     }
     uint32_t target_bits() const { return 26 - cfg.strength; }
+    void finish(sycl::event event)
+    {
+        // AdaptiveCpp events do not preserve the queue's error handler.
+        // Deliver failures before another kernel consumes a partial table.
+        sycl_backend::finish_copy(q, event);
+        check_gpu_output("k28 matching");
+    }
     void read(void* dst, void const* src, size_t n)
     {
-        finish_match_readback("resident table", [&] { q.memcpy(dst, src, n).wait_and_throw(); });
+        finish_match_readback("resident table", [&] {
+            auto copy = q.memcpy(dst, src, n);
+            sycl_backend::finish_copy(q, copy);
+        });
     }
-    void write(void* dst, void const* src, size_t n) { q.memcpy(dst, src, n).wait_and_throw(); }
-    void copy(void* dst, void const* src, size_t n) { if (n) write(dst, src, n); }
-    void zero(void* dst, size_t n) { q.memset(dst, 0, n).wait_and_throw(); }
+    void write(void* dst, void const* src, size_t n) { finish(q.memcpy(dst, src, n)); }
+    void copy(void* dst, void const* src, size_t n)
+    {
+        // Bound individual Level Zero submissions to the same window as
+        // the writer. A single multi-GiB host transfer can reset the engine.
+        auto const window = bounded_host ? GpuFragmentSink::window_bytes : n;
+        for (size_t i = 0; i < n; i += window)
+            write(static_cast<uint8_t*>(dst) + i, static_cast<uint8_t const*>(src) + i, std::min(window, n - i));
+    }
+    void zero(void* dst, size_t n) { finish(q.memset(dst, 0, n)); }
     template<class F>
     void apply(uint32_t count, F fn)
     {
-        if (count) q.parallel_for(sycl::range<1>(count), [=](sycl::id<1> id) { fn(id[0]); }).wait_and_throw();
+        uint32_t const rows = bounded_host ? GpuFragmentSink::window_bytes / 16 : count;
+        for (uint32_t i = 0; i < count; i += rows)
+            finish(q.parallel_for(sycl::range<1>(std::min(rows, count - i)),
+                                  [=](sycl::id<1> id) { fn(i + id[0]); }));
     }
     template<class Op>
     void scatter(uint32_t count, Op op)
     {
         if (!count) return;
         constexpr uint32_t group = 256;
-        q.submit([&](sycl::handler& h) {
+        finish(q.submit([&](sycl::handler& h) {
             sycl::local_accessor<uint32_t, 1> slots{sycl::range<1>(16), h};
             h.parallel_for(sycl::nd_range<1>{sycl::range<1>{(count + group - 1) / group * group},
                                             sycl::range<1>{group}}, [=](sycl::nd_item<1> item) {
@@ -698,7 +719,7 @@ struct ResidentDevice {
                 item.barrier(sycl::access::fence_space::local_space);
                 if (i < count) op.store(i, bin, slots[bin] + index);
             });
-        }).wait_and_throw();
+        }));
     }
     void generate(uint32_t* keys, uint32_t* values, uint32_t start, uint32_t length)
     {
@@ -719,9 +740,10 @@ struct ResidentDevice {
                                 counter, scratch, &space, q);
     }
     uint64_t first_range(uint64_t* src, uint64_t n, uint64_t* meta, uint32_t* mi, uint32_t cap,
-                         uint32_t bucket, uint32_t width = 1)
+                         uint32_t bucket, uint32_t width = 1, uint32_t left_rows = 0)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
+        p.left_rows = left_rows;
         p.fine_bits = 0;
         zero(counter, sizeof(*counter));
         launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), n,
@@ -758,9 +780,11 @@ struct ResidentDevice {
         launch_t2_match_prepare(cfg.plot_id.data(), p, k, n, counter, scratch, &space, q);
     }
     uint64_t second(uint64_t* l, uint64_t lo, uint64_t* r, uint32_t* keys, uint64_t ro,
-                    uint64_t* meta, uint32_t* mi, uint32_t* x, uint32_t cap, uint32_t first, uint32_t last)
+                    uint64_t* meta, uint32_t* mi, uint32_t* x, uint32_t cap, uint32_t first, uint32_t last,
+                    uint32_t left_rows = 0)
     {
         auto p = make_t2_params(cfg.k, cfg.strength);
+        p.left_rows = left_rows;
         p.fine_bits = 0;
         zero(counter, sizeof(*counter));
         launch_t2_match_section_pair_split_range(cfg.plot_id.data(), p, l, lo, r, keys, ro,
@@ -774,9 +798,11 @@ struct ResidentDevice {
         return out;
     }
     uint64_t third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
-                   uint32_t* keys, uint64_t ro, uint64_t* out, uint32_t cap, uint32_t first, uint32_t last)
+                   uint32_t* keys, uint64_t ro, uint64_t* out, uint32_t cap, uint32_t first, uint32_t last,
+                    uint32_t left_rows = 0)
     {
         auto p = make_t3_params(cfg.k, cfg.strength);
+        p.left_rows = left_rows;
         p.fine_bits = 0;
         zero(counter, sizeof(*counter));
         launch_t3_match_section_pair_split_range(cfg.plot_id.data(), p, l, lx, lo, r, rx, keys, ro,
@@ -1361,8 +1387,8 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg)
         if (!scratch.max_device_bytes) throw InsufficientHostMemoryError("Metal host staging exceeds available unified RAM");
     }
     scratch.set_tier(tier);
-    scratch.packed_workspace_bytes = streaming_plan(cfg.k, tier, cfg.strength, mem.free_bytes).workspace;
-    scratch.twophase_budget_bytes = scratch.packed_workspace_bytes ? 0 : cfg.twophase_budget_bytes;
+    scratch.packed_workspace = streaming_plan(cfg.k, tier, cfg.strength, mem.free_bytes).workspace;
+    scratch.twophase_budget_bytes = scratch.packed_workspace ? 0 : cfg.twophase_budget_bytes;
     if (auto const bytes = standalone_writer_window(cfg.k, tier))
         return generate_pageable_once(cfg, nullptr, scratch, bytes);
     return run_gpu_pipeline_streaming_impl(cfg, /*pinned_dst=*/nullptr,
@@ -1541,7 +1567,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                     : scratch.pinned_mode ? StreamingTier::Pinned
                     : scratch.tiny_mode ? StreamingTier::Tiny
                     : scratch.gather_tile_count > 1 ? StreamingTier::Minimal : StreamingTier::Compact;
-    auto const packed = scratch.packed_workspace_bytes;
+    auto const packed = scratch.packed_workspace;
     if (packed && (cfg.k != 28 || scratch.spill.any() || scratch.t3_sort_full_cap ||
         scratch.stop_after_t1_sort || scratch.start_at_t2_match || scratch.stop_after_t2_sort || scratch.start_at_t3_match))
         throw std::logic_error("packed k28 matching requires an unsplit, in-memory member");
@@ -1578,35 +1604,31 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     if (packed) {
         sycl_backend::set_twophase_budget(q, 0);
         PipelinePhases phases{q, cfg.profile || plot_runtime_options().phase_timing};
-        auto* keys = scratch.reuse_fragment_storage
-            ? reinterpret_cast<uint32_t*>(scratch.h_t3) : scratch.h_keys_merged;
-        auto* x = scratch.reuse_fragment_storage && keys ? keys + cap : scratch.h_t2_xbits;
+        auto* keys = scratch.h_keys_merged;
+        auto* x = scratch.h_t2_xbits;
         // Standalone calls do not have a batch or group workspace.
         if (!scratch.plain_mode) {
             if (!scratch.h_meta) scratch.h_meta = s_malloc_host<uint64_t>(stats, cap * sizeof(uint64_t), "h_meta", q);
-            if (!resident::whole_table(tier) && !keys)
-                keys = s_malloc_host<uint32_t>(stats, cap * sizeof(uint32_t), "h_keys", q);
-            if (!resident::whole_table(tier) && !x)
-                x = s_malloc_host<uint32_t>(stats, cap * sizeof(uint32_t), "h_xbits", q);
+            if (!resident::whole_table(tier) && !packed.device_keys() && !keys)
+                keys = s_malloc_host<uint32_t>(stats, resident::aux_words * sizeof(uint32_t), "h_keys", q);
+            if (!resident::whole_table(tier) && packed.host_xbits() && !x)
+                x = s_malloc_host<uint32_t>(stats, resident::aux_words * sizeof(uint32_t), "h_xbits", q);
             if (scratch.tiny_mode && !scratch.h_t2_meta)
                 scratch.h_t2_meta = s_malloc_host<uint64_t>(stats, cap * sizeof(uint64_t), "h_t2_meta", q);
             if (!host_accessible(q, scratch.h_meta) || (keys && !host_accessible(q, keys)) ||
                 (x && !host_accessible(q, x)) || (scratch.tiny_mode && !host_accessible(q, scratch.h_t2_meta)))
                 throw std::logic_error("packed k28 matching requires device-accessible host tables");
         }
-        resident::Buffers buffers(tier, packed, scratch.h_t2_meta,
+        resident::Buffers buffers(tier, cfg.strength, packed, scratch.h_t2_meta,
             [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
+        ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+        gpu.bounded_host = tier != StreamingTier::Plain && q.get_device().get_backend() == sycl::backend::level_zero;
         if (scratch.share_writer_slot) {
-            if (!scratch.h_meta || !acquire_output)
-                throw std::logic_error("shared output needs a metadata table and a slot provider");
-            auto const slot = acquire_output();
-            if (slot.data() != scratch.h_meta || slot.size() < cap)
-                throw std::logic_error("shared output must occupy the T1 metadata table");
-            pinned_dst = slot.data();
-            pinned_capacity = slot.size();
+            pinned_dst = scratch.shared_output();
+            pinned_capacity = cap;
+            gpu.writer = {&acquire_output, pinned_dst};
         }
-        ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, packed, resident_index_prefix(cfg.strength)};
-        auto const rows = buffers.run(gpu, tier, cfg.strength, packed, scratch.h_meta, keys, x);
+        auto const rows = buffers.run(gpu, tier, cfg.strength, scratch.h_meta, keys, x);
         validate_t1_count(rows.first, cfg.k, q);
         sycl_backend::finish_queue(q);
         check_gpu_output("k28 band sort");
@@ -1624,15 +1646,18 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (sink && sink->consume_device && !scratch.tiny_mode) {
             sink->drain_device({buffers.output, cap}, rows.third,
                                {buffers.alternate ? buffers.alternate : reinterpret_cast<uint64_t*>(buffers.work),
-                                buffers.alternate ? cap : resident::arena_bytes / 8});
+                                buffers.alternate ? cap : buffers.work_size / 8});
         } else if (sink) {
             drain_fragment_sink(q, buffers.output, rows.third, scratch.tiny_mode, *sink);
         } else {
             if (pinned_dst && pinned_capacity < rows.third) throw std::runtime_error("streaming output slot too small");
             if (!pinned_dst) result.t3_fragments_storage.resize(rows.third);
             auto* dst = pinned_dst ? pinned_dst : result.t3_fragments_storage.data();
-            if (scratch.tiny_mode) std::copy_n(buffers.output, rows.third, dst);
-            else copy_pinned_fragments(q, dst, buffers.output, rows.third, cfg.k, tier);
+            if (scratch.tiny_mode) {
+                if (dst != buffers.output) std::copy_n(buffers.output, rows.third, dst);
+            } else {
+                copy_pinned_fragments(q, dst, buffers.output, rows.third, cfg.k, tier);
+            }
             if (pinned_dst) {
                 result.external_fragments_ptr = pinned_dst;
                 result.external_fragments_count = rows.third;

@@ -8,6 +8,8 @@
 namespace {
 
 struct HostDispatch {
+    uint32_t target_bits() const { return 3; }
+
     template<class F>
     void apply(uint32_t count, F fn)
     {
@@ -21,8 +23,66 @@ void check_resident_match()
     using namespace pos2gpu::resident;
     static_assert(staging_bytes(StreamingTier::Plain) == 0);
     static_assert(staging_bytes(StreamingTier::Compact) == sizeof(uint64_t) * size_t{capacity});
-    static_assert(staging_bytes(StreamingTier::Minimal) == 2 * staging_bytes(StreamingTier::Compact));
-    static_assert(staging_bytes(StreamingTier::Tiny) == 3 * staging_bytes(StreamingTier::Compact));
+    static_assert(aux_words * sizeof(uint32_t) == capacity * sizeof(uint16_t));
+    static_assert(staging_bytes(StreamingTier::Minimal) == 12 * size_t{capacity});
+    static_assert(staging_bytes(StreamingTier::Tiny) == 20 * size_t{capacity});
+
+    // Both loop orders must visit each pair exactly once. T2 reclaims
+    // the first half's key storage only on the second visit to a band.
+    for (bool reuse_right : {false, true}) {
+        bool seen[8][4]{};
+        BandVisit last{8, 4};
+        for (unsigned i = 0; i < producers; ++i) {
+            auto const v = visit(i, reuse_right);
+            assert(v.half / 2 == i / 8 && v.part < 4 && !seen[v.half][v.part]);
+            if (!reuse_right && v.half % 2) assert(seen[v.half - 1][v.part]);
+            if (i % 8) assert(v.half == last.half || v.part == last.part);
+            seen[v.half][v.part] = true;
+            last = v;
+        }
+    }
+
+    // The first two steps never write the last half of A. After two
+    // steps, moving bins 0 and 3 leaves one half of each X table free.
+    for (bool reuse : {false, true}) {
+        bool used[40]{};
+        for (unsigned pass = 0; pass < producers; ++pass) {
+            auto const dst = fragment_page(pass, reuse);
+            assert(dst.offset < (dst.in_x ? 8u : 32u));
+            auto const slot = dst.offset + (dst.in_x ? (reuse ? 16 : 32) : 0);
+            assert(!used[slot]);
+            used[slot] = true;
+            if (pass < 16) assert(slot < 16);
+            if (pass >= 16 && pass < 24 && reuse) assert(slot >= 16 && slot % 8 >= 4);
+            if (pass >= 24) assert(slot >= 16 && slot % 8 < 4);
+        }
+    }
+    for (uint32_t pass = 0; pass < producers; ++pass) {
+        bool parked[8]{};
+        for (uint32_t bin : {0u, 1u, 2u, 3u, 12u, 13u, 14u, 15u}) {
+            auto const start = last_x_start(pass, bin);
+            assert(start / (2 * page) == pass);
+            assert(start / (2 * rows_per_run) % 16 / 4 == 2);
+            auto const run = start / rows_per_run % 8;
+            assert(!parked[run]);
+            parked[run] = true;
+        }
+    }
+
+    // Shared output may only borrow the table reserved at admission.
+    SharedWriter{}.wait();
+    uint64_t row = 0;
+    std::function<std::span<uint64_t>()> provider;
+    auto reject_slot = [&](uint64_t* table) {
+        try {
+            SharedWriter{&provider, table}.wait();
+            assert(false && "accepted an invalid shared writer slot");
+        } catch (std::logic_error const&) {}
+    };
+    reject_slot(&row);
+    provider = [&] { return std::span(&row, 1); };
+    reject_slot(nullptr);
+    reject_slot(&row);
 
     // Retain identical keys with different metadata and X-bits. Force
     // the last row out of its producer's run and into another producer.
@@ -42,8 +102,9 @@ void check_resident_match()
         assert(scatter.bin(i) == bin);
         scatter.store(i, bin, sizes[0][bin]++);
     }
+    auto by_bin = [&](unsigned i, unsigned b) { return dest(i).slice(b * stride); };
     HostDispatch host;
-    rebalance(host, sizes, stride, reserve.data(), dest);
+    rebalance(host, sizes, stride, reserve.data(), by_bin);
     assert(sizes[0][bin] == 2 && sizes[1][bin] == 1);
     for (unsigned i = 0; i < 3; ++i) {
         auto const out = dest(i / stride);
@@ -56,7 +117,7 @@ void check_resident_match()
         sizes[0][bin] = stride + excess;
         sizes[1][bin] = stride;
         try {
-            rebalance(host, sizes, stride, reserve.data(), dest);
+            rebalance(host, sizes, stride, reserve.data(), by_bin);
             assert(false && "accepted an incomplete match band");
         } catch (Overflow const&) {}
     }
@@ -67,17 +128,52 @@ void check_resident_match()
     bins.rows[1][8] = 2;
     bins.rows[0][9] = 1;
     ReadBand read(bins, 8, 2);
-    uint32_t src, dst;
-    assert(!read.locate(0, src, dst));
-    assert(read.locate(rows_per_run + 1, src, dst) && dst == 1 && src == page + 8 * rows_per_run + 1);
-    assert(!read.locate(rows_per_run + 2, src, dst));
-    assert(read.locate(band, src, dst) && dst == 2 && src == 9 * rows_per_run);
+    uint32_t dst;
+    assert(!read.locate(0, dst));
+    assert(read.locate(rows_per_run + 1, dst) && dst == 1);
+    assert(!read.locate(rows_per_run + 2, dst));
+    assert(read.locate(band, dst) && dst == 2);
     assert(read.starts[2 * producers] == 3);
 
     uint32_t right[] = {0, 0, 7, 8, 8, 16};
     uint64_t bounds[5]{};
     host.apply(3, Offsets{right, bounds, 6, 3, 1, 32});
     assert(bounds[1] == 35 && bounds[2] == 37 && bounds[3] == 38);
+
+    // The right and left ranges meet at section 2. At strength 2 the
+    // endpoints are all that is needed, even without a key column.
+    uint64_t offsets[65]{};
+    set_offsets(host, offsets, 2, 7, 9, 6, 4, nullptr);
+    assert(offsets[7] == 0 && offsets[8] == 6 && offsets[12] == 15);
+    set_offsets(host, offsets, 2, 7, 9, 6, 16, right);
+    assert(offsets[28] == 0 && offsets[29] == 6 && offsets[32] == 6 && offsets[48] == 15);
+    set_offsets(host, offsets, 3, 0, 5, 6, 16, right);
+    assert(offsets[0] == 0 && offsets[1] == 3 && offsets[2] == 5 && offsets[3] == 6);
+    assert(offsets[4] == 6 && offsets[48] == 6 && offsets[64] == 11);
+
+    // Each right bin occupies two complete pages. The final reader
+    // releases exactly the pages that will hold the two T2 producers.
+    bool meta_run[producers * 16]{}, x_run[producers * 16]{};
+    for (unsigned b = 0; b < 16; ++b) {
+        auto start = 2 * b * page;
+        for (unsigned i = 0; i < producers; ++i) {
+            assert(first_low_start(i, b) == start);
+            start += rows_per_run;
+
+            auto const a = first_meta_start(i, b);
+            auto const x = x_start(i, b);
+            assert(a < capacity && a % rows_per_run == 0 && !meta_run[a / rows_per_run]);
+            assert(x < capacity && x % rows_per_run == 0 && !x_run[x / rows_per_run]);
+            meta_run[a / rows_per_run] = x_run[x / rows_per_run] = true;
+            // Only T1 section 2 can be overwritten after two steps.
+            assert((a >= 3 * capacity / 4) == (b / 4 == 2));
+            assert((x >= aux_words) == (i < 8 || i >= 24));
+            // The first four pages of each half column are free when
+            // the final T3 step starts. Sections 0 and 3 are still live.
+            assert((x % aux_words < aux_words / 2) == (b >= 4 && b < 12));
+        }
+        assert(start == (2 * b + 2) * page);
+    }
 }
 
 void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
@@ -89,19 +185,54 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         // A byte-granularity sort query must leave the atomic counters aligned.
         auto const radix = whole_table(tier) ? (size_t{68} << 20) + 3 : 0;
         auto const reduced = plan(28, tier, strength, wide, wide + margin - 1, margin, radix, true);
-        assert(reduced.workspace % 256 == 0 && reduced.workspace >= resident_index_prefix(strength) + radix);
-        assert(reduced.workspace >= resident_index_prefix(strength) + target_bytes);
+        auto const index = reduced.workspace.index;
+        assert(index % 256 == 0 && index >= resident_index_prefix(strength) + radix);
+        assert(index >= resident_index_prefix(strength) + target_bytes);
         assert(reduced.peak < wide);
-        assert(plan(28, tier, strength, wide, wide + margin, margin, radix, true).workspace == 0);
-        assert(plan(26, tier, strength, wide, 0, margin, radix, true).workspace == 0);
-        assert(plan(28, tier, strength, wide, 0, margin, radix, false).workspace == 0);
+        assert(!plan(28, tier, strength, wide, wide + margin, margin, radix, true).workspace);
+        assert(!plan(26, tier, strength, wide, 0, margin, radix, true).workspace);
+        assert(!plan(28, tier, strength, wide, 0, margin, radix, false).workspace);
         assert(vram_fits(reduced.peak + margin, reduced.peak, margin));
         assert(!vram_fits(reduced.peak + margin - 1, reduced.peak, margin));
 
         size_t allocated = 0;
-        Buffers buffers(tier, reduced.workspace, nullptr,
+        Buffers buffers(tier, strength, reduced.workspace, nullptr,
             [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
         assert(reduced.peak == allocated);
+        assert(buffers.work_size == work_bytes(tier));
+        auto const small = plan(28, tier, strength, wide, reduced.peak + margin - 1, margin, radix, true);
+        if (whole_table(tier)) {
+            assert(small.peak == reduced.peak);
+            continue;
+        }
+        assert(small.peak + arena_bytes - narrow_arena_bytes == reduced.peak);
+        assert(plan(28, tier, strength, wide, reduced.peak + margin, margin, radix, true).peak == reduced.peak);
+        assert(vram_fits(small.peak + margin, small.peak, margin));
+        assert(!vram_fits(small.peak + margin - 1, small.peak, margin));
+        allocated = 0;
+        Buffers narrow(tier, strength, small.workspace, nullptr,
+            [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
+        assert(small.peak == allocated);
+        assert(narrow.work_size == narrow_arena_bytes && narrow.index_size == buffers.index_size);
+
+        // Every auxiliary column on the device replaces an equal amount
+        // of pinned memory. Admission must exactly pay for both layouts.
+        for (unsigned arrays = 0; arrays <= 2; ++arrays) {
+            auto const limit = small.peak + arrays * aux_words * sizeof(uint32_t) + margin;
+            auto const lean = plan(28, tier, strength, wide, limit, margin, radix, true, Preference::MinimumHost);
+            auto const fast = plan(28, tier, strength, wide, limit, margin, radix, true, Preference::Packed);
+            assert(lean.workspace.device_keys() == (arrays > 0));
+            assert(!lean.workspace.host_xbits() && lean.peak + margin <= limit);
+            assert(fast.workspace.host_xbits() == !fast.workspace.device_xbits());
+            assert(fast.workspace.arena >= lean.workspace.arena && fast.peak + margin <= limit);
+            assert(staging_bytes(tier, lean.workspace) + (arrays ? 2 : 1) * aux_words * sizeof(uint32_t)
+                   == staging_bytes(tier));
+            assert(staging_bytes(tier, fast.workspace) + fast.workspace.auxiliary_bytes() == staging_bytes(tier));
+            allocated = 0;
+            Buffers lean_buffers(tier, strength, lean.workspace, nullptr,
+                [&](auto*&, size_t bytes, char const*) { allocated += bytes; });
+            assert(allocated == lean.peak);
+        }
     }
 }
 

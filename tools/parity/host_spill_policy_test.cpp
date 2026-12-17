@@ -239,6 +239,11 @@ void test_output_overlap_and_scratch_cost()
 
 void test_measured_publication()
 {
+    pos2gpu::GpuDrainTiming early;
+    early.add(4, 2, 0, 0, 0.5);
+    early.add(4, 2, 0, 0, 0.5);
+    check(early.seconds_per_member(1, 0, 2) == 5.25, "release input before the writer finishes");
+    check(early.seconds_per_member(2, 0, 2) == 5, "the last publication still counts");
     pos2gpu::GpuDrainTiming delayed;
     delayed.add(4, 2, 3);
     delayed.add(4, 2, 3);

@@ -36,6 +36,7 @@ struct T2MatchParams {
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8; // Bounded search index for the selected scratch allocation.
     bool exact_index = false; // Reuse scratch between batches of right-side keys.
+    uint32_t left_rows = 0;   // Exact slice length when known. Zero launches a full section.
 };
 
 T2MatchParams make_t2_params(int k, int strength);

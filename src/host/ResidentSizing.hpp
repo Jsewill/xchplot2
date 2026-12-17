@@ -47,6 +47,9 @@ inline void size_resident_pool(Sizing& s, int strength)
 namespace resident {
 
 constexpr uint32_t capacity = match_phase_capacity(28, 2);
+// Both the shared short keys and the independent half of the X-bits
+// occupy a half column, allocated in 32-bit words.
+constexpr size_t aux_words = capacity / 2;
 constexpr uint32_t band = capacity / 16;
 constexpr uint32_t producers = 32;
 constexpr uint32_t page = capacity / producers;
@@ -55,6 +58,11 @@ constexpr uint32_t rows_per_run = page / 16;
 // Peak at T3 right-side sort. Six band-sized columns for the left,
 // three for the right and four for pairs of keys and indices.
 constexpr size_t arena_bytes = size_t{13} * band * sizeof(uint32_t);
+// Keeping the other left half as well avoids reloading either input.
+constexpr size_t full_arena_bytes = size_t{19} * band * sizeof(uint32_t);
+// Under a tighter cap, sort one right band before loading the left.
+// Four columns hold the sorted rows, four hold the left slice and output.
+constexpr size_t narrow_arena_bytes = size_t{8} * band * sizeof(uint32_t);
 constexpr size_t column_bytes = size_t{capacity} * sizeof(uint32_t);
 
 inline constexpr bool whole_table(StreamingTier tier)
@@ -76,64 +84,132 @@ inline constexpr size_t work_bytes(StreamingTier tier)
     return arena_bytes;
 }
 
-// The caller reserves the reported peak, then passes the exact workspace
-// to the matcher. A later change in free VRAM must never change the
-// ownership or type of buffers allocated during admission.
-struct Plan {
-    uint64_t peak;
-    size_t workspace = 0;
+// Capture the exact layout at admission. A change in free VRAM must not
+// change which buffers are in the device arena once the host has reserved
+// (or omitted) their counterparts.
+struct Workspace {
+    size_t index = 0;
+    size_t arena = 0;
+    unsigned device_arrays = 0;
+    bool reuse_xbits = false;
+
+    constexpr explicit operator bool() const { return index != 0; }
+    constexpr bool device_keys() const { return device_arrays >= 1; }
+    constexpr bool device_xbits() const { return device_arrays >= 2; }
+    constexpr bool host_xbits() const { return !device_xbits() && !reuse_xbits; }
+    constexpr size_t auxiliary_bytes() const { return device_arrays * aux_words * sizeof(uint32_t); }
 };
 
-inline constexpr size_t device_bytes(StreamingTier tier, size_t workspace)
+struct Plan {
+    uint64_t peak;
+    Workspace workspace{};
+};
+
+inline constexpr size_t device_bytes(StreamingTier tier, Workspace w)
 {
     auto const columns = whole_table(tier) ? 4 : tier == StreamingTier::Minimal ? 2 : 0;
-    return columns * column_bytes + work_bytes(tier) + workspace + bin_bytes(tier) + sizeof(uint64_t);
+    return columns * column_bytes + w.index + w.arena + w.auxiliary_bytes() + bin_bytes(tier) + sizeof(uint64_t);
 }
 
-inline constexpr uint64_t staging_bytes(StreamingTier tier)
+inline constexpr uint64_t staging_bytes(StreamingTier tier, Workspace w = {})
 {
     if (tier == StreamingTier::Plain) return 0;
     if (tier == StreamingTier::Compact) return 2 * column_bytes;
-    if (tier == StreamingTier::Minimal) return 4 * column_bytes;
-    return 6 * column_bytes;
+    auto const columns = tier == StreamingTier::Minimal ? 2 : 4;
+    auto const host_arrays = !w.device_keys() + w.host_xbits();
+    return columns * column_bytes + host_arrays * aux_words * sizeof(uint32_t);
 }
 
+enum class Preference { Automatic, Regular, Packed, MinimumHost };
+
 inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_t available,
-                 uint64_t margin, size_t sort_bytes, bool supported, bool prefer_packed = false)
+                 uint64_t margin, size_t sort_bytes, bool supported, Preference preference = Preference::Regular)
 {
-    if (!supported || k != 28 || (!prefer_packed && vram_fits(available, wide, margin))) return {wide};
-    // The target index doubles as radix scratch. The histogram must
-    // survive radix passes and therefore follows both allocations.
-    size_t const prefix = resident_index_prefix(strength);
-    // CUB returns a byte count with no alignment guarantee. Device
-    // atomics on the following counters require naturally aligned words.
+    bool const regular = preference == Preference::Regular;
+    if (!supported || k != 28 || (regular && vram_fits(available, wide, margin))) return {wide};
+    // CUB's byte count need not be aligned. The counter array follows
+    // the radix workspace and must support naturally aligned atomics.
     size_t const radix = std::max(sort_bytes, target_bytes);
-    size_t const workspace = prefix + ((radix + 255) & ~size_t{255});
-    auto const peak = device_bytes(tier, workspace);
-    if (peak >= wide) return {wide};
-    return {peak, workspace};
+    size_t const index = resident_index_prefix(strength) + ((radix + 255) & ~size_t{255});
+    auto layout = [&](size_t arena, unsigned arrays) {
+        Workspace w{index, arena, arrays};
+        return Plan{device_bytes(tier, w), w};
+    };
+    if (whole_table(tier)) {
+        auto const compact = layout(work_bytes(tier), 0);
+        return compact.peak < wide ? compact : Plan{wide};
+    }
+
+    // Prefer keeping both left slices in VRAM. If RAM is the limiting
+    // resource, trade a smaller device window for another host array.
+    bool const minimize = preference == Preference::MinimumHost;
+    auto best = layout(narrow_arena_bytes, 0);
+    best.workspace.reuse_xbits = minimize;
+    for (auto arena : {full_arena_bytes, arena_bytes, narrow_arena_bytes}) {
+        if (regular && arena == full_arena_bytes) continue;
+        for (unsigned arrays : {2u, 1u, 0u}) {
+            if (regular && arrays) continue;
+            auto candidate = layout(arena, arrays);
+            if (!vram_fits(available, candidate.peak, margin)) continue;
+            if (!minimize) return candidate;
+            // Reusing the retired X-bit storage trades two transfers
+            // for half a host column. One device array is then enough.
+            candidate.workspace.reuse_xbits = !candidate.workspace.device_xbits();
+            if (candidate.workspace.device_keys()) return candidate;
+            if (arena > best.workspace.arena) best = candidate;
+            break;
+        }
+    }
+    return best;
 }
 
 } // namespace resident
 
 resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available,
-                              bool prefer_packed = false);
+                              resident::Preference preference = resident::Preference::Automatic);
 
-// The regular matcher can sometimes spill tables that the packed
-// kernels must access directly. Prefer it when it fits in RAM, or
-// when its disk layout is the only one that meets the host budget.
+// Enumerate the reserve thresholds in descending order. Workers use
+// these profiles to revise an offer when another job releases memory.
+template<class Offer>
+void streaming_profiles(int k, StreamingTier tier, int strength, uint64_t room, uint64_t margin,
+                        bool current, Offer offer)
+{
+    for (;;) {
+        auto const layout = streaming_plan(k, tier, strength, room);
+        if (!vram_fits(room, layout.peak, margin)) return;
+        offer(layout);
+        if (current || k != 28) return;
+        room = layout.peak + margin - 1;
+    }
+}
+
+// A regular matcher can spill tables that the packed kernels access
+// directly. Keep that route available for low RAM budgets and "min".
 template<class Floor>
 resident::Plan batch_streaming_plan(int k, StreamingTier tier, int strength, uint64_t room,
                                     uint64_t host_budget, Floor floor)
 {
+    using resident::Preference;
     auto const normal = streaming_plan(k, tier, strength, room);
-    if (normal.workspace || k != 28 || tier == StreamingTier::Plain) return normal;
+    if (k != 28 || tier == StreamingTier::Plain) return normal;
     bool const minimum = host_budget == 0;
-    auto const regular_floor = floor(false, minimum);
-    if (!minimum && regular_floor <= host_budget) return normal;
-    auto const packed_floor = floor(true, false);
-    if (minimum ? packed_floor >= regular_floor : packed_floor > host_budget) return normal;
-    return streaming_plan(k, tier, strength, room, true);
+    if (!minimum) {
+        if (floor(normal.workspace, false) <= host_budget) return normal;
+        // Preserve the fastest device layout when an X-bit column is
+        // all that separates this grant from an in-memory run.
+        if (normal.workspace && !resident::whole_table(tier) && normal.workspace.host_xbits()) {
+            auto reuse = normal;
+            reuse.workspace.reuse_xbits = true;
+            if (floor(reuse.workspace, false) <= host_budget) return reuse;
+        }
+    }
+    auto const lean = streaming_plan(k, tier, strength, room, Preference::MinimumHost);
+    if (!lean.workspace) return normal;
+    auto const packed_floor = floor(lean.workspace, false);
+    if (!minimum && packed_floor <= host_budget) return lean;
+    auto const regular = streaming_plan(k, tier, strength, room, Preference::Regular);
+    if (regular.workspace || (minimum && packed_floor < floor(regular.workspace, true))) return lean;
+    return regular;
 }
 
 } // namespace pos2gpu

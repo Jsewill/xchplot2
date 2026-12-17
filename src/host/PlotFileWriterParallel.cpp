@@ -93,9 +93,8 @@ std::filesystem::path plot_storage_path(std::string const& filename)
 // workers (work-conserving — a lone writer still gets every core).
 //
 // Re-entrancy is safe: the BatchPlotter consumer threads that call
-// write_plot_file_parallel() are not pool workers, and a single
-// write_plot_file_parallel() call's two parallel regions (chunkify,
-// then compress) run sequentially, never nested.
+// write_plot_file_parallel() are not pool workers. Each compression
+// task only scans and encodes its own contiguous fragment range.
 class WriterThreadPool {
 public:
     static WriterThreadPool& instance() {
@@ -177,43 +176,19 @@ void wait_all_rethrow_first(std::vector<std::future<void>>& tasks)
     if (first) std::rethrow_exception(first);
 }
 
-// Chunk boundary table for the already-sorted fragment array. Chunk i
-// covers value range [i*R, (i+1)*R) where R = range_per_chunk; a single
-// O(N) sweep records where each chunk starts. The fragments themselves
-// are NOT copied — ChunkCompressor::compressProofFragments takes a
-// span, so each chunk is compressed straight out of the (often pinned)
-// source buffer. The previous implementation materialised every chunk
-// into its own std::vector first: a full extra pass over ~2 GB at k=28
-// plus thousands of allocations, on the consumer thread that gates
-// plot completion.
-std::vector<std::size_t> chunk_boundaries_span(
-    std::span<uint64_t const> t3_fragments, uint64_t range_per_chunk, uint64_t first_chunk)
+// Find just the splits between compression tasks. The workers check
+// every row as they scan their chunks. Input order is still untrusted
+// here, so bisect within the unassigned suffix without requiring the
+// partitioning precondition of std::lower_bound.
+size_t split_fragments(std::span<uint64_t const> fragments, size_t first, uint64_t limit)
 {
-    if (range_per_chunk == 0) {
-        throw std::invalid_argument("range_per_chunk must be > 0");
+    size_t last = fragments.size();
+    while (first < last) {
+        auto const mid = first + (last - first) / 2;
+        if (fragments[mid] < limit) first = mid + 1;
+        else last = mid;
     }
-    if (t3_fragments.empty()) return {};
-
-    uint64_t const max_value = t3_fragments.back();
-    if (t3_fragments.front() < first_chunk * range_per_chunk || max_value < t3_fragments.front())
-        throw std::invalid_argument("proof fragments must be sorted");
-    std::size_t const num_spans = static_cast<std::size_t>(max_value / range_per_chunk + 1 - first_chunk);
-
-    std::vector<std::size_t> boundaries(num_spans + 1);
-    boundaries[0] = 0;
-    std::size_t ci          = 0;
-    uint64_t    chunk_end   = (first_chunk + 1) * range_per_chunk;
-    std::size_t const N     = t3_fragments.size();
-    for (std::size_t i = 0; i < N; ++i) {
-        if (t3_fragments[i] > max_value || (i && t3_fragments[i] < t3_fragments[i - 1]))
-            throw std::invalid_argument("proof fragments must be sorted");
-        while (t3_fragments[i] >= chunk_end) {
-            boundaries[++ci] = i;
-            chunk_end += range_per_chunk;
-        }
-    }
-    for (std::size_t c = ci + 1; c <= num_spans; ++c) boundaries[c] = N;
-    return boundaries;
+    return first;
 }
 
 // Check structure before a reader can allocate from file-controlled lengths.
@@ -436,8 +411,12 @@ std::vector<std::vector<uint8_t>> compress_plot_chunks(
     uint8_t k, bool raw, unsigned thread_count, std::span<uint64_t> chunk_sizes,
     std::function<void()> const& check_cancelled)
 {
-    auto const boundaries = chunk_boundaries_span(t3_fragments, range_per_chunk, first_chunk);
-    uint64_t const range_chunks = boundaries.size() - 1;
+    if (t3_fragments.empty() || !range_per_chunk)
+        throw std::invalid_argument("empty proof fragment range");
+    auto const last_chunk = t3_fragments.back() / range_per_chunk;
+    if (last_chunk < first_chunk || last_chunk >= chunk_sizes.size())
+        throw std::invalid_argument("proof fragments must be sorted");
+    uint64_t const range_chunks = last_chunk + 1 - first_chunk;
     uint64_t const tasks_n = std::min<uint64_t>(thread_count, range_chunks);
     uint64_t const chunks_per_task = (range_chunks + tasks_n - 1) / tasks_n;
     std::vector<std::vector<uint8_t>> compressed(tasks_n);
@@ -450,35 +429,48 @@ std::vector<std::vector<uint8_t>> compress_plot_chunks(
             std::vector<std::future<void>>& tasks;
             ~Drain() { for (auto& task : tasks) if (task.valid()) task.wait(); }
         } drain{tasks};
+        size_t first = 0;
         for (uint64_t task = 0, begin = 0; begin < range_chunks;
              ++task, begin += chunks_per_task) {
             auto const end = std::min(begin + chunks_per_task, range_chunks);
-            tasks.emplace_back(pool.submit([&, task, begin, end] {
+            auto const last = end == range_chunks ? t3_fragments.size() :
+                split_fragments(t3_fragments, first, (first_chunk + end) * range_per_chunk);
+            auto const rows = t3_fragments.subspan(first, last - first);
+            first = last;
+            tasks.emplace_back(pool.submit([&, task, begin, end, rows] {
                 auto& output = compressed[task];
-                output.reserve((boundaries[end] - boundaries[begin]) * (k + 2) / 8
+                output.reserve(rows.size() * (k + 2) / 8
                     + (end - begin) * 8);
                 auto table = raw ? decltype(group_compression_table())(
                     nullptr, POS2_FSE_freeCTable) : group_compression_table();
                 std::vector<uint8_t> high, ans;
                 std::vector<uint64_t> low;
+                size_t cursor = 0;
+                uint64_t previous = (first_chunk + begin) * range_per_chunk;
                 for (uint64_t i = begin; i < end; ++i) {
                     if (check_cancelled && (i - begin) % 256 == 0) check_cancelled();
-                    auto const fragments = t3_fragments.subspan(boundaries[i],
-                        boundaries[i + 1] - boundaries[i]);
+                    auto const start = (first_chunk + i) * range_per_chunk;
+                    auto const from = cursor;
+                    while (cursor < rows.size() && rows[cursor] < start + range_per_chunk) {
+                        if (rows[cursor] < previous) throw std::invalid_argument("proof fragments must be sorted");
+                        previous = rows[cursor++];
+                    }
+                    auto const fragments = rows.subspan(from, cursor - from);
                     auto const offset = output.size();
                     if (raw) {
                         auto const chunk = ChunkCompressor::compressProofFragments(
-                            fragments, (first_chunk + i) * range_per_chunk, k - PlotFile::MINUS_STUB_BITS);
+                            fragments, start, k - PlotFile::MINUS_STUB_BITS);
                         uint64_t const size = chunk.size();
                         auto const* bytes = reinterpret_cast<uint8_t const*>(&size);
                         output.insert(output.end(), bytes, bytes + sizeof(size));
                         output.insert(output.end(), chunk.begin(), chunk.end());
                     } else {
-                        compress_group_chunk(output, fragments, (first_chunk + i) * range_per_chunk,
+                        compress_group_chunk(output, fragments, start,
                             k, table.get(), high, ans, low);
                     }
                     chunk_sizes[first_chunk + i] = output.size() - offset;
                 }
+                if (cursor != rows.size()) throw std::invalid_argument("proof fragments must be sorted");
             }));
         }
         wait_all_rethrow_first(tasks);
@@ -531,7 +523,8 @@ static size_t write_plot_file(
     BatchEntry const& entry,
     unsigned thread_count,
     std::function<void()> const& check_cancelled,
-    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages,
+    std::function<void()> const& on_consumed = {})
 {
     check_gpu_output();
     if (check_cancelled) check_cancelled();
@@ -582,6 +575,9 @@ static size_t write_plot_file(
         compressed = compress_plot_chunks(t3_fragments, 0, range_per_chunk, k, entry.raw,
                                           thread_count, chunk_sizes, check_cancelled);
         if (timing) compression = Clock::now() - phase_begin;
+        // All compression tasks have joined. Only encoded bytes and
+        // chunk sizes are needed for the write and durability barrier.
+        if (on_consumed) on_consumed();
     }
 
     // Exclusive temporary file in the destination directory. Keep its open
@@ -762,10 +758,11 @@ static size_t write_plot_file(
 
 size_t write_plot_file_parallel(
     std::string const& filename, std::span<uint64_t const> fragments, BatchEntry const& entry,
-    unsigned threads, std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+    unsigned threads, std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages,
+    std::function<void()> const& on_consumed)
 {
     validate_batch_entry(entry);
-    return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible, stages);
+    return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible, stages, on_consumed);
 }
 
 size_t write_cpu_plot_file(

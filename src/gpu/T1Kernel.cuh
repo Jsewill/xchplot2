@@ -31,6 +31,7 @@ struct T1MatchParams {
     int num_match_key_bits;   // = 2 for T1
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8;        // Number of high target bits indexed within each match bucket.
+    uint32_t left_rows = 0;   // Exact slice length when known. Zero launches a full section.
 };
 
 // Compute the parameters from k and strength, mirroring ProofParams.

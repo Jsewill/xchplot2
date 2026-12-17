@@ -1285,7 +1285,7 @@ std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, 
     return {};
 }
 
-HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, size_t writer_window, bool packed = false)
+HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, size_t writer_window, resident::Workspace packed = {})
 {
     HostRamSpillInputs inputs;
     inputs.host_required = streaming_tier_host_bytes(k, strength, tier);
@@ -1298,9 +1298,8 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
     inputs.tier_tiled_gather = tier == StreamingTier::Minimal || inputs.tier_tiny;
     if (packed) {
         inputs.resident_tables = true;
-        inputs.host_required = streaming_plain_host_bytes(k) + writer_window + resident::staging_bytes(tier);
+        inputs.host_required = streaming_plain_host_bytes(k) + writer_window + resident::staging_bytes(tier, packed);
         inputs.shared_t3 = inputs.tier_tiny;
-        inputs.reuse_fragment_storage = tier == StreamingTier::Minimal;
     } else if (inputs.tier_tiled_gather && k == 28 &&
         sycl_backend::supports_host_partition(sycl_backend::queue().get_device(), k)) {
         // Minimal borrows T3 for the temporary and merged keys and
@@ -1320,7 +1319,7 @@ HostRamSpillInputs tier_host_inputs(int k, int strength, StreamingTier tier, siz
 
 resident::Plan batch_layout(int k, int strength, StreamingTier tier, uint64_t room, uint64_t host_budget)
 {
-    return batch_streaming_plan(k, tier, strength, room, host_budget, [&](bool packed, bool disk) {
+    return batch_streaming_plan(k, tier, strength, room, host_budget, [&](resident::Workspace packed, bool disk) {
         auto const host = tier_host_inputs(k, strength, tier, GpuWriterWindow::bytes_for(k, tier), packed);
         return plan_host_ram_spill(host, disk).resident;
     });
@@ -1333,7 +1332,7 @@ StreamingTier batch_streaming_tier(int k, int strength, DeviceMemInfo const& mem
         auto const layout = batch_layout(k, strength, tier, memory.free_bytes, worker_ram);
         if (!vram_fits(memory.free_bytes, layout.peak, vram_safety_margin())) return false;
         if (!memory.shared_bytes && !layout.workspace) return true;
-        auto const host = tier_host_inputs(k, strength, tier, GpuWriterWindow::bytes_for(k, tier), layout.workspace != 0);
+        auto const host = tier_host_inputs(k, strength, tier, GpuWriterWindow::bytes_for(k, tier), layout.workspace);
         auto const minimum = plan_host_ram_spill(host, allow_disk).resident;
         if (minimum > worker_ram) return false;
         return vram_fits(memory.device_budget(worker_ram, minimum), layout.peak, vram_safety_margin());
@@ -1833,7 +1832,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             writer_window_bytes = GpuWriterWindow::bytes_for(pool_k, tier);
 
             auto const layout = batch_layout(pool_k, pool_strength, tier, mem.free_bytes, host_cap);
-            stream_scratch.packed_workspace_bytes = layout.workspace;
+            stream_scratch.packed_workspace = layout.workspace;
             size_t const required = layout.peak;
             auto const usable_host = mem.host_budget(worker_ram, vram_peak_with_margin(required, margin));
             if (!usable_host) throw InsufficientHostMemoryError(log_prefix + " no unified RAM left for host staging after reserving the GPU tier");
@@ -1859,7 +1858,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 auto const plan = which == tier ? layout :
                     batch_layout(pool_k, pool_strength, which, mem.free_bytes, host_cap);
                 return tier_host_inputs(pool_k, pool_strength, which, GpuWriterWindow::bytes_for(pool_k, which),
-                                        plan.workspace != 0);
+                                        plan.workspace);
             };
             auto const configured_host_need = [](HostRamSpillInputs const& pin) {
                 return host_bytes_with_drain_slots(pin.host_required, pin.cap_entries, pin.baseline_slots, pin.pinned_slots);
@@ -2172,7 +2171,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
         // a host-RAM budget). The rest stay null; every free path below is
         // null-guarded and the array is zero-initialised.
         if (stream_scratch.share_writer_slot && verbose)
-            std::fprintf(stderr, "%s sharing the T1 metadata buffer with the output writer\n", log_prefix.c_str());
+            std::fprintf(stderr, "%s sharing a metadata buffer with the output writer\n", log_prefix.c_str());
         for (int s = 0; !writer_window_bytes && !stream_scratch.share_writer_slot && s < num_pinned_slots; ++s) {
             stream_pinned[s] = streaming_alloc_pinned_uint64(stream_pinned_cap);
             if (!stream_pinned[s]) throw std::runtime_error(
@@ -2212,17 +2211,18 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                                        stream_scratch.spill.h_t2_meta;
             stream_scratch.spill.h_t2_meta = spill_t2meta;
             if (spill_t1meta || spill_t2meta) stream_scratch.reuse_tiny_metadata = false;
-            bool const packed_compact = stream_scratch.packed_workspace_bytes && !stream_scratch.tiny_mode &&
-                                        !stream_scratch.reuse_fragment_storage;
-            bool const separate_keys = !stream_scratch.reuse_fragment_storage && !packed_compact;
-            bool const allocate_t3 = !spill_t3 && !stream_scratch.reuse_tiny_metadata && !packed_compact;
+            auto const packed = stream_scratch.packed_workspace;
+            bool const separate_keys = packed ? stream_scratch.gather_tile_count > 1 : !stream_scratch.reuse_fragment_storage;
+            bool const allocate_t3 = !packed && !spill_t3 && !stream_scratch.reuse_tiny_metadata;
             if (!spill_t1meta) {
                 stream_scratch.h_meta    = streaming_alloc_pinned_uint64(stream_pinned_cap);
             }
             if (separate_keys) {
-                stream_scratch.h_keys_merged = streaming_alloc_pinned_uint32(stream_pinned_cap);
-                if (!spill_t2xbits)
-                    stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(stream_pinned_cap);
+                auto const entries = packed ? resident::aux_words : stream_pinned_cap;
+                if (!packed.device_keys())
+                    stream_scratch.h_keys_merged = streaming_alloc_pinned_uint32(entries);
+                if (!spill_t2xbits && packed.host_xbits())
+                    stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(entries);
             }
             if (allocate_t3) {
                 auto const entries = stream_scratch.gather_tile_count > 1 || stream_scratch.tiny_mode
@@ -2239,7 +2239,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 stream_scratch.h_t2_meta = streaming_alloc_pinned_uint64(stream_pinned_cap);
             }
             if ((!spill_t1meta && !stream_scratch.h_meta) ||
-                (separate_keys && (!stream_scratch.h_keys_merged || (!spill_t2xbits && !stream_scratch.h_t2_xbits))) ||
+                (separate_keys && !packed.device_keys() && !stream_scratch.h_keys_merged) ||
+                (separate_keys && packed.host_xbits() && !spill_t2xbits && !stream_scratch.h_t2_xbits) ||
                 (allocate_t3 && !stream_scratch.h_t3) ||
                 (stream_scratch.tiny_mode && !spill_t2meta && !stream_scratch.h_t2_meta))
             {
@@ -2320,6 +2321,13 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             WorkItem item;
             while (chan.pop(item)) {
                 auto const full_path = output_filename(item.entry);
+                bool consumed = false;
+                Clock::time_point released;
+                auto release_input = [&] {
+                    if (observe_layout) released = Clock::now();
+                    slot_gate.signal_consumed();
+                    consumed = true;
+                };
                 bool transferring = item.transfer.valid();
                 try {
                     PlotStageTimes sample;
@@ -2334,12 +2342,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     auto const writing = observe_layout ? Clock::now() : Clock::time_point{};
                     std::filesystem::create_directories(private_storage_path(io::native_path(item.entry.out_dir), true));
 
-                    // The slot gate keeps this fragment view valid through
-                    // compression and publication for either kind of slot.
                     std::uint64_t const plot_bytes = write_plot_file_parallel(
                         full_path,
                         fragments,
-                        item.entry, 0, {}, opts.on_plot_visible, stages);
+                        item.entry, 0, {}, opts.on_plot_visible, stages, release_input);
 
                     ++plots_done;
                     double const completion_offset = std::chrono::duration<double>(
@@ -2350,7 +2356,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                         trial.observe(item.entry.out_dir, item.entry.raw, item.generate_seconds,
                             std::chrono::duration<double>(Clock::now() - writing).count(),
                             item.result.spill_bytes, item.result.spill_busy_seconds, item.result.spill_wait_seconds,
-                            plot_bytes, item.before_slot_seconds, item.before_shared_slot_seconds);
+                            plot_bytes, item.before_slot_seconds, item.before_shared_slot_seconds,
+                            std::chrono::duration<double>(released - writing).count());
                     if (verbose) {
                         std::fprintf(stderr, "%s consumer wrote plot %zu: %s\n",
                                      log_prefix.c_str(),
@@ -2375,10 +2382,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                         return;
                     }
                 }
-                // Success or logged failure: either way we're done
-                // reading this item's pinned slot — let the producer
-                // reuse it.
-                slot_gate.signal_consumed();
+                // A failed transfer or compression can skip the callback.
+                if (!consumed) release_input();
             }
         } catch (...) {
             consumer_err = std::current_exception();
@@ -2525,12 +2530,18 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                     item.result = run_gpu_pipeline_streaming(cfg, stream_scratch, [&] {
                         auto const next = acquire_slot();
                         return std::span<uint64_t>(stream_scratch.share_writer_slot
-                            ? stream_scratch.h_meta : stream_pinned[next], stream_pinned_cap);
+                            ? stream_scratch.shared_output() : stream_pinned[next], stream_pinned_cap);
                     });
+                    // The writer owns the sorted T2 table. Give the next
+                    // Xs partition the other table without copying the output.
+                    if (stream_scratch.share_writer_slot && stream_scratch.packed_workspace && stream_scratch.tiny_mode)
+                        std::swap(stream_scratch.h_meta, stream_scratch.h_t2_meta);
                 }
                 if (time_producer) {
                     item.generate_seconds = std::chrono::duration<double>(Clock::now() - generating - output_wait).count();
                     auto const alternate = item.result.alternate_slot_request;
+                    if (stream_scratch.packed_workspace && stream_scratch.share_writer_slot)
+                        item.before_shared_slot_seconds = item.before_slot_seconds;
                     if (alternate != Clock::time_point{}) {
                         // Shared storage is needed before T1, so only the
                         // later, independent handoff can include a slot wait.
@@ -3553,7 +3564,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                 batch_streaming_tier(k, strength, mem, worker_ram, allow_disk);
             auto const layout = batch_layout(k, strength, chosen, mem.free_bytes,
                                              opts.has_max_host_ram ? opts.max_host_ram : worker_ram);
-            auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k, chosen), layout.workspace != 0);
+            auto pin = tier_host_inputs(k, strength, chosen, GpuWriterWindow::bytes_for(k, chosen), layout.workspace);
             auto const minimum = plan_host_ram_spill(pin, allow_disk);
             auto const peak = pool_fits ? pool_bytes : layout.peak;
             device_ram[id] = mem.shared_bytes ? vram_peak_with_margin(peak, vram_safety_margin()) : 0;

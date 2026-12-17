@@ -513,7 +513,7 @@ if kind == "batch":
     if (failure == "correctness" and row[0] == "28" and "--max-host-ram" in sys.argv
             and sys.argv[sys.argv.index("--max-host-ram") + 1] == "min"):
         assert "--no-auto-spill" in sys.argv and "--temp-dir" not in sys.argv
-        print("sharing the T1 metadata buffer with the output writer")
+        print("sharing a metadata buffer with the output writer")
     else:
         print("-> disk")
     k, strength, index, meta, format, group_id, memo, directory, name = Path(sys.argv[2]).read_text().split()

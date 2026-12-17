@@ -33,6 +33,7 @@ int main()
 
     struct MatchParams {
         int k, strength, num_section_bits, num_match_key_bits, num_match_target_bits, fine_bits;
+        uint32_t left_rows = 0;
     };
     static_assert(match_target_bytes(28) == 64 * MiB + sizeof(std::uint32_t));
     auto const cap28 = match_phase_capacity(28, 2);
@@ -68,6 +69,9 @@ int main()
             assert(layout.num_buckets == buckets && layout.temp_needed == index);
             assert(layout.target_mask + 1 == (1u << (k - bucket_bits)));
             auto const first = match_layout(MatchParams{k, strength, 2, 2, k - 4, 8}, 2);
+            assert(first.l_count_max == max_pairs_per_section(k, 2));
+            auto const slice = match_layout(MatchParams{k, strength, 2, 2, k - 4, 8, 257}, 2);
+            assert(slice.l_count_max == 257 && slice.temp_needed == first.temp_needed);
             assert(first.num_buckets == 16 && first.temp_needed == match_index_bytes(16, 8));
             assert(bits <= k - bucket_bits && bits <= 8);
             assert(index <= std::max(match_index_budget, match_index_bytes(buckets, 0)));

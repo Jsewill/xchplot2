@@ -42,6 +42,17 @@ only its own band sorted. The last stage sorts fragments within each band
 and joins the bands in key order, eliminating a separate merge. Minimal
 keeps one table in VRAM. Tiny and Pinned keep both working tables in RAM.
 
+The worker selects a window of 8, 13 or 19 columns of 65 MiB each. The
+smallest keeps the sorted right band and reloads one left band at a time.
+The largest retains both left halves, so neither side needs a second load.
+The intermediate layout keeps one left half. The allocation is fixed for
+the member, even if another process releases memory.
+
+The T2 keys replace T1 keys after their last read. Half of the X-bits fit
+in retired metadata. The remaining X-bits and short keys can each use
+520 MiB of spare VRAM to reduce host traffic. A batch short of host RAM can
+instead move the X-bits between retired sections as each one becomes free.
+
 A bounded reserve holds rows that exceed one run's capacity. Other runs
 in the same bin can take those rows. If the bin or reserve is exhausted,
 generation fails before publishing an incomplete member. This is still a
@@ -51,8 +62,11 @@ The [sizing code](../../src/host/ResidentSizing.hpp) accounts for the
 index, sorting workspace, reserve and scatter counters. Both backends
 use the same [whole-table](../../src/host/ResidentMatch.hpp) and
 [banded](../../src/host/BandedMatch.hpp) layouts. For streaming batches
-with a tight RAM budget, the writer can borrow retired metadata. The
-next member must wait until the writer releases that slot.
+with a tight RAM budget, the writer can borrow retired metadata. While
+the CPU compresses that member, the GPU can start generating the next one.
+It waits before reusing the shared table. Compression releases the slot
+after its final read. The job counts a member as durable only after the
+writer finishes publishing it.
 
 See the [measurements with VRAM caps](../measurements/gpus.md#december-16-packed-k28-matching)
 and [memory requirements](../hardware.md#memory-requirements).

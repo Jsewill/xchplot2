@@ -30,6 +30,7 @@ struct T3MatchParams {
     int num_match_key_bits;   // = strength
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8;        // Number of high target bits indexed within each match bucket.
+    uint32_t left_rows = 0;   // Exact slice length when known. Zero launches a full section.
 };
 
 T3MatchParams make_t3_params(int k, int strength);

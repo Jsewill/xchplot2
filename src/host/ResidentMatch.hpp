@@ -7,6 +7,8 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -26,6 +28,10 @@ struct Run {
     POS2_HOST_DEVICE_INLINE uint64_t metadata(uint32_t i) const
     {
         return meta[i] & ((uint64_t{1} << 56) - 1);
+    }
+    Run slice(uint32_t row) const
+    {
+        return {meta + row, xs ? xs + row : nullptr, low ? low + row : nullptr};
     }
 };
 
@@ -75,7 +81,7 @@ void rebalance(Device& gpu, uint32_t (&sizes)[N][16], uint32_t stride, ExtraRow 
                 auto& used = sizes[j][bin];
                 if (used >= stride) continue;
                 auto const count = std::min(left, stride - used);
-                gpu.apply(count, Restore{destination(j), rows, bin * stride + used});
+                gpu.apply(count, Restore{destination(j, bin), rows, used});
                 used += count;
                 rows += count;
                 left -= count;
@@ -188,6 +194,24 @@ struct Offsets {
     }
 };
 
+// The previous writer may still be reading the first host table while
+// the GPU produces Xs. Claim its slot immediately before reusing that
+// memory. The provider belongs to the synchronous pipeline call.
+struct SharedWriter {
+    std::function<std::span<uint64_t>()> const* acquire = nullptr;
+    uint64_t* destination = nullptr;
+
+    void wait() const
+    {
+        if (!acquire) return;
+        if (!destination || !*acquire)
+            throw std::logic_error("shared output needs a metadata table and a slot provider");
+        auto const slot = (*acquire)();
+        if (slot.data() != destination || slot.size() < capacity)
+            throw std::logic_error("shared output must occupy the reserved metadata table");
+    }
+};
+
 struct Tables {
     uint64_t first, second, third;
 };
@@ -222,6 +246,7 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
             auto const room = std::min<uint32_t>(cap - t1, section + 2 * stride);
             auto const n = gpu.first_range(b, 1u << 28, a + t1, cache, room, bucket, 4);
             if (n > room) throw Overflow("T1 output exceeded its k28 section");
+            if (!bucket) gpu.writer.wait();
             gpu.copy(k + t1, cache, n * sizeof(uint32_t));
             t1 += n;
         }
@@ -306,7 +331,9 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
 
     uint32_t sizes[4][16];
     gpu.read(sizes, counts, sizeof(sizes));
-    rebalance(gpu, sizes, stride, extra, [&](unsigned i) { return runs[i]; });
+    rebalance(gpu, sizes, stride, extra, [&](unsigned i, unsigned bin) {
+        return runs[i].slice(bin * stride);
+    });
     uint32_t prefix[17]{};
     for (uint32_t bin = 0; bin < 16; ++bin) {
         auto end = prefix[bin];

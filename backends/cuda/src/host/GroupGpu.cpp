@@ -32,7 +32,7 @@ pos2gpu::StreamingTier native_tier(std::string_view name)
     throw std::invalid_argument("Unknown native CUDA streaming tier");
 }
 
-uint64_t host_peak(int k, int strength, std::string_view tier, bool packed)
+uint64_t host_peak(int k, int strength, std::string_view tier, pos2gpu::resident::Workspace packed)
 {
     // A group producer owns one output at most. Apply the RAM-only ring
     // policy so the tier keeps its working tables and writer allowance.
@@ -202,7 +202,7 @@ struct GpuProducer::Impl
     int k, strength;
     GpuProducerOptions options;
     uint64_t capacity, device_limit, base_device_floor = 0;
-    size_t packed_workspace = 0;
+    pos2gpu::resident::Workspace packed_workspace = {};
     unsigned initial_device_modes = 0;
     bool profile = false, locked_output = false, prepared_borrowed_output = false;
     uint64_t profile_member = 0;
@@ -455,8 +455,9 @@ struct GpuProducer::Impl
         {
             auto const& buffers = workspace->scratch();
             if (buffers.h_meta) bytes += capacity * sizeof(uint64_t);
-            if (buffers.h_keys_merged) bytes += capacity * sizeof(uint32_t);
-            if (buffers.h_t2_xbits) bytes += capacity * sizeof(uint32_t);
+            auto const entries = packed_workspace ? pos2gpu::resident::aux_words : capacity;
+            if (buffers.h_keys_merged) bytes += entries * sizeof(uint32_t);
+            if (buffers.h_t2_xbits) bytes += entries * sizeof(uint32_t);
             if (buffers.tiny_mode && buffers.h_stage_meta) bytes += capacity * sizeof(uint64_t);
             if (buffers.h_stage_keys) bytes += capacity * sizeof(uint32_t);
             if (buffers.h_stage_xbits) bytes += capacity * sizeof(uint32_t);
@@ -507,13 +508,10 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
     {
         auto const name = pos2gpu::native_tier_name(tier);
         if (options.tier != "auto" && options.tier != name) continue;
-        auto offer = [&](uint64_t budget) {
-            auto const layout = pos2gpu::streaming_plan(k, tier, strength, budget);
-            append(name, layout.peak, std::max(host_peak(k, strength, name, layout.workspace != 0),
+        pos2gpu::streaming_profiles(k, tier, strength, room, margin, current, [&](auto const& layout) {
+            append(name, layout.peak, std::max(host_peak(k, strength, name, layout.workspace),
                         adapter_host_bytes + capacity * sizeof(uint64_t)));
-        };
-        offer(room);
-        if (!current && k == 28) offer(0);
+        });
         if (current && !result.empty()) break;
     }
     return result;
@@ -580,7 +578,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
         return planned;
     }
     // Include the complete single-output tier model as well as any larger retained allocation.
-    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->packed_workspace != 0), planned);
+    return std::max(host_peak(impl_->k, impl_->strength, impl_->selected, impl_->packed_workspace), planned);
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
@@ -589,7 +587,7 @@ uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
     auto const retained = impl_->retained() - impl_->output_bytes() - (impl_->transfer ? window : 0);
     if (impl_->pool) return retained + window;
-    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->packed_workspace != 0);
+    auto peak = host_peak(impl_->k, impl_->strength, impl_->selected, impl_->packed_workspace);
     // Plain and Compact sort on device. Minimal and Tiny drain h_meta
     // after the last sort, using the retired T3 input for a fallback merge.
     // None needs the raw output slot in addition to the transfer window.

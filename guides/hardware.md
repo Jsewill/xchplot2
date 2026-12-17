@@ -288,13 +288,14 @@ sort implementations can raise the requirement.
 | Pool | 5,393 MiB | 5,397 MiB | 5,525 MiB |
 | Plain | 5,393 MiB | 5,397 MiB | 5,525 MiB |
 | Compact | 4,646 MiB | 4,650 MiB | 4,778 MiB |
-| Minimal | 3,122 MiB | 3,122 MiB | 3,250 MiB |
-| Tiny | 1,042 MiB | 1,042 MiB | 1,170 MiB |
-| Pinned (manual) | 1,042 MiB | 1,042 MiB | — |
+| Minimal | 2,797 MiB | 2,797 MiB | 2,925 MiB |
+| Tiny | 717 MiB | 717 MiB | 845 MiB |
+| Pinned (manual) | 717 MiB | 717 MiB | — |
 
-The table uses the packed layout on one discrete GPU with HIP, Level Zero
-or CUDA. It reflects the sort workspaces on the RX 6700 XT, Arc B580
-and RTX 3070. OpenCL, integrated GPUs and a pipeline split across devices
+The table models the packed layout on one discrete GPU with HIP, Level Zero
+or CUDA. Software limits on larger cards let us test the thresholds.
+A physical card also needs room for the driver, display and GPU context.
+OpenCL, integrated GPUs and a pipeline split across devices
 use the regular layout. On SYCL its k28 Tiny floor is 1,228 MiB with the
 default buffer. See the [SYCL](../src/host/VramBudget.hpp) and
 [native CUDA](../backends/cuda/src/host/VramBudget.hpp) allocation models
@@ -331,14 +332,20 @@ For boundary tests and the limits of software caps, see
 
 ## Use host RAM and disk spill
 
-**Packed k28 layouts.** When VRAM is tight, Compact keeps 2,080 MiB of
-working tables in host RAM, Minimal keeps 4,160 MiB, and Tiny and Pinned
-keep 6,240 MiB. These tables must stay accessible to the GPU. With a tight
-host budget, a single output slot can reuse a table after its last reader.
-We verified single-member batches with host limits of 4 GiB for Compact,
-6 GiB for Minimal and 8 GiB for Tiny and Pinned. Allow additional memory
-for your OS, other workers and group assembly. If both RAM and VRAM are
-tight, try freeing VRAM first so a higher tier can keep more on the GPU.
+**Packed k28 layouts.** Leave the tier on automatic. More free VRAM lets
+xchplot2 keep more of the working tables on the GPU and transfer less data.
+With a tight RAM limit, a batch can also reuse a table for output.
+
+| Tier | Working tables in host RAM |
+|---|---:|
+| Compact | 2,080 MiB |
+| Minimal | 2,080–3,120 MiB |
+| Tiny or Pinned | 4,160–5,200 MiB |
+
+These tables must stay accessible to the GPU. The worker also needs RAM for
+compression, output and other buffers. Allow additional memory for your OS,
+other workers and group assembly. If both RAM and VRAM are tight, try
+freeing VRAM first so a higher tier can keep more on the GPU.
 
 **Regular layouts.** The spill options below apply when the wider
 tables fit in VRAM.

@@ -17,6 +17,7 @@
 #pragma once
 
 #include "gpu/AsyncErrorLog.hpp"
+#include "host/ResidentSizing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -493,16 +494,18 @@ struct StreamingPinnedScratch {
     // and pool are supplied. It borrows both halves of h_t3 until T3.
     // After T3 reads the last metadata slice, merge between those buffers.
     bool reuse_fragment_storage = false;
-    // Zero for the ordinary layout. Otherwise the k28 matcher owns this
-    // many device bytes for the shared target index and radix scratch.
-    size_t packed_workspace_bytes = 0;
+    pos2gpu::resident::Workspace packed_workspace = {};
 
     // Tiny/Pinned with two resident metadata tables.
     // Borrow T2 before matching and T1 after its last read, including for T3.
     bool reuse_tiny_metadata = false;
-    // Under RAM pressure the sole writer owns T1's column until the
-    // next member finishes Xs. The retired T2 column holds merge scratch.
+    // Under RAM pressure the sole writer owns a metadata table until
+    // the next member finishes Xs.
     bool share_writer_slot = false;
+    uint64_t* shared_output() const
+    {
+        return packed_workspace && tiny_mode ? h_t2_meta : h_meta;
+    }
 
     // Optional host-pinned pool for amortising per-plot malloc_host
     // calls across a batch. When non-null, the streaming pipeline

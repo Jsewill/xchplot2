@@ -7,7 +7,7 @@
 namespace pos2gpu {
 
 HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsigned slots,
-                                               bool force_slots, int strength, bool packed)
+                                               bool force_slots, int strength, pos2gpu::resident::Workspace packed)
 {
     validate_plot_parameters(k, strength);
     HostRamSpillInputs inputs;
@@ -29,7 +29,7 @@ HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsig
         // Packed tables are addressed by kernels. They cannot be mapped
         // to temporary files, even with an explicit disk allowance.
         inputs.tier_minimal = inputs.tier_compact = false;
-        inputs.host_required = streaming_plain_host_bytes(k) + resident::staging_bytes(tier);
+        inputs.host_required = streaming_plain_host_bytes(k) + resident::staging_bytes(tier, packed);
     }
     inputs.baseline_slots = GpuBufferPool::kNumPinnedBuffers;
     if (!slots || slots > unsigned(inputs.baseline_slots))
@@ -40,7 +40,7 @@ HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsig
 }
 
 NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, StreamingTier tier,
-    HostRamSpillPlan const& spill, std::uint64_t device_limit, bool quiet, size_t packed_workspace)
+    HostRamSpillPlan const& spill, std::uint64_t device_limit, bool quiet, resident::Workspace packed_workspace)
 {
     validate_plot_parameters(k, strength);
     auto const inputs = native_streaming_host_inputs(k, tier, 1, true, strength);
@@ -49,7 +49,7 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
     if (packed_workspace && (k != 28 || spill.disk_extent || spill.tables.any() ||
                              spill.mmap_h_meta || spill.mmap_h_t2_xbits))
         throw std::invalid_argument("Packed k28 tables must remain in memory");
-    scratch_.packed_workspace_bytes = packed_workspace;
+    scratch_.packed_workspace = packed_workspace;
     scratch_.expected_peak_bytes = packed_workspace ? resident::device_bytes(tier, packed_workspace) :
         streaming_base_peak_bytes(k, tier, strength);
     scratch_.quiet = quiet;
@@ -69,7 +69,7 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         meta_ = NativePinnedBuffer<std::uint64_t>(cap);
         scratch_.h_meta = meta_.get();
     }
-    if (tier == StreamingTier::Minimal && !spill.mmap_h_t2_xbits) {
+    if (!packed_workspace && tier == StreamingTier::Minimal && !spill.mmap_h_t2_xbits) {
         // T3 reads these two columns on the GPU. Once uploaded, their
         // contiguous host storage holds the unsorted fragment stream.
         stage_meta_ = NativePinnedBuffer<std::uint64_t>(cap);
@@ -77,13 +77,16 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         scratch_.h_keys_merged = reinterpret_cast<std::uint32_t*>(stage_meta_.get());
         scratch_.h_t2_xbits = scratch_.h_keys_merged + cap;
     } else if (!(packed_workspace && tier == StreamingTier::Compact)) {
-        keys_ = NativePinnedBuffer<std::uint32_t>(cap);
-        scratch_.h_keys_merged = keys_.get();
+        auto const entries = packed_workspace ? resident::aux_words : cap;
+        if (!packed_workspace.device_keys()) {
+            keys_ = NativePinnedBuffer<std::uint32_t>(entries);
+            scratch_.h_keys_merged = keys_.get();
+        }
         if (spill.mmap_h_t2_xbits) {
             mapped_xbits_ = std::make_unique<TempFile>();
             scratch_.h_t2_xbits = static_cast<std::uint32_t*>(mapped_xbits_->map(cap * sizeof(std::uint32_t)));
-        } else if (!spill.tables.h_t2_xbits) {
-            xbits_ = NativePinnedBuffer<std::uint32_t>(cap);
+        } else if (!spill.tables.h_t2_xbits && packed_workspace.host_xbits()) {
+            xbits_ = NativePinnedBuffer<std::uint32_t>(entries);
             scratch_.h_t2_xbits = xbits_.get();
         }
     }

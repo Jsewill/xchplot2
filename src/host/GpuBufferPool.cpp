@@ -140,14 +140,23 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
     return result;
 }
 
-resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available, bool prefer_packed)
+resident::Plan streaming_plan(int k, StreamingTier tier, int strength, uint64_t available, resident::Preference preference)
 {
     auto const wide = streaming_tier_peak_bytes(k, tier, strength);
     auto const margin = vram_safety_margin();
-    if (k != 28 || (!prefer_packed && vram_fits(available, wide, margin))) return {wide};
-    if (!supports_indexed_match_sort(sycl_backend::queue().get_device())) return {wide};
+    using resident::Preference;
+    if (k != 28) return {wide};
+    auto const device = sycl_backend::queue().get_device();
+    if (!supports_indexed_match_sort(device)) return {wide};
+    if (preference == Preference::Automatic) {
+        auto const backend = device.get_backend();
+        bool const prefer = tier != StreamingTier::Plain &&
+            (backend == sycl::backend::cuda || backend == sycl::backend::hip);
+        preference = prefer ? Preference::Packed : Preference::Regular;
+    }
+    if (preference == Preference::Regular && vram_fits(available, wide, margin)) return {wide};
     auto const sort = resident::whole_table(tier) ? GpuBufferPool::sizing(k, false, strength).sort_scratch_bytes : 0;
-    return resident::plan(k, tier, strength, wide, available, margin, sort, true, prefer_packed);
+    return resident::plan(k, tier, strength, wide, available, margin, sort, true, preference);
 }
 
 GpuBufferPool::Sizing GpuBufferPool::sizing_for_budget(int k, bool testnet, int strength, uint64_t available)

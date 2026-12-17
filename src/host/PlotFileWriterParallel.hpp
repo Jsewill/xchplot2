@@ -49,13 +49,16 @@ void check_plot_destination(std::string const& filename, BatchEntry const& expec
 //
 // `thread_count == 0` uses the shared pool sized from the available logical CPUs.
 // A caller that can abandon this member supplies a cancellation check.
+// on_consumed releases the input after compression. It says nothing
+// about publication and is skipped if compression fails.
 size_t write_plot_file_parallel(
     std::string const& filename,
     std::span<uint64_t const> t3_fragments,
     BatchEntry const& entry,
     unsigned thread_count = 0,
     std::function<void()> const& check_cancelled = {},
-    PlotVisibleCallback const& on_visible = {}, PlotStageTimes* stages = nullptr);
+    PlotVisibleCallback const& on_visible = {}, PlotStageTimes* stages = nullptr,
+    std::function<void()> const& on_consumed = {});
 
 // Construct the shared compression pool NOW, on the calling thread.
 //

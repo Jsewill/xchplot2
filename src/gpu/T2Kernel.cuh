@@ -37,6 +37,7 @@ struct T2MatchParams {
     int num_match_key_bits;   // = strength for T2
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8;        // Number of high target bits indexed within each match bucket.
+    uint32_t left_rows = 0;   // Exact slice length when known. Zero launches a full section.
 };
 
 T2MatchParams make_t2_params(int k, int strength);

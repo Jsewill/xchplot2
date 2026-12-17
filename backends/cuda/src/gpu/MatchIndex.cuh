@@ -114,7 +114,7 @@ cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t ro
     if (begin >= end) return cudaSuccess;
     auto* offsets = static_cast<uint64_t*>(storage);
     auto* index = offsets + match_buckets(p) + 1;
-    uint32_t const blocks = (max_pairs_per_section(p.k, p.num_section_bits) + 255) / 256;
+    uint32_t const blocks = (match_left_rows(p) + 255) / 256;
     if (!p.exact_index) {
         unsigned const y = std::min(end - begin, 65535u);
         launch(dim3(blocks, y, (end - begin + y - 1) / y), offsets, index, begin, end);

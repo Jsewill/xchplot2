@@ -139,7 +139,7 @@ xchplot2 status /mnt/farm/disk1 --inspect
 | NVIDIA | Maxwell or newer via CUDA/CUB. Pre-Turing GPUs require a CUDA 12.x build. |
 | AMD | AdaptiveCpp HIP with a compatible ROCm runtime and driver. RDNA1 needs the [target-selection guidance](INSTALL.md#amd-target-selection). |
 | Intel | AdaptiveCpp Level Zero; see the [required settings and limitations](guides/troubleshooting.md#troubleshoot-a-gpu). Use CPU plotting on integrated Intel GPUs for production. |
-| VRAM | At k28 strength 2, Tiny can start with 1,042 MiB free on a supported discrete SYCL GPU or 1,170 MiB on native CUDA. These limits include the default buffer after context creation. Check [your backend and host RAM](guides/hardware.md#memory-requirements). |
+| VRAM | At k28 strength 2, the packed Tiny layout needs at least 717 MiB free on SYCL or 845 MiB on native CUDA after context creation. These figures include the default buffer. Check [your backend and host RAM](guides/hardware.md#memory-requirements). |
 | Host RAM | Depends on tier and worker count. Lower VRAM tiers generally use more host RAM; see [memory requirements](guides/hardware.md#memory-requirements). |
 | CPU plotting | `fill` can use CPU workers automatically. For ordinary `plot`, select `--devices cpu`, `--devices all` or `--cpu`. |
 | OS | Linux, including WSL2 with a supported GPU driver. [Native Windows builds](INSTALL.md#windows) are experimental. [Apple Silicon test kits](guides/development/ci.md#apple-silicon) are available separately from release binaries. |

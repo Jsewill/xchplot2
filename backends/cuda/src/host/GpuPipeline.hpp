@@ -17,6 +17,7 @@
 #pragma once
 
 #include "gpu/AsyncErrorLog.hpp"
+#include "host/ResidentSizing.hpp"
 
 #include <algorithm>
 #include <array>
@@ -690,9 +691,13 @@ struct StreamingPinnedScratch {
     // for T3. Staged callers may leave these null for per-call storage.
     uint64_t* h_stage_meta   = nullptr;
     bool reuse_fragment_storage = false;
-    // Zero for the ordinary layout. Otherwise the k28 matcher owns this
-    // many device bytes for the shared target index and radix scratch.
-    size_t packed_workspace_bytes = 0;
+    pos2gpu::resident::Workspace packed_workspace = {};
+    // The batch writer can borrow one full metadata table under RAM pressure.
+    bool share_writer_slot = false;
+    uint64_t* shared_output() const
+    {
+        return packed_workspace && tiny_mode ? h_stage_meta : h_meta;
+    }
     uint32_t* h_stage_keys   = nullptr;
     uint32_t* h_stage_xbits  = nullptr;
     // Staging counts must be powers of two up to the bucket count.

@@ -31,6 +31,7 @@ struct T1MatchParams {
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8;
     bool exact_index = false; // Reuse scratch between batches of right-side keys.
+    uint32_t left_rows = 0;   // Exact slice length when known. Zero launches a full section.
 };
 
 // Compute the parameters from k and strength, mirroring ProofParams.

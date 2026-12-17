@@ -312,7 +312,7 @@ constexpr uint64_t kStreamSafetyBytes = 128ULL << 20;
 //
 // Spare bytes above the tier's working set determine the pool's release
 // threshold. The allocator also checks reservations before and after allocating.
-inline uint64_t s_init_budget(StreamingStats& s, int k, int strength, StreamingTier tier, size_t packed)
+inline uint64_t s_init_budget(StreamingStats& s, int k, int strength, StreamingTier tier, resident::Workspace packed)
 {
     size_t free_b = 0, total_b = 0;
     CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -744,8 +744,8 @@ struct ResidentDevice {
     size_t bytes;
     size_t prefix;
     int phase = -1;
+    resident::SharedWriter writer{};
 
-    bool reuse_sorted_band() const { return true; }
     void end() { finish(phase); phase = -1; }
     void begin(char const* name)
     {
@@ -804,9 +804,10 @@ struct ResidentDevice {
                                       counter, scratch, &space, stream));
     }
     uint64_t first_range(uint64_t* src, uint64_t n, uint64_t* meta, uint32_t* mi, uint32_t cap,
-                         uint32_t bucket, uint32_t width = 1)
+                         uint32_t bucket, uint32_t width = 1, uint32_t left_rows = 0)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
+        p.left_rows = left_rows;
         select_match_index(p, bytes);
         zero(counter, sizeof(*counter));
         CHECK(launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), n,
@@ -851,9 +852,11 @@ struct ResidentDevice {
         CHECK(launch_t2_match_prepare(cfg.plot_id.data(), p, k, n, counter, scratch, &space, stream));
     }
     uint64_t second(uint64_t* l, uint64_t lo, uint64_t* r, uint32_t* keys, uint64_t ro,
-                    uint64_t* meta, uint32_t* mi, uint32_t* x, uint32_t cap, uint32_t first, uint32_t last)
+                    uint64_t* meta, uint32_t* mi, uint32_t* x, uint32_t cap, uint32_t first, uint32_t last,
+                    uint32_t left_rows = 0)
     {
         auto p = make_t2_params(cfg.k, cfg.strength);
+        p.left_rows = left_rows;
         select_match_index(p, bytes);
         zero(counter, sizeof(*counter));
         CHECK(launch_t2_match_section_pair_split_range(cfg.plot_id.data(), p, l, lo, r, keys, ro,
@@ -869,9 +872,11 @@ struct ResidentDevice {
         return keys.Current();
     }
     uint64_t third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
-                   uint32_t* keys, uint64_t ro, uint64_t* out, uint32_t cap, uint32_t first, uint32_t last)
+                   uint32_t* keys, uint64_t ro, uint64_t* out, uint32_t cap, uint32_t first, uint32_t last,
+                    uint32_t left_rows = 0)
     {
         auto p = make_t3_params(cfg.k, cfg.strength);
+        p.left_rows = left_rows;
         select_match_index(p, bytes);
         zero(counter, sizeof(*counter));
         CHECK(launch_t3_match_section_pair_split_range(cfg.plot_id.data(), p, l, lx, lo, r, rx, keys, ro,
@@ -1546,13 +1551,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     auto const tier = scratch.tiny_mode ? StreamingTier::Tiny :
         scratch.gather_tile_count > 1 ? StreamingTier::Minimal :
         have_h_meta ? StreamingTier::Compact : StreamingTier::Plain;
-    auto const packed = scratch.packed_workspace_bytes;
+    auto const packed = scratch.packed_workspace;
     if (packed && (cfg.k != 28 || staged || scratch.spill.any()))
         throw std::logic_error("packed k28 matching requires an unsplit, in-memory member");
     auto const spare = s_init_budget(stats, cfg.k, cfg.strength, tier, packed);
     if (packed) {
         if (retry_grant) *retry_grant = 0;
-        resident::Buffers buffers(tier, packed, scratch.h_stage_meta,
+        resident::Buffers buffers(tier, cfg.strength, packed, scratch.h_stage_meta,
             [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
         CudaTimingEvents timers;
         auto start = [&](char const* label) {
@@ -1571,8 +1576,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
             std::fprintf(stderr, "[phase-timing] %s=%.1fms\n", stats.phase, ms);
         };
         ResidentDevice<decltype(start), decltype(finish)> gpu{cfg, stream, start, finish, buffers.counter,
-            buffers.index, packed, resident_index_prefix(cfg.strength)};
-        auto const rows = buffers.run(gpu, tier, cfg.strength, packed, scratch.h_meta, scratch.h_keys_merged,
+            buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+        if (scratch.share_writer_slot) {
+            pinned_dst = scratch.shared_output();
+            pinned_capacity = cap;
+            gpu.writer = {&acquire_output, pinned_dst};
+        }
+        auto const rows = buffers.run(gpu, tier, cfg.strength, scratch.h_meta, scratch.h_keys_merged,
                                       scratch.h_t2_xbits);
         validate_t1_count(rows.first, cfg.k);
         CHECK(cudaStreamSynchronize(stream));
@@ -1580,7 +1590,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         result.t1_count = rows.first;
         result.t2_count = rows.second;
         result.t3_count = rows.third;
-        if (acquire_output) {
+        if (!scratch.share_writer_slot && acquire_output) {
             auto const slot = acquire_output();
             if (slot.empty()) throw std::runtime_error("empty streaming output slot");
             pinned_dst = slot.data();
@@ -1589,7 +1599,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         if (sink && sink->consume_device && !scratch.tiny_mode)
             sink->drain_device({buffers.output, cap}, rows.third,
                                {buffers.alternate ? buffers.alternate : reinterpret_cast<uint64_t*>(buffers.work),
-                                buffers.alternate ? cap : resident::arena_bytes / 8});
+                                buffers.alternate ? cap : buffers.work_size / 8});
         else if (sink) {
             if (scratch.tiny_mode) sink->drain_host({buffers.output, size_t(rows.third)});
             else drain_fragments(*sink, buffers.output, rows.third, stream);
@@ -1597,8 +1607,11 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
             if (pinned_dst && pinned_capacity < rows.third) throw std::runtime_error("streaming output slot too small");
             if (!pinned_dst) result.t3_fragments_storage.resize(rows.third);
             auto* dst = pinned_dst ? pinned_dst : result.t3_fragments_storage.data();
-            if (scratch.tiny_mode) std::copy_n(buffers.output, rows.third, dst);
-            else gpu.read(dst, buffers.output, rows.third * sizeof(uint64_t));
+            if (scratch.tiny_mode) {
+                if (dst != buffers.output) std::copy_n(buffers.output, rows.third, dst);
+            } else {
+                gpu.read(dst, buffers.output, rows.third * sizeof(uint64_t));
+            }
             if (pinned_dst) {
                 result.external_fragments_ptr = pinned_dst;
                 result.external_fragments_count = rows.third;
