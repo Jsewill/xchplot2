@@ -186,16 +186,20 @@ void test_producer_options()
     require(!backend.admit_gpu_generation(args, 0, 5 * mib, 4 * mib, 2 * mib - 1, 2 * mib, &rejected_peak) &&
             rejected_peak == 4 * mib,
         "live borrowed fallback exceeded available headroom");
-    auto const limited = Backend::gpu_memory_error("compact", 6 * mib, 5 * mib, 2 * mib, mib);
-    require(limited.find("GPU tier compact requires 6.00 MiB") != std::string::npos &&
-            limited.find("--max-host-ram is 5.00 MiB") != std::string::npos &&
+    auto const limited = Backend::gpu_memory_error("compact", 26 * mib, 25 * mib, 2 * mib, mib);
+    require(limited.find("GPU tier compact needs 1.00 MiB more") != std::string::npos &&
+            limited.find("--max-host-ram allows (25.00 MiB configured)") != std::string::npos &&
             limited.find("2.00 MiB of additional host RAM and 1.00 MiB is available") != std::string::npos &&
-            limited.find("at least 6291456 bytes") != std::string::npos &&
+            limited.find("Try --max-host-ram 27MiB") != std::string::npos &&
             limited.find("Free at least 1.00 MiB") != std::string::npos,
         "GPU rejection lost the tier, configured limit, or live memory shortfall");
+    auto const close = Backend::gpu_memory_error("tiny", 7400 * mib + 1, 7400 * mib, 512 * mib, {});
+    require(close.find("needs 1 B more") != std::string::npos &&
+            close.find("Try --max-host-ram 7402MiB") != std::string::npos,
+        "rounded GPU memory values hid the shortfall or left no room for resume");
     auto const live = Backend::gpu_memory_error("plain", 6 * mib, 7 * mib, 2 * mib, mib);
     auto const capped = Backend::gpu_memory_error("plain", 6 * mib, 5 * mib, 2 * mib, {});
-    require(live.find("Set --max-host-ram") == std::string::npos && capped.find("is available") == std::string::npos &&
+    require(live.find("Try --max-host-ram") == std::string::npos && capped.find("is available") == std::string::npos &&
             capped.find("Free at least") == std::string::npos, "GPU rejection recommended changing an unrelated limit");
     backend.generation_overlap = true; args.generation_overlap_auto = false;
     require(!backend.admit_gpu_generation(args, 0, 5 * mib, 4 * mib, 2 * mib, 2 * mib) && backend.generation_overlap,

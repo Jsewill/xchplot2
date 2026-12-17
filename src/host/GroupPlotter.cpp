@@ -2460,14 +2460,24 @@ struct Backend
     static std::string gpu_memory_error(std::string const& tier, uint64_t required, uint64_t cap,
                                         uint64_t additional, std::optional<uint64_t> available)
     {
-        auto message = "GPU tier " + tier + " requires " + farming_size(required) +
-            " of host RAM. --max-host-ram is " + farming_size(cap) + ". The producer needs " +
-            farming_size(additional) + " of additional host RAM";
-        if (available) message += " and " + farming_size(*available) + " is available";
-        message += ".";
-        if (required > cap) message += " Set --max-host-ram to at least " + std::to_string(required) + " bytes.";
-        if (available && additional > *available) message += " Free at least " +
-            farming_size(additional - *available) + " of host RAM before retrying.";
+        auto message = "GPU tier " + tier;
+        if (required > cap)
+        {
+            // Rounded GiB totals can look identical even when the job does not fit.
+            message += " needs " + farming_size(required - cap) + " more host RAM than --max-host-ram allows (" +
+                farming_size(cap) + " configured).";
+            // Resume retains the saved plan alongside the active one. The exact
+            // current minimum can be a few KiB short on the very next attempt.
+            auto const retry_mib = std::max<uint64_t>(16, required / mib + (required % mib != 0) + 1);
+            if (retry_mib <= UINT64_MAX / mib)
+                message += " Try --max-host-ram " + std::to_string(retry_mib) + "MiB or higher to leave room for job records.";
+            else message += " Set --max-host-ram to at least " + std::to_string(required) + " bytes.";
+        }
+        else message += " requires " + farming_size(required) + " of host RAM.";
+        if (available && additional > *available)
+            message += " The producer needs " + farming_size(additional) + " of additional host RAM and " +
+                farming_size(*available) + " is available. Free at least " + farming_size(additional - *available) +
+                " of host RAM before retrying.";
         return message;
     }
 
