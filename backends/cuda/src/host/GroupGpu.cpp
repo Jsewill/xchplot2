@@ -489,9 +489,10 @@ struct GpuProducer::Impl
         {
             auto const& buffers = workspace->scratch();
             if (buffers.h_meta) bytes += capacity * sizeof(uint64_t);
-            auto const entries = packed_workspace ? pos2gpu::resident::aux_words : capacity;
-            if (buffers.h_keys_merged) bytes += entries * sizeof(uint32_t);
-            if (buffers.h_t2_xbits) bytes += entries * sizeof(uint32_t);
+            if (buffers.h_keys_merged)
+                bytes += (packed_workspace ? packed_workspace.host_key_words() : capacity) * sizeof(uint32_t);
+            if (buffers.h_t2_xbits)
+                bytes += (packed_workspace ? pos2gpu::resident::aux_words : capacity) * sizeof(uint32_t);
             if (buffers.tiny_mode && buffers.h_stage_meta) bytes += capacity * sizeof(uint64_t);
             if (buffers.h_stage_keys) bytes += capacity * sizeof(uint32_t);
             if (buffers.h_stage_xbits) bytes += capacity * sizeof(uint32_t);

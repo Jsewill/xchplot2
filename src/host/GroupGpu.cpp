@@ -622,13 +622,13 @@ struct GpuProducer::Impl
             bool const allocate_t3 = !packed_workspace && !result.reuse_tiny_metadata;
             bool const need_keys = separate_keys && !packed_workspace.device_keys();
             bool const need_xbits = separate_keys && packed_workspace.host_xbits();
-            auto allocate = [&](PinnedU32& buffer) {
-                auto const entries = packed_workspace ? pos2gpu::resident::aux_words : capacity;
+            auto allocate = [&](PinnedU32& buffer, size_t packed_entries) {
+                auto const entries = packed_workspace ? packed_entries : capacity;
                 buffer.get_deleter().bytes = entries * sizeof(uint32_t);
                 buffer.reset(pos2gpu::streaming_alloc_pinned_uint32(entries));
             };
-            if (need_keys && !keys) allocate(keys);
-            if (need_xbits && !xbits) allocate(xbits);
+            if (need_keys && !keys) allocate(keys, packed_workspace.host_key_words());
+            if (need_xbits && !xbits) allocate(xbits, pos2gpu::resident::aux_words);
             if (allocate_t3 && !t3) {
                 auto const entries = selected == "compact" ? pos2gpu::compact_t3_park_entries(capacity) : capacity;
                 t3.get_deleter().bytes = entries * sizeof(uint64_t);

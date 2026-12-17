@@ -2223,11 +2223,10 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 stream_scratch.h_meta    = streaming_alloc_pinned_uint64(stream_pinned_cap);
             }
             if (separate_keys) {
-                auto const entries = packed ? resident::aux_words : stream_pinned_cap;
                 if (!packed.device_keys())
-                    stream_scratch.h_keys_merged = streaming_alloc_pinned_uint32(entries);
+                    stream_scratch.h_keys_merged = streaming_alloc_pinned_uint32(packed ? packed.host_key_words() : stream_pinned_cap);
                 if (!spill_t2xbits && packed.host_xbits())
-                    stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(entries);
+                    stream_scratch.h_t2_xbits = streaming_alloc_pinned_uint32(packed ? resident::aux_words : stream_pinned_cap);
             }
             if (allocate_t3) {
                 auto const entries = stream_scratch.gather_tile_count > 1 || stream_scratch.tiny_mode

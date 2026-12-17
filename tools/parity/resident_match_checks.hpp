@@ -362,6 +362,11 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         damaged = small.workspace;
         damaged.index = band * sizeof(uint32_t) - 1;
         invalid(damaged);
+        damaged = small.workspace;
+        damaged.device_words = key_band_words - 1;
+        invalid(damaged);
+        damaged.device_words = aux_words + key_band_words;
+        invalid(damaged);
 
         // A wide window fits without device keys. To save the
         // last host column, choose a smaller window with device keys.
@@ -378,8 +383,27 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
         assert(staged.workspace.reuse_xbits && !staged.workspace.device_keys());
         assert(narrower.workspace.arena < staged.workspace.arena && narrower.workspace.device_keys());
         assert(narrower.peak + margin == room && cost(narrower.workspace) == before - 2 * one);
-        auto const tighter = limited(room - 1, before - one - 1);
-        assert(!tighter.workspace.device_keys() && cost(tighter.workspace) == before - one);
+        // One byte less VRAM keeps one more complete key band on the
+        // host. No T1 run or T2 scatter page crosses an allocation.
+        constexpr auto bytes = key_band_words * sizeof(uint32_t);
+        for (size_t i = 0; i < 16; ++i) {
+            auto const available = small.peak + margin + i * bytes;
+            auto const split = limited(available + bytes - 1, before - 2 * one);
+            auto const& w = split.workspace;
+            assert(w.reuse_xbits && !w.device_keys());
+            assert(w.device_key_words() == i * key_band_words && w.host_key_words() == (16 - i) * key_band_words);
+            assert(cost(w) == before - one - i * bytes && split.peak + margin == available);
+            allocated = 0;
+            Buffers parts(tier, strength, w, nullptr,
+                [&](auto*&, size_t size, char const*) { allocated += size; });
+            assert(allocated == split.peak && parts.device_key_count == i * band);
+            for (uint32_t pass = 0; pass < producers; ++pass) {
+                auto const boundary = parts.device_key_count;
+                assert(pass * page >= boundary || (pass + 1) * page <= boundary);
+                for (uint32_t bin = 0; bin < 16; ++bin)
+                    assert((first_low_start(pass, bin) < boundary) == (bin < i));
+            }
+        }
         std::vector<uint64_t> thresholds;
         streaming_profiles(28, room, margin, false, [&](uint64_t available) {
             return limited(available, before - 2 * one);
@@ -387,7 +411,7 @@ void check_resident_budget(pos2gpu::StreamingTier tier, uint64_t margin)
             assert(thresholds.empty() || thresholds.back() > layout.peak + margin);
             thresholds.push_back(layout.peak + margin);
         });
-        assert(thresholds.size() >= 2 && thresholds.front() == room && thresholds.back() == small.peak + margin);
+        assert(thresholds.size() == 17 && thresholds.front() == room && thresholds.back() == small.peak + margin);
 
         // Every auxiliary column on the device replaces an equal amount
         // of pinned memory. Admission must exactly pay for both layouts.

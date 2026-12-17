@@ -1623,7 +1623,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         if (!scratch.plain_mode) {
             if (!scratch.h_meta) scratch.h_meta = s_malloc_host<uint64_t>(stats, cap * sizeof(uint64_t), "h_meta", q);
             if (!resident::whole_table(tier) && !packed.device_keys() && !keys)
-                keys = s_malloc_host<uint32_t>(stats, resident::aux_words * sizeof(uint32_t), "h_keys", q);
+                keys = s_malloc_host<uint32_t>(stats, packed.host_key_words() * sizeof(uint32_t), "h_keys", q);
             if (!resident::whole_table(tier) && packed.host_xbits() && !x)
                 x = s_malloc_host<uint32_t>(stats, resident::aux_words * sizeof(uint32_t), "h_xbits", q);
             if (scratch.tiny_mode && !scratch.h_t2_meta)

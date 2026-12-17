@@ -77,16 +77,15 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
         scratch_.h_keys_merged = reinterpret_cast<std::uint32_t*>(stage_meta_.get());
         scratch_.h_t2_xbits = scratch_.h_keys_merged + cap;
     } else if (!(packed_workspace && tier == StreamingTier::Compact)) {
-        auto const entries = packed_workspace ? resident::aux_words : cap;
         if (!packed_workspace.device_keys()) {
-            keys_ = NativePinnedBuffer<std::uint32_t>(entries);
+            keys_ = NativePinnedBuffer<std::uint32_t>(packed_workspace ? packed_workspace.host_key_words() : cap);
             scratch_.h_keys_merged = keys_.get();
         }
         if (spill.mmap_h_t2_xbits) {
             mapped_xbits_ = std::make_unique<TempFile>();
             scratch_.h_t2_xbits = static_cast<std::uint32_t*>(mapped_xbits_->map(cap * sizeof(std::uint32_t)));
         } else if (!spill.tables.h_t2_xbits && packed_workspace.host_xbits()) {
-            xbits_ = NativePinnedBuffer<std::uint32_t>(entries);
+            xbits_ = NativePinnedBuffer<std::uint32_t>(packed_workspace ? resident::aux_words : cap);
             scratch_.h_t2_xbits = xbits_.get();
         }
     }

@@ -58,6 +58,7 @@ constexpr uint32_t capacity = match_phase_capacity(28, 2);
 // occupy a half column, allocated in 32-bit words.
 constexpr size_t aux_words = capacity / 2;
 constexpr uint32_t band = capacity / 16;
+constexpr size_t key_band_words = band / 2; // two short keys per word
 constexpr uint32_t producers = 32;
 constexpr uint32_t band_offsets = producers * 16 + 1;
 constexpr uint32_t page = capacity / producers;
@@ -117,17 +118,19 @@ inline constexpr size_t work_bytes(StreamingTier tier)
 struct Workspace {
     size_t index = 0;
     size_t arena = 0;
-    unsigned device_arrays = 0;
+    size_t device_words = 0;
     bool reuse_xbits = false;
 
     constexpr explicit operator bool() const { return index != 0; }
     // A synchronous producer may lend the final table until the caller
     // releases its lease. Plain has no host table to lend.
     constexpr bool can_lend_output(StreamingTier tier) const { return index && tier != StreamingTier::Plain; }
-    constexpr bool device_keys() const { return device_arrays >= 1; }
-    constexpr bool device_xbits() const { return device_arrays >= 2; }
+    constexpr size_t device_key_words() const { return std::min(device_words, aux_words); }
+    constexpr size_t host_key_words() const { return aux_words - device_key_words(); }
+    constexpr bool device_keys() const { return !host_key_words(); }
+    constexpr bool device_xbits() const { return device_words == 2 * aux_words; }
     constexpr bool host_xbits() const { return !device_xbits() && !reuse_xbits; }
-    constexpr size_t auxiliary_bytes() const { return device_arrays * aux_words * sizeof(uint32_t); }
+    constexpr size_t auxiliary_bytes() const { return device_words * sizeof(uint32_t); }
 
     // The VRAM grant stays fixed. Only banded layouts with a host
     // X-bit column can trade two transfers for a smaller pinned peak.
@@ -157,8 +160,8 @@ inline constexpr uint64_t staging_bytes(StreamingTier tier, Workspace w = {})
     if (tier == StreamingTier::Plain) return 0;
     if (tier == StreamingTier::Compact) return 2 * column_bytes;
     auto const columns = tier == StreamingTier::Minimal ? 2 : 4;
-    auto const host_arrays = !w.device_keys() + w.host_xbits();
-    return columns * column_bytes + host_arrays * aux_words * sizeof(uint32_t);
+    auto const host_words = w.host_key_words() + w.host_xbits() * aux_words;
+    return columns * column_bytes + host_words * sizeof(uint32_t);
 }
 
 enum class Preference { Automatic, Regular, Packed, MinimumHost };
@@ -169,8 +172,8 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
     bool const regular = preference == Preference::Regular;
     if (!supported || k != 28 || (regular && vram_fits(available, wide, margin))) return {wide};
     size_t const index = index_bytes(strength, sort_bytes);
-    auto layout = [&](size_t arena, unsigned arrays) {
-        Workspace w{band_index_bytes(index, arena), arena, arrays};
+    auto layout = [&](size_t arena, size_t words) {
+        Workspace w{band_index_bytes(index, arena), arena, words};
         return Plan{device_bytes(tier, w), w};
     };
     if (whole_table(tier)) {
@@ -187,14 +190,23 @@ inline Plan plan(int k, StreamingTier tier, int strength, uint64_t wide, uint64_
         if (regular && arena == full_arena_bytes) continue;
         for (unsigned arrays : {2u, 1u, 0u}) {
             if (regular && arrays) continue;
-            auto candidate = layout(arena, arrays);
+            auto candidate = layout(arena, arrays * aux_words);
             if (!vram_fits(available, candidate.peak, margin)) continue;
             if (!minimize) return candidate;
             // Reusing the retired X-bit storage trades two transfers
             // for half a host column. One device array is then enough.
             candidate.workspace.reuse_xbits = !candidate.workspace.device_xbits();
             if (candidate.workspace.device_keys()) return candidate;
-            if (arena > best.workspace.arena) best = candidate;
+            // Below one full key column, move as many complete bands
+            // as the grant permits. A run or a scatter page never
+            // straddles the boundary between device and host memory.
+            auto const free = available - margin - candidate.peak;
+            auto const bands = free / (key_band_words * sizeof(uint32_t));
+            candidate = layout(arena, bands * key_band_words);
+            candidate.workspace.reuse_xbits = true;
+            if (candidate.workspace.device_words > best.workspace.device_words ||
+                (candidate.workspace.device_words == best.workspace.device_words && arena > best.workspace.arena))
+                best = candidate;
             break;
         }
     }
