@@ -447,7 +447,7 @@ void process_tests(fs::path const& executable)
     check(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
         "reader inherited the operator's input or lost output");
     struct sigaction ignore{}, previous{};
-    ignore.sa_handler = SIG_IGN; ::sigemptyset(&ignore.sa_mask);
+    ignore.sa_handler = SIG_IGN; sigemptyset(&ignore.sa_mask);
     check(!::sigaction(SIGCHLD, &ignore, &previous), "cannot set automatic child reaping");
     auto reaped = profile_detail::run_chia(executable, root, "get_version", std::chrono::seconds(5), 1024);
     check(!::sigaction(SIGCHLD, &previous, nullptr), "cannot restore child reaping");

@@ -2,6 +2,7 @@ name: Apple Silicon qualification
 
 on:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -53,6 +54,8 @@ jobs:
     name: Build the macOS 26 Metal plotter
     runs-on: macos-26
     timeout-minutes: 75
+    outputs:
+      package: ${{ steps.package.outputs.package }}
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
@@ -63,6 +66,8 @@ jobs:
         id: tools
         run: |
           brew install llvm@20 lld@20 libomp boost ninja cargo-about
+          rustup toolchain install "$(cat ci/release/rust-toolchain)" --profile minimal --component rust-docs
+          echo "RUSTUP_TOOLCHAIN=$(cat ci/release/rust-toolchain)" >> "$GITHUB_ENV"
           { xcodebuild -version; brew list --versions llvm@20 lld@20 libomp boost; } > "$RUNNER_TEMP/metal-tools"
           echo "versions=$(shasum -a 256 "$RUNNER_TEMP/metal-tools" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
@@ -78,33 +83,54 @@ jobs:
           llvm_prefix=$(brew --prefix llvm@20)
           cmake -S . -B "$RUNNER_TEMP/xchplot2" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BUILD_CUDA=OFF \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
             -DXCHPLOT2_FETCH_ADAPTIVECPP=OFF -DACPP_TARGETS=generic \
             -DCMAKE_C_COMPILER="$llvm_prefix/bin/clang" -DCMAKE_CXX_COMPILER="$llvm_prefix/bin/clang++" \
             -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DCMAKE_EXE_LINKER_FLAGS=-Wl,-headerpad_max_install_names \
             -DAdaptiveCpp_DIR="$GITHUB_WORKSPACE/.apple-toolchain/lib/cmake/AdaptiveCpp"
           cmake --build "$RUNNER_TEMP/xchplot2" --parallel 3 --target xchplot2 hellosycl sycl_g_x_parity sycl_t1_parity
-      - name: Assemble the portable Metal runtime
+      - name: Package the standalone Apple Silicon CLI
+        id: package
         run: |
+          set -euo pipefail
+          version=$(sed -n 's/^project([^ ]* VERSION \([^ ]*\) .*/\1/p' CMakeLists.txt)
+          test -n "$version"
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "Release tag $GITHUB_REF_NAME does not match v$version" >&2
+            exit 1
+          fi
+          package="xchplot2-$version-macos-aarch64-metal"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
           prefix="$GITHUB_WORKSPACE/.apple-toolchain"
-          kit="$RUNNER_TEMP/runtime/metal"
+          kit="$RUNNER_TEMP/runtime/$package"
           python3 ci/release/package-apple-test.py "$RUNNER_TEMP/xchplot2/tools/xchplot2/xchplot2" "$prefix" "$kit"
+          cp ci/release/README.macos.txt "$kit/README.txt"
+          cp LICENSE NOTICE "$kit/licenses/"
+          upstream="$RUNNER_TEMP/xchplot2/_deps/pos2_chip-src"
+          cp "$upstream/LICENSE" "$kit/licenses/pos2-chip.txt"
+          cp "$upstream/lib/fse/LICENSE" "$kit/licenses/fse.txt"
+          sed -n '1,/^\*\//p' "$upstream/src/pos/aes/soft_aes.hpp" > "$kit/licenses/aes.txt"
+          grep -Fx '*/' "$kit/licenses/aes.txt"
           cp -R "$prefix/share/licenses/." "$kit/licenses/"
           test -s "$kit/licenses/metal-cpp.txt"
           cp ci/release/llvm-third-party.txt "$kit/licenses/"
-          rustup component add rust-docs
           rust_docs="$(rustc --print sysroot)/share/doc/rust"
           mkdir -p "$kit/licenses/rust-standard-library"
           cp "$rust_docs/COPYRIGHT-library.html" "$kit/licenses/rust-standard-library/"
           cp -R "$rust_docs/licenses" "$kit/licenses/rust-standard-library/"
           cargo about generate --locked --fail --manifest-path keygen-rs/Cargo.toml --target aarch64-apple-darwin \
             --output-file "$kit/licenses/rust.txt" ci/release/licenses.hbs
-          tar -C "$RUNNER_TEMP/runtime" -czf "$RUNNER_TEMP/apple-metal.tar.gz" metal
+          cd "$RUNNER_TEMP/runtime"
+          zip -qr "$package.zip" "$package"
+          shasum -a 256 "$package.zip" > "$package.zip.sha256"
       - uses: actions/upload-artifact@v7
         with:
-          path: ${{ runner.temp }}/apple-metal.tar.gz
-          archive: false
+          name: macos-aarch64-metal
+          path: |
+            ${{ runner.temp }}/runtime/*.zip
+            ${{ runner.temp }}/runtime/*.zip.sha256
+          compression-level: 0
           if-no-files-found: error
-          retention-days: 7
       - name: Exercise the device and the plotting hash against the CPU
         env:
           ACPP_VISIBILITY_MASK: metal
@@ -114,10 +140,12 @@ jobs:
           "$RUNNER_TEMP/xchplot2/tools/parity/sycl_t1_parity" --k 18 --strength 2
 
   qualify:
-    name: Run the relocated CPU and GPU kit on a fresh Mac
+    name: Check the release ZIP and Metal proofs on a fresh Mac
     needs: [tester, metal]
     runs-on: macos-26
     timeout-minutes: 35
+    env:
+      PACKAGE: ${{ needs.metal.outputs.package }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -126,14 +154,35 @@ jobs:
           skip-decompress: true
       - uses: actions/download-artifact@v8
         with:
-          name: apple-metal.tar.gz
+          name: macos-aarch64-metal
           path: inputs
-          skip-decompress: true
+      - name: Check the extracted CLI, signatures and CPU proofs without Homebrew
+        run: |
+          set -euo pipefail
+          cd inputs
+          shasum -a 256 -c "$PACKAGE.zip.sha256"
+          unzip -q "$PACKAGE.zip" -d "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$PACKAGE"
+          for image in bin/xchplot2 lib/*.dylib lib/hipSYCL/*.dylib lib/hipSYCL/llvm-to-backend/*.dylib; do
+            codesign --verify --strict "$image"
+          done
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          cli="$PWD/bin/xchplot2"
+          version=${PACKAGE#xchplot2-}
+          "$cli" --version | grep -Fx "xchplot2 ${version%-macos-aarch64-metal} (${GITHUB_SHA:0:12})"
+          "$cli" devices -v | grep -E '\[0\].*backend=metal'
+          work=$(mktemp -d)
+          cd "$work"
+          "$cli" bench -k 18 -n 3 --devices cpu --cpu-workers 1 -o .
+          # Public BLS generator and a synthetic contract, as in group_fixtures.py.
+          "$cli" plot -k 18 -n 1 --devices cpu -o . --pool-ph "$(printf '42%.0s' {1..32})" \
+            -f 97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb
+          "$cli" verify ./*.gplot --devices cpu --full --trials 100
       - name: Package the physical Mac tester
         run: |
           cd "$RUNNER_TEMP"
           unzip -q "$GITHUB_WORKSPACE/inputs/xchplot2-apple-test.zip"
-          tar -xzf "$GITHUB_WORKSPACE/inputs/apple-metal.tar.gz" -C xchplot2-apple-test
+          mv "$PACKAGE" xchplot2-apple-test/metal
           zip -q -r xchplot2-apple-silicon.zip xchplot2-apple-test
       - name: Prepare the extracted kit on a fresh Metal device
         run: |
