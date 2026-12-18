@@ -79,11 +79,14 @@ jobs:
         if: steps.toolchain.outputs.cache-hit != 'true'
         run: bash ci/release/build-adaptivecpp-macos.sh "$GITHUB_WORKSPACE/.apple-toolchain"
       - name: Build the native CLI and real SYCL kernel checks
+        env:
+          # Cargo also compiles C and assembly dependencies outside CMake.
+          MACOSX_DEPLOYMENT_TARGET: '26.0'
         run: |
           llvm_prefix=$(brew --prefix llvm@20)
           cmake -S . -B "$RUNNER_TEMP/xchplot2" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BUILD_CUDA=OFF \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
             -DXCHPLOT2_FETCH_ADAPTIVECPP=OFF -DACPP_TARGETS=generic \
             -DCMAKE_C_COMPILER="$llvm_prefix/bin/clang" -DCMAKE_CXX_COMPILER="$llvm_prefix/bin/clang++" \
             -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DCMAKE_EXE_LINKER_FLAGS=-Wl,-headerpad_max_install_names \
