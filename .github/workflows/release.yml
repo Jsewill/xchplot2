@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/apple-silicon.yml
       - CMakeLists.txt
       - backends/cuda/**
       - '!backends/cuda/Cargo.toml'
@@ -23,6 +24,7 @@ on:
       - contrib/adaptivecpp-windows-*.patch
       - scripts/build-release.sh
       - scripts/build-release.ps1
+      - scripts/test/apple-silicon.sh
       - scripts/test/recovery.py
       - scripts/test/release.py
       - scripts/test/group-cli.py
@@ -53,7 +55,7 @@ on:
         description: Release builds to check
         type: choice
         default: all
-        options: [all, linux, windows, windows-toolchain]
+        options: [all, linux, macos, windows, windows-toolchain]
       architecture:
         description: Host CPU architecture
         type: choice
@@ -106,8 +108,9 @@ jobs:
             names=$(gh api --paginate "repos/{owner}/{repo}/actions/runs/$run/artifacts?per_page=100" |
               jq -cs '[.[].artifacts[] | select(.expired == false and .size_in_bytes > 0) | .name]')
             if jq -e '
-              [("linux", "windows") as $os | ("x86_64", "aarch64") as $arch | ("sycl", "cuda") as $flavor |
-               "\($os)-\($arch)-\($flavor)", "qualification-\($os)-\($arch)-\($flavor)"] - . == []' <<< "$names" > /dev/null; then
+              ([("linux", "windows") as $os | ("x86_64", "aarch64") as $arch | ("sycl", "cuda") as $flavor |
+                "\($os)-\($arch)-\($flavor)", "qualification-\($os)-\($arch)-\($flavor)"] +
+               ["macos-aarch64-metal", "xchplot2-apple-silicon.zip"]) - . == []' <<< "$names" > /dev/null; then
               echo "Using retained release artifacts from manual run $run for $source"
               echo 'retained=true' >> "$GITHUB_OUTPUT"
               exit 0
@@ -131,10 +134,16 @@ jobs:
       shared: ${{ steps.filter.outputs.shared }}
       cuda: ${{ steps.filter.outputs.cuda }}
       linux: ${{ steps.filter.outputs.linux }}
+      macos: ${{ steps.filter.outputs.macos }}
       windows: ${{ steps.filter.outputs.windows }}
       full_build: ${{ steps.filter.outputs.full_build }}
       toolchain_only: ${{ inputs.platform == 'windows-toolchain' || (github.event_name == 'push' && github.ref_type == 'branch') }}
     steps:
+      - name: Check Apple Silicon build selection
+        if: inputs.platform == 'macos' && (inputs.backend == 'cuda' || inputs.architecture == 'x86_64')
+        run: |
+          echo "For macOS choose SYCL or all backends and aarch64 or all architectures." >&2
+          exit 1
       - uses: dorny/paths-filter@v4
         id: filter
         if: github.event_name == 'pull_request'
@@ -158,6 +167,7 @@ jobs:
               - 'keygen-rs/{Cargo.toml,Cargo.lock,about.toml,src/**,include/**}'
               - 'src/{host,gpu}/**'
               - 'tools/**'
+              - '!tools/sanity/apple_metal.swift'
               - '!tools/xchplot2/*.{rc,manifest}'
               - '!tools/xchplot2/compute_service_windows.cpp'
               - '!tools/xchplot2/windows_pool_input.hpp'
@@ -172,6 +182,11 @@ jobs:
               - 'ci/release/{Containerfile,README.txt}'
               - 'scripts/build-release.sh'
               - 'tools/xchplot2/compute_service.cpp'
+            macos:
+              - '.github/workflows/apple-silicon.yml'
+              - 'ci/release/{build-adaptivecpp-macos.sh,package-apple-test.py,README.macos.txt}'
+              - 'scripts/test/apple-silicon.sh'
+              - 'tools/sanity/apple_metal.swift'
             windows:
               - 'ci/release/*.ps1'
               - 'ci/release/{README.windows.txt,amd-runtime.txt,microsoft-runtime.txt}'
@@ -187,7 +202,8 @@ jobs:
     needs: changes
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
-      inputs.backend != 'cuda' && needs.changes.outputs.toolchain_only != 'true' && inputs.platform != 'windows' &&
+      inputs.backend != 'cuda' && needs.changes.outputs.toolchain_only != 'true' &&
+      inputs.platform != 'windows' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
        needs.changes.outputs.linux == 'true')
     strategy:
@@ -244,11 +260,21 @@ jobs:
               --sycl-probe build/release-linux/tools/sanity/hellosycl
           '
 
+  macos-metal:
+    needs: changes
+    if: >-
+      !cancelled() && needs.changes.result == 'success' &&
+      inputs.backend != 'cuda' && inputs.architecture != 'x86_64' && needs.changes.outputs.toolchain_only != 'true' &&
+      inputs.platform != 'linux' && inputs.platform != 'windows' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
+       needs.changes.outputs.macos == 'true')
+    uses: ./.github/workflows/apple-silicon.yml
+
   windows-sycl:
     needs: changes
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
-      inputs.backend != 'cuda' && inputs.platform != 'linux' &&
+      inputs.backend != 'cuda' && inputs.platform != 'linux' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
        needs.changes.outputs.windows == 'true')
     strategy:
@@ -448,7 +474,8 @@ jobs:
     needs: changes
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
-      inputs.backend != 'sycl' && needs.changes.outputs.toolchain_only != 'true' && inputs.platform != 'windows' &&
+      inputs.backend != 'sycl' && needs.changes.outputs.toolchain_only != 'true' &&
+      inputs.platform != 'windows' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.cuda == 'true' ||
        needs.changes.outputs.linux == 'true')
     strategy:
@@ -505,7 +532,8 @@ jobs:
     needs: changes
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
-      inputs.backend != 'sycl' && needs.changes.outputs.toolchain_only != 'true' && inputs.platform != 'linux' &&
+      inputs.backend != 'sycl' && needs.changes.outputs.toolchain_only != 'true' &&
+      inputs.platform != 'linux' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.cuda == 'true' ||
        needs.changes.outputs.windows == 'true')
     env:
@@ -591,8 +619,9 @@ jobs:
     if: >-
       !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
       needs.linux-sycl.result == 'success' && needs.windows-sycl.result == 'success' &&
-      needs.linux-cuda.result == 'success' && needs.windows-cuda.result == 'success'
-    needs: [linux-sycl, windows-sycl, linux-cuda, windows-cuda]
+      needs.linux-cuda.result == 'success' && needs.windows-cuda.result == 'success' &&
+      needs.macos-metal.result == 'success'
+    needs: [linux-sycl, windows-sycl, linux-cuda, windows-cuda, macos-metal]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
@@ -604,7 +633,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: '{linux,windows}-*-{sycl,cuda}'
+          pattern: '{linux,windows,macos}-*-{sycl,cuda,metal}'
           merge-multiple: true
           path: dist
       - name: Attach archives to the shared draft release
@@ -614,14 +643,18 @@ jobs:
         run: |
           set -euo pipefail
           # Never start a draft with a missing backend, platform or checksum.
+          artifacts=(macos-aarch64-metal.zip)
           for backend in sycl cuda; do
             for arch in x86_64 aarch64; do
-              for artifact in "linux-$arch-$backend.tar.gz" "windows-$arch-$backend.zip"; do
-                file="xchplot2-${RELEASE_TAG#v}-$artifact"
-                test -s "dist/$file"
-                (cd dist && sha256sum --check --strict "$file.sha256")
-              done
+              artifacts+=("linux-$arch-$backend.tar.gz" "windows-$arch-$backend.zip")
             done
+          done
+          files=()
+          for artifact in "${artifacts[@]}"; do
+            file="xchplot2-${RELEASE_TAG#v}-$artifact"
+            test -s "dist/$file"
+            (cd dist && sha256sum --check --strict "$file.sha256" | grep -Fx "$file: OK")
+            files+=("dist/$file" "dist/$file.sha256")
           done
           if ! release=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft); then
             gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
@@ -635,7 +668,7 @@ jobs:
           assets=$(gh api --paginate "repos/{owner}/{repo}/releases/$id/assets" | jq -s 'add // []')
           pending=()
           starters=()
-          for path in dist/*; do
+          for path in "${files[@]}"; do
             name=${path##*/}
             asset=$(jq -c --arg name "$name" '.[] | select(.name == $name)' <<< "$assets")
             if [[ -n "$asset" ]]; then

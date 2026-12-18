@@ -1,6 +1,6 @@
 # Build and qualify a release
 
-Build SYCL and native CUDA from the same commit. Check the exact archives
+Build SYCL, native CUDA and Apple Metal from the same commit. Check the exact archives
 users will download before publishing the combined release.
 
 Public release notes describe user-visible changes, breaking changes, required
@@ -14,9 +14,10 @@ publishing, review the final notes and asset list for relevance to users.
 
 The release workflow builds Linux archives and experimental Windows ZIPs
 for x86-64 and ARM64 through the standalone CMake executable and CPack.
+It also packages the [experimental Apple Silicon CLI](#build-the-apple-silicon-zip).
 The SYCL x86-64 Linux image pins Ubuntu 24.04, AdaptiveCpp
 25.10, CUDA 12.9.1, ROCm 7.1.1, and LLVM 20, with Level Zero.
-Linux and Windows use the same [release Rust version](../../ci/release/rust-toolchain).
+All three platforms use the same [release Rust version](../../ci/release/rust-toolchain).
 ROCm 7.1.1 provides the LLVM 20 runtime compiler needed by the shared generic
 build; the former AMD-only archive used ROCm 6.2 with LLVM 18.
 Keep `INSTALL.md` and the archive README in sync with these pins.
@@ -83,9 +84,24 @@ changed paths. Only a tag push attaches files to a draft.
 2. Start hardware checks as soon as each archive, checksum and matching
    qualification kit appear. Use the same run, backend, platform and
    architecture for all three.
-3. Check the draft for eight archives and eight matching checksums.
+3. Check the draft for nine archives and nine matching checksums.
    Review the release notes and confirm all jobs and supported hardware
    checks have passed before publishing. Keep the tested files unchanged.
+
+## Build the Apple Silicon ZIP
+
+To check only the Mac download, select `macos` in `Binary release`.
+Use `all` or `sycl` for the backend and `all` or `aarch64` for the architecture.
+
+```bash
+gh workflow run release.yml --ref main -f platform=macos
+```
+
+The [Apple workflow](../../.github/workflows/apple-silicon.yml) bundles the
+ARM64 CLI, Metal runtime, kernel bitcode and licenses. A fresh macOS 26
+runner checks the extracted signatures, version, CPU plots and Metal
+proofs. Publish only the ZIP and checksum from `macos-aarch64-metal`.
+Keep the [hardware tester](ci.md#apple-silicon) in Actions.
 
 ## Publish container images
 
@@ -119,7 +135,8 @@ manually at the candidate commit and qualify the retained archives before
 moving the tag. This also applies when the release has
 been converted back to a draft. On an existing tag update, the workflow
 requires one successful manual run at the tagged commit with the Linux and
-Windows packages and qualification tools for both backends and architectures. It
+Windows packages and qualification tools for both backends and architectures,
+plus the Apple Silicon package and hardware tester. It
 skips rebuilding and attaching files when that check passes. Replace the
 release archives and checksums with the exact qualified files. A draft that
 has never been published follows the normal tag build and attachment flow.

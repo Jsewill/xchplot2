@@ -10,9 +10,10 @@ farming on testnet11.
 > changes before testnet12. Using a v2 Plot NFT doesn't change that.
 > A successful proof check does not change compatibility.
 
-Choose **SYCL** for AMD, Intel, NVIDIA or a mix of GPUs. **Native CUDA**
-is the NVIDIA-only GPU option. Both include CPU plotting, farm planning,
-replotting and shared compute.
+On Linux and Windows, choose **SYCL** for AMD, Intel, NVIDIA or a mix of GPUs.
+**Native CUDA** is the NVIDIA-only GPU option. Both include CPU plotting,
+farm planning, replotting and shared compute. On [Apple Silicon](INSTALL.md#apple-silicon),
+the experimental **Metal** download supports single-member CPU and GPU plotting.
 
 [Install](INSTALL.md#binary-archives) · [Docker and Podman](INSTALL.md#run-a-prebuilt-container) · [Upgrade](INSTALL.md#upgrade-an-existing-installation) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [CPU and GPU benchmarks](BENCHMARKS.md) · [Troubleshooting](guides/troubleshooting.md)
 
@@ -142,7 +143,7 @@ xchplot2 status /mnt/farm/disk1 --inspect
 | VRAM | At k28 strength 2, packed Tiny needs 588 MiB free on SYCL with AMD or NVIDIA, 595 MiB on discrete Intel with Level Zero, or 716 MiB on native CUDA. These minimums include the default buffer after context creation. Check [your backend and host RAM](guides/hardware.md#memory-requirements). |
 | Host RAM | Depends on tier and worker count. Lower VRAM tiers generally use more host RAM; see [memory requirements](guides/hardware.md#memory-requirements). |
 | CPU plotting | `fill` can use CPU workers automatically. For ordinary `plot`, select `--devices cpu`, `--devices all` or `--cpu`. |
-| OS | Linux, including WSL2 with a supported GPU driver. [Native Windows builds](INSTALL.md#windows) are experimental. [Apple Silicon test kits](guides/development/ci.md#apple-silicon) are available separately from release binaries. |
+| OS | Linux, including WSL2 with a supported GPU driver. [Windows](INSTALL.md#windows) and [Apple Silicon on macOS 26 or later](INSTALL.md#apple-silicon) are experimental. |
 
 This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job manifests from 1.0.0 remain compatible. Plots made with the earlier experimental cipher need replotting. Check that your farmer and network support the format. [Compatibility and reference tools](contrib/pos2-reference/README.md)
 

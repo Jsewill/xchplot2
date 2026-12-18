@@ -17,6 +17,11 @@ without a compiler. To build from source, jump to
 Choose one archive for your operating system and CPU architecture. Download
 its matching `.sha256` file into the same directory.
 
+**On an Apple Silicon Mac**, use the [experimental Metal ZIP](#apple-silicon)
+for macOS 26 or later. It includes CPU plotting.
+
+**On Linux and Windows**, choose a GPU backend.
+
 - **`-sycl`** supports AMD, Intel and NVIDIA GPUs, including mixed systems.
 - **`-cuda`** uses native CUDA for NVIDIA GPUs and has no AdaptiveCpp dependency.
 
@@ -34,10 +39,41 @@ Both archives contain `bin/xchplot2` (`bin\xchplot2.exe` on Windows).
 To keep both, extract them into separate directories and use the full path to
 the one you want. [CMake installs](#cmake) use distinct command names.
 
-**Apple Silicon Macs.** Native CPU plotting is in hardware testing. The
-test kit runs on macOS 15 and later. Experimental GPU plotting uses Metal
-on macOS 26. Official release downloads currently cover Linux and Windows.
-[Apple Silicon test instructions and supported commands](guides/development/ci.md#apple-silicon)
+### Apple Silicon
+
+Download the files ending in `macos-aarch64-metal.zip` and
+`macos-aarch64-metal.zip.sha256`. Both CPU and Metal plotting require
+**macOS 26 or later** on an Apple Silicon Mac. The
+[macOS 15 hardware tester](guides/development/ci.md#apple-silicon) is a
+separate diagnostic tool.
+
+In Terminal, open the download directory. If you chose a newer version,
+change the filename below. Keep the extracted `bin` and `lib` folders together.
+
+```zsh
+archive=xchplot2-0.17.0-macos-aarch64-metal.zip
+shasum -a 256 -c "$archive.sha256" && unzip -q "$archive" &&
+  cd "${archive%.zip}" && ./bin/xchplot2 --version
+```
+
+The binaries have ad hoc signatures and are not notarized by Apple.
+If macOS blocks the download, review [Apple's guidance on opening software
+from an unknown developer](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac).
+
+List the devices and run a small CPU check without plotting keys.
+
+```zsh
+./bin/xchplot2 devices -v
+./bin/xchplot2 bench -k 18 -n 3 --devices cpu --cpu-workers 1 -o .
+```
+
+To try the first listed Metal GPU, replace `--devices cpu --cpu-workers 1`
+with `--devices gpu0`. A k18 check exercises the runtime. It cannot predict
+k28 speed or memory requirements.
+
+Use `plot` and `batch` for single-member files and `verify` to check them.
+Skip `--group-members`. Grouped plotting, `plan`, `fill`, replotting and
+compute pools require Linux or Windows.
 
 ### Verify the download and start the CLI
 

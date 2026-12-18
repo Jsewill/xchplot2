@@ -12,7 +12,7 @@ Keep each workflow focused on its own checks:
 | `CI` | Shell and container lint, Rust, host C++ tests with sanitizers, CPU construction and compute tests, Python harness checks, and container-installer fixtures |
 | `arch-matrix` | Compile sm_86 and sm_89 together with CUDA 13 and sm_120 with CUDA 12.9. The installation containers cover sm_61 and sm_75. |
 | `install-matrix` | Fresh dependency installation, complete Cargo/CMake builds, installed CLI tests, and production container builds |
-| `Binary release` | Package and test Linux and Windows archives on both host architectures |
+| `Binary release` | Package and test Linux and Windows archives on both architectures and the [Apple Silicon ZIP](#apple-silicon) on macOS 26 |
 | `Container images` | Test both Linux images on x86-64 and ARM64, then [publish stable releases to GHCR](releases.md#publish-container-images) |
 | `GPU hardware` | Execute correctness and memory suites on the trusted GPU fleet |
 
@@ -20,9 +20,9 @@ Repository lint checks every PR and `main` push, including deletions and
 renames that could break local links. Dependabot groups its spelling,
 Markdown, and workflow linter updates in one weekly PR
 when updates are available. Dependabot also checks the release Rust version
-for both builds. A change to that pin runs all eight archive checks.
+across platforms. A change to that pin runs all nine archive checks.
 Build workflows select jobs by their inputs.
-Release PRs select Linux and Windows builds separately. Manual dispatch runs
+Release PRs select Linux, Windows and macOS builds separately. Manual dispatch runs
 all checks for the selected workflow, subject to its platform, architecture
 or suite inputs. Scheduled installation checks and new tag release builds run
 their full matrices.
@@ -30,7 +30,7 @@ CI and installation workflows keep each push run because their job filters
 cover only that push. Their PR and manual runs, and architecture workflow
 runs, cancel older runs for the same event and ref. Release builds cancel
 superseded PR runs only; running tag and manual release builds are not cancelled.
-GPU execution remains separate from hosted build and CPU checks.
+The hosted Mac runs Metal checks. The other GPU checks use the trusted fleet.
 Update path filters when adding a build input or a script called by a workflow.
 For workflows with job filters, update both the workflow trigger and the
 `changes` job. Keep test fixtures scoped to the jobs that build or run them.
@@ -73,8 +73,8 @@ harness with Ctrl-Break and keeps its Unicode benchmark checks.
 
 On PRs and `main` pushes, application changes, including `keygen-rs` dependency
 updates, run one clean Ubuntu 24.04 NVIDIA install. A keygen dependency PR
-also runs Rust tests and checks the Linux and Windows release archives on
-x86-64 and Arm64. Installer changes exercise every native and WSL install in
+also runs Rust tests and checks all release archives. Installer changes
+exercise every native and WSL install in
 the table, including the three Cargo toolchain bootstrap cases. Changes to
 the build system or its toolchains also rebuild all six production containers.
 Changes limited to `backends/cuda/` exercise the standalone image. SYCL GPU
@@ -129,6 +129,9 @@ the GPU suites below.
 
 ### Apple Silicon
 
+To run xchplot2, [install the release ZIP](../../INSTALL.md#apple-silicon).
+Use the separate hardware test kit below to report results from a physical Mac.
+
 On an M-series Mac, save the tester ZIP in Downloads, open it, and run this command in Terminal.
 
 ```bash
@@ -159,9 +162,9 @@ The Metal build uses AdaptiveCpp's generic SYCL target. The farm and
 compute-pool commands currently build on Linux and Windows.
 [AdaptiveCpp Metal guide](https://github.com/AdaptiveCpp/AdaptiveCpp/blob/b03d4fff3acab736c444cbdda4b3f7b845ffaa34/doc/install-metal.md)
 
-For a new kit, run the manual Apple Silicon qualification workflow. It builds
-the CPU tester on macOS 15 and the Metal runtime on macOS 26. A fresh macOS
-26 runner checks the extracted combined archive with a small fixed plot.
+For a new kit, run the Apple Silicon qualification workflow. It builds
+the CPU tester on macOS 15 and the release ZIP on macOS 26. A fresh macOS
+26 runner checks the extracted CLI and uses it for the kit's Metal tests.
 Send volunteers the verified `xchplot2-apple-silicon.zip` or a direct
 download link. The Actions artifact link requires a GitHub login.
 Physical-device checks use the same kit with the default k28 run.
