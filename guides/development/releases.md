@@ -80,7 +80,7 @@ host architecture. Each defaults to `all`. PR checks select jobs from
 changed paths. Only a tag push attaches files to a draft.
 
 1. Keep `Cargo.toml`, `Cargo.lock` and `CMakeLists.txt` at the same version.
-   Tag the reviewed commit once as `vVERSION`. The tag triggers both builds.
+   Tag the reviewed commit once as `vVERSION` to build all nine archives.
 2. Start hardware checks as soon as each archive, checksum and matching
    qualification kit appear. Use the same run, backend, platform and
    architecture for all three.
@@ -208,6 +208,9 @@ extracted archive on Windows hardware.
 
 ## Verify an extracted package
 
+For macOS, use the [Apple Silicon checks](#build-the-apple-silicon-zip).
+The instructions below cover Linux and Windows.
+
 Run `scripts/test/release.py ARCHIVE.tar.gz` (or `ARCHIVE.zip` on Windows)
 from a writable directory on disk. Add `--backend cuda` for native CUDA. Use
 `--scratch DIR` to choose another existing directory for extraction, plots
@@ -237,9 +240,9 @@ python scripts/test/gpu-ci.py build/release-windows --backend opencl --suite cor
 
 ## Bind hardware checks to the archive
 
-The archive must match its adjacent `.sha256`. The original build or retained
-qualification tools also provide `candidate.sha256`, which identifies both the
-archive and its private `BUILDINFO.txt` inventory. GPU qualification also
+The archive must match its adjacent `.sha256`. On Linux and Windows, the
+original build or retained qualification tools also provide `candidate.sha256`.
+It identifies the archive and its private `BUILDINFO.txt` inventory. GPU qualification also
 compares the packaged CLI's version and source revision with the inventory.
 Use the inventory and parity tools from the build that produced the archive.
 For GPU checks, `--backend` selects the device driver. Add `--implementation cuda`
@@ -274,7 +277,7 @@ Keep `summary.json` and relevant inventory, parity, boundary, and proof logs
 in local qualification records or CI artifacts. Archive runs record the archive
 name, SHA256, `BUILDINFO.txt`, UTC start time, host platform, and pass status in
 the summary.
-Keep generated plots out of the tree. These commands require GPU hardware;
-there is no automatic release GPU gate until the required runners are configured.
+Keep generated plots out of the tree. Linux and Windows GPU checks need
+separate hardware. The Apple Silicon workflow checks Metal on a hosted Mac.
 
 [Contributor guide](../../CONTRIBUTING.md)

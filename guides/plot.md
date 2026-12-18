@@ -10,6 +10,10 @@ Select the network in Chia.
 
 Create a fixed number of plot files, recover an interrupted batch, or add members to a published group.
 
+On [Apple Silicon](../INSTALL.md#apple-silicon), use `plot` or `batch` for
+single-member files. Omit `--group-members`, even for a single member.
+Grouped construction, farm commands and compute pools require Linux or Windows.
+
 | Goal | Command or option |
 |---|---|
 | Make a fixed number of independent files | `plot -n N` with your public plotting keys |
