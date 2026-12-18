@@ -7,7 +7,8 @@
 > testnet12. These plots will not be valid on mainnet. Keep your existing
 > mainnet plots and use a separate test farm.
 
-[Download a release](https://github.com/Jsewill/xchplot2/releases) to start
+[Download a release](https://github.com/Jsewill/xchplot2/releases) or
+[run a prebuilt Linux container](#run-a-prebuilt-container) to start
 without a compiler. To build from source, jump to
 [Cargo on Linux](#cargo-install), [CMake](#cmake) or [Windows builds](#windows).
 
@@ -169,6 +170,65 @@ experimental.
 
 Dependency notices are in `licenses/`.
 
+## Run a prebuilt container
+
+Docker and Podman select the Linux x86-64 or ARM64
+[image from GitHub Packages](https://github.com/Jsewill/xchplot2/pkgs/container/xchplot2) automatically.
+The image runs `xchplot2` directly. Put the command and flags after the image name.
+
+```bash
+docker run --rm ghcr.io/jsewill/xchplot2:latest --version
+```
+
+| Choose | Latest stable | Pin to a release |
+|---|---|---|
+| SYCL for AMD, Intel, NVIDIA or mixed GPUs | `latest` | `0.17.0` |
+| Native CUDA for NVIDIA | `cuda` | `0.17.0-cuda` |
+
+Both include the CPU plotter. Pin a version for long jobs so a restart uses
+the same release. To preview a layout without a GPU or plotting keys,
+replace `/mnt/farm` with an existing test directory. The private home directory
+keeps settings, pool membership and recovery records when the container exits.
+
+```bash
+state="$HOME/.local/share/xchplot2-container"
+mkdir -p -m 700 "$state"
+docker run --rm --hostname "$(hostname)" --user "$(id -u):$(id -g)" \
+  --mount type=bind,src="$state",dst=/home/ubuntu \
+  --mount type=bind,src=/mnt/farm,dst=/farm \
+  ghcr.io/jsewill/xchplot2:0.17.0 plan /farm --devices cpu
+```
+
+Check the listed destinations before [starting a fill](guides/fill.md).
+Keep the same hostname, user and mounts when resuming.
+
+- **Rootless Podman.** Replace `docker run` with `podman run --userns=keep-id`.
+- **Dashboard.** Add `-it` before the image name and `--tui` after `fill`.
+- **Workers.** For LAN discovery on a trusted Linux network, add
+  `--network host` before the image name. For a local-only fill, pass
+  `--compute off` after `fill`.
+- **Replotting.** The images don't bundle Chia. Check the
+  [harvester requirements](guides/replot.md#start-a-replot) before using
+  `--replot`. Paths in the harvester configuration must resolve inside the container.
+
+### Check GPU access
+
+Install the [host driver](#gpu-drivers-and-platform-details) first. For NVIDIA,
+use the NVIDIA Container Toolkit with Docker or a configured CDI device with Podman.
+
+```bash
+docker run --rm --gpus all ghcr.io/jsewill/xchplot2:cuda devices -v
+podman run --rm --device nvidia.com/gpu=all ghcr.io/jsewill/xchplot2:cuda devices -v
+```
+
+For Intel on x86-64, use the SYCL image with `--device /dev/dri`.
+For AMD, pass both `--device /dev/dri` and `--device /dev/kfd`.
+Give the container user access to the device groups. With Docker, pass
+`--group-add "$(stat -c %g /dev/dri/renderD128)"` for your render node.
+Repeat for `/dev/kfd` on AMD if its group differs. With rootless Podman and
+crun, use `--group-add keep-groups` if your account already has access.
+GPU plotting on ARM64 is experimental.
+
 ## Build from source
 
 Clone the repository once. Run the build commands from the checkout.
@@ -188,6 +248,9 @@ cd xchplot2
 | [Windows](#windows) | You want to build the native Windows CLI or package it. |
 
 ## Container
+
+These Compose services build from your checkout. For the published binaries,
+use the [prebuilt images](#run-a-prebuilt-container) instead.
 
 For **native CUDA**, run the following on the NVIDIA host. The first command
 selects the local GPU architectures. The second lists the devices visible
@@ -262,7 +325,7 @@ For farm migrations, Compose uses the host's exported `HOSTNAME` or the
 Windows `COMPUTERNAME` so a fresh container can resume the job. If your
 shell supplies neither, run `export HOSTNAME="$(hostname)"` before using
 Compose, or set the service's `hostname` in `compose.override.yaml`.
-With a direct `podman run` or `docker run`, use `--hostname "$(hostname)"`
+With a direct `podman run` or `docker run` of a **source-built image**, use `--hostname "$(hostname)"`
 from the first run and mount the controller's state at `/root/.local/state/xchplot2`.
 Keep the same user, state volume and destination mounts. To resume a job
 from a container that used a generated name, use the hostname printed in

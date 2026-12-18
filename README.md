@@ -14,7 +14,7 @@ Choose **SYCL** for AMD, Intel, NVIDIA or a mix of GPUs. **Native CUDA**
 is the NVIDIA-only GPU option. Both include CPU plotting, farm planning,
 replotting and shared compute.
 
-[Install](INSTALL.md#binary-archives) · [Upgrade](INSTALL.md#upgrade-an-existing-installation) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [CPU and GPU benchmarks](BENCHMARKS.md) · [Troubleshooting](guides/troubleshooting.md)
+[Install](INSTALL.md#binary-archives) · [Docker and Podman](INSTALL.md#run-a-prebuilt-container) · [Upgrade](INSTALL.md#upgrade-an-existing-installation) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [CPU and GPU benchmarks](BENCHMARKS.md) · [Troubleshooting](guides/troubleshooting.md)
 
 ## Quick start
 

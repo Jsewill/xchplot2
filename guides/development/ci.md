@@ -13,6 +13,7 @@ Keep each workflow focused on its own checks:
 | `arch-matrix` | Compile sm_86 and sm_89 together with CUDA 13 and sm_120 with CUDA 12.9. The installation containers cover sm_61 and sm_75. |
 | `install-matrix` | Fresh dependency installation, complete Cargo/CMake builds, installed CLI tests, and production container builds |
 | `Binary release` | Package and test Linux and Windows archives on both host architectures |
+| `Container images` | Test both Linux images on x86-64 and ARM64, then [publish stable releases to GHCR](releases.md#publish-container-images) |
 | `GPU hardware` | Execute correctness and memory suites on the trusted GPU fleet |
 
 Repository lint checks every PR and `main` push, including deletions and

@@ -87,6 +87,31 @@ changed paths. Only a tag push attaches files to a draft.
    Review the release notes and confirm all jobs and supported hardware
    checks have passed before publishing. Keep the tested files unchanged.
 
+## Publish container images
+
+Publishing a stable GitHub release triggers `Container images`. It checks the
+four Linux archives against their checksums and embedded versions, then
+tests device discovery, CPU plotting and full proofs on both architectures.
+All four builds must pass before the workflow publishes
+[the two images](../../INSTALL.md#run-a-prebuilt-container). Drafts and
+prereleases leave the registry unchanged.
+
+Changes to the workflow, runtime Containerfile or smoke test run against the
+latest stable release on pull requests. To test from `main`, run
+`gh workflow run containers.yml --ref main`. Add `-f publish=true` to
+rebuild and publish the latest stable version, for example after fixing a
+runtime dependency. A rebuild can change the image digest even with identical
+plotter binaries.
+
+The workflow signs provenance for each multi-architecture index, then
+copies the exact release digest to `latest` or `cuda` if the release is
+still the latest. To verify a published version, use the GitHub CLI.
+
+```bash
+gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.17.0 --repo Jsewill/xchplot2
+gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.17.0-cuda --repo Jsewill/xchplot2
+```
+
 ## Reissue a published version
 
 To reissue a published version, run the full `Binary release` workflow
