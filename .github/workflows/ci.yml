@@ -117,6 +117,7 @@ jobs:
               - '.hadolint.yaml'
               - Containerfile
               - backends/cuda/Containerfile
+              - ci/containers/Containerfile
             compose:
               - '.github/workflows/ci.yml'
               - compose.yaml
@@ -246,7 +247,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       matrix:
-        file: [Containerfile, backends/cuda/Containerfile]
+        file: [Containerfile, backends/cuda/Containerfile, ci/containers/Containerfile]
     steps:
       - uses: actions/checkout@v7
       - uses: hadolint/hadolint-action@v3.5.0

@@ -1,0 +1,174 @@
+name: Container images
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - .github/workflows/containers.yml
+      - ci/containers/Containerfile
+      - scripts/test/container.sh
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the latest stable release to GHCR (default branch only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  release:
+    name: Identify the published binaries
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      revision: ${{ steps.source.outputs.revision }}
+      image: ${{ steps.source.outputs.image }}
+      publish: ${{ steps.source.outputs.publish }}
+    steps:
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          PUBLISH: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$PUBLISH" == true && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "Publish from $DEFAULT_BRANCH only" >&2
+            exit 1
+          fi
+          tag=${TAG:-$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)}
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected a stable release tag" >&2; exit 1; }
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          {
+            echo "version=${tag#v}"
+            echo "revision=$revision"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        backend: [sycl, cuda]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      REVISION: ${{ needs.release.outputs.revision }}
+      BACKEND: ${{ matrix.backend }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify and extract only the published Linux archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive="xchplot2-$VERSION-linux-$ARCH-$BACKEND.tar.gz"
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" -p "$archive" -p "$archive.sha256"
+          sha256sum "$archive" | cmp - "$archive.sha256"
+          mkdir -p context/xchplot2
+          tar -xzf "$archive" --strip-components=1 --no-same-owner -C context/xchplot2
+      - name: Check the image version, CPU plotting and full proofs
+        run: |
+          set -euo pipefail
+          image="localhost/xchplot2:$BACKEND"
+          podman build -f ci/containers/Containerfile --build-arg BACKEND="$BACKEND" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --label org.opencontainers.image.licenses=MIT -t "$image" "$RUNNER_TEMP/context"
+          podman run --rm --network none "$image" --version | grep -Fx "xchplot2 $VERSION (${REVISION:0:12})"
+          podman run --rm --network none -i --entrypoint /bin/bash "$image" -s -- "$BACKEND" < scripts/test/container.sh
+          podman save --format oci-archive -o "$RUNNER_TEMP/$BACKEND-$ARCH.tar" "$image"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.backend }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.backend }}-${{ matrix.arch }}.tar
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [release, build]
+    if: needs.release.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [sycl, cuda]
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      REVISION: ${{ needs.release.outputs.revision }}
+      IMAGE: ${{ needs.release.outputs.image }}
+      BACKEND: ${{ matrix.backend }}
+      TAG: ${{ needs.release.outputs.version }}${{ matrix.backend == 'cuda' && '-cuda' || '' }}
+      ALIAS: ${{ matrix.backend == 'cuda' && 'cuda' || 'latest' }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-${{ matrix.backend }}-*
+          merge-multiple: true
+      - name: Assemble the tested images and publish the version tag
+        id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          index="localhost/xchplot2:$BACKEND"
+          podman manifest create "$index"
+          for arch in x86_64 aarch64; do
+            podman manifest add "$index" "oci-archive:$BACKEND-$arch.tar"
+          done
+          podman manifest annotate --index \
+            --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.version=$VERSION" \
+            --annotation "org.opencontainers.image.revision=$REVISION" \
+            --annotation "org.opencontainers.image.description=Chia testnet11 plotter with CPU and ${BACKEND^^} support" \
+            --annotation org.opencontainers.image.licenses=MIT "$index"
+          podman manifest inspect "$index" | jq -e '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" --jq '.draft or .prerelease' | grep -Fx false
+          gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha | grep -Fx "$REVISION"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman manifest push --all --format oci --digestfile digest "$index" "docker://$IMAGE:$TAG"
+          echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          subject-version: ${{ env.TAG }}
+          push-to-registry: true
+      - name: Promote the exact digest only for the latest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest" == "v$VERSION" ]]; then
+            skopeo copy --all --preserve-digests "docker://$IMAGE@$DIGEST" "docker://$IMAGE:$ALIAS"
+          fi
+          printf '%s:%s → %s\n' "$IMAGE" "$TAG" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

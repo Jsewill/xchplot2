@@ -1,0 +1,28 @@
+# The build context contains only the extracted, verified Linux release.
+# The ARM64 SYCL archive needs glibc 2.43.
+FROM docker.io/library/ubuntu:26.04
+
+ARG BACKEND
+RUN set -eu; \
+    set -- libstdc++6 openssl; \
+    case "$BACKEND" in \
+        sycl) set -- "$@" libnuma1 libelf1t64 libdrm2 libdrm-amdgpu1; \
+              if [ "$(dpkg --print-architecture)" = amd64 ]; then \
+                  set -- "$@" libze-intel-gpu1; \
+              fi ;; \
+        cuda) ;; \
+        *) echo "Expected BACKEND=sycl or cuda" >&2; exit 1 ;; \
+    esac; \
+    apt-get update -o APT::Update::Error-Mode=any; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY xchplot2/ /opt/xchplot2/
+# Keep Level Zero calls in the loader. With the Intel driver installed but
+# no Intel render node, direct dispatch can crash during device enumeration.
+ENV ZE_ENABLE_LOADER_INTERCEPT=1
+ENV PATH="/opt/xchplot2/bin:${PATH}" HOME=/home/ubuntu
+WORKDIR /home/ubuntu
+USER 1000:1000
+ENTRYPOINT ["/opt/xchplot2/bin/xchplot2"]
+CMD ["--help"]
