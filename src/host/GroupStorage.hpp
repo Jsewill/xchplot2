@@ -7,6 +7,7 @@
 #include "host/GroupStorageTopology.hpp"
 #include "host/Utf8.hpp"
 #include <atomic>
+#include <bitset>
 #include <charconv>
 #include <cstring>
 #include <condition_variable>
@@ -223,6 +224,7 @@ class DiskIoGovernor
 {
 public:
     using Clock = std::chrono::steady_clock;
+    using LookupSchedule = std::map<uint64_t, std::vector<uint32_t>>;
     enum class Transfer { read, write, flush };
     struct Counters
     {
@@ -589,7 +591,7 @@ public:
     void begin_farming_point(size_t source, unsigned index, Clock::time_point at, uint64_t deadline_ns)
     {
         std::lock_guard lock(mutex_);
-        if (source != forecast_source_ || index != forecast_point_ || forecast_volumes_.empty() || at <= forecast_at_ ||
+        if (source != forecast_source_ || !forecast_immediate_ || index != forecast_point_ || forecast_volumes_.empty() || at <= forecast_at_ ||
             at - forecast_at_ > 2 * forecast_period_) return;
         auto const& history = scoped() ? sources_.at(source).history : farming_service_;
         auto const spacing = forecast_due_ ? *forecast_due_ - forecast_at_ : forecast_period_;
@@ -601,26 +603,36 @@ public:
     }
     void forecast_farming(size_t source, Clock::time_point at, unsigned index, Clock::duration period,
                           uint64_t deadline_ns, uint64_t plots, std::span<uint64_t const> filesystems,
-                          std::optional<Clock::duration> spacing, Clock::duration jitter = {})
+                          std::optional<Clock::duration> spacing, Clock::duration jitter = {}, unsigned steps = 1,
+                          unsigned current = 0, std::weak_ptr<LookupSchedule const> schedule = {})
     {
         std::lock_guard lock(mutex_);
         forecast_source_ = source;
         forecast_volumes_.assign(filesystems.begin(), filesystems.end());
         forecast_at_ = at; forecast_point_ = index; forecast_plots_ = plots;
         forecast_period_ = period; forecast_due_.reset(); forecast_end_ = {};
+        forecast_immediate_ = steps == 1; forecast_schedule_.reset();
         Clock::time_point begin{}, end{};
         if (plots && !filesystems.empty() && period > Clock::duration{})
         {
             // Eligibility lasts through the reader's freshness bound even when
             // there is no reliable arrival estimate to schedule a hold against.
             forecast_end_ = at + 2 * period;
-            if (spacing)
+            if (spacing && *spacing > Clock::duration{})
             {
-                forecast_due_ = at + *spacing;
+                forecast_due_ = at + *spacing * steps;
                 auto const& history = scoped() ? sources_.at(source).history : farming_service_;
                 auto const reserve = std::min<Clock::duration>(*spacing / 4, history.lookup_reservation(at, deadline_ns) + jitter);
-                auto const lead = std::min(reserve, std::max<Clock::duration>(jitter, farming_log_poll_interval));
-                begin = *forecast_due_ - lead; end = *forecast_due_ + reserve; forecast_end_ = end;
+                forecast_schedule_ = std::move(schedule); forecast_index_ = current;
+                forecast_spacing_ = *spacing; forecast_reserve_ = reserve;
+                // A later hit is guidance for a scratch grant, never a reason
+                // to stop I/O before the preceding point is actually seen.
+                if (!forecast_immediate_) forecast_end_ = std::min(forecast_end_, *forecast_due_);
+                else
+                {
+                    auto const lead = std::min(reserve, std::max<Clock::duration>(jitter, farming_log_poll_interval));
+                    begin = *forecast_due_ - lead; end = *forecast_due_ + reserve; forecast_end_ = end;
+                }
             }
         }
         forecast_begin_.store(begin.time_since_epoch().count(), std::memory_order_relaxed);
@@ -632,9 +644,42 @@ public:
         std::lock_guard lock(mutex_);
         if (source != forecast_source_) return;
         forecast_at_ = forecast_end_ = {}; forecast_plots_ = 0;
+        forecast_schedule_.reset();
         forecast_volumes_ = {}; active_volumes_ = {};
         forecast_until_.store(0, std::memory_order_relaxed); active_until_.store(0, std::memory_order_relaxed);
         changed_.notify_all();
+    }
+    // Price only the confirmed points a proposed write would span. Shared
+    // partitions can have eligible groups at the same point, so count the
+    // reservation once per spindle and point. Leave measured rates untouched.
+    long double scratch_time_ns(StorageDevice const& device, long double work_ns, Clock::time_point now) const
+    {
+        if (device.nonrotating || work_ns <= 0) return work_ns;
+        std::lock_guard lock(mutex_);
+        if (now < forecast_at_ || now >= forecast_end_ || !forecast_due_) return work_ns;
+        auto schedule = forecast_schedule_.lock();
+        if (!schedule) return work_ns;
+        using Ns = std::chrono::duration<long double, std::nano>;
+        auto const spacing = Ns(forecast_spacing_).count(), reserve = Ns(forecast_reserve_).count();
+        auto const age = Ns(now - forecast_at_).count();
+        if (Ns(*forecast_due_ - now).count() >= work_ns) return work_ns;
+        std::bitset<3 * UINT8_MAX> occupied;
+        size_t end = 0;
+        for (auto const& [id, counts] : *schedule)
+        {
+            if (!forecast_matches(device, id)) continue;
+            auto const limit = std::min(counts.size(), occupied.size());
+            for (size_t i = forecast_index_ + 1; i < limit; ++i)
+                if (counts[i]) occupied.set(i);
+            end = std::max(end, limit);
+        }
+        for (size_t i = forecast_index_ + 1; i < end; ++i)
+        {
+            auto const due = spacing * (i - forecast_index_) - age;
+            if (due >= work_ns) break;
+            if (occupied[i]) work_ns += std::clamp(due + reserve, 0.L, reserve);
+        }
+        return work_ns;
     }
     void include_farming_forecast(FarmingServiceWindow& result, size_t source, Clock::time_point now) const
     {
@@ -759,6 +804,10 @@ private:
     Clock::time_point forecast_at_{}, forecast_end_{};
     std::optional<Clock::time_point> forecast_due_;
     Clock::duration forecast_period_{};
+    std::weak_ptr<LookupSchedule const> forecast_schedule_;
+    Clock::duration forecast_spacing_{}, forecast_reserve_{};
+    unsigned forecast_index_ = 0;
+    bool forecast_immediate_ = false;
     size_t forecast_source_ = 0;
     unsigned forecast_point_ = 0;
     uint64_t forecast_plots_ = 0;
@@ -789,24 +838,24 @@ private:
         return (ticks < forecast_until_.load(std::memory_order_relaxed) && ticks >= forecast_begin_.load(std::memory_order_relaxed)) ||
             (ticks < active_until_.load(std::memory_order_relaxed) && ticks >= active_begin_.load(std::memory_order_relaxed));
     }
-    bool forecast_covers(StorageDevice const& device, Clock::time_point now) const
+    bool forecast_matches(StorageDevice const& device, uint64_t id) const
     {
-        if (!forecast_may_apply(now)) return false;
         uint64_t device_id = 0;
         auto const end = device.filesystem.data() + device.filesystem.size();
         auto const parsed = std::from_chars(device.filesystem.data(), end, device_id);
-        bool const numbered = parsed.ec == std::errc{} && parsed.ptr == end;
-        auto matches = [&](uint64_t id)
+        if (parsed.ec == std::errc{} && parsed.ptr == end && device_id == id) return true;
+        if (auto at = filesystems_.find(id); at != filesystems_.end())
         {
-            if (numbered && device_id == id) return true;
-            if (auto at = filesystems_.find(id); at != filesystems_.end())
-            {
-                auto const& target = at->second;
-                if (device.filesystem == target.filesystem || (!device.drives.empty() && !target.drives.empty() &&
-                        storage_may_overlap(device, target))) return true;
-            }
-            return false;
-        };
+            auto const& target = at->second;
+            return (!device.filesystem.empty() && device.filesystem == target.filesystem) || (!device.drives.empty() && !target.drives.empty() &&
+                storage_may_overlap(device, target));
+        }
+        return false;
+    }
+    bool forecast_covers(StorageDevice const& device, Clock::time_point now) const
+    {
+        if (!forecast_may_apply(now)) return false;
+        auto matches = [&](uint64_t id) { return forecast_matches(device, id); };
         auto const ticks = now.time_since_epoch().count();
         return (ticks < forecast_until_.load(std::memory_order_relaxed) && ticks >= forecast_begin_.load(std::memory_order_relaxed) &&
                 std::any_of(forecast_volumes_.begin(), forecast_volumes_.end(), matches)) ||

@@ -6479,6 +6479,26 @@ def check_replot(binary, root, reference=None):
     contract = "txch1gfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpq443tqx"
     local = json.loads(run("doctor", *adapter, "-c", contract, "--json").stdout)
     assert any(row["name"] == "Plot NFT" and "--live" in row["detail"] for row in local["checks"]), local
+    assert not any(row["name"] == "PoS2 solver" for row in local["checks"])
+    config_file = reader / "config" / "config.yaml"
+    original = config_file.read_text(encoding="utf-8")
+    config_file.write_text(original + "selected_network: &selected_network testnet11\nfarmer:\n  selected_network: *selected_network\n"
+                           "solver:\n  selected_network: mainnet\n", encoding="utf-8")
+    mismatched = run("doctor", "--live", *adapter, code=2).stdout
+    assert all(word in mismatched for word in ("testnet11", "mainnet", "solver.selected_network", "restart")), mismatched
+    config_file.write_text(original, encoding="utf-8")
+    for changes, status, message in (
+            ({}, "ok", "solver connection"),
+            ({"solver_wrong_network": True}, "error", "genesis"),
+            ({"solver_network": "mainnet"}, "error", "solver.selected_network"),
+            ({"solver_stopped": True}, "warning", "starting"),
+            ({"solver_disconnected": True}, "warning", "farmer.solver_peers"),
+            ({"solver_unavailable": True}, "warning", "solver RPC")):
+        flags(**changes)
+        result = run(*checks, code=2 if status == "error" else 0)
+        solver, = (r for r in json.loads(result.stdout)["checks"] if r["name"] == "PoS2 solver")
+        assert solver["status"] == status and message in solver["detail"], solver
+        assert "private solver error" not in result.stdout and "peer_host" not in result.stdout
     for changes, status, message in (
             ({}, "ok", "v2 Plot NFT"),
             ({"pool_protocol_version": 1}, "error", "v1 Plot NFT"),
@@ -6871,7 +6891,8 @@ def check_replot(binary, root, reference=None):
         run("verify", path, "--full", "--trials", 100)
     assert (snapshot(farm), snapshot(excluded)) == (unchanged[0], unchanged[2])
     completed_hashes = {path: digest(path) for path in direct_paths}
-    for packed, field, value, reason in ((False, "meta_group", 212, "collection"),
+    for packed, field, value, reason in ((False, "size", 28, "plot size"),
+                                         (False, "meta_group", 212, "collection"),
                                          (True, "group_size", 999, "member count")):
         flags(roots=[str(direct)], packed_plots=packed, reported_groups={str(direct_paths[0]): {field: value}})
         mismatch = json.loads(run("doctor", "--live", "--inspect", direct, *adapter, "--json").stdout)

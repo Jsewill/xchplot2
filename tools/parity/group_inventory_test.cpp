@@ -457,7 +457,7 @@ int fake_adapter(int argc, char** argv)
         auto const page = inventory_detail::integer(request, "page"), size = inventory_detail::integer(request, "page_size");
         auto const& filter = inventory_detail::required_field(request, "filter");
         if (!size || size > 1024 || inventory_detail::string(request, "node_id") != std::string(64, '3') || inventory_detail::string(request, "sort_key") != "filename" ||
-            filter.kind != profile_detail::Json::array || filter.items.size() != 1 || inventory_detail::string(filter.items[0], "key") != "size" ||
+            filter.kind != profile_detail::Json::array || filter.items.size() != 1 || inventory_detail::string(filter.items[0], "key") != "compression_level" ||
             inventory_detail::required_field(filter.items[0], "value").kind != profile_detail::Json::null) return 2;
         uint64_t count = 0; std::ifstream(root / "forecast-v2-count") >> count;
         std::ofstream(root / "forecast-pages", std::ios::app) << page << '\n';
@@ -468,7 +468,8 @@ int fake_adapter(int argc, char** argv)
             if (i != page * size) std::cout << ',';
             auto const file = root / ("loaded-" + std::to_string(flag("forecast-duplicates") ? 0 : i) + ".gplot");
             std::cout << "{\"filename\":"; profile_detail::quote(std::cout, file_io::path_text(file));
-            std::cout << ",\"size\":null,\"plot_id\":null,\"compression_level\":null,\"group_plot_id\":\"" << std::string(64, 'e')
+            std::cout << ",\"size\":" << (flag("forecast-bad-size") ? "130" : i ? "28" : "null")
+                << ",\"plot_id\":null,\"compression_level\":null,\"group_plot_id\":\"" << std::string(64, 'e')
                 << "\",\"strength\":2,\"meta_group\":19,\"group_size\":3,\"file_size\":1024,\"time_modified\":1}";
         }
         std::cout << "]}";
@@ -479,7 +480,9 @@ int fake_adapter(int argc, char** argv)
             << "\",\"HARD_FORK2_HEIGHT\":100,\"MIN_PLOT_STRENGTH\":2,\"MAX_PLOT_STRENGTH\":17,\"PLOT_SIZE_V2\":28";
         if (!flag("no-transition-constants"))
             std::cout << ",\"PLOT_V1_PHASE_OUT_EPOCH_BITS\":2,\"EPOCH_BLOCKS\":10,\"SLOT_BLOCKS_TARGET\":32";
-        if (!flag("missing-filter-schedule"))
+        if (flag("forecast-near-reduction"))
+            std::cout << ",\"NUMBER_ZERO_BITS_PLOT_FILTER_V2\":1,\"PLOT_FILTER_V2_RELATIVE_HEIGHT\":[2250]";
+        else if (!flag("missing-filter-schedule"))
             std::cout << ",\"NUMBER_ZERO_BITS_PLOT_FILTER_V2\":9,\"PLOT_FILTER_V2_RELATIVE_HEIGHT\":[90,80,70,60,50,40,30,20,"
                 << (flag("zero-offset") ? 0 : 10) << ']';
         std::cout << ",\"SUB_SLOT_TIME_TARGET\":600";
@@ -490,15 +493,26 @@ int fake_adapter(int argc, char** argv)
     else if (endpoint == "get_signage_point" || endpoint == "get_recent_signage_point_or_eos")
     {
         std::string const cc(64, 'a'), rc(64, 'b'), slot(64, 'c'), filter(64, 'd');
-        if (!flag("forecast") || argc != 7 || argv[6] != "{\"sp_hash\":\"" + cc + "\"}") return 2;
+        if (!flag("forecast") || argc != 7) return 2;
+        if (endpoint == "get_recent_signage_point_or_eos" && service == "full_node" && argv[6] == "{\"challenge_hash\":\"" + slot + "\"}")
+        {
+            std::ofstream(root / "forecast-slots", std::ios::app) << slot << '\n';
+            if (flag("forecast-missing-slot")) return 2;
+            std::cout << "{\"success\":true,\"signage_point_index\":0,\"reverted\":" << (flag("forecast-reverted-slot") ? "true" : "false")
+                << ",\"filter_challenge\":\"" << (flag("forecast-wrong-slot") ? cc : filter)
+                << "\",\"eos\":{\"challenge_chain\":{\"challenge_chain_end_of_slot_vdf\":{\"challenge\":\"" << std::string(64, '7') << "\"}}}}";
+            return 0;
+        }
+        if (argv[6] != "{\"sp_hash\":\"" + cc + "\"}") return 2;
+        auto const index = flag("forecast-later-window") ? 17 : 5;
         std::ofstream(root / "forecast-points", std::ios::app) << endpoint << '\n';
         if (endpoint == "get_signage_point" && service == "farmer")
             std::cout << "{\"success\":true,\"signage_point\":{\"challenge_chain_sp\":\"" << cc << "\",\"reward_chain_sp\":\"" << rc
-                << "\",\"challenge_hash\":\"" << slot << "\",\"signage_point_index\":5}}";
+                << "\",\"challenge_hash\":\"" << slot << "\",\"signage_point_index\":" << index << "}}";
         else if (endpoint == "get_recent_signage_point_or_eos" && service == "full_node")
             std::cout << "{\"success\":true,\"signage_point\":{\"cc_vdf\":{\"challenge\":\"" << (flag("forecast-fork") ? cc : slot)
                 << "\"},\"rc_vdf\":{\"challenge\":\"" << std::string(64, 'e') << "\"}},\"reverted\":" << (flag("forecast-reverted") ? "true" : "false")
-                << ",\"signage_point_index\":5,\"filter_challenge\":\""
+                << ",\"signage_point_index\":" << index << ",\"filter_challenge\":\""
                 << filter << "\",\"time_received\":" << std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()) - (flag("forecast-stale") ? 60 : 0) << '}';
         else return 2;
     }
@@ -898,10 +912,10 @@ void adapters(fs::path const& directory)
     std::array<fs::path, 1> roots{directory}; auto observed = scan_farm_inventory(roots);
     auto found = std::find_if(observed.plots.begin(), observed.plots.end(), [](auto const& p) { return p.relative_path == "published.gplot"; });
     require(found != observed.plots.end(), "replacement fixture not inventoried"); expected.identity = found->identity;
-    auto loaded = [&](std::string const& key, std::optional<std::string> geometry = {}, bool modern = false)
+    auto loaded = [&](std::string const& key, std::optional<std::string> geometry = {}, bool modern = false, char const* size = "null")
     {
         std::ofstream out(root / "plots.json"); out << "{\"success\":true,\"plots\":[{\"filename\":"; profile_detail::quote(out, file_io::path_text(expected.path));
-        if (modern) out << ",\"size\":null,\"plot_id\":null,\"compression_level\":null,\"strength\":2,\"group_plot_id\":\"" << expected.group_id << '"';
+        if (modern) out << ",\"size\":" << size << ",\"plot_id\":null,\"compression_level\":null,\"strength\":2,\"group_plot_id\":\"" << expected.group_id << '"';
         else out << ",\"size\":130,\"plot_id\":\"" << expected.group_id << '"';
         out << ",\"file_size\":" << expected.identity.stamp.bytes << ",\"time_modified\":" << expected.identity.stamp.mtime
             << ",\"pool_contract_puzzle_hash\":\"" << expected.pool_contract_puzzle_hash << "\",\"plot_public_key\":\"" << key << '"'
@@ -1089,6 +1103,11 @@ void adapters(fs::path const& directory)
     require(!observe_replacement_readiness(options, expected).ready, "public metadata substituted for private first-publication evidence");
     ReplacementPublication publication{expected.path, expected.identity, std::string(64, 'b'), 0};
     require(observe_replacement_readiness(options, expected, publication).ready, "actual native API fields could not attest a sealed first publication");
+    loaded(loaded_key, ",\"meta_group\":0,\"group_size\":4", true, "28");
+    require(observe_replacement_readiness(options, expected, publication).ready, "explicit k blocked a matching replacement");
+    loaded(loaded_key, ",\"meta_group\":0,\"group_size\":4", true, "26");
+    require(!observe_replacement_readiness(options, expected, publication).ready, "mismatched k attested a replacement");
+    loaded(loaded_key);
     {
         auto const original = expected.path;
         expected.path = original.parent_path() / "operator-selected-name";
@@ -2091,6 +2110,10 @@ void farming_filter_locality(fs::path const& root)
     auto exact = capture(plots, Space::unknown);
     require((*exact)(0) && (*exact)(1) == (*exact)(0) && !(*exact)(2) && !(*exact)(3) && !(*exact)(4) && !(*exact)(5),
         "the observer must check each local group header when the harvester namespace is unknown");
+    auto sized = first; sized.k = 26;
+    auto mismatched = sibling; mismatched.members = 2;
+    auto conflict = capture(std::array{sized, mismatched}, Space::unknown);
+    require(!(*conflict)(0) && !(*conflict)(1), "mismatched size or member count supplied an eligible drive");
 #ifdef __linux__
     require(::read(events.fd, &opened, sizeof(opened)) == sizeof(opened) && (opened.mask & IN_OPEN),
         "the public-header check did not open its permitted file");
@@ -2106,6 +2129,9 @@ void farming_filter_locality(fs::path const& root)
 #endif
     auto eligible = Volumes::capture(generation, possible, Space::unknown, 65536, [] {}, false, {}, nullptr, &filter);
     require((*eligible)(0) && !(*eligible)(1), "a group outside the remaining filter window acquired a forecast binding");
+    filter.slots = FarmingSlotChallenges{filter.challenge, filter.challenge};
+    auto extended = Volumes::capture(generation, possible, Space::unknown, 65536, [] {}, false, {}, nullptr, &filter);
+    require((*extended)(0) && !(*extended)(1), "a distant forecast required an extra plot-file read");
 #ifdef __linux__
     require(::read(ineligible.fd, &opened, sizeof(opened)) < 0 && errno == EAGAIN, "forecasting opened a known ineligible plot");
 #endif
@@ -2180,12 +2206,30 @@ void farming_filter_reader(fs::path const& root)
     std::shared_ptr<filter_reader_detail::Catalog const> cache;
     auto read = [&] { point.at = steady_clock::now(); return filter_reader_detail::read(options, point, cache); };
     auto first = read(); auto const& a = first.anchor;
+    require(a.slots && a.slots->previous.front() == 0x77 && a.slots->current.front() == 0xcc &&
+        a.end_index() == 144 && count("forecast-slots") == 1, "first-window lookahead was not bound to the current sub-slot");
     require(a.index == 5 && a.total == 64 && a.window_size == 16 && a.period == milliseconds(9375) && a.challenge.front() == 0xdd &&
         !a.base_bits && a.min_strength == 2 && a.max_strength == 17 && a.max_effective_bits == 15 && first.expires > a.at &&
         cache->plots.size() == 3 && cache->plots[1].path == root / "loaded-1.gplot" && cache->plots[1].group_id.back() == 0xee &&
+        !cache->plots[0].k && cache->plots[1].k == 28 && cache->plots[1].members == 3 &&
         cache->plots[1].strength == 2 && cache->plots[1].collection == 19 && count("forecast-pages") == 2 && !fs::exists(root / "registry-count"),
         "filtered local catalog, chain challenge or live filter schedule did not match the selected point");
     require(read().catalog == first.catalog && count("forecast-pages") == 2, "unchanged receiver replayed the paged inventory");
+    for (auto marker : {"forecast-missing-slot", "forecast-wrong-slot", "forecast-reverted-slot", "forecast-near-reduction"})
+    {
+        std::ofstream(root / marker).put('\n');
+        auto const shorter = read();
+        require(!shorter.anchor.slots && shorter.anchor.end_index() == 16 && shorter.anchor.challenge == a.challenge,
+            "unavailable history or an upcoming filter change lost the current window or extended an uncertain forecast");
+        fs::remove(root / marker);
+    }
+    auto const requests = count("forecast-slots");
+    std::ofstream(root / "forecast-later-window").put('\n');
+    point.index = 17;
+    auto const later = read();
+    require(later.anchor.slots && later.anchor.slots->previous == a.challenge && later.anchor.slots->current == a.slots->current &&
+        count("forecast-slots") == requests, "a later window needed an unnecessary sub-slot request");
+    fs::remove(root / "forecast-later-window"); point.index = 5;
     for (auto marker : {"forecast-parent", "forecast-start-slot"})
     {
         std::ofstream(root / marker).put('\n'); require(read().anchor.window_size, "known parent infusion or finished sub-slot was lost");
@@ -2211,7 +2255,7 @@ void farming_filter_reader(fs::path const& root)
     require(!oversized.anchor.window_size && oversized.catalog->plots.empty() && read().catalog == oversized.catalog &&
         count("forecast-pages") == 4, "an oversized catalog retained old rows or repeatedly paged the same generation");
     options.limits.max_files = 100; cache.reset();
-    for (auto marker : {"forecast-wrong-receiver", "forecast-duplicates", "remote-peers", "farmer-syncing"})
+    for (auto marker : {"forecast-wrong-receiver", "forecast-duplicates", "forecast-bad-size", "remote-peers", "farmer-syncing"})
     {
         std::ofstream(root / marker).put('\n'); rejects(read, "ambiguous or incomplete receiver supplied local farming plots");
         fs::remove(root / marker);

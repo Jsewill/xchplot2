@@ -303,6 +303,67 @@ inline void check_compute(Report& report, std::string const& directory, bool liv
 }
 #endif
 
+inline void check_solver(Report& report, group_grow::ChiaDetectionOptions const& options,
+                         std::filesystem::path const& root, group_grow::profile_detail::ChiaConfig const& config)
+{
+    using namespace group_grow::profile_detail;
+    auto mismatch = [&](std::string reason) {
+        report.add("PoS2 solver", "error", std::move(reason) +
+            " Check farmer.selected_network and solver.selected_network in config/config.yaml, then restart the affected services.");
+    };
+    // get_network_info can use the shared network configuration even when a
+    // service has a different selected_network. Check both sources separately.
+    if (!config.farmer_network.empty() && !config.solver_network.empty() && config.farmer_network != config.solver_network)
+        return mismatch("The farmer is configured for " + config.farmer_network + " and the solver for " + config.solver_network + ".");
+
+    auto const until = std::chrono::steady_clock::now() + options.timeout;
+    std::string service;
+    auto query = [&](char const* target, char const* endpoint) {
+        service = target;
+        auto const remaining = std::chrono::duration_cast<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+        profile_require(remaining.count() > 0 && !cancel_requested(), "solver check stopped");
+        auto const result = run_query(options.executable, {"--root-path", root, "rpc", target, endpoint}, remaining, options.max_output_bytes);
+        profile_require(process_status(result).empty(), "service unavailable");
+        auto document = JsonReader(result.output, options.max_memory_bytes).read();
+        profile_require(group_grow::profile_detail::boolean(required_field(document, "success")), "RPC unsuccessful");
+        return document;
+    };
+    auto network = [&](char const* target) {
+        auto const doc = query(target, "get_network_info");
+        auto const name = text(required_field(doc, "network_name"));
+        profile_require(!name.empty() && network_scalar(name) == name, "unsupported network name");
+        return std::pair{name, hex_string(required_field(doc, "genesis_challenge"), 32)};
+    };
+    try
+    {
+        auto const farmer = network("farmer");
+        auto const solver = network("solver");
+        if (farmer.first != solver.first)
+            return mismatch("The farmer reports " + farmer.first + " and the solver reports " + solver.first + ".");
+        if (farmer.second != solver.second)
+            return mismatch("The farmer and solver report different genesis challenges for " + farmer.first + ".");
+        if ((!config.farmer_network.empty() && config.farmer_network != farmer.first) ||
+            (!config.solver_network.empty() && config.solver_network != solver.first))
+            return mismatch("The running services report " + farmer.first + ", which differs from the configured network.");
+        if (!group_grow::profile_detail::boolean(required_field(query("solver", "get_state"), "started")))
+            return report.add("PoS2 solver", "warning", "The solver has not finished starting. Check the solver log and retry.");
+        auto const peers = query("farmer", "get_connections");
+        auto const& connections = required_field(peers, "connections");
+        profile_require(connections.kind == Json::array, "unsupported connection list");
+        for (auto const& peer : connections.items)
+            if (integer(required_field(peer, "type")) == 8) // Chia NodeType.SOLVER
+                return report.add("PoS2 solver", "ok", "Farmer and solver report " + farmer.first +
+                    ". The solver is running and the farmer has a solver connection.");
+        report.add("PoS2 solver", "warning", "The farmer has no solver connection. Check farmer.solver_peers and the solver log.");
+    }
+    catch (std::runtime_error const&)
+    {
+        // Do not include RPC output, peer addresses or parser excerpts.
+        report.add("PoS2 solver", "warning", "Could not check the local " + service +
+            " RPC. Check that service or run doctor --live on the host running it.");
+    }
+}
+
 inline void check_contract(Report& report, group_grow::ChiaDetectionOptions const& options,
                            std::filesystem::path const& root, std::string const& hash)
 {
@@ -491,9 +552,16 @@ int run(std::span<std::string const> tokens, Help help)
         if (live && config && found)
         {
             options.executable = executable;
-            if (!contract_hash.empty()) check_contract(report, options, root, contract_hash);
             std::vector<LoadedPlot> loaded;
-            auto const farm = detect_farming_profile(options, roots.empty() ? nullptr : &loaded);
+            profile_detail::ChiaConfig settings;
+            auto const farm = detect_farming_profile(options, roots.empty() ? nullptr : &loaded, &settings);
+            if (settings.local_rpc)
+            {
+                check_solver(report, options, root, settings);
+                if (!contract_hash.empty()) check_contract(report, options, root, contract_hash);
+            }
+            else if (!contract_hash.empty())
+                report.add("Plot NFT", "warning", "Use a local Chia root on the farmer host to check the contract.");
             if (!farm.inventory_available)
                 report.add("Harvester", "error", farm.inventory_status + ". Check the local Chia harvester and selected network.");
             else

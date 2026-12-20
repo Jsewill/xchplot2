@@ -2828,6 +2828,9 @@ void dashboard_filter_activity(DashboardFeed& feed, std::string const& job, Farm
     dashboard_lookup(frame, "reader", "third disk", untimed, 0, now);
     auto const& fallback = frame.rows[DashboardFrame::farm].front().detail;
     auto const pending = "at least 1 plot at signage point 12, arrival time unknown";
+    auto distant = w; distant.forecast_point = 0; distant.forecast_in_ms = 150000;
+    require(dashboard_filter_forecast(distant) == "at least 3 plots at signage point 0, in about 2.5 min",
+        "a distant sub-slot boundary looked like an immediate or missing lookup");
     require(dashboard_filter_forecast(w) == "at least 3 plots at signage point 11, in 1.8 s" &&
         dashboard_filter_forecast(untimed) == pending && dashboard_farm_status(untimed) == "Filter forecast" &&
         frame.rows[DashboardFrame::farm].back().detail.find(pending) != fallback.npos,

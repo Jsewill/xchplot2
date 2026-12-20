@@ -183,7 +183,11 @@ def replot_rpc_fixture(args):
             raise SystemExit(1)
         result = {"version": fixture.get(service + "_version", fixture.get("version", "fixture-chia-v2"))}
     elif endpoint == "get_network_info":
-        result = {"network_name": "simulator0", "genesis_challenge": ("b1" if service == "solver" and fixture.get("solver_wrong_network") else "a1") * 32}
+        if service == "solver" and fixture.get("solver_unavailable"):
+            print("private solver error")
+            raise SystemExit(1)
+        result = {"network_name": fixture.get("solver_network", "simulator0") if service == "solver" else "simulator0",
+                  "genesis_challenge": ("b1" if service == "solver" and fixture.get("solver_wrong_network") else "a1") * 32}
     elif endpoint == "get_connections":
         assert service in ("harvester", "full_node", "farmer", "solver")
         peers = []

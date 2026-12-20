@@ -418,7 +418,7 @@ access warnings. It returns 2 for a failed check. Warnings alone return 0.
 | Option | Default | Effect |
 |---|---|---|
 | `--replot` | Off | Require a readable Chia configuration and executable. |
-| `--live` | Off | Query the local Chia harvester and selected compute pools. With directories, compare loaded paths to `.plot` and `.gplot` files recursively. On Linux, also check [NVMe wear](guides/troubleshooting.md#check-this-machine) when available. |
+| `--live` | Off | Check the local Chia harvester, farmer, PoS2 solver and selected compute pools. With directories, compare loaded paths to `.plot` and `.gplot` files recursively. On Linux, also check [NVMe wear](guides/troubleshooting.md#check-this-machine) when available. |
 | `--compute-directory DIR` | Default compute directory | Check a different compute configuration and, with `--live`, its selected brokers and workers. |
 | `--inspect` | Off | With `--live` and a directory, read the public headers of listed plots and compare their identities and group details with Chia. |
 | `-v`, `--verbose` | Off | Show all unmatched paths and scan errors. The default shows up to three examples of each. |

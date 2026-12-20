@@ -57,6 +57,7 @@ class FarmingFilterVolumes
         if (file.st_size <= int64_t(sizeof(header)) || file_io::read_at(source.handle.fd, &header, sizeof(header), 0) != sizeof(header)) return false;
         return header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION && header.group_size &&
             header.chunk_index_offset >= sizeof(header) + header.memo_length && header.chunk_index_offset < uint64_t(file.st_size) &&
+            (!plot.k || header.k == plot.k) && (!plot.members || header.group_size == plot.members) &&
             header.k >= 18 && header.k <= 32 && header.strength == plot.strength && header.meta_group == plot.collection &&
             std::equal(plot.group_id.begin(), plot.group_id.end(), header.group_id.span().begin());
     }
@@ -148,18 +149,23 @@ public:
 #ifdef __linux__
         if (scope) scope->refresh(until);
 #endif
-        std::optional<std::pair<FarmingHash, uint32_t>> last_score;
+        FarmingFilterScores scores;
         for (size_t n = 0; n < plots.size(); ++n)
         {
             check(); if (Clock::now() >= until) break;
             size_t const i = result->next_; result->next_ = (i + 1) % plots.size();
             auto const& plot = plots[i];
+            bool distant = false;
             if (anchor)
             {
-                if (!last_score || last_score->first != plot.group_id)
-                    last_score.emplace(plot.group_id, farming_filter_score(plot.group_id, anchor->challenge));
-                if (!next_eligible_farming_index(*anchor, anchor->index, last_score->second, plot.strength, plot.collection)) continue;
+                std::optional<uint32_t> first;
+                scores.visit(*anchor, plot, [&](uint32_t index) { first = index; return false; });
+                if (!first) continue;
+                distant = *first / anchor->window_size != anchor->index / anchor->window_size;
             }
+            // Never open an extra plot or wake its drive just to extend a
+            // forecast. Distant work needs a cached, local file identity.
+            if (distant && space != Namespace::shared) continue;
             auto const components = size_t(std::distance(plot.path.begin(), plot.path.end()));
             auto const temporary = 1024 + 12 * (plot.path.native().size() * sizeof(std::filesystem::path::value_type) +
                 components * sizeof(std::filesystem::path));
@@ -173,7 +179,7 @@ public:
                     result->files_[i] = uint64_t(file.st_dev);
                 continue;
             }
-            if (cached_only) continue;
+            if (cached_only || distant) continue;
             // Without a shared mount namespace, each group needs its own
             // public header. A verified sibling cannot vouch for this file.
             try
@@ -224,7 +230,7 @@ public:
 class FarmingFilterSchedule
 {
     using Clock = std::chrono::steady_clock;
-    std::map<uint64_t, std::vector<uint32_t>> rows_;
+    std::shared_ptr<DiskIoGovernor::LookupSchedule const> rows_;
     std::vector<uint64_t> active_;
     std::optional<FarmingFilterAnchor> anchor_;
     Clock::time_point last_{};
@@ -236,7 +242,7 @@ class FarmingFilterSchedule
 public:
     void clear()
     {
-        rows_.clear(); active_.clear(); anchor_.reset(); volumes_.reset(); last_ = {};
+        rows_.reset(); active_.clear(); anchor_.reset(); volumes_.reset(); last_ = {};
         interval_count_ = interval_cursor_ = 0; timing_uncertain_ = false;
     }
     template<typename Volumes> void prepare(FarmingFilterAnchor const& a, std::span<FarmingFilterPlot const> plots,
@@ -245,9 +251,8 @@ public:
         clear();
         auto const next = next_farming_index(a, a.index);
         if (!next || a.period <= Clock::duration{}) return;
-        std::array<uint32_t, 256> positions{};
-        FarmingHash previous{};
-        uint32_t score = 0; bool have_score = false;
+        auto rows = std::make_shared<DiskIoGovernor::LookupSchedule>();
+        FarmingFilterScores scores;
         auto const until = Clock::now() + farming_log_poll_interval;
         for (size_t checked = 0; checked < plots.size(); ++checked)
         {
@@ -259,37 +264,37 @@ public:
                 else return volume(plot.path);
             }();
             if (!disk) continue;
-            if (!have_score || previous != plot.group_id)
-            { previous = plot.group_id; score = farming_filter_score(previous, a.challenge); have_score = true; }
-            size_t n = 0;
-            auto current = a.index;
-            while (auto point = next_eligible_farming_index(a, current, score, plot.strength, plot.collection))
-            {
-                current = *point;
-                positions[n++] = current % a.window_size;
-            }
-            if (!n) continue;
-            auto it = rows_.find(*disk);
-            if (it == rows_.end())
-            {
-                uint64_t const charge = 160 + sizeof(uint32_t) * a.window_size;
-                require(charge <= budget, "lookup schedule exceeds the farming forecast grant");
-                budget -= charge;
-                it = rows_.try_emplace(*disk, a.window_size, uint32_t{}).first;
-            }
-            for (size_t i = 0; i < n; ++i) ++it->second[positions[i]];
+            auto it = rows->find(*disk);
+            scores.visit(a, plot, [&](uint32_t point) {
+                if (it == rows->end())
+                {
+                    // Keep the nearer positions that fit. Unobserved drives
+                    // and positions do not invalidate other positive hits.
+                    auto const limit = std::min<uint64_t>(a.end_index(), budget > 160 ? (budget - 160) / sizeof(uint32_t) : 0);
+                    if (point >= limit) return false;
+                    uint64_t const charge = 160 + sizeof(uint32_t) * limit;
+                    budget -= charge;
+                    it = rows->try_emplace(*disk, limit, uint32_t{}).first;
+                }
+                if (point >= it->second.size()) return false;
+                ++it->second[point];
+                return true;
+            });
         }
+        rows_ = std::move(rows);
         anchor_ = a;
     }
     void update(DiskIoGovernor& governor, size_t reader, uint64_t deadline, FarmingFilterAnchor const& a,
                 std::span<FarmingFilterPlot const> plots, uint64_t budget, std::shared_ptr<FarmingFilterVolumes const> const& volumes = {})
     {
         bool const replaced = volumes_.owner_before(volumes) || volumes.owner_before(volumes_);
-        if (!replaced && last_ == a.at) return;
-        if (replaced || !anchor_ || a.index <= anchor_->index || a.challenge != anchor_->challenge || a.window_size != anchor_->window_size ||
+        bool const changed = replaced || !anchor_ || a.challenge != anchor_->challenge || a.slots != anchor_->slots ||
+            a.k != anchor_->k || a.period != anchor_->period || !a.window_size || a.window_size != anchor_->window_size ||
             a.index / a.window_size != anchor_->index / anchor_->window_size ||
             a.base_bits != anchor_->base_bits || a.min_strength != anchor_->min_strength ||
-            a.max_strength != anchor_->max_strength || a.max_effective_bits != anchor_->max_effective_bits || a.total != anchor_->total)
+            a.max_strength != anchor_->max_strength || a.max_effective_bits != anchor_->max_effective_bits || a.total != anchor_->total;
+        if (!changed && last_ == a.at && last_index_ == a.index) return;
+        if (changed || a.index <= anchor_->index)
         {
             governor.clear_farming_forecast(reader);
             if (volumes && next_farming_index(a, a.index) && !plots.empty())
@@ -325,12 +330,17 @@ public:
         }
         else { interval_count_ = interval_cursor_ = 0; timing_uncertain_ = last_ != Clock::time_point{}; }
         last_ = a.at; last_index_ = a.index;
-        auto const next = next_farming_index(a, a.index);
+        auto next = a.end_index();
         uint64_t count = 0; active_.clear();
-        if (next && anchor_) for (auto const& [disk, counts] : rows_)
-            if (auto value = counts[*next % a.window_size]) { active_.push_back(disk); count += value; }
-        governor.forecast_farming(reader, a.at, next.value_or(0), a.period, deadline, count, active_,
-            timing_uncertain_ ? std::nullopt : std::optional(spacing), jitter);
+        if (rows_) for (auto const& [disk, counts] : *rows_)
+            for (auto i = a.index + 1; i < counts.size() && i <= next; ++i)
+                if (counts[i])
+                {
+                    if (i < next) { next = i; count = 0; active_.clear(); }
+                    active_.push_back(disk); count += counts[i]; break;
+                }
+        governor.forecast_farming(reader, a.at, count ? next % a.total : 0, a.period, deadline, count, active_,
+            timing_uncertain_ ? std::nullopt : std::optional(spacing), jitter, count ? next - a.index : 1, a.index, rows_);
     }
 };
 } // namespace group_grow::farm

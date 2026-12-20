@@ -32872,6 +32872,7 @@ std::string pos2gpu::inspect_loaded_plot(std::filesystem::path const& path, grou
     if (plot.plot_id != loaded.id) return "plot ID";
     if (loaded.bytes && plot.identity.stamp.bytes != *loaded.bytes) return "file size";
     if (plot.algorithm == PlotAlgorithm::pos1) return plot.k == loaded.size ? "" : "plot size";
+    if (loaded.group_k && plot.k != *loaded.group_k) return "plot size";
     if ((0x80u | plot.strength) != loaded.size) return "plot strength";
     if (plot.members != loaded.members) return "member count";
     if (!loaded.collection) throw std::runtime_error("Chia did not report a collection.");

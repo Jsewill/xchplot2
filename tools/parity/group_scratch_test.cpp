@@ -1095,6 +1095,75 @@ void rotating_bandwidth(fs::path const& directory)
     require(writeback > 0 && competing.bandwidth(pair[1], begin + seconds(4)) < writeback / 5,
         "deferred own writeback or its flush hid a subsequent outside writer");
 }
+void extended_lookup_forecast(fs::path const& directory)
+{
+    using namespace group_grow::farm;
+    using namespace std::chrono;
+    FarmingFilterAnchor a;
+    a.period = seconds(1); a.index = 13; a.total = 64; a.window_size = 16;
+    a.min_strength = 2; a.max_strength = 8; a.base_bits = a.max_effective_bits = 8;
+    a.slots.emplace(); a.slots->previous.fill(1); a.slots->current.fill(2);
+    // For group ID zero, the three challenge scores end in 42, 5f, 7f.
+    // Check the first and last windows across both sub-slot boundaries.
+    FarmingFilterScores scores;
+    auto hits = [&](uint8_t collection) {
+        std::vector<uint32_t> points;
+        scores.visit(a, FarmingFilterPlot{"plot", {}, 2, collection}, [&](uint32_t i) { points.push_back(i); return true; });
+        return points;
+    };
+    require(hits(0x4d) == std::vector<uint32_t>{15} && hits(0x5f) == std::vector<uint32_t>{16, 32, 48, 64} &&
+        hits(0x70) == std::vector<uint32_t>{95, 111, 127, 143} && hits(0xff).empty(),
+        "the extended forecast mixed up a challenge, collection, filter window or sub-slot boundary");
+    auto first = root(directory / "a", "42", {"left"}, false, 1ull << 30);
+    auto other = root(directory / "b", "43", {"right"}, false, 1ull << 30);
+    first.device.rotating = other.device.rotating = true;
+    StorageDevice alias{"44", {"left"}};
+    auto governor = std::make_shared<DiskIoGovernor>(DiskIoGovernor::Sampler{}, 32, DiskIoGovernor::Mode::observed_farm);
+    ScratchPool pool({first, other}, 0); pool.set_io_governor(governor);
+    governor->register_device(first.device, 42); governor->register_device(alias, 44);
+    require(pool.try_reserve_output(0, root(directory / "c", "output", {"target"}), unit), "cannot reserve forecast test output");
+    pool.seal_recovery();
+    constexpr uint64_t bytes = 128ull << 20;
+    for (auto const* disk : {&first, &other}) governor->observe_durable_write(disk->device, bytes, 3999000000, 1000000);
+    auto pick = [&] {
+        auto grant = pool.grant(0, bytes, bytes, unit, 2, false, 0, 0, 1, 1, {}, true);
+        require(grant && grant->scratch.size() == 1, "a forecast changed scratch capacity");
+        return grant->scratch[0].directory;
+    };
+    require(pick() == first.directory, "unexpected order before a lookup forecast");
+    std::array<FarmingFilterPlot, 2> plots{{{"one", {}, 2, 0x5f}, {"two", {}, 2, 0x5f}}};
+    FarmingFilterSchedule schedule;
+    auto resolve = [](size_t i) -> std::optional<uint64_t> { return i ? 44 : 42; };
+    a.at = steady_clock::now() - seconds(1);
+    schedule.prepare(a, plots, 4096, resolve);
+    ++a.index; a.at += seconds(1);
+    schedule.update(*governor, 0, 4000000000, a, plots, 4096);
+    auto const window = governor->farming_service(a.at);
+    auto const price = governor->scratch_time_ns(first.device, 4e9L, a.at);
+    auto stripe = pool.grant(0, 2 * bytes, 2 * bytes, unit, 2, false, 0, 0, 2, 1, {}, true);
+    require(stripe && stripe->striped && quota(*stripe) == 2 * bytes && stripe->scratch[0].directory == other.directory &&
+        stripe->scratch[0].capacity_bytes > bytes, "a balanced stripe ignored the forecast or changed its total grant");
+    require(window.forecast_point == 16 && window.forecast_in_ms == 2000 && window.forecast_plots == 2 &&
+        price > 4e9L && price <= 4.25e9L && governor->scratch_time_ns(alias, 4e9L, a.at) == price &&
+        governor->scratch_time_ns(first.device, 1e9L, a.at) == 1e9L && governor->scratch_time_ns(other.device, 4e9L, a.at) == 4e9L &&
+        !governor->lookup_due(a.at + milliseconds(1950)) && pick() == other.directory,
+        "a distant lookup failed to steer the grant, paused plotting early or charged the same spindle twice");
+    require(!governor->farming_service(a.at + seconds(2)).forecast_plots &&
+        governor->scratch_time_ns(first.device, 4e9L, a.at + seconds(2)) == 4e9L, "a stale observation still affected routing");
+    FarmingFilterSchedule limited;
+    DiskIoGovernor small({}, 8, DiskIoGovernor::Mode::observed_farm);
+    limited.prepare(a, plots, 256, resolve);
+    ++a.index; a.at += seconds(1);
+    limited.update(small, 0, 4000000000, a, plots, 256);
+    require(small.farming_service(a.at).forecast_plots == 1 && small.lookup_due(first.device, a.at + milliseconds(950)),
+        "a small grant lost a known near lookup or counted a disk beyond its budget");
+    schedule.update(*governor, 0, 4000000000, a, plots, 4096);
+    require(governor->lookup_due(alias, a.at + milliseconds(950)), "last point in a window lost its imminent lookup hold");
+    a.slots.reset();
+    schedule.update(*governor, 0, 4000000000, a, plots, 4096);
+    require(!governor->lookup_due(alias, a.at + milliseconds(950)) && !governor->farming_service(a.at).forecast_plots &&
+        pick() == first.directory, "loss of slot context retained a forecast or changed measured bandwidth");
+}
 void signage_lookup_priority()
 {
     using namespace std::chrono;
@@ -1699,7 +1768,7 @@ int main() try
     staged_topology(directory, true, false); staged_topology(directory, false, false); staged_topology(directory, true, true);
     staged_aliases(directory); saved_staging(directory); staged_distributed(directory);
     distributed(directory); automatic_storage(directory); guards(directory); headroom(directory); many_owners(directory); ssd_backlog(directory);
-    rotating_bandwidth(directory); disk_feedback(directory); sustained_writes(directory);
+    rotating_bandwidth(directory); disk_feedback(directory); sustained_writes(directory); extended_lookup_forecast(directory);
     for (std::string const name : {"a", "b", "c", "d", "e", "f"})
         require(fs::is_empty(directory / name), "capacity discovery or admission wrote to a supplied directory");
     fs::remove_all(directory);

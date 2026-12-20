@@ -355,6 +355,12 @@ void config_tests()
 {
     auto observed = config("self_hostname: &self_hostname \"localhost\"\r\nharvester:\r\n  farmer_peers:\r\n  - host: *self_hostname\r\n    port: 8447\r\n  num_threads: 30 # shared v1/v2 executor\r\n  logging: *logging\r\nfarmer:\r\n  num_threads: 999\r\n");
     check(observed.workers == 30 && observed.local_rpc, "conventional Chia config was not detected");
+    auto services = config("selected_network: &selected_network \"testnet11\" # shared\nfarmer:\n  selected_network: *selected_network\n"
+        "solver:\n  nested:\n    selected_network: testnet11\n  selected_network: 'mainnet' # old default\n");
+    check(services.farmer_network == "testnet11" && services.solver_network == "mainnet",
+        "the service override was hidden by a nested key or the shared Chia network");
+    services = config("solver:\n  selected_network: mainnet\n  selected_network: testnet11\nfarmer:\n  selected_network: *unknown\n");
+    check(services.farmer_network.empty() && services.solver_network.empty(), "ambiguous service settings were trusted");
     check(!config("self_hostname: remote.example\nharvester:\n  num_threads: 30\n").local_rpc,
         "remote RPC endpoint was accepted for local detection");
     for (auto const& unsupported : std::vector<std::string>{
@@ -475,9 +481,19 @@ void process_tests(fs::path const& executable)
     check(detected.inventory_available && detected.inventory_v1_files == 1 && detected.inventory_v2_files == 1 &&
         detected.inventory_v2_members == 25 && detected.inventory_failed_files == 1 && detected.inventory_no_key_files == 1,
         "current Chia snapshot lost a loaded file or counted its V2 members as separate files");
-    auto conflict = current; conflict.replace(conflict.find("\"size\":null"), 11, "\"size\":130");
-    write(root / "rpc.json", conflict);
-    check(!detect_farming_profile(options).inventory_available, "conflicting explicit Chia registry fields supplied a partial count");
+    auto sized = current; sized.replace(sized.find("\"size\":null"), 11, "\"filename\":\"/plots/test.gplot\",\"size\":28");
+    write(root / "rpc.json", sized);
+    std::vector<LoadedPlot> loaded;
+    auto const modern = detect_farming_profile(options, &loaded);
+    check(modern.inventory_available && modern.inventory_v2_members == 25 && modern.inventory_v1_files == 1 &&
+        loaded.size() == 1 && loaded[0].group_k == 28 && loaded[0].size == 130 && loaded[0].id == id,
+        "explicit k was mistaken for a V1 plot or lost during registry normalization");
+    for (auto value : {"130", "0", "27", "256", "\"28\""})
+    {
+        auto conflict = current; conflict.replace(conflict.find("\"size\":null"), 11, std::string("\"size\":") + value);
+        write(root / "rpc.json", conflict);
+        check(!detect_farming_profile(options).inventory_available, "conflicting explicit Chia registry fields supplied a partial count");
+    }
     write(root / "rpc.json", current);
     check(detected.config.lookup_workers == 30 && detected.config.reader == FarmingReader::stateless &&
         detected.config.memory_bytes == FarmingConfig{}.memory_bytes && !detected.captured_at.empty() &&

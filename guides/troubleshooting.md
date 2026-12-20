@@ -39,6 +39,15 @@ before replotting. A live match confirms the farmer's configuration. It
 cannot confirm that an external pool is accepting partials. Without
 `--live`, the check covers only the address format.
 
+Check **PoS2 solver** on the farmer host. If the farmer and solver report
+different networks, compare `farmer.selected_network` and
+`solver.selected_network` in the Chia root's `config/config.yaml`. For
+example, after switching to a testnet, the solver may still use `mainnet`.
+Set both to the intended network, restart the affected services and run
+`xchplot2 doctor --live` again. If the networks match but the farmer has
+no solver connection, check `farmer.solver_peers` and the solver log.
+A machine running only a harvester may have no local solver to check.
+
 Use `xchplot2 doctor --live` to check the compute pools selected for plotting.
 If you run `fill` with `--compute-directory DIR`, give `doctor` the same
 option. **Compute** shows how many brokers responded, how many workers
@@ -78,8 +87,8 @@ xchplot2 doctor /mnt/farm/disk1 --live --inspect
 ```
 
 **Harvester mismatch** identifies what differs, such as the plot ID,
-collection or member count. Let Chia refresh before checking again.
-Use [verify](check-a-plot.md) to check proofs.
+collection, member count or k-size when Chia reports it. Let Chia refresh
+before checking again. Use [verify](check-a-plot.md) to check proofs.
 
 On Linux, `--live` can also show the percentage of estimated endurance
 used and lifetime host writes for NVMe drives behind the listed directories.

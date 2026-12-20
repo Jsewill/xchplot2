@@ -287,17 +287,24 @@ Monitoring works with the dashboard open or closed. If plotting needs the
 RAM reserved for a forecast, `fill` returns it to the job. It can continue
 using the harvester log on a smaller memory budget.
 
-When the selected local full node, farmer and harvester supply a fresh PoS2
-filter challenge and a loaded plot catalog, **Farm observations** shows how
-many groups it can confirm will pass the next filter on known local drives.
-Other groups may also qualify. Groups that cannot pass the filter during the
-rest of the current window need no plot-file reads for the forecast.
-Near its estimated arrival, plotting prefers other scratch drives and briefly
-yields bulk I/O on drives with eligible plots, including SSDs.
-If signage points arrive irregularly, the view shows the next eligible point
-without a countdown. Its drives receive priority when the point arrives.
-A filter pass means the harvester may need a lookup. The harvester determines
-proof quality during that lookup. The next filter window needs a fresh observation. [Chia's PoS2 filter](https://github.com/Chia-Network/chia-blockchain/blob/main/chia/types/blockchain_format/proof_of_space.py)
+**Farm observations** shows the earliest signage point with a predicted
+PoS2 lookup on a known local drive. The count is a minimum. Other groups
+may qualify, and the harvester determines proof quality during the lookup.
+If signage points arrive irregularly, the countdown disappears.
+
+With fresh data from the local full node, farmer and harvester, `fill` can
+look ahead for about 12 to 22 minutes at Chia’s target pace. The exact
+range depends on where you are in the current sub-slot. Only cached file
+information is used for distant lookups. If the node lacks
+the necessary history or a filter change is near, the forecast can shorten
+to the current window or disappear. Each new window needs a fresh observation.
+[How Chia selects the filter challenge](https://github.com/Chia-Network/chia-blockchain/blob/main/chia/consensus/get_block_challenge.py)
+
+When choosing HDD scratch space, `fill` allows time for lookups expected
+during the write. A prediction several minutes away never pauses plotting.
+Only an imminent lookup can briefly pause bulk I/O on the affected drives,
+including SSDs. If the timing is uncertain, plotting waits for the actual
+signage point before giving those drives priority.
 
 During a protected replot, drive forecasts use file identities already cached
 by the local Linux system. If those identities are unavailable, fresh

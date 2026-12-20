@@ -429,7 +429,7 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "    regression screening.\n"
         << "  " << prog << " doctor [DIR...] [--replot] [--live [--inspect]] [-c POOL_ADDRESS] [--json]\n"
         << "    Check the local setup and the drives fill would select without starting a job.\n"
-        << "    Use --live to query the local harvester and configured broker.\n\n"
+        << "    Use --live to check local Chia services and configured compute pools.\n\n"
         << "  " << prog << " devices\n"
         << "    List visible GPUs and host CPU nodes with their capacity.\n"
         << "    Add -v for backend and GPU sort details. Use the listed IDs with\n"
@@ -533,7 +533,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
     else if (command == "doctor")
         out << " [OPTIONS] [--] [DIR...]\nCheck the host, selected directories, local Chia installation and saved compute setup.\n"
             "  --replot             require a readable Chia configuration and executable\n"
-            "  --live               query the local Chia harvester, selected pools and workers\n"
+            "  --live               check the local harvester, farmer, PoS2 solver, pools and workers\n"
             "                       compare loaded paths with .plot and .gplot files below each DIR\n"
 #ifdef __linux__
             "                       read NVMe health for listed drives if smartctl and access are available\n"

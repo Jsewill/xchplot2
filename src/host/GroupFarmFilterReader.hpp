@@ -69,7 +69,7 @@ inline std::shared_ptr<Catalog const> refresh_catalog(adapter_detail::Session& s
         return cached;
     auto result = std::make_shared<Catalog>(); result->reader = session.reader_identity();
     result->peer = peer; result->generation = generation; result->files = files;
-    // Chia's paged Plot2 RPC exposes size=null only for V2. It reads the
+    // V2 has null compression_level even when size contains k. The RPC reads the
     // selected farmer receiver's completed view, including an empty V2 catalog.
     // Limit the retained total before requesting the remaining pages.
     uint32_t const page_size = uint32_t(std::clamp<uint64_t>(options.limits.max_output_bytes / 4096, 1, 1024));
@@ -106,19 +106,37 @@ inline std::shared_ptr<Catalog const> refresh_catalog(adapter_detail::Session& s
             require(file_io::is_absolute_path(path) && path.lexically_normal().native() == path.native() && previous_name < text,
                 "harvester returned a duplicate, out-of-order or non-normalized plot filename");
             previous_name = text;
-            auto const level = inventory_detail::integer(row, "strength"), collection = inventory_detail::integer(row, "meta_group");
-            auto const members = inventory_detail::integer(row, "group_size");
-            require(required_field(row, "size").kind == Json::null && required_field(row, "plot_id").kind == Json::null &&
-                required_field(row, "compression_level").kind == Json::null &&
-                level < 128 && collection <= UINT8_MAX && members && members <= UINT16_MAX, "invalid V2 farmer plot metadata");
+            auto const metadata = profile_detail::native_v2_metadata(row);
             path_bytes = resource_detail::add(path_bytes, path_memory(path));
             if (path_bytes > retained_limit - count * sizeof(FarmingFilterPlot))
             { std::vector<FarmingFilterPlot>{}.swap(result->plots); return finish(); }
-            result->plots.push_back({std::move(path), hash(required_field(row, "group_plot_id")), uint8_t(level), uint8_t(collection),
-                inventory_detail::integer(row, "file_size"), inventory_detail::integer(row, "time_modified")});
+            result->plots.push_back({std::move(path), hash(required_field(row, "group_plot_id")), metadata.strength, metadata.collection,
+                inventory_detail::integer(row, "file_size"), inventory_detail::integer(row, "time_modified"), metadata.k, metadata.members});
         }
     }
     return finish();
+}
+inline std::optional<FarmingSlotChallenges> slot_challenges(adapter_detail::Session& session,
+    FarmingFilterAnchor const& a, FarmingHash const& slot)
+{
+    using inventory_detail::required_field;
+    // In later windows the node already supplied n-1. During the first
+    // window it supplied n-2, so ask for the boundary of this exact slot.
+    if (a.index >= a.window_size) return FarmingSlotChallenges{a.challenge, slot};
+    try
+    {
+        auto const recent = session.rpc(AdapterOperation::full_node_recent_slot, 0, group_tools::hex(slot));
+        if (inventory_detail::boolean(recent, "reverted") || inventory_detail::integer(recent, "signage_point_index") != 0 ||
+            hash(required_field(recent, "filter_challenge")) != a.challenge) return {};
+        auto const& chain = required_field(required_field(recent, "eos"), "challenge_chain");
+        auto const& vdf = required_field(chain, "challenge_chain_end_of_slot_vdf");
+        return FarmingSlotChallenges{hash(required_field(vdf, "challenge")), slot};
+    }
+    catch (std::runtime_error const&)
+    {
+        session.unchanged(); // Cancellation, timeout and changed bindings still invalidate the observation.
+        return {};
+    }
 }
 inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint const& point,
     std::shared_ptr<Catalog const>& cached, std::shared_ptr<FarmingFilterVolumes const> const& previous = {},
@@ -158,22 +176,23 @@ inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint
             "unsupported live signage-point filter constants");
         a.index = point.index; a.total = point.total; a.window_size = uint32_t(window); a.at = point.at;
         a.period = duration_cast<nanoseconds>(seconds(target)) / int64_t(total);
-        a.min_strength = uint8_t(schedule.min_strength); a.max_effective_bits = uint8_t(cap);
+        a.k = uint8_t(schedule.plot_size); a.min_strength = uint8_t(schedule.min_strength); a.max_effective_bits = uint8_t(cap);
     }
-    std::string slot, infusion;
+    FarmingHash slot{};
+    std::string infusion;
     {
         auto const farmer = session.rpc(AdapterOperation::farmer_signage, 0, point.sp_hash);
         auto const& sp = required_field(farmer, "signage_point");
         require(inventory_detail::integer(sp, "signage_point_index") == point.index &&
             hex_string(required_field(sp, "challenge_chain_sp"), 32) == point.sp_hash &&
             hex_string(required_field(sp, "reward_chain_sp"), 32) == point.reward_chain_sp, "farmer signage point differs from its log anchor");
-        slot = hex_string(required_field(sp, "challenge_hash"), 32);
+        slot = hash(required_field(sp, "challenge_hash"));
     }
     {
         auto recent = session.rpc(AdapterOperation::full_node_recent_signage, 0, point.sp_hash);
         auto const& sp = required_field(recent, "signage_point");
         require(!inventory_detail::boolean(recent, "reverted") && inventory_detail::integer(recent, "signage_point_index") == a.index &&
-            hex_string(required_field(required_field(sp, "cc_vdf"), "challenge"), 32) == slot,
+            hash(required_field(required_field(sp, "cc_vdf"), "challenge")) == slot,
             "full node and farmer disagree on the signage point or sub-slot");
         infusion = hex_string(required_field(required_field(sp, "rc_vdf"), "challenge"), 32);
         a.challenge = hash(required_field(recent, "filter_challenge"));
@@ -192,7 +211,7 @@ inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint
             if (hex_string(required_field(block, "reward_infusion_new_challenge"), 32) == infusion) return true;
             auto const& slots = required_field(block, "finished_challenge_slot_hashes");
             require(slots.kind == Json::array || slots.kind == Json::null, "invalid finished sub-slots in block record");
-            return std::any_of(slots.items.begin(), slots.items.end(), [&](auto const& hash) { return hex_string(hash, 32) == slot; });
+            return std::any_of(slots.items.begin(), slots.items.end(), [&](auto const& item) { return hash(item) == slot; });
         };
         auto const last_tx = transaction_height(peak, height); auto lower_tx = last_tx;
         if (!contains_point(peak))
@@ -218,6 +237,11 @@ inline Snapshot read(HarvesterAdapterOptions const& options, FarmingSignagePoint
         require(base_plot_filter_bits(schedule, lower_tx - margin) == a.base_bits && base_plot_filter_bits(schedule, height + margin) == a.base_bits &&
             schedule.max_strength >= a.base_bits + a.min_strength, "plot filter schedule is changing at this point");
         a.max_strength = uint8_t(schedule.max_strength - a.base_bits);
+        // Do not project across a possible filter change in either following
+        // sub-slot. Keep the shorter observation if that margin is uncertain.
+        auto const horizon = height + 3 * slot_blocks;
+        if (a.total % a.window_size == 0 && horizon <= UINT32_MAX && base_plot_filter_bits(schedule, horizon) == a.base_bits)
+            a.slots = slot_challenges(session, a, slot);
     }
     session.unchanged(); check_bindings(result);
     auto check = [&] { session.running(); };

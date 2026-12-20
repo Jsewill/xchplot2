@@ -280,6 +280,7 @@ inline std::string dashboard_filter_forecast(FarmingServiceWindow const& w)
     if (!w.forecast_in_ms) return text + "arrival time unknown";
     auto const ms = *w.forecast_in_ms;
     if (!ms) return text + "due now";
+    if (ms >= 60000) return text + "in about " + dashboard_number(double(ms) / 60000, 1) + " min";
     if (ms < 1000) return text + "in " + std::to_string(ms) + " ms";
     return text + "in " + dashboard_number(double(ms) / 1000, ms % 1000 ? 1 : 0) + " s";
 }

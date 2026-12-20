@@ -328,11 +328,13 @@ public:
         if (measured)
         {
             std::vector<WriteQueue> queues(roots_.size());
+            auto const now = DiskIoGovernor::Clock::now();
             for (size_t i : order) if (roots_[i].grantable && segment_bytes <= roots_[i].value.file_limit)
             {
                 auto const [same_disk, active, reserved] = pressure(i);
                 auto const service = write_cost[i] ? write_cost[i] : sum_cost / measured;
-                queues[i] = {same_disk, (static_cast<long double>(desired) + reserved) * service,
+                auto const work = (static_cast<long double>(desired) + reserved) * service;
+                queues[i] = {same_disk, io_governor_ ? io_governor_->scratch_time_ns(roots_[i].value.device, work, now) : work,
                     active, bool(write_cost[i]), roots_[i].value.device.zoned};
             }
             std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return queues[a] < queues[b]; });
@@ -825,6 +827,18 @@ private:
         for (auto const& disk : disks) if (disk.rate > 0) { total_rate += disk.rate; ++measured; }
         long double const typical = measured ? total_rate / measured : 1;
         for (auto& disk : disks) if (!disk.rate) disk.rate = typical;
+        if (io_governor_ && measured)
+        {
+            // Price one balanced stripe. A lookup after that stripe drains
+            // should not penalize this disk, even for a large overall grant.
+            auto const now = DiskIoGovernor::Clock::now();
+            auto const duration = desired / (typical * std::min(width, disks.size()));
+            for (auto& disk : disks)
+            {
+                auto const work = std::min(duration, disk.room / disk.rate);
+                disk.rate *= work / io_governor_->scratch_time_ns(roots_[disk.root].value.device, work, now);
+            }
+        }
         // A receiver can hold its stripe for the entire network delivery.
         // At equal bandwidth, use a free spindle with room for the grant
         // before borrowing one that has a queued final output.

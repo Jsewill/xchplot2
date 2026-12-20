@@ -138,7 +138,7 @@ struct LoadedPlot
 {
     std::string path, id;
     uint64_t size = 0, members = 0;
-    std::optional<uint64_t> collection, bytes;
+    std::optional<uint64_t> collection, bytes, group_k;
 };
 inline uint64_t farming_profile_metadata_memory(FarmingProfileMetadata const& profile)
 {
@@ -761,12 +761,28 @@ inline std::string process_status(ProcessResult const& value)
     return {};
 }
 struct ChiaConfig
-{ std::optional<unsigned> workers; bool local_rpc = false; std::string rpc_hostname, status; };
+{
+    std::optional<unsigned> workers;
+    bool local_rpc = false;
+    std::string rpc_hostname, status;
+    // Diagnostic only. The running services can still be using older settings.
+    std::string farmer_network, solver_network;
+};
 inline std::string_view trim(std::string_view value)
 {
     while (!value.empty() && (value.front() == ' ' || value.front() == '\r')) value.remove_prefix(1);
     while (!value.empty() && (value.back() == ' ' || value.back() == '\r')) value.remove_suffix(1);
     return value;
+}
+inline std::string network_scalar(std::string_view value)
+{
+    auto const comment = value.find(" #");
+    if (comment != value.npos) value = trim(value.substr(0, comment));
+    if (value.size() >= 2 && ((value.front() == '"' && value.back() == '"') || (value.front() == '\'' && value.back() == '\'')))
+        value = value.substr(1, value.size() - 2);
+    if (value.size() > 64 || value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != value.npos)
+        return {};
+    return std::string(value);
 }
 // Intentionally not a YAML implementation: only conventional block mappings
 // with a plain integer num_threads are accepted. Aliases/merges/flow mappings
@@ -777,6 +793,9 @@ inline ChiaConfig read_chia_config(std::istream& input, uint64_t max_memory_byte
     auto unsupported = [&] { result.workers.reset(); result.local_rpc = false; result.rpc_hostname.clear(); return result; };
     auto contents = read_text(input, max_memory_bytes / 4); std::istringstream lines(std::move(contents));
     bool harvester = false, seen_harvester = false, seen_workers = false, seen_host = false;
+    std::string network_anchor;
+    std::string* service = nullptr;
+    bool seen_farmer = false, seen_solver = false, seen_network = false;
     size_t direct_indent = 0;
     for (std::string line; std::getline(lines, line);)
     {
@@ -785,12 +804,27 @@ inline ChiaConfig read_chia_config(std::istream& input, uint64_t max_memory_byte
         size_t const indent = line.find_first_not_of(' ');
         if (!indent)
         {
-            harvester = false;
+            harvester = false; service = nullptr; direct_indent = 0;
             auto const colon = value.find(':');
             if (colon == value.npos || value.substr(0, colon).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != value.npos)
                 return unsupported();
             if (value.starts_with("<<:")) return unsupported();
-            if (value.starts_with("harvester:"))
+            if (value.starts_with("selected_network:"))
+            {
+                auto const tail = trim(value.substr(colon + 1));
+                constexpr std::string_view anchor = "&selected_network ";
+                if (tail.starts_with(anchor)) network_anchor = network_scalar(trim(tail.substr(anchor.size())));
+            }
+            else if (value.starts_with("farmer:") || value.starts_with("solver:"))
+            {
+                bool const farmer = value.starts_with("farmer:");
+                auto& seen = farmer ? seen_farmer : seen_solver;
+                auto& name = farmer ? result.farmer_network : result.solver_network;
+                auto const tail = trim(value.substr(colon + 1));
+                if (!seen && (tail.empty() || tail.front() == '#')) service = &name;
+                name.clear(); seen = true; seen_network = false;
+            }
+            else if (value.starts_with("harvester:"))
             {
                 if (seen_harvester) return unsupported();
                 seen_harvester = true;
@@ -810,6 +844,23 @@ inline ChiaConfig read_chia_config(std::istream& input, uint64_t max_memory_byte
                 if (host.empty() || host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:") != host.npos) return unsupported();
                 result.rpc_hostname = host;
                 result.local_rpc = host == "localhost" || host == "127.0.0.1" || host == "::1";
+            }
+            continue;
+        }
+        if (service)
+        {
+            // Only direct keys count. Do not infer a service override from
+            // a top-level default, a peer, an unknown alias or a merge.
+            if (!direct_indent) direct_indent = indent;
+            if (indent < direct_indent || (indent == direct_indent && value.starts_with("<<:")))
+            { service->clear(); service = nullptr; }
+            else if (indent == direct_indent && value.starts_with("selected_network:"))
+            {
+                auto tail = trim(value.substr(17));
+                auto const comment = tail.find(" #"); if (comment != tail.npos) tail = trim(tail.substr(0, comment));
+                if (seen_network) service->clear();
+                else *service = tail == "*selected_network" ? network_anchor : network_scalar(tail);
+                seen_network = true;
             }
             continue;
         }
@@ -1221,8 +1272,27 @@ inline std::optional<FarmerContract> farmer_contract(Json const& response, std::
     }
     return result;
 }
-// Current Chia exposes separate V1 and V2 fields in both get_plots and the
-// farmer's completed receiver view. Older readers use the packed size/ID pair.
+// Plot2.size was null for V2 before protocol 0.0.40. Newer harvesters
+// supply k. Neither form uses the legacy packed strength in this field.
+struct NativeV2Metadata
+{
+    uint8_t k, strength, collection;
+    uint16_t members;
+};
+inline NativeV2Metadata native_v2_metadata(Json const& row)
+{
+    auto const& size = required_field(row, "size");
+    auto const k = size.kind == Json::null ? 0 : integer(size);
+    auto const level = integer(required_field(row, "strength"));
+    auto const collection = integer(required_field(row, "meta_group"));
+    auto const count = integer(required_field(row, "group_size"));
+    profile_require(required_field(row, "plot_id").kind == Json::null && required_field(row, "compression_level").kind == Json::null &&
+        (size.kind == Json::null ? level < 0x80 : pos2gpu::supported_plot_parameters(k, level)) &&
+        count && count <= UINT16_MAX && collection <= UINT8_MAX, "native V2 registry fields disagree");
+    return {uint8_t(k), uint8_t(level), uint8_t(collection), uint16_t(count)};
+}
+// Normalize both the harvester and the farmer's completed view to the
+// packed size/ID pair. Keep any explicit k for independent header checks.
 inline void normalize_native_plots(Json& plots, size_t limit = SIZE_MAX)
 {
     profile_require(plots.kind == Json::array && plots.items.size() <= limit, "native plot registry exceeds its bound");
@@ -1231,27 +1301,22 @@ inline void normalize_native_plots(Json& plots, size_t limit = SIZE_MAX)
         auto const* group_id = field(row, "group_plot_id");
         auto const* strength = field(row, "strength");
         if (!group_id && !strength) continue;
-        auto const& size = required_field(row, "size");
-        auto const& id = required_field(row, "plot_id");
-        auto const& compression = required_field(row, "compression_level");
-        auto const& collection = required_field(row, "meta_group");
-        auto const& members = required_field(row, "group_size");
         profile_require(group_id && strength, "native plot registry lacks explicit V1/V2 identity fields");
         if (strength->kind == Json::null)
         {
-            profile_require(group_id->kind == Json::null && collection.kind == Json::null && members.kind == Json::null &&
-                integer(size) < 0x80 && integer(compression) <= 255,
+            profile_require(group_id->kind == Json::null && required_field(row, "meta_group").kind == Json::null &&
+                required_field(row, "group_size").kind == Json::null && integer(required_field(row, "size")) < 0x80 &&
+                integer(required_field(row, "compression_level")) <= 255,
                 "native V1 registry fields disagree");
-            (void)hex_string(id, 32);
+            (void)hex_string(required_field(row, "plot_id"), 32);
             continue;
         }
-        auto const level = integer(*strength), count = integer(members);
-        profile_require(id.kind == Json::null && size.kind == Json::null && compression.kind == Json::null &&
-            level < 0x80 && count && count <= 65535 && integer(collection) <= 255,
-            "native V2 registry fields disagree");
+        auto const metadata = native_v2_metadata(row);
         (void)hex_string(*group_id, 32);
         row.fields.at("plot_id") = std::move(row.fields.at("group_plot_id"));
-        auto& packed = row.fields.at("size"); packed.kind = Json::number; packed.scalar = std::to_string(0x80 | level);
+        auto& packed = row.fields.at("size");
+        if (metadata.k) profile_require(row.fields.emplace("group_k", std::move(packed)).second, "duplicate V2 plot size");
+        packed.kind = Json::number; packed.scalar = std::to_string(0x80 | metadata.strength);
         row.fields.erase("compression_level");
     }
 }
@@ -1295,6 +1360,7 @@ inline void inventory(Json object, FarmingProfile& profile, std::vector<LoadedPl
             if (auto bytes = field(plot, "file_size")) row.bytes = integer(*bytes);
             if (row.size & 0x80)
             {
+                if (auto k = field(plot, "group_k")) row.group_k = integer(*k);
                 row.members = integer(required_field(plot, "group_size"));
                 for (auto name : {"meta_group", "collection"})
                     if (auto value = field(plot, name))
@@ -1313,10 +1379,11 @@ inline void inventory(Json object, FarmingProfile& profile, std::vector<LoadedPl
 } // namespace profile_detail
 
 inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options = {},
-    std::vector<LoadedPlot>* loaded = nullptr)
+    std::vector<LoadedPlot>* loaded = nullptr, profile_detail::ChiaConfig* observed_config = nullptr)
 {
     using namespace profile_detail;
     if (loaded) loaded->clear();
+    if (observed_config) *observed_config = {};
     profile_require(options.timeout.count() > 0 && options.max_output_bytes && options.max_output_bytes <= 64 * 1024 * 1024 && options.max_memory_bytes,
         "invalid Chia detection timeout, output limit or parsing memory budget");
     FarmingProfile result; result.source = "local-detection"; result.observation_only = true;
@@ -1343,6 +1410,7 @@ inline FarmingProfile detect_farming_profile(ChiaDetectionOptions const& options
     ChiaConfig config;
     try { config = read_chia_config(config_file, options.max_memory_bytes); }
     catch (std::exception const&) { result.config_status = "unsupported: Chia config exceeds supported detection input"; return result; }
+    if (observed_config) *observed_config = config;
     result.config_status = config.status;
     if (config.workers && !options.lookup_workers) result.config.lookup_workers = *config.workers;
     if (options.lookup_workers) result.config_status += "; using explicit lookup worker budget";
