@@ -277,10 +277,11 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "                                      Confirm current.version is 2 with chia plotnft inspect -i ID.\n"
         << "    -k, --k K                       : k size: 28 for farming (default); smaller sizes for testing.\n"
         << "    -n, --num N                     : number of output files (default 1).\n"
-        << "    --group-members N               : members per file, 1..65535.\n"
-        << "                                      -n counts files. An explicit 1 uses the same\n"
-        << "                                      single-member path as the default unless grouped\n"
-        << "                                      construction is requested (e.g. --construction auto).\n"
+        << "    --group-members N               : members per file, 1..65535 (default 1).\n"
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        << "                                      For grouped construction with one member,\n"
+        << "                                      add --construction auto.\n"
+#endif
         << "    -s, --strength S                : v2 PoS strength (default 2).\n"
         << "    -o, --out DIR                   : output directory (default current directory).\n"
         << "    --manifest FILE                 : save/reuse this job manifest (default: unique\n"
@@ -383,16 +384,24 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "                                      one copy fewer than HostBounce.\n"
         << "    --no-host-bounce                : prefer peer transfers.\n"
         << "    --no-resume, --no-skip-existing, --no-continue-on-error  reset recovery options.\n";
-    out << "    --tier " << pos2gpu::gpu_tier_help(group_grow::streaming_tier_names) << "\n"
-        << "                                    : force a streaming tier even if the pool fits.\n"
+    auto tiers = group_grow::streaming_tier_names;
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    if (grouped) tiers = group_grow::gpu_tier_names;
+#endif
+    out << "    --tier " << pos2gpu::gpu_tier_help(tiers) << "\n"
+        << "                                    : choose the GPU memory tier.\n"
         << "                                      Every tier must fit its peak plus VRAM buffer.\n"
         << "                                      Lower VRAM tiers use more host RAM.\n"
 #ifndef XCHPLOT2_NATIVE_CUDA
         << "                                      Pinned is manual; Tiny is the automatic floor.\n"
 #endif
-        << "                                      auto selects a tier from measured VRAM.\n"
-        << "                                      Grouped plot and batch inputs also accept pool.\n"
-        << "    -M, --max-host-ram SIZE         : cap modeled host RAM across batch workers.\n"
+        << "                                      auto selects a tier from measured VRAM.\n";
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    if (grouped || all) out
+        << "                                      --tier pool selects grouped construction for new\n"
+        << "                                      plots and requires a grouped manifest on resume or batch.\n";
+#endif
+    out << "    -M, --max-host-ram SIZE         : cap modeled host RAM across batch workers.\n"
         << "                                      Limits CPU concurrency and GPU drain buffers.\n"
         << "                                      Streaming GPU tiers can spill cold tables\n"
         << "                                      to --temp-dir. Accepts 8G, 8192M, bytes\n"
@@ -486,6 +495,7 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "  --pool-ph HEX         v2 Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
             "  -p, --pool-pk HEX     OG pool public key for legacy tests only\n"
             "  -n, --num N           number of output files\n"
+            "  --group-members N     members per file (default 1)\n"
             "  -o, --out DIR         output directory (default current directory)\n"
             "  -d, --devices SPEC    cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
             "  -M, --max-host-ram N  host RAM budget (for example, 14G)\n"
@@ -1523,11 +1533,6 @@ bool group_value_option(std::string_view option)
         std::find(std::begin(options), std::end(options), option) != std::end(options);
 }
 
-constexpr char single_member_pool_help[] =
-    "--tier pool requires grouped plotting. Use --tier auto for ordinary single members to select the pool when it fits.";
-constexpr char grouped_manifest_help[] =
-    "group construction options require a grouped manifest. Use plot --construction auto for a new one-member group";
-
 // Automatic offers and explicit defaults must preserve single-member manifest semantics.
 bool requests_group_executor(std::vector<std::string> const& options)
 {
@@ -1543,6 +1548,14 @@ bool requests_group_executor(std::vector<std::string> const& options)
         return true;
     }
     return false;
+}
+
+void check_ordinary_job_options(std::string_view tier, std::vector<std::string> const& options)
+{
+    if (tier == "pool")
+        throw std::invalid_argument("--tier pool requires a grouped manifest. Use --tier auto for this single-member job");
+    if (requests_group_executor(options))
+        throw std::invalid_argument("group construction options require a grouped manifest. Omit those options to resume this job");
 }
 
 std::vector<std::string> group_arguments(std::vector<std::string> const& input)
@@ -2590,9 +2603,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             } else {
                 if (compute_mode != "auto" && compute_mode != "off")
                     throw std::invalid_argument("--compute requires auto or off");
-                if (opts.streaming_tier == "pool") throw std::invalid_argument(single_member_pool_help);
-                if (requests_group_executor(group_options))
-                    throw std::invalid_argument(grouped_manifest_help);
+                check_ordinary_job_options(opts.streaming_tier, group_options);
                 recovery.manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
 #ifdef XCHPLOT2_GROUP_COMMANDS
                 pos2gpu::locate_saved_plot_outputs(entries, opts);
@@ -2868,7 +2879,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         int strength = 2;
         int num = 1;
         int group_members = 1;
-        bool group_members_set = false;
         std::vector<std::string> group_options;
         std::string single_member_tuning;
         int plot_index_base = 0;
@@ -2928,7 +2938,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             };
             if (a == "--group-members" && need(1)) {
                 if (!parse_integer_arg(argv[++i], group_members, a)) return 1;
-                group_members_set = true;
             }
             else if (group_value_option(a) && need(1)) {
                 group_options.insert(group_options.end(), {a, argv[++i]});
@@ -3071,12 +3080,6 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
 
         if (!check_plot_parameters(k, strength)) return 1;
-        bool const group_executor_requested = requests_group_executor(group_options);
-        // A count of one alone is the default. Keep the grouped-only pool tier
-        // available to callers that explicitly selected a one-member group.
-        bool group_requested = group_members > 1 || group_executor_requested ||
-                               (group_members_set && plot_streaming_tier == "pool");
-        bool const grouped_manifest_requested = group_members_set && group_requested;
         std::string compute = "auto", requested_owner;
         std::filesystem::path compute_directory;
         for (size_t i = 0; i + 1 < group_options.size(); i += 2) {
@@ -3265,11 +3268,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     ? pos2gpu::group_plot_basename(e.group_id, e.strength, e.collection, e.group_members, publication_time)
                     : pos2gpu::singleton_plot_basename(e.group_id, e.k, e.plot_index);
             };
-            auto derive_entry = [&](int i, std::array<uint8_t, 32> const& base) {
+            auto derive_entry = [&](int i, std::array<uint8_t, 32> const& base, bool grouped) {
                 pos2gpu::check_plot_cancelled();
                 if (series && series->anchor) {
                     auto e = *series->anchor;
-                    e.grouped = group_requested;
+                    e.grouped = grouped;
                     e.group_members = group_members;
                     set_output(e, i);
                     return e;
@@ -3298,7 +3301,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 e.k          = k;
                 e.strength   = strength;
                 e.plot_index = 0;
-                e.grouped = group_requested;
+                e.grouped = grouped;
                 e.group_members = group_members;
                 e.testnet    = testnet;
                 std::copy(group_id, group_id + 32, e.group_id.begin());
@@ -3319,7 +3322,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             auto const destination = io::resolved_path(output_directory);
             bool unknown_seed_owner = false;
             auto matches_request = [&](std::vector<pos2gpu::BatchEntry> const& job, std::optional<std::string> const& saved_owner) {
-                if (job.size() != static_cast<size_t>(num) || (grouped_manifest_requested && !job.front().grouped)) return false;
+                if (job.size() != static_cast<size_t>(num)) return false;
                 int index = 0;
                 for (auto const& e : job) {
                     pos2gpu::check_plot_cancelled();
@@ -3334,7 +3337,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 if (!have_base_seed) return true;
                 auto matches_seed = [&](std::array<uint8_t, 32> const& seed) {
                     for (size_t i = 0; i < job.size(); ++i) {
-                        auto const expected = derive_entry(int(i), seed);
+                        auto const expected = derive_entry(int(i), seed, job[i].grouped);
                         if (!i && expected.group_id != job[i].group_id) return false;
                         if (expected.group_id != job[i].group_id || expected.memo != job[i].memo || expected.plot_id != job[i].plot_id)
                             throw std::invalid_argument("saved entries do not match the requested seed; restore the original job manifest");
@@ -3389,24 +3392,23 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     throw std::invalid_argument("no saved job matches this request; restore the original manifest and use --manifest FILE, or start a new job without --resume");
             }
             bool const recovered = !entries.empty();
+            bool group_requested;
             if (recovered) {
                 if (!have_base_seed) check_saved_plot_keys(entries);
                 group_requested = entries.front().grouped;
-                if (!group_requested && group_executor_requested)
-                    throw std::invalid_argument(grouped_manifest_help);
-            }
+                if (!group_requested) check_ordinary_job_options(plot_streaming_tier, group_options);
+            } else {
+                // The member count describes the output. Only new jobs choose an executor.
+                group_requested = group_members > 1 || plot_streaming_tier == "pool" || requests_group_executor(group_options);
 #ifdef XCHPLOT2_GROUP_COMMANDS
-            else if (!group_requested && compute != "off") group_requested = enrolled();
+                if (!group_requested && compute != "off") group_requested = enrolled();
 #endif
+            }
             if (group_requested && !single_member_tuning.empty()) {
                 std::cerr << "Error: " << single_member_tuning << " requires single-member plotting\n";
                 return 1;
             }
             if (group_requested && !group_commands_available()) return 1;
-            if (!group_requested && plot_streaming_tier == "pool") {
-                std::cerr << "Error: " << single_member_pool_help << '\n';
-                return 1;
-            }
             pos2gpu::GroupOptions parsed_group_options;
 #ifdef XCHPLOT2_GROUP_COMMANDS
             if (group_requested) {
@@ -3424,7 +3426,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             std::filesystem::create_directories(pos2gpu::private_storage_path(output_directory, true));
             entries.reserve(static_cast<size_t>(num));
             for (int i = 0; !recovered && i < num; ++i) {
-                entries.push_back(derive_entry(i, base_seed));
+                entries.push_back(derive_entry(i, base_seed, group_requested));
                 if (verbose) {
                     std::cerr << "[plot] prepared " << (i + 1) << "/" << num
                               << " " << entries.back().out_name << "\n";

@@ -579,6 +579,11 @@ int main(int argc, char** argv)
         assert(capture({command, "-h", "--config", config.string()}).second == help);
         auto const [full_code, full] = capture({command, "--help-all", "--config", config.string()});
         assert(full_code == 0 && full.starts_with("Usage:"));
+        if (name == "plot") assert(help.find("--group-members") != help.npos);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        if (name == "plot" || name == "batch") assert(full.find("--tier pool|") != full.npos);
+#endif
+        if (name == "bench") assert(full.find("--tier pool") == full.npos);
         if (name != "completions") assert(full.find("--no-verbose") != full.npos && full.find("--no-quiet") != full.npos);
         for (size_t at = help.find("--"); at != help.npos; at = help.find("--", at + 2)) {
             auto option = help.substr(at, help.find_first_not_of("-abcdefghijklmnopqrstuvwxyz0123456789", at) - at);
@@ -1418,9 +1423,9 @@ int main(int argc, char** argv)
         auto const single_job = dir / "single.tsv";
         std::vector<std::string> single = {"plot", "--config", config.string(), "-k", "18",
             "-f", std::string(96, 'a'), "--pool-ph", std::string(64, 'b'), "-o", (dir / "single").string(),
-            "--devices", "gpu0", "--compute", "off", "--group-members", "1", "--quiet"};
+            "--devices", "gpu0", "--compute", "off", "--quiet"};
         auto ordinary = single;
-        ordinary.insert(ordinary.end(), {"--manifest", single_job.string()});
+        ordinary.insert(ordinary.end(), {"--group-members", "1", "--manifest", single_job.string()});
 #ifdef XCHPLOT2_GROUP_COMMANDS
         int const before = group_calls;
 #endif
@@ -1429,6 +1434,15 @@ int main(int argc, char** argv)
         assert(saved.size() == 1 && !saved.front().grouped && saved.front().group_members == 1);
         ordinary.push_back("--resume");
         assert(capture(ordinary).first == 0 && last_entries == saved);
+        auto incompatible = ordinary;
+        incompatible.insert(incompatible.end(), {"--tier", "pool"});
+        std::string error;
+        assert(capture(incompatible, &error).first == 2 && error.find("--tier auto") != std::string::npos);
+        assert(capture({"batch", single_job.string(), "--config", config.string(), "--tier", "pool"}, &error).first == 2 &&
+               error.find("--tier auto") != std::string::npos);
+        auto overridden = single;
+        overridden.insert(overridden.end(), {"--group-members", "2", "--tier", "pool", "--tier", "auto", "--group-members", "1"});
+        assert(capture(overridden).first == 0 && !last_entries.front().grouped);
 #ifdef XCHPLOT2_GROUP_COMMANDS
         assert(group_calls == before);
         // An older explicit-one job has a grouped manifest. Resume it as saved.
@@ -1439,10 +1453,12 @@ int main(int argc, char** argv)
         assert(capture(construct).first == 0 && group_calls == before + 1);
         auto const prior = last_entries;
         assert(prior.front().grouped && prior.front().group_members == 1);
-        grouped.push_back("--resume");
+        grouped.insert(grouped.end(), {"--group-members", "1", "--resume"});
         assert(capture(grouped).first == 0 && last_entries == prior && group_calls == before + 2);
         single.insert(single.end(), {"--tier", "pool"});
         assert(capture(single).first == 0 && group_calls == before + 3 && last_group_options.tier == "pool");
+        single.insert(single.end(), {"--group-members", "1"});
+        assert(capture(single).first == 0 && group_calls == before + 4 && last_group_options.tier == "pool");
 #endif
     }
     // Grouped jobs retain membership in durable manifests, including one-member

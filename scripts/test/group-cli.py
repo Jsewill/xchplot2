@@ -3065,7 +3065,7 @@ def check_plot_membership_recovery(run, root, keys):
     run("compute", "create", "--directory", enrollment, "--no-start", "--discovery", "off")
     for args, output, manifest in originals:
         before = snapshot(output.parent)
-        for selection in ([], ["--manifest", manifest, "--cpu-workers", 1]):
+        for selection in ([], ["--group-members", 1, "--manifest", manifest, "--cpu-workers", 1]):
             assert Path(run(*args, "--resume", *selection).stdout.strip()) == output
             assert snapshot(output.parent) == before
         refused = run(*args, "--resume", "--workers", 1, code=2)
@@ -3082,11 +3082,14 @@ def check_plot_membership_recovery(run, root, keys):
     assert scoped != ordinary
     scoped_job, = set(scoped.parent.glob("*.tsv")) - {original_job}
     before = snapshot(scoped.parent)
-    assert "multiple matching jobs" in run(*args, "--resume", code=2).stderr
+    for selection in ([], ["--group-members", 1], ["--construction", "auto"],
+                      ["--group-members", 1, "--construction", "auto"]):
+        assert "multiple matching jobs" in run(*args, *selection, "--resume", code=2).stderr
     assert snapshot(scoped.parent) == before
     for output, job in ((ordinary, original_job), (scoped, scoped_job)):
-        assert Path(run(*args, "--manifest", job, "--resume").stdout.strip()) == output
-        assert snapshot(scoped.parent) == before
+        for count in ([], ["--group-members", 1]):
+            assert Path(run(*args, *count, "--manifest", job, "--resume").stdout.strip()) == output
+            assert snapshot(scoped.parent) == before
 
     # Use the supplied seed after changing both executor and enrollment.
     another = ["--compute", "off", "--compute-directory", root / "absent enrollment"]
@@ -4221,7 +4224,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert digest(grouped_one) == digest(ordinary_one)
     explicit = root / "explicit single"
     explicit_one = Path(run("plot", "-k", 18, *keys, "-S", SEED, "-o", explicit,
-                            "--group-members", 1, "--compute", "off", "--devices", "cpu", "--quiet").stdout.strip())
+                            "--group-members", 1, "--compute", "off", "--devices", "cpu", "--cpu-workers", 1, "--quiet").stdout.strip())
     assert explicit_one.name == ordinary_one.name and digest(explicit_one) == digest(ordinary_one)
     explicit_job, = explicit.glob("xchplot2-job-*.tsv")
     assert " gplot-v2 " in explicit_job.read_text(encoding="utf-8")
@@ -9361,6 +9364,14 @@ def check_automatic_compute(binary, root, worker_binary=None):
         scoped = hashlib.sha256(b"xchplot2-pool-storage-owner-v1" + bytes.fromhex(SEED) + node.encode()).hexdigest()
         local = Path(run("first", *plot, "--compute", "off", "-S", scoped, "-o", directory / "reference").stdout.strip())
         assert digest(local) == digest(output), "automatic local executor changed plot bytes"
+        # With no construction options, enrollment alone must still select shared plotting.
+        for count, name in (([], "implicit"), (["--group-members", 1], "explicit")):
+            single = directory / name
+            enrolled = run("first", "plot", "-k", 18, *keys, *count, "--devices", "cpu", "-M", "1G",
+                           "-S", SEED, "-o", single, "--quiet")
+            assert digest(Path(enrolled.stdout.strip())) == digest(local)
+            job, = single.glob("xchplot2-job-*.tsv")
+            assert " gplot-v2-grouped " in job.read_text(encoding="utf-8")
         run("first", "grow", output, "--max-members", 3, *limits)
         assert header(output)[3] == 3
         run("first", "verify", output, "--full", "--trials", 100)
@@ -9384,6 +9395,9 @@ def check_automatic_compute(binary, root, worker_binary=None):
         assert worker.poll() is None, worker_log.read_text(encoding="utf-8")
         for path in remote_paths:
             run("first", "verify", path, "--full", "--trials", 100)
+        remote = run("first", *plot, "--group-members", 1, "--compute-local", "off",
+                     "-S", SEED, "-o", directory / "remote single")
+        assert digest(Path(remote.stdout.strip())) == digest(local)
         print("PASS worker arrival and one worker shared by two automatic brokers", flush=True)
 
         mixed = directory / "mixed local and enrolled fill"

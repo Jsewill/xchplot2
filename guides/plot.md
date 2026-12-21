@@ -70,11 +70,12 @@ with 256 members in total. `--collection 7` would give **both** files
 index 7 and independent group IDs. For one HDD, [coordinate separate runs](#coordinate-separate-plot-runs)
 or [use `fill`](farm-layout.md#start-a-collection-sequence-on-each-drive).
 
-For a new local job, `--group-members 1` alone uses the same single-member
-writer and filenames as omitting the option. To use grouped construction
-for one member, add `--construction auto`. Group-specific options such as
-`--workers`, the combination `--group-members 1 --tier pool`, and active
-shared plotting also select grouped construction.
+Setting `--group-members 1` has the same effect as omitting it. A new
+local job uses the single-member writer by default. Add `--construction auto`
+to use grouped construction for one member. Shared plotting, group options
+such as `--workers` and the GPU tier `--tier pool` also select grouped
+construction. The GPU tier controls device memory. It does not join a
+compute pool.
 
 | Option | Meaning |
 |---|---|
