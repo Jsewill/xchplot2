@@ -6,11 +6,51 @@ These experiments measure current-format generation and publication. Each sectio
 
 ## December 21 Tiny replay
 
-With **2 GiB each for host RAM and VRAM**, both builds selected
-[Tiny replay](../development/gpu-memory.md#tiny-replay) automatically.
-Repeating part of the GPU work cut peak process RAM by about **70%**
-and took about **four times as long** as ordinary Tiny. Leave more
-RAM available for speed when you can.
+Use [Tiny replay](../development/gpu-memory.md#tiny-replay) when both
+host RAM and VRAM are scarce. If you have RAM to spare, ordinary Tiny
+is faster. Both layouts can run without disk scratch.
+
+### With 2 GiB each for RAM and VRAM
+
+These Linux development builds selected Tiny replay automatically.
+Each run timed ten k28 strength-2 plots, including compression and
+publication. One GPU worker wrote a separate file per plot. The runs
+used no disk scratch or swap.
+
+| GPU | Build | Seconds per plot | Peak process RAM | Sampled peak VRAM |
+|---|---|---:|---:|---:|
+| RTX 4090 | Native CUDA | 11.50 | 1,928 MiB | 2,026 MiB |
+| RTX 4090 | SYCL | 13.20 | 2,005 MiB | 2,026 MiB |
+| RTX 3070 | Native CUDA | 25.84 | 1,927 MiB | 1,794 MiB |
+| RTX 3070 | SYCL | 30.70 | 1,987 MiB | 1,794 MiB |
+| RX 6700 XT | SYCL | 22.97 | 1,968 MiB | 1,937 MiB |
+| Arc B580 | SYCL | 30.96 | 1,717 MiB | 1,994 MiB |
+
+To repeat a run, choose a writable output directory. The benchmarks
+used RAM-backed storage, which needed another 0.934 GiB of system RAM
+outside the plotting process. `bench` removes each file before the next plot.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 10 --warmup 0 --max-host-ram 2GiB --max-vram 2GiB --no-auto-spill --phase-timing on -o . -v
+```
+
+RAM is peak resident memory. VRAM is the peak sampled for the plotting
+process using `nvidia-smi` on NVIDIA and Linux DRM counters on AMD and
+Intel. Other applications can affect timings and the device-wide readings
+used by `--check-vram on`. A physical 2 GiB card may have less usable
+memory than these tests allowed. [Try one plot](../hardware.md#use-host-ram-and-disk-spill).
+
+**If host RAM is scarce, leave the GPU some room.** In two separate
+single-plot checks on the RX 6700 XT, a 1,792 MiB VRAM limit took
+2,078 MiB of process RAM. Raising the VRAM limit to 3,072 MiB let
+the planner keep more rows on the GPU and reduced peak process RAM
+to 1,464 MiB. Both runs used the same 2 GiB host workspace budget.
+
+### What extra host RAM buys on an RTX 4090
+
+In this comparison, reducing the host budget from 6 GiB to 2 GiB
+cut peak process RAM by about **70%**. Repeating part of the GPU
+work took about **four times as long** as ordinary Tiny.
 
 | Build on Linux | Layout | Host budget | Seconds per plot | Peak process RAM | Sampled peak VRAM |
 |---|---|---:|---:|---:|---:|
@@ -21,17 +61,12 @@ RAM available for speed when you can.
 
 Each row covers ten k28 strength-2 plots on a shared RTX 4090 with
 one GPU worker, a 2 GiB VRAM budget, one output slot and no warmup.
-The 6 GiB runs requested `--tier tiny`. Times include compression
-and writing a separate file per plot. No run used disk scratch or swap.
-The RAM-backed output took another 0.934 GiB outside the process.
-`bench` removed each file before the next plot.
+The 6 GiB runs requested `--tier tiny`. These earlier runs used the
+same timing and memory measurements as the four-card comparison.
 
 The budgets guide workspace allocation. Process memory includes
-runtime overhead, which took ordinary Tiny over both budgets.
-RAM is peak resident memory. VRAM comes from per-process samples
-in `nvidia-smi`. Other applications can affect the device-wide readings
-used by `--check-vram on`. A physical 2 GiB card may have less usable
-memory than this test allowed. [Try one plot](../hardware.md#use-host-ram-and-disk-spill).
+runtime overhead, which took ordinary Tiny over both budgets in
+this comparison.
 
 ## December 20 Arc and Radeon
 

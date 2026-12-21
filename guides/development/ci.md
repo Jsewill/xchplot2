@@ -229,6 +229,11 @@ active. `vram` and `physical` enforce the device-wide memory assertion and
 require an isolated GPU; the summary records which policy ran. A correctness
 pass does not qualify memory usage.
 
+On dedicated CUDA, HIP and Level Zero devices, `correctness` also checks
+automatic [Tiny replay](gpu-memory.md#tiny-replay) when both budgets
+allow 2 GiB. It requires a diskless k28 run, byte parity with the CPU
+reference and full-proof verification.
+
 Integrated GPUs with shared host memory can run `quick` and `correctness`
 on backends supported by automatic dispatch when their capacity permits.
 The suite declines integrated Intel Level Zero before kernel execution.

@@ -4866,25 +4866,41 @@ t3_match_entry:
 
 } // namespace (anon — streaming impl)
 
-uint64_t replay::device_bytes(int strength) { return resident::replay::peak(strength); }
-
-void replay::generate(GpuPipelineConfig const& cfg, Receive const& receive, std::function<void()> const& check)
+void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& receive,
+                      std::function<void()> const& check)
 {
     if (cfg.k != 28 || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
-    auto& q = sycl_backend::queue();
-    sycl_backend::set_twophase_budget(q, 0);
+    auto& worker = sycl_backend::queue();
+    auto const device = worker.get_device();
+    ActiveGpuOutput active(sycl_backend::backend_name(device.get_backend()));
+    sycl_backend::set_twophase_budget(worker, 0);
     StreamingStats stats;
-    stats.cap = replay::device_bytes(cfg.strength);
+    stats.cap = resident::replay::peak(cfg.strength, plan.device_slots);
     stats.verbose = plot_runtime_options().gpu_trace;
     auto const mem = query_device_memory();
     if (!vram_fits(mem.free_bytes, stats.cap, vram_safety_margin()))
         throw InsufficientVramError("Not enough free VRAM for k28 replay with the safety buffer");
-    resident::replay::Buffers buffers(cfg.strength,
+    resident::replay::Buffers buffers(cfg.strength, plan,
         [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
+    // Repeated replay submissions on the shared HIP queue retain host
+    // memory across plots. Give each plot its own ordered queue in the
+    // same context so the runtime can retire its work before the next one.
+    sycl_backend::QueuePtr ordered;
+    if (device.get_backend() == sycl::backend::hip)
+        ordered = sycl_backend::make_queue(worker.get_context(), device, sycl_backend::queue_error_handler(device),
+                                           sycl::property::queue::in_order{});
+    auto& q = ordered ? *ordered : worker;
     PipelinePhases phases{q, cfg.profile || plot_runtime_options().phase_timing};
     ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+    // Keep the same host-access boundary as ordinary Tiny. Replay kernels
+    // only use device pointers, so staging requires no extra device run.
+    if (plan.stage_host) {
+        auto* window = s_malloc_host<uint64_t>(stats, resident::run_window_bytes, "h_replay_transfer", q);
+        gpu.transfer = {window, &stats.sizes, nullptr};
+    }
     resident::replay::generate(gpu, buffers, receive, check, [&](uint64_t n) { validate_t1_count(n, cfg.k, q); });
     sycl_backend::finish_queue(q);
+    ordered.reset(); // Queue destruction can deliver asynchronous errors.
     check_gpu_output("k28 replay");
     phases.report();
 }

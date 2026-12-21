@@ -17,7 +17,7 @@
 namespace pos2gpu::replay {
 
 inline size_t plot(std::string const& filename, BatchEntry const& entry, BatchOptions const& opts,
-                   unsigned lanes, PlotStageTimes* stages)
+                   Plan plan, unsigned lanes, PlotStageTimes* stages)
 {
     GpuPipelineConfig cfg;
     cfg.plot_id = entry.plot_id;
@@ -27,18 +27,18 @@ inline size_t plot(std::string const& filename, BatchEntry const& entry, BatchOp
     cfg.host_threads = lanes;
     cfg.profile = plot_runtime_options().phase_timing;
     return write_replayed_plot_file(filename, entry, [&](Receive const& receive) {
-        generate(cfg, receive, check_plot_cancelled);
+        generate(cfg, plan, receive, check_plot_cancelled);
     }, lanes, check_plot_cancelled, opts.on_plot_visible, stages);
 }
 
 template<class Watchdog, class Run>
-BatchResult run(Watchdog& vram, Run&& produce, int strength, std::string const& label, bool verbose)
+BatchResult run(Watchdog& vram, Run&& produce, Plan plan, int strength, std::string const& label, bool verbose)
 {
-    auto const bytes = device_bytes(strength);
+    auto const bytes = resident::replay::peak(strength, plan.device_slots);
     auto const declared = vram_peak_with_margin(bytes, vram_safety_margin());
     if (verbose) std::fprintf(stderr, "%s k28 Tiny replay: %u passes, %llu MiB host RAM, %llu MiB VRAM including buffer, no spill\n",
         label.c_str(), passes, (unsigned long long)(host_bytes >> 20), (unsigned long long)(declared >> 20));
-    auto result = produce(true);
+    auto result = produce(plan);
     vram.stop();
     if (vram.available() && !result.plots_failed && !cancel_requested()) {
         auto const peak = vram.peak();

@@ -23,8 +23,8 @@ constexpr size_t slot_bytes = 7 * rows_per_run;
 // The 32-bit X values fit entirely on the device. Round each band
 // separately so the last probe can release it without touching a peer.
 constexpr unsigned xs_slots = (band * sizeof(uint32_t) + slot_bytes - 1) / slot_bytes;
-constexpr unsigned device_slots = 736;
-static_assert(16 * xs_slots <= device_slots);
+constexpr unsigned min_device_slots = 736;
+static_assert(16 * xs_slots <= min_device_slots);
 
 // The first right section is still needed for the last left probe.
 // Each of its 16 pages adds four pairs of right runs and four left
@@ -33,17 +33,18 @@ static_assert(16 * xs_slots <= device_slots);
 constexpr unsigned table_slots = 16 * producers;
 constexpr unsigned slots = table_slots + 14 * (producers / 4);
 static_assert(table_slots + 4 * xs_slots <= slots);
-constexpr size_t host_table = (slots - device_slots) * slot_bytes;
 constexpr size_t counts_bytes = sizeof(Counts);
 constexpr size_t output_bytes = band / 4 * sizeof(uint64_t);
 // The readback window borrows the host table until the final pass.
+constexpr unsigned max_device_slots = slots - (output_bytes + slot_bytes - 1) / slot_bytes;
+constexpr size_t host_table(unsigned device_slots) { return (slots - device_slots) * slot_bytes; }
 constexpr size_t overhead = size_t{128} << 20;
-static_assert(host_table >= output_bytes);
-static_assert(host_table + 3 * pos2gpu::replay::run_bytes + overhead <= pos2gpu::replay::host_bytes);
-static_assert(output_bytes + 4 * pos2gpu::replay::run_bytes + overhead <= pos2gpu::replay::host_bytes);
-static_assert(host_table % sizeof(uint64_t) == 0);
+static_assert(host_table(max_device_slots) >= output_bytes);
+static_assert(host_table(min_device_slots) + 3 * pos2gpu::replay::run_bytes + overhead + run_window_bytes <= pos2gpu::replay::host_bytes);
+static_assert(output_bytes + 4 * pos2gpu::replay::run_bytes + overhead + run_window_bytes <= pos2gpu::replay::host_bytes);
+static_assert(slot_bytes % sizeof(uint64_t) == 0);
 
-constexpr size_t peak(int strength)
+constexpr size_t peak(int strength, unsigned device_slots = min_device_slots)
 {
     return device_slots * slot_bytes + arena + index_bytes(strength, 0) + counts_bytes + sizeof(uint64_t);
 }
@@ -52,16 +53,25 @@ constexpr size_t peak(int strength)
 // in-memory plan first, then replay before routing tables to disk.
 // The explicit "min" spill policy has a zero host budget.
 template<class Fits>
-bool prefer(int k, int strength, std::optional<StreamingTier> requested, uint64_t host, uint64_t free,
-            uint64_t margin, unsigned drain_slots, Fits ordinary)
+pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> requested, uint64_t host,
+                            uint64_t free, uint64_t margin, unsigned drain_slots, Fits ordinary, bool stage_host = false)
 {
     if (k != 28 || host < pos2gpu::replay::host_bytes || host == UINT64_MAX || drain_slots > 1 ||
         (requested && *requested != StreamingTier::Tiny) || !vram_fits(free, peak(strength), margin))
-        return false;
-    if (requested) return !ordinary(*requested);
+        return {};
     for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal, StreamingTier::Tiny})
-        if (ordinary(tier)) return false;
-    return true;
+        if ((!requested || tier == *requested) && ordinary(tier)) return {};
+
+    // A staged host run incurs a CPU copy as well as a bus transfer.
+    // Move whole runs to spare VRAM, retaining room for the driver even
+    // with a small user margin. This never raises the admission floor.
+    pos2gpu::replay::Plan plan{min_device_slots, stage_host};
+    if (stage_host) {
+        auto const reserve = std::max(margin, uint64_t{256} << 20);
+        auto const spare = vram_scratch_budget(free, peak(strength), reserve);
+        plan.device_slots += unsigned(std::min<uint64_t>(spare / slot_bytes, max_device_slots - min_device_slots));
+    }
+    return plan;
 }
 
 struct Runs {

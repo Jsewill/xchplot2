@@ -40,6 +40,25 @@ void check_gpu_replay()
     assert(!layout::prefer(28, 2, {}, host, room, margin, 2, no));
     assert(!layout::prefer(22, 2, {}, host, room, margin, 0, no));
 
+    // Only whole staged runs may move to the device. Leave the transfer
+    // window on the host, including when VRAM greatly exceeds the cap.
+    auto const direct = layout::prefer(28, 2, {}, host, host, margin, 0, no);
+    assert(!direct.stage_host && direct.device_slots == layout::min_device_slots);
+    auto staged = [&](uint64_t free, uint64_t buffer) {
+        return layout::prefer(28, 2, {}, host, free, buffer, 0, no, true);
+    };
+    assert(!staged(room - 1, margin));
+    assert(staged(room - 1, margin / 2).device_slots == layout::min_device_slots);
+    assert(staged(room + layout::slot_bytes - 1, margin).device_slots == layout::min_device_slots);
+    auto const extra = staged(room + layout::slot_bytes, margin);
+    assert(extra.stage_host && extra.device_slots == layout::min_device_slots + 1);
+    auto const split = staged(host, margin / 2);
+    assert(layout::peak(2, split.device_slots) + margin <= host);
+    assert(layout::peak(2, split.device_slots + 1) + margin > host);
+    assert(layout::host_table(split.device_slots) + layout::peak(2, split.device_slots) ==
+           layout::host_table(direct.device_slots) + layout::peak(2));
+    assert(staged(UINT64_MAX, margin).device_slots == layout::max_device_slots);
+
     // A split right band must see every left bin exactly once per
     // producer, including equal keys on either side of the split.
     for (unsigned stage : {1, 2, 3}) {

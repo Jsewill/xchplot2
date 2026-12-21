@@ -1306,16 +1306,15 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 
 } // namespace
 
-uint64_t replay::device_bytes(int strength) { return resident::replay::peak(strength); }
-
-void replay::generate(GpuPipelineConfig const& cfg, Receive const& receive, std::function<void()> const& check)
+void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& receive,
+                      std::function<void()> const& check)
 {
     if (cfg.k != 28 || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
     StreamingStats stats;
     stats.cap = plot_runtime_options().max_vram;
     stats.verbose = plot_runtime_options().gpu_trace;
-    s_init_budget(stats, cfg.k, cfg.strength, StreamingTier::Tiny, replay::device_bytes(cfg.strength));
-    resident::replay::Buffers buffers(cfg.strength,
+    s_init_budget(stats, cfg.k, cfg.strength, StreamingTier::Tiny, resident::replay::peak(cfg.strength, plan.device_slots));
+    resident::replay::Buffers buffers(cfg.strength, plan,
         [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
     cudaStream_t stream = nullptr;
     CudaTimingEvents timers;

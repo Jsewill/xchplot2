@@ -571,9 +571,17 @@ def main():
                             variants.append("-shared")
                         elif tier in info["spill_tiers"]:
                             variants.append("-disk")
+                        # Exercise automatic selection separately from the
+                        # ordinary Tiny floor and the explicit spill policy.
+                        if (args.suite == "correctness" and vector["name"] == "baseline" and tier == "tiny"
+                                and args.backend in ("cuda", "hip", "level_zero") and info["memory_kind"] == "dedicated"
+                                and info["free_bytes"] >= 2048 * MIB
+                                and (args.max_host_ram_gib is None or args.max_host_ram_gib >= 2)):
+                            variants.append("-replay")
                         for variant in variants:
                             shared = variant == "-shared"
                             spill = variant == "-disk"
+                            replay = variant == "-replay"
                             label = prefix + tier + variant
                             plot = work / (label + extension)
                             manifest = work / "manifest.tsv"
@@ -581,13 +589,17 @@ def main():
                                 f"{vector['k']} {vector['strength']} {vector['plot_index']} "
                                 f"{vector['collection']} {'raw-v2' if vector['raw'] else 'gplot-v2'} "
                                 f"{vector['group_id']} {vector['memo']} . {plot.name}\n")
-                            command = [binary, "batch", manifest, "--devices", "0", "--tier", tier,
+                            command = [binary, "batch", manifest, "--devices", "0",
                                        "--verbose", "--no-progress", "--config", os.devnull,
                                        "--check-vram", "on" if strict_memory else "off"]
+                            if replay:
+                                command += ["--max-vram", "2048M", "--max-host-ram", "2G", "--no-auto-spill"]
+                            else:
+                                command += ["--tier", tier]
+                                if shared or args.suite in ("correctness", "vram"):
+                                    command += ["--max-vram", f"{caps[tier]}M"]
                             if vector["name"] == "strength9" and tier == "tiny" and not spill:
                                 command += ["--gpu-trace", "on"]
-                            if shared or args.suite in ("correctness", "vram"):
-                                command += ["--max-vram", f"{caps[tier]}M"]
                             if label == "tiny" and args.suite in ("quick", "correctness"):
                                 run("tiny-host-budget", [*command, "--max-host-ram", "1M"], env, cwd=work,
                                     expect_error=f"The host RAM budget for this worker is {MIB} bytes (1.00 MiB)")
@@ -612,12 +624,15 @@ def main():
                                 if plot.exists():
                                     raise RuntimeError(f"{label}: unusable spill directory produced a plot")
                                 command += ram_flags or ["--max-host-ram", "2G"]
-                            else:
+                            elif not replay:
                                 command += ram_flags
                             run(label, command, env, cwd=work)
                             summary["stage"] = f"{label}-parity"
                             trace = (logs / f"{label}.log").read_text(encoding="utf-8", errors="replace")
-                            if f"streaming tier: {tier} (" not in trace:
+                            if replay:
+                                if not re.search(r"k28 Tiny replay: .*no spill", trace):
+                                    raise RuntimeError(f"{label}: expected diskless k28 Tiny replay")
+                            elif f"streaming tier: {tier} (" not in trace:
                                 raise RuntimeError(f"{label}: requested GPU tier did not run")
                             if shared and "sharing a metadata buffer with the output writer" not in trace:
                                 raise RuntimeError(f"{label}: the packed writer did not share its host slot")

@@ -508,14 +508,20 @@ if kind == "batch":
             if failure == "spill-output":
                 Path(row[8]).write_bytes(b"unexpected plot")
             sys.exit(1)
-    tier = sys.argv[sys.argv.index("--tier") + 1]
-    print(f"streaming tier: {tier} (")
-    if (failure == "correctness" and row[0] == "28" and "--max-host-ram" in sys.argv
-            and sys.argv[sys.argv.index("--max-host-ram") + 1] == "min"):
-        assert "--no-auto-spill" in sys.argv and "--temp-dir" not in sys.argv
-        print("sharing a metadata buffer with the output writer")
+    if row[8] == "tiny-replay.gplot":
+        assert "--tier" not in sys.argv and "--no-auto-spill" in sys.argv
+        assert sys.argv[sys.argv.index("--max-host-ram") + 1] == "2G"
+        assert sys.argv[sys.argv.index("--max-vram") + 1] == "2048M"
+        print("streaming tier: tiny (" if failure == "replay-bypassed" else "k28 Tiny replay: 4 passes, no spill")
     else:
-        print("-> disk")
+        tier = sys.argv[sys.argv.index("--tier") + 1]
+        print(f"streaming tier: {tier} (")
+        if (failure == "correctness" and row[0] == "28" and "--max-host-ram" in sys.argv
+                and sys.argv[sys.argv.index("--max-host-ram") + 1] == "min"):
+            assert "--no-auto-spill" in sys.argv and "--temp-dir" not in sys.argv
+            print("sharing a metadata buffer with the output writer")
+        else:
+            print("-> disk")
     k, strength, index, meta, format, group_id, memo, directory, name = Path(sys.argv[2]).read_text().split()
     assert format in ("gplot-v2", "raw-v2") and directory == "."
     params = [k, group_id, strength, index, meta, memo]
@@ -575,6 +581,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
              ("test", "cpu-reference", "CalledProcessError", 17),
              ("batch", "tiny", "CalledProcessError", 17),
              ("parity", "tiny-parity", "RuntimeError", None),
+             ("replay-bypassed", "tiny-replay-parity", "RuntimeError", None),
              ("verify", "tiny-proofs", "CalledProcessError", 17),
              ("zero-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
              ("missing-proofs", "tiny-proofs-proof-count", "RuntimeError", None),
@@ -613,7 +620,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             fixture = fixture.replace("memory_kind=dedicated", "memory_kind=unknown")
         suite = ("physical" if failure == "shared-physical" else
                  "vram" if failure in ("capacity", "shared-vram", "unknown-vram", "boundary-runtime", "daily", "daily-second-proof") else
-                 "correctness" if failure in ("correctness", "shared-correctness", "shared-low-host")
+                 "correctness" if failure in ("correctness", "shared-correctness", "shared-low-host", "replay-bypassed")
                  or failure.startswith("group-") else "quick")
         physical_args = ["--physical-vram-mib", "8192"] if suite == "physical" else []
         host_args = ["--max-host-ram-gib", "1"] if failure == "group-low-budget" else []
@@ -678,6 +685,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert references == len(vectors) + len(mixed_shapes) - 1 + 2 * len(standalone)
             group_ran = failure in ("correctness", "shared-correctness", "group-pin-refused")
             tier_runs = 9 * len(vectors)  # Five tiers, four with a minimum-RAM case.
+            replay = suite == "correctness" and not failure.startswith("shared-") and not host_args
+            tier_runs += int(replay)
             device_batches = sum(call[0] == "batch" and "--cpu-workers" not in call for call in calls)
             host_cap_checks = int(suite in ("quick", "correctness"))
             assert sum(sample["stage"] == "tiny-host-budget" for sample in samples) == host_cap_checks
@@ -701,6 +710,8 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
                 extra = "-shared" if failure == "correctness" and vector["k"] == 28 else "-disk"
                 labels = {prefix + tier + suffix for tier in ci["TIERS"]
                           for suffix in (("", extra) if tier in info["spill_tiers"] else ("",))}
+                if replay and vector["name"] == "baseline":
+                    labels.add("tiny-replay")
                 assert vector["status"] == "passed" and set(vector["full_proofs_validated"]) == labels
                 assert set(vector["full_proofs_validated"].values()) == {2}
                 params = [str(vector["k"]), vector["group_id"], str(vector["strength"]),

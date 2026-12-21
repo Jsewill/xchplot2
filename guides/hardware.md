@@ -355,10 +355,10 @@ For boundary tests and the limits of software caps, see
 
 ## Use host RAM and disk spill
 
-**When both RAM and VRAM are tight.** On a discrete NVIDIA GPU, try
-one k28 plot with a 2 GiB budget for each. Leave extra memory for the
-OS, driver and runtime. Run this in a writable directory with 2 GiB
-free for the benchmark output.
+**When both RAM and VRAM are tight.** On a discrete NVIDIA, AMD or
+Intel GPU, try one k28 plot with a 2 GiB budget for each. These limits
+cover the plotting workspace. Leave extra memory for the OS, driver and
+runtime. Run this in a writable directory with 2 GiB free for the output.
 
 ```bash
 xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 2GiB --max-vram 2GiB -o . -v
@@ -369,12 +369,12 @@ some work to avoid writing temporary tables to disk. The benchmark
 removes its plot when it finishes. If you have RAM to spare, leave
 the limits off for speed. [Compare memory use and plot times](measurements/gpus.md#december-21-tiny-replay).
 
-Both native CUDA and SYCL on NVIDIA can select
-[Tiny replay](development/gpu-memory.md#tiny-replay) for single-member
-`plot`, `batch` and `bench` jobs. Leave the tier on automatic or choose
-`--tier tiny`. The group builder and distributed workers have separate
-memory requirements. A numeric RAM limit still allows spill on other
-layouts.
+[Tiny replay](development/gpu-memory.md#tiny-replay) works with native
+CUDA and with the CUDA, HIP and Level Zero backends in the SYCL build.
+It applies to single-member `plot`, `batch` and `bench` jobs. Leave the tier
+on automatic or choose `--tier tiny`. The group builder and distributed
+workers have separate memory requirements. A numeric RAM limit still
+allows spill on other layouts.
 
 **Packed k28 layouts.** At the lowest VRAM settings above, a single
 strength-2 worker with one output slot completed k28 plots with a **4 GiB

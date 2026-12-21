@@ -31,6 +31,7 @@
 #include "gpu/GpuDeviceList.hpp"
 #include "gpu/DeviceIds.hpp"  // kCpuDeviceId for the --cpu device-list mixin
 #include "host/NumaTopology.hpp"  // CPU-node enumeration + per-worker pinning
+#include "gpu/Sort.cuh"
 #include "gpu/SyclBackend.hpp"  // sycl_backend::queue, set_current_device_id
 #include "host/JoiningThread.hpp"
 
@@ -1334,10 +1335,12 @@ resident::Plan batch_layout(int k, int strength, StreamingTier tier, uint64_t ro
     });
 }
 
-bool prefer_replay(int k, int strength, std::optional<StreamingTier> requested, uint64_t host, DeviceMemInfo const& mem)
+replay::Plan prefer_replay(int k, int strength, std::optional<StreamingTier> requested, uint64_t host, DeviceMemInfo const& mem)
 {
-    if (mem.shared_bytes || sycl_backend::queue().get_device().get_backend() != sycl::backend::cuda)
-        return false;
+    auto const device = sycl_backend::queue().get_device();
+    if (k != 28 || mem.shared_bytes || !supports_indexed_match_sort(device)) return {};
+    bool const stage_host = device.get_backend() == sycl::backend::level_zero ||
+                            GpuWriterWindow::bytes_for(k, StreamingTier::Tiny);
     auto const margin = vram_safety_margin();
     return resident::replay::prefer(k, strength, requested, host, mem.free_bytes, margin,
         plot_runtime_options().drain_slots, [&](StreamingTier tier) {
@@ -1347,7 +1350,7 @@ bool prefer_replay(int k, int strength, std::optional<StreamingTier> requested, 
             input.budget = host;
             input.pending = 1;
             return plan_host_ram_spill(input, /*allow_disk=*/false).meets_budget;
-        });
+        }, stage_host);
 }
 
 StreamingTier batch_streaming_tier(int k, int strength, DeviceMemInfo const& memory,
@@ -1502,7 +1505,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
 
     // CPU and replay workers both finish a member before claiming another.
     // A GPU already owns its reservation through the batch worker plan.
-    auto run_synchronous = [&](bool replaying) {
+    auto run_synchronous = [&](replay::Plan replaying) {
         BatchResult res;
         res.pipeline = replaying ? "tiny-replay" : "cpu";
 
@@ -1614,7 +1617,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 PlotStageTimes sample;
                 auto* stages = opts.measure_stages ? &sample : nullptr;
                 std::uint64_t const plot_bytes = replaying
-                    ? replay::plot(output_filename(entries[i]), entries[i], opts, lanes, stages)
+                    ? replay::plot(output_filename(entries[i]), entries[i], opts, replaying, lanes, stages)
                     : run_one_plot_cpu(entries[i], opts, lanes, bytes, stages);
                 ++res.plots_written;
                 double const completion_offset = std::chrono::duration<double>(
@@ -1651,7 +1654,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             std::chrono::steady_clock::now() - t_start).count();
         return res;
     };
-    if (is_cpu_device(device_id) && !pos2gpu::plot_runtime_options().sycl_cpu_test) return run_synchronous(false);
+    if (is_cpu_device(device_id) && !pos2gpu::plot_runtime_options().sycl_cpu_test) return run_synchronous({});
 
     if (device_id >= 0 || is_cpu_device(device_id)) bind_current_device(device_id);
 
@@ -1785,8 +1788,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     bool pool_host_limited = false;
     auto const requested_tier = requested_streaming_tier(opts, device_id);
     auto const replay_budget = opts.has_max_host_ram ? std::min(worker_ram, opts.max_host_ram) : worker_ram;
-    if (prefer_replay(pool_k, pool_strength, requested_tier, replay_budget, mem_before_pool))
-        return replay::run(vram, run_synchronous, pool_strength, log_prefix, verbose);
+    if (auto plan = prefer_replay(pool_k, pool_strength, requested_tier, replay_budget, mem_before_pool))
+        return replay::run(vram, run_synchronous, plan, pool_strength, log_prefix, verbose);
     try {
         if (requested_tier) {
             throw InsufficientVramError("--tier override forced streaming");
@@ -3589,10 +3592,10 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             auto const requested = requested_streaming_tier(opts, id);
             bool const allow_disk = opts.has_max_host_ram || opts.auto_host_ram_spill;
             uint64_t const worker_ram = opts.has_max_host_ram && opts.max_host_ram ? opts.max_host_ram : UINT64_MAX;
-            if (prefer_replay(k, strength, requested, worker_ram, mem)) {
+            if (auto plan = prefer_replay(k, strength, requested, worker_ram, mem)) {
                 device_ram[id] = 0;
                 host_floors[id] = replay::host_bytes;
-                return std::pair{mem.free_bytes, size_t(replay::device_bytes(strength))};
+                return std::pair{mem.free_bytes, resident::replay::peak(strength, plan.device_slots)};
             }
             size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing_for_budget(k, false, strength, mem.free_bytes).device_bytes();
             auto pool_budget = mem.free_bytes;

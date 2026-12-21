@@ -19,8 +19,13 @@ constexpr unsigned bands = 16;
 using Receive = std::function<void(unsigned, unsigned, std::span<uint64_t const>)>;
 using Generate = std::function<void(Receive const&)>;
 
-uint64_t device_bytes(int strength);
-void generate(GpuPipelineConfig const& cfg, Receive const& receive, std::function<void()> const& check);
+struct Plan {
+    unsigned device_slots = 0;
+    bool stage_host = false;
+    constexpr explicit operator bool() const { return device_slots != 0; }
+};
+
+void generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& receive, std::function<void()> const& check);
 
 } // namespace replay
 } // namespace pos2gpu

@@ -158,7 +158,7 @@ and [memory requirements](../hardware.md#memory-requirements).
 ### Tiny replay
 
 The k28 batch worker can trade additional GPU work for a lower combined
-RAM and VRAM requirement. On NVIDIA it first checks whether an ordinary
+RAM and VRAM requirement. It first checks whether an ordinary
 in-memory layout fits. Replay needs one output slot. An explicit choice
 of a different tier, multiple drain slots or the `min` spill policy
 preserves the requested behavior. [Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
@@ -170,6 +170,18 @@ two 28-bit X values into the same 56-bit slot for left inputs to the
 final match. A right band can be searched in halves because each half
 receives every left input. This preserves matches even when equal
 keys fall on opposite sides of the split.
+
+Discrete Intel GPUs and Radeon devices that need bounded transfers use
+one registered host window. The CPU copies rows between this window and
+the host table. To reduce those copies, the planner moves as many whole
+runs as will fit into spare VRAM. It reserves at least 256 MiB for the
+driver before moving any runs and keeps enough host space to read back
+one sorted range. All four passes use the same split.
+
+On HIP, each plot has its own ordered queue in the worker's device
+context. Finishing and releasing that queue lets the runtime reclaim
+submission memory between plots. The worker checks for asynchronous
+errors before handing the result to the writer.
 
 Each pass returns 16 sorted ranges. The host stores their differences
 in the [CPU replay format](cpu-memory.md), releases the matching table

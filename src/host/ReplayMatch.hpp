@@ -38,15 +38,17 @@ struct Buffers {
     uint32_t* work = nullptr;
     Word* rows = nullptr;
     size_t index_size;
+    pos2gpu::replay::Plan plan;
 
     template<class Allocate>
-    Buffers(int strength, Allocate allocate) : index_size(index_bytes(strength, 0))
+    Buffers(int strength, pos2gpu::replay::Plan layout, Allocate allocate)
+        : index_size(index_bytes(strength, 0)), plan(layout)
     {
         allocate(counter, sizeof(uint64_t), "d_counter");
         allocate(counts, counts_bytes, "d_replay_counts");
         allocate(index, index_size, "d_replay_index");
         allocate(work, arena, "d_replay_arena");
-        allocate(rows, device_slots * slot_bytes, "d_replay_rows");
+        allocate(rows, plan.device_slots * slot_bytes, "d_replay_rows");
     }
 };
 
@@ -64,22 +66,28 @@ struct Slots : SlotMap {
 
     // Registration is an optimization. A driver that declines it can
     // still transfer the same contiguous runs from ordinary RAM.
-    static Transfer allocate(size_t bytes)
+    static Transfer allocate(size_t bytes, bool staged)
     {
         auto const count = bytes / sizeof(uint64_t);
-        if (auto* ptr = streaming_alloc_pinned_uint64(count)) return Transfer(ptr, Release{bytes});
+        if (!staged) {
+            if (auto* ptr = streaming_alloc_pinned_uint64(count)) return Transfer(ptr, Release{bytes});
+        }
         return Transfer(new uint64_t[count], Release{0});
     }
 
-    Transfer host = allocate(host_table);
+    // With a registered transfer window only the CPU touches these rows.
+    // All copies through the window complete before its next use.
+    pos2gpu::replay::Plan plan;
+    Transfer host;
     Word* device;
 
-    explicit Slots(Word* rows) : device(rows) {}
+    explicit Slots(Buffers const& buffers)
+        : plan(buffers.plan), host(allocate(host_table(plan.device_slots), plan.stage_host)), device(buffers.rows) {}
 
     Word* address(unsigned slot) const
     {
-        if (slot < device_slots) return device + slot * rows_per_run;
-        return reinterpret_cast<Word*>(host.get()) + (slot - device_slots) * rows_per_run;
+        if (slot < plan.device_slots) return device + slot * rows_per_run;
+        return reinterpret_cast<Word*>(host.get()) + (slot - plan.device_slots) * rows_per_run;
     }
 
     template<class Device>
@@ -104,16 +112,17 @@ struct Slots : SlotMap {
         for (auto& bin : result.at) {
             for (unsigned i = 0; i < producers / 4; ++i) {
                 auto& slot = bin[i].first;
-                if (slot < device_slots) continue;
+                if (slot < plan.device_slots) continue;
                 auto const dst = take();
-                if (dst >= device_slots) throw std::logic_error("k28 replay fragments exceed device slots");
-                gpu.write(address(dst), address(slot), slot_bytes);
+                if (dst >= plan.device_slots) throw std::logic_error("k28 replay fragments exceed device slots");
+                if (plan.stage_host) gpu.copy(address(dst), address(slot), slot_bytes);
+                else gpu.write(address(dst), address(slot), slot_bytes);
                 slot = dst;
             }
         }
         if (last) {
             host.reset();
-            host = allocate(output_bytes);
+            host = allocate(output_bytes, plan.stage_host);
         }
         return host.get();
     }
@@ -451,7 +460,8 @@ public:
             if (n) {
                 gpu.apply(n, Unpack{input, nullptr, raw, nullptr});
                 auto* sorted = gpu.sort_words(raw, raw + band / 4, n, 52);
-                gpu.read(output, sorted, n * sizeof(uint64_t));
+                if (storage.plan.stage_host) gpu.copy(output, sorted, n * sizeof(uint64_t));
+                else gpu.read(output, sorted, n * sizeof(uint64_t));
             }
             receive(pass, bin, {output, n});
         }
@@ -464,7 +474,7 @@ template<class Device, class Validate>
 void generate(Device& gpu, Buffers const& buffers, pos2gpu::replay::Receive const& receive,
               std::function<void()> const& check, Validate validate)
 {
-    Slots storage(buffers.rows);
+    Slots storage(buffers);
     Tables first{};
     uint64_t total = 0;
     for (unsigned pass = 0; pass < pos2gpu::replay::passes; ++pass) {

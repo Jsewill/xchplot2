@@ -15,10 +15,9 @@ and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting
 ### December 21, 2026
 
 With **2 GiB of host RAM and 2 GiB of VRAM** budgeted for plotting,
-Tiny replay averaged **11.58 s/plot on native CUDA** and **13.36 s/plot
-on SYCL**. Each development build wrote ten plots on a shared RTX 4090
-without disk scratch. [Compare ordinary Tiny and replay](guides/measurements/gpus.md#december-21-tiny-replay)
-to see how much speed you trade for lower memory use.
+Tiny replay averaged **11.50 s/plot on native CUDA** and **13.20 s/plot
+on SYCL** on a shared RTX 4090. Each Linux development build wrote ten
+plots without disk scratch. [Compare all four GPUs and the cost of replay](guides/measurements/gpus.md#december-21-tiny-replay).
 
 ### December 20, 2026
 
