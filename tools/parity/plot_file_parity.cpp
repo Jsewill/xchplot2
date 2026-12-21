@@ -205,6 +205,35 @@ bool file_safety(bool raw)
     try { pos2gpu::write_manifest(path.string(), {entry}); return false; }
     catch (std::invalid_argument const&) {}
     if (std::filesystem::exists(path)) return false;
+    // A partial pass, misplaced row or stale device error must never
+    // reach the writer, even after accepting valid runs.
+    auto replay = entry;
+    replay.k = 28;
+    auto rejected = [&](pos2gpu::replay::Generate generate, std::string_view reason) {
+        try {
+            pos2gpu::write_replayed_plot_file(path.string(), replay, generate, 1, {}, {}, nullptr);
+        } catch (std::runtime_error const& e) {
+            return std::string_view(e.what()).find(reason) != std::string_view::npos && !std::filesystem::exists(path);
+        }
+        return false;
+    };
+    if (!rejected([](auto receive) { receive(0, 1, {}); }, "out-of-order")) return false;
+    if (!rejected([](auto receive) {
+            receive(0, 0, std::array<uint64_t, 2>{2, 1});
+        }, "invalid sorted")) return false;
+    if (!rejected([](auto receive) {
+            receive(0, 0, std::array<uint64_t, 1>{uint64_t{1} << 52});
+        }, "invalid sorted")) return false;
+    if (!rejected([](auto receive) {
+            receive(0, 0, std::array<uint64_t, 4>{0, 0, UINT32_MAX, uint64_t{1} << 40});
+        }, "incomplete")) return false;
+    {
+        pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+        if (!rejected([](auto receive) {
+                receive(0, 0, {});
+                pos2gpu::record_async_error("replay readback failed");
+            }, "replay readback failed")) return false;
+    }
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);
     // An inverted pair can fall inside a task or across a split. Reject
     // either before handing the input back to the next GPU member.

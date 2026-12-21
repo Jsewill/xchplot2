@@ -5,6 +5,7 @@
 #include "host/BatchOutputSlots.hpp"
 #include "host/BatchWorkerRates.hpp"
 #include "host/BatchGpuSelection.hpp"
+#include "host/BatchGpuReplay.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmMetadata.hpp"
@@ -1267,6 +1268,20 @@ resident::Plan batch_layout(int k, int strength, StreamingTier tier, uint64_t ro
     });
 }
 
+bool prefer_replay(int k, int strength, std::optional<StreamingTier> requested, uint64_t host, DeviceMemInfo const& mem)
+{
+    auto const margin = vram_safety_margin();
+    return resident::replay::prefer(k, strength, requested, host, mem.free_bytes, margin,
+        plot_runtime_options().drain_slots, [&](StreamingTier tier) {
+            auto const layout = batch_layout(k, strength, tier, mem.free_bytes, host);
+            if (!vram_fits(mem.free_bytes, layout.peak, margin)) return false;
+            auto input = tier_host_inputs(k, tier, strength, layout.workspace);
+            input.budget = host;
+            input.pending = 1;
+            return plan_host_ram_spill(input, /*allow_disk=*/false).meets_budget;
+        });
+}
+
 struct SpillDirectory {
     std::string path, error, mapping_error;
     uint64_t available = 0;
@@ -1403,17 +1418,17 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
         return true;
     };
 
-    // CPU workers claim from the same queue as GPUs. Each has its own table
-    // allocation and shares the compression pool with the other workers.
-    if (is_cpu_device(device_id)) {
+    // CPU and replay workers both finish a member before claiming another.
+    // A GPU already owns its reservation through the batch worker plan.
+    auto run_synchronous = [&](bool replaying) {
         BatchResult res;
-        res.pipeline = "cpu";  // no tier to pick; see WorkerTimeline::pipeline
+        res.pipeline = replaying ? "tiny-replay" : "cpu";
 
         // Pin before allocating tables or creating lanes so first-touch memory
         // and workers stay on the selected node. Restore the caller's mask on exit.
         ScopedThreadAffinity affinity_restore;
         auto const& worker = live.workers[worker_id].cpu_worker;
-        if (!worker.cpus.empty() && worker.cpus != current_thread_cpus()) {
+        if (!replaying && !worker.cpus.empty() && worker.cpus != current_thread_cpus()) {
             if (!pin_thread_to_cpus(worker.cpus)) {
                 std::fprintf(stderr, "%s could not pin to NUMA node %d — keeping the assigned lane limit\n",
                              log_prefix.c_str(), worker.node);
@@ -1436,7 +1451,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
         //    threads, which are the one thing that must NOT outrank them.
         //
         // So the test is "is there a GPU peer", not "is there a peer".
-        if (live.gpu_peer_present) {
+        if (!replaying && live.gpu_peer_present) {
             nice_current_thread(cpu_worker_nice_delta(), log_prefix.c_str());
         }
 
@@ -1473,7 +1488,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
             // A no-op when the governor is unset (the default) or the worker is
             // already within target. Parking here holds no memory, so it never
             // deadlocks the memory gate.
-            if (live.cpu_rate_gov &&
+            if (!replaying && live.cpu_rate_gov &&
                 !live.cpu_rate_gov->wait_active(worker_id, still_wanted)) {
                 break;  // the batch is over, or cancelled — this worker retires
             }
@@ -1489,7 +1504,9 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 }
             }
 
-            auto const [lanes, bytes] = live.cpu_gate->acquire(worker.lanes, log_prefix.c_str(), opts.quiet, still_wanted);
+            auto const [lanes, bytes] = replaying
+                ? std::pair<unsigned, uint64_t>{std::clamp(available_cpu_threads(), 1u, 16u), 0}
+                : live.cpu_gate->acquire(worker.lanes, log_prefix.c_str(), opts.quiet, still_wanted);
             CpuMemoryLease lease(live.cpu_gate.get(), bytes);
             if (!lanes) {
                 if (!still_wanted()) break;
@@ -1514,7 +1531,9 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                 if (skip_existing(i, res, t_start)) continue;
                 PlotStageTimes sample;
                 auto* stages = opts.measure_stages ? &sample : nullptr;
-                std::uint64_t const plot_bytes = run_one_plot_cpu(entries[i], opts, lanes, bytes, stages);
+                std::uint64_t const plot_bytes = replaying
+                    ? replay::plot(output_filename(entries[i]), entries[i], opts, lanes, stages)
+                    : run_one_plot_cpu(entries[i], opts, lanes, bytes, stages);
                 ++res.plots_written;
                 double const completion_offset = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - t_start).count();
@@ -1533,23 +1552,24 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
                             std::chrono::steady_clock::now() - t_start).count());
                 }
             } catch (std::exception const& ex) {
-                if (cancel_requested()) break;
+                auto const lost = replaying && batch_device_lost(ex);
+                if (cancel_requested() && !lost) break;
                 std::fprintf(stderr,
                     "%s plot %zu FAILED: %s\n",
                     log_prefix.c_str(), index, ex.what());
                 ++res.plots_failed;
                 live_fail(live, worker_id, progress_prefix, opts, t_start);
-                if (!opts.continue_on_error) {
-                    stop_claiming();
-                    break;
-                }
+                if (lost) res.lost_gpu_devices.insert(device_id);
+                if (!opts.continue_on_error) stop_claiming();
+                if (lost || !opts.continue_on_error) break;
             }
             if (cancel_requested()) break;
         }
         res.total_wall_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start).count();
         return res;
-    }
+    };
+    if (is_cpu_device(device_id)) return run_synchronous(false);
 
     if (device_id < 0) device_id = default_gpu_device();
     if (device_id < 0) throw std::runtime_error("No usable CUDA GPU found. Use --devices cpu for CPU plotting.");
@@ -1572,6 +1592,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     if (!available) throw std::runtime_error(log_prefix + " no host RAM available after reservations");
     uint64_t const budget = opts.has_max_host_ram ? std::min(opts.max_host_ram, available) : available;
     auto const requested = requested_streaming_tier(opts, device_id);
+    if (prefer_replay(k, strength, requested, budget, device))
+        return replay::run(vram, run_synchronous, strength, log_prefix, verbose);
     auto const margin = vram_safety_margin();
     std::unique_ptr<GpuBufferPool> pool_ptr;
     std::unique_ptr<NativeStreamingWorkspace> workspace;
@@ -2818,6 +2840,10 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
             bool const strict_minimum = opts.has_max_host_ram && !opts.max_host_ram;
             auto const host_cap = opts.has_max_host_ram ? opts.max_host_ram : UINT64_MAX;
+            if (prefer_replay(k, strength, requested, host_cap, mem)) {
+                host_floors[id] = replay::host_bytes;
+                return std::pair{mem.free_bytes, size_t(replay::device_bytes(strength))};
+            }
             std::string spill_problem;
             auto const fit = std::find_if(native_tiers.begin(), native_tiers.end(), [&](StreamingTier t) {
                 if (requested && *requested != t) return false;

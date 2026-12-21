@@ -766,19 +766,11 @@ size_t write_plot_file_parallel(
     return write_plot_file(filename, fragments, nullptr, 0, entry, threads, check, on_visible, stages, on_consumed);
 }
 
-size_t write_cpu_plot_file(
-    std::string const& filename, BatchEntry const& entry, unsigned threads, uint64_t ram_bytes,
-    std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+static size_t write_fragment_buckets(std::string const& filename, BatchEntry const& entry, unsigned threads,
+    cpu::FragmentBuckets& buckets, std::function<void()> const& check, PlotVisibleCallback const& on_visible,
+    PlotStageTimes* stages)
 {
-    // A failed GPU setup can retry on this thread. These fragments are
-    // generated from scratch, so keep the original queue's errors separate.
-    ScopedAsyncErrors cpu_errors(std::make_shared<AsyncErrorLog>());
-    validate_batch_entry(entry);
-    auto const params = PlotProofParams::create_raw(PlotId(entry.plot_id.data()), uint8_t(entry.k), uint8_t(entry.strength));
     using Clock = std::chrono::steady_clock;
-    auto const start = stages ? Clock::now() : Clock::time_point{};
-    auto buckets = cpu::generate_streaming(params, threads, ram_bytes, check);
-    if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
     unsigned const bits = entry.raw ? PlotFile::CHUNK_SPAN_RANGE_BITS : PlotGroupFile::PROOFS_PER_CHUNK_BITS;
     uint64_t const range = uint64_t{1} << (entry.k + bits);
     uint64_t const chunks = uint64_t{1} << (entry.k - bits);
@@ -794,6 +786,78 @@ size_t write_cpu_plot_file(
         return write_plot_file(filename, fragments, nullptr, 0, entry, threads, check, on_visible, stages);
     }
     return write_plot_file(filename, {}, &buckets, bins, entry, threads, check, on_visible, stages);
+}
+
+size_t write_cpu_plot_file(
+    std::string const& filename, BatchEntry const& entry, unsigned threads, uint64_t ram_bytes,
+    std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+{
+    // A failed GPU setup can retry on this thread. These fragments are
+    // generated from scratch, so keep the original queue's errors separate.
+    ScopedAsyncErrors cpu_errors(std::make_shared<AsyncErrorLog>());
+    validate_batch_entry(entry);
+    auto const params = PlotProofParams::create_raw(PlotId(entry.plot_id.data()), uint8_t(entry.k), uint8_t(entry.strength));
+    using Clock = std::chrono::steady_clock;
+    auto const start = stages ? Clock::now() : Clock::time_point{};
+    auto buckets = cpu::generate_streaming(params, threads, ram_bytes, check);
+    if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
+    return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
+}
+
+size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry,
+    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+{
+    validate_batch_entry(entry);
+    if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
+    auto layout = cpu::Layout::low_memory(threads);
+    auto const shift = 2 * layout.k - layout.bucket_bits;
+    auto const width = layout.buckets / replay::bands;
+    std::vector<cpu::detail::SortedRun> saved(replay::passes, cpu::detail::SortedRun(layout.buckets));
+    unsigned next = 0;
+    uint64_t retained = 0;
+    using Clock = std::chrono::steady_clock;
+    auto const start = stages ? Clock::now() : Clock::time_point{};
+    generate([&](unsigned pass, unsigned band, std::span<uint64_t const> values) {
+        if (check) check();
+        if (pass >= replay::passes || band >= replay::bands || pass * replay::bands + band != next)
+            throw std::runtime_error("out-of-order GPU replay band");
+        ++next;
+        if (!band) retained = layout.buckets * sizeof(cpu::detail::SortedBin);
+        if (values.empty()) return;
+        check_gpu_output();
+        if ((values.front() >> 52) != band || (values.back() >> 52) != band ||
+            !std::is_sorted(values.begin(), values.end()))
+            throw std::runtime_error("invalid sorted GPU replay band");
+        // Each band contains whole writer bins. Keep one allocation alive
+        // until the last of its bins has been consumed, as on CPU replay.
+        auto const align = layout.slab_bytes / sizeof(uint32_t);
+        auto const words = (values.size() + align - 1) / align * align;
+        retained += words * sizeof(uint32_t);
+        if (retained > replay::run_bytes) throw std::length_error("GPU replay run exceeds its RAM allowance");
+        std::shared_ptr<uint32_t[]> region = cpu::table_rows<uint32_t>(words, layout.pages);
+        std::vector<uint64_t> escapes;
+        auto const* row = values.data();
+        for (unsigned i = band * width; i < (band + 1) * width; ++i) {
+            auto const* end = std::lower_bound(row, values.data() + values.size(), uint64_t(i + 1) << shift);
+            if (row == end) continue;
+            auto& bin = saved[pass][i];
+            bin.count = uint32_t(end - row);
+            bin.words = {region, region.get() + (row - values.data())};
+            if (escapes.size() < bin.count) escapes.resize(bin.count);
+            auto const n = bin.encode(uint64_t(i) << shift, {row, end}, escapes.data());
+            retained += n * sizeof(uint64_t);
+            if (retained > replay::run_bytes) throw std::length_error("GPU replay deltas exceed their RAM allowance");
+            bin.wide.assign(escapes.begin(), escapes.begin() + n);
+            row = end;
+        }
+    });
+    check_gpu_output();
+    if (next != replay::passes * replay::bands) throw std::runtime_error("incomplete GPU replay output");
+    if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
+    constexpr auto budget = replay::host_bytes - replay::passes * replay::run_bytes - cpu::worker_overhead;
+    cpu::FragmentBuckets buckets(layout, std::make_unique<cpu::detail::Fragments>(layout), budget, std::move(saved));
+    return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
 }
 
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full, VerifyDevices const& devices)

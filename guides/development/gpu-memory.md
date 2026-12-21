@@ -155,6 +155,29 @@ small header used to hand over the result.
 See the [measurements with VRAM caps](../measurements/gpus.md#december-17-k28-plotting-with-less-memory)
 and [memory requirements](../hardware.md#memory-requirements).
 
+### Tiny replay
+
+The k28 batch worker can trade additional GPU work for a lower combined
+RAM and VRAM requirement. On NVIDIA it first checks whether an ordinary
+in-memory layout fits. Replay needs one output slot. An explicit choice
+of a different tier, multiple drain slots or the `min` spill policy
+preserves the requested behavior. [Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
+
+Each of four passes produces one quarter of the final matching work.
+The GPU rebuilds the first two tables, retaining only the two sections
+needed by that pass. It stores 32-bit X values on the device and packs
+two 28-bit X values into the same 56-bit slot for left inputs to the
+final match. A right band can be searched in halves because each half
+receives every left input. This preserves matches even when equal
+keys fall on opposite sides of the split.
+
+Each pass returns 16 sorted ranges. The host stores their differences
+in the [CPU replay format](cpu-memory.md), releases the matching table
+before retaining the last run, and merges the runs in bounded windows.
+The writer checks the order and range of incoming data before publication.
+The device allocation and the host-table lifetime are defined in
+[`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp).
+
 ### Regular layouts
 
 At k28, Minimal splits the matching and sorting work into smaller

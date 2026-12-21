@@ -18,6 +18,7 @@
 #include "host/PoolSizing.hpp"
 #include "host/ResidentSizing.hpp"
 #include "host/BandTransfer.hpp"
+#include "host/ReplayMatch.hpp"
 #include "host/TempFile.hpp"   // P1 host-RAM disk-offload
 #include "host/SpillCoverage.hpp"  // spill read guard — see header
 #include "host/SpillEngine.hpp"   // SpillEngine / SpillBuffer — see header
@@ -764,6 +765,22 @@ struct ResidentDevice {
         for (uint32_t i = 0; i < count; i += rows)
             finish(q.parallel_for(sycl::range<1>(std::min(rows, count - i)),
                                   [=](sycl::id<1> id) { fn(i + id[0]); }), operation);
+    }
+    template<class F>
+    void hash_rows(uint32_t count, F fn)
+    {
+        auto* tables = sycl_backend::aes_tables_device(q);
+        constexpr uint32_t group = 256;
+        finish(q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<uint32_t, 1> local{sycl::range<1>(4 * group), h};
+            h.parallel_for(sycl::nd_range<1>{sycl::range<1>{(count + group - 1) / group * group},
+                                            sycl::range<1>{group}}, [=](sycl::nd_item<1> item) {
+                for (unsigned i = item.get_local_linear_id(); i < 4 * group; i += group) local[i] = tables[i];
+                item.barrier(sycl::access::fence_space::local_space);
+                auto const i = item.get_global_linear_id();
+                if (i < count) fn(i, &local[0]);
+            });
+        }), "rebuilding match keys");
     }
     template<class Op>
     void scatter(uint32_t count, Op op)
@@ -4848,6 +4865,29 @@ t3_match_entry:
 }
 
 } // namespace (anon — streaming impl)
+
+uint64_t replay::device_bytes(int strength) { return resident::replay::peak(strength); }
+
+void replay::generate(GpuPipelineConfig const& cfg, Receive const& receive, std::function<void()> const& check)
+{
+    if (cfg.k != 28 || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
+    auto& q = sycl_backend::queue();
+    sycl_backend::set_twophase_budget(q, 0);
+    StreamingStats stats;
+    stats.cap = replay::device_bytes(cfg.strength);
+    stats.verbose = plot_runtime_options().gpu_trace;
+    auto const mem = query_device_memory();
+    if (!vram_fits(mem.free_bytes, stats.cap, vram_safety_margin()))
+        throw InsufficientVramError("Not enough free VRAM for k28 replay with the safety buffer");
+    resident::replay::Buffers buffers(cfg.strength,
+        [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
+    PipelinePhases phases{q, cfg.profile || plot_runtime_options().phase_timing};
+    ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+    resident::replay::generate(gpu, buffers, receive, check, [&](uint64_t n) { validate_t1_count(n, cfg.k, q); });
+    sycl_backend::finish_queue(q);
+    check_gpu_output("k28 replay");
+    phases.report();
+}
 
 uint64_t* streaming_alloc_pinned_uint64(size_t count)
 {

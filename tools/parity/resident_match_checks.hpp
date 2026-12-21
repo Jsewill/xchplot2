@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host/BandedMatch.hpp"
+#include "host/ReplayLayout.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -19,8 +20,69 @@ struct HostDispatch {
     }
 };
 
+void check_gpu_replay()
+{
+    using pos2gpu::StreamingTier;
+    namespace layout = pos2gpu::resident::replay;
+    constexpr auto host = pos2gpu::replay::host_bytes;
+    constexpr auto margin = uint64_t{256} << 20;
+    constexpr auto room = layout::peak(2) + margin;
+    static_assert(room <= (uint64_t{2} << 30));
+    auto const no = [](auto) { return false; };
+    auto const minimal = [](auto tier) { return tier == StreamingTier::Minimal; };
+    assert(layout::prefer(28, 2, {}, host, room, margin, 0, no));
+    assert(!layout::prefer(28, 2, {}, host, room, margin, 0, minimal));
+    assert(layout::prefer(28, 2, StreamingTier::Tiny, host, room, margin, 1, minimal));
+    assert(!layout::prefer(28, 2, StreamingTier::Compact, host, room, margin, 0, no));
+    assert(!layout::prefer(28, 2, {}, host, room - 1, margin, 0, no));
+    assert(!layout::prefer(28, 2, {}, host - 1, room, margin, 0, no));
+    assert(!layout::prefer(28, 2, {}, 0, room, margin, 0, no));
+    assert(!layout::prefer(28, 2, {}, host, room, margin, 2, no));
+    assert(!layout::prefer(22, 2, {}, host, room, margin, 0, no));
+
+    // A split right band must see every left bin exactly once per
+    // producer, including equal keys on either side of the split.
+    for (unsigned stage : {1, 2, 3}) {
+        layout::ProbeLayout plan(stage);
+        unsigned visits[4][layout::producers][4]{};
+        unsigned pages[16]{};
+        for (unsigned step = 0; step < plan.steps(); ++step) {
+            auto const bin = step / plan.pieces;
+            for (unsigned i = 0; i < plan.slices(); ++i) {
+                auto const page = plan.page_index(bin, step, i);
+                assert(page < 16 && ++pages[page] == 1);
+                for (unsigned r = plan.start(step); r < plan.start(step) + plan.runs(); ++r)
+                    for (unsigned j = 0; j < plan.pieces; ++j)
+                        ++visits[bin][r][i * plan.pieces + j];
+            }
+        }
+        for (auto const& band : visits)
+            for (auto const& run : band)
+                for (auto total : run) assert(total == 1);
+    }
+
+    // At peak all T1 rows and the first section of T2 coexist. One
+    // more allocation must fail. The next probe frees 32 slots for 28.
+    layout::SlotMap slots;
+    slots.start_pass();
+    layout::Runs rows{};
+    for (unsigned bin = 0; bin < 16; ++bin) slots.retire(rows, bin, 1);
+    for (auto& bin : rows.at)
+        for (auto& run : bin) run.first = slots.take();
+    for (unsigned i = layout::table_slots; i < layout::slots; ++i) slots.take();
+    try { slots.take(); assert(false); }
+    catch (std::logic_error const&) {}
+    slots.retire(rows, 0, 2, 0, 32);
+    for (unsigned i = 0; i < 28; ++i) slots.take();
+    assert(std::count(slots.used.begin(), slots.used.end(), false) == 4);
+    slots.start_pass();
+    slots.retire(rows, 0, 1);
+    assert(slots.take() == 0);
+}
+
 void check_resident_match()
 {
+    check_gpu_replay();
     using namespace pos2gpu;
     using namespace pos2gpu::resident;
     static_assert(staging_bytes(StreamingTier::Plain) == 0);

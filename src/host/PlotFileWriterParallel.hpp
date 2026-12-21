@@ -15,6 +15,7 @@
 #pragma once
 
 #include "host/PlotOutputTemp.hpp"
+#include "host/GpuReplay.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -87,6 +88,11 @@ std::vector<uint64_t> native_cpu_fragments(uint8_t const* plot_id, uint8_t k, ui
 size_t write_cpu_plot_file(std::string const& filename, BatchEntry const& entry, unsigned threads,
     uint64_t ram_bytes, std::function<void()> const& check, PlotVisibleCallback const& on_visible = {},
     PlotStageTimes* stages = nullptr);
+
+// Merge GPU replay passes through the same bounded chunk writer.
+size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry,
+    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages);
 
 // Run pos2-chip's CPU `Plotter` end-to-end and return the sorted T3
 // proof_fragment vector. Encapsulated here so other TUs don't need to

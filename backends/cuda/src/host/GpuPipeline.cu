@@ -15,7 +15,7 @@
 #include "host/GpuBufferPool.hpp"
 #include "host/PoolSizing.hpp"
 #include "host/ResidentSizing.hpp"
-#include "host/BandedMatch.hpp"
+#include "host/ReplayMatch.hpp"
 #include "host/HostMatchOffsets.hpp"
 #include "host/VramBudget.hpp"
 #include "host/NativeStreamingWorkspace.hpp"
@@ -312,7 +312,7 @@ constexpr uint64_t kStreamSafetyBytes = 128ULL << 20;
 //
 // Spare bytes above the tier's working set determine the pool's release
 // threshold. The allocator also checks reservations before and after allocating.
-inline uint64_t s_init_budget(StreamingStats& s, int k, int strength, StreamingTier tier, resident::Workspace packed)
+inline uint64_t s_init_budget(StreamingStats& s, int k, int strength, StreamingTier tier, uint64_t expected_peak)
 {
     size_t free_b = 0, total_b = 0;
     CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -327,7 +327,6 @@ inline uint64_t s_init_budget(StreamingStats& s, int k, int strength, StreamingT
     }
     uint64_t have = free_b + reusable;
     if (s.cap) have = std::min(have, uint64_t(s.cap));
-    auto const expected_peak = packed ? resident::device_bytes(tier, packed) : streaming_base_peak_bytes(k, tier, strength);
     uint64_t const buffer = vram_safety_margin();
     if (!vram_fits(have, expected_peak, buffer)) {
         auto const required = vram_peak_with_margin(expected_peak, buffer);
@@ -733,6 +732,16 @@ __global__ void scatter_rows(uint32_t count, Op op)
     if (i < count) op.store(i, bin, slots[bin] + index);
 }
 
+template<class F>
+__global__ void hash_replay_rows(uint32_t count, F fn)
+{
+    XCHPLOT2_AES_SMEM_DECL(tables);
+    XCHPLOT2_AES_SMEM_LOAD(tables);
+    __syncthreads();
+    auto const i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) fn(i, tables);
+}
+
 template<class Begin, class End>
 struct ResidentDevice {
     GpuPipelineConfig const& cfg;
@@ -788,6 +797,12 @@ struct ResidentDevice {
     {
         if (!n) return;
         apply_rows<<<(n + 255) / 256, 256, 0, stream>>>(n, fn);
+        CHECK(cudaGetLastError());
+    }
+    template<class F>
+    void hash_rows(uint32_t count, F fn)
+    {
+        hash_replay_rows<<<(count + 255) / 256, 256, 0, stream>>>(count, fn);
         CHECK(cudaGetLastError());
     }
     template<class Op>
@@ -1291,6 +1306,40 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 
 } // namespace
 
+uint64_t replay::device_bytes(int strength) { return resident::replay::peak(strength); }
+
+void replay::generate(GpuPipelineConfig const& cfg, Receive const& receive, std::function<void()> const& check)
+{
+    if (cfg.k != 28 || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
+    StreamingStats stats;
+    stats.cap = plot_runtime_options().max_vram;
+    stats.verbose = plot_runtime_options().gpu_trace;
+    s_init_budget(stats, cfg.k, cfg.strength, StreamingTier::Tiny, replay::device_bytes(cfg.strength));
+    resident::replay::Buffers buffers(cfg.strength,
+        [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
+    cudaStream_t stream = nullptr;
+    CudaTimingEvents timers;
+    auto start = [&](char const* label) {
+        stats.phase = label;
+        if (!cfg.profile) return -1;
+        CHECK(cudaEventRecord(timers.event(), stream));
+        return int(timers.events.size()) - 1;
+    };
+    auto finish = [&](int phase) {
+        if (phase < 0) return;
+        auto const end = timers.event();
+        CHECK(cudaEventRecord(end, stream));
+        CHECK(cudaEventSynchronize(end));
+        float ms;
+        CHECK(cudaEventElapsedTime(&ms, timers.events[phase], end));
+        std::fprintf(stderr, "[phase-timing] %s=%.1fms\n", stats.phase, ms);
+    };
+    ResidentDevice<decltype(start), decltype(finish)> gpu{cfg, stream, start, finish, buffers.counter,
+        buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+    resident::replay::generate(gpu, buffers, receive, check, [&](uint64_t n) { validate_t1_count(n, cfg.k); });
+    CHECK(cudaStreamSynchronize(stream));
+}
+
 GpuPipelineResult run_gpu_pipeline(GpuPipelineConfig const& cfg, GpuBufferPool& pool,
                                    int pinned_index, std::function<void()> const& acquire_pinned)
 {
@@ -1567,7 +1616,8 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     auto const packed = scratch.packed_workspace;
     if (packed && (cfg.k != 28 || staged || scratch.spill.any()))
         throw std::logic_error("packed k28 matching requires an unsplit, in-memory member");
-    auto const spare = s_init_budget(stats, cfg.k, cfg.strength, tier, packed);
+    auto const expected = packed ? resident::device_bytes(tier, packed) : streaming_base_peak_bytes(cfg.k, tier, cfg.strength);
+    auto const spare = s_init_budget(stats, cfg.k, cfg.strength, tier, expected);
     if (packed) {
         if (retry_grant) *retry_grant = 0;
         resident::Buffers buffers(tier, cfg.strength, packed, scratch.h_stage_meta,

@@ -1288,6 +1288,21 @@ struct SortedBin {
     uint32_t count = 0;
     uint64_t maximum = 0;
 
+    // The caller owns the temporary escape buffer and charges the final
+    // wide values to its budget before retaining them.
+    size_t encode(uint64_t previous, std::span<uint64_t const> values, uint64_t* escapes)
+    {
+        size_t n = 0;
+        maximum = values.back();
+        for (size_t j = 0; j < values.size(); ++j) {
+            const auto delta = values[j] - previous;
+            words[j] = uint32_t(std::min<uint64_t>(delta, UINT32_MAX));
+            if (delta >= UINT32_MAX) escapes[n++] = delta;
+            previous = values[j];
+        }
+        return n;
+    }
+
     void merge(uint64_t base, std::span<uint64_t> values) const
     {
         // The first count slots are vacant. Copying from the sorted tail

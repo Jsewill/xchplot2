@@ -304,17 +304,9 @@ inline size_t save_fragments(Layout const& layout, Work& work, Fragments const& 
         auto* data = scratch.get() + 2 * largest * lane;
         auto values = std::span<uint64_t>(data, saved.count);
         sort_fragments(rows, bin, values, data + largest, shift, work);
-        saved.maximum = values.back();
         // The second half of this lane's sort scratch is now free.
         auto* wide = data + largest;
-        size_t count = 0;
-        uint64_t previous = uint64_t(bin) << shift;
-        for (size_t j = 0; j < values.size(); ++j) {
-            const auto delta = values[j] - previous;
-            saved.words[j] = uint32_t(std::min<uint64_t>(delta, UINT32_MAX));
-            if (delta >= UINT32_MAX) wide[count++] = delta;
-            previous = values[j];
-        }
+        auto const count = saved.encode(uint64_t(bin) << shift, values, wide);
         if (!count) return;
         const auto added = count * sizeof(uint64_t);
         if (bytes.fetch_add(added, std::memory_order_relaxed) + added > allowance)

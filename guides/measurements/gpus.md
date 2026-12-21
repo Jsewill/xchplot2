@@ -4,6 +4,35 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 21 Tiny replay
+
+With **2 GiB each for host RAM and VRAM**, both builds selected
+[Tiny replay](../development/gpu-memory.md#tiny-replay) automatically.
+Repeating part of the GPU work cut peak process RAM by about **70%**
+and took about **four times as long** as ordinary Tiny. Leave more
+RAM available for speed when you can.
+
+| Build on Linux | Layout | Host budget | Seconds per plot | Peak process RAM | Sampled peak VRAM |
+|---|---|---:|---:|---:|---:|
+| Native CUDA | Tiny | 6 GiB | 3.05 | 6,562 MiB | 2,184 MiB |
+| Native CUDA | Tiny replay | 2 GiB | 11.58 | 1,925 MiB | 2,026 MiB |
+| SYCL | Tiny | 6 GiB | 3.20 | 6,601 MiB | 2,216 MiB |
+| SYCL | Tiny replay | 2 GiB | 13.36 | 2,002 MiB | 2,026 MiB |
+
+Each row covers ten k28 strength-2 plots on a shared RTX 4090 with
+one GPU worker, a 2 GiB VRAM budget, one output slot and no warmup.
+The 6 GiB runs requested `--tier tiny`. Times include compression
+and writing a separate file per plot. No run used disk scratch or swap.
+The RAM-backed output took another 0.934 GiB outside the process.
+`bench` removed each file before the next plot.
+
+The budgets guide workspace allocation. Process memory includes
+runtime overhead, which took ordinary Tiny over both budgets.
+RAM is peak resident memory. VRAM comes from per-process samples
+in `nvidia-smi`. Other applications can affect the device-wide readings
+used by `--check-vram on`. A physical 2 GiB card may have less usable
+memory than this test allowed. [Try one plot](../hardware.md#use-host-ram-and-disk-spill).
+
 ## December 20 Arc and Radeon
 
 Use **Auto** when plotting speed matters most. It selected Pool on

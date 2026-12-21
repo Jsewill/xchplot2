@@ -1,0 +1,26 @@
+// Diskless k28 fallback for a single GPU when the ordinary tables do not fit.
+// The GPU produces four sorted runs, each in sixteen disjoint key ranges.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <span>
+
+namespace pos2gpu {
+
+struct GpuPipelineConfig;
+
+namespace replay {
+
+constexpr uint64_t host_bytes = uint64_t{2} << 30;
+constexpr uint64_t run_bytes = uint64_t{274} << 20;
+constexpr unsigned passes = 4;
+constexpr unsigned bands = 16;
+using Receive = std::function<void(unsigned, unsigned, std::span<uint64_t const>)>;
+using Generate = std::function<void(Receive const&)>;
+
+uint64_t device_bytes(int strength);
+void generate(GpuPipelineConfig const& cfg, Receive const& receive, std::function<void()> const& check);
+
+} // namespace replay
+} // namespace pos2gpu
