@@ -14,6 +14,7 @@
 #include "host/CpuPlotMemory.hpp"
 #include "host/GroupFile.hpp"
 #include "host/PlotRuntimeOptions.hpp"
+#include "host/SortedBin.hpp"
 #include "gpu/AsyncErrorLog.hpp"
 
 #include <algorithm>
@@ -182,6 +183,51 @@ bool group_delta_boundaries(std::filesystem::path const& dir, pos2gpu::BatchEntr
     return false;
 }
 
+bool replay_merge()
+{
+    // Equal rows, the exact escape value and larger gaps can all
+    // cross the boundary between one replay contribution and the next.
+    constexpr uint64_t base = 15ull << 52;
+    constexpr uint64_t wide = base + UINT32_MAX;
+    std::array<uint64_t, 8> rows{base, wide, wide, 2 * wide - base + 1,
+                                 base, base + 1, wide, wide + 1};
+    pos2gpu::SortedBin run;
+    run.count = 4;
+    run.words = std::make_shared_for_overwrite<uint32_t[]>(run.count);
+    std::array<uint64_t, 4> escapes{};
+    auto const n = run.encode(base, std::span(rows).first(run.count), escapes.data());
+    if (n != 2) return false;
+    run.wide.assign(escapes.begin(), escapes.begin() + n);
+    auto expected = rows;
+    std::sort(expected.begin(), expected.end());
+    run.merge(base, rows);
+    return rows == expected;
+}
+
+bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
+{
+    // Small, encodable rows in each raw chunk exercise every boundary
+    // and the offset prefix without allocating a full k28 member.
+    std::vector<uint64_t> rows;
+    for (uint64_t chunk = 0; chunk < 4096; ++chunk)
+        for (unsigned i = 0; i < 64; ++i)
+            rows.push_back((chunk << 44) + (uint64_t(i) << 27) + i);
+    entry.out_name = "whole.plot2";
+    auto const whole = (dir / entry.out_name).string();
+    pos2gpu::write_plot_file_parallel(whole, rows, entry, 2);
+    entry.out_name = "windows.plot2";
+    auto const path = (dir / entry.out_name).string();
+    pos2gpu::PlotStageTimes stages;
+    pos2gpu::write_windowed_plot_file(path, entry, [&](auto receive) {
+        auto const width = rows.size() / pos2gpu::replay::bands;
+        for (unsigned i = 0; i < pos2gpu::replay::bands; ++i)
+            receive(0, i, std::span(rows).subspan(i * width, width));
+    }, 2, {}, {}, &stages);
+    std::ifstream a(whole, std::ios::binary), b(path, std::ios::binary);
+    using It = std::istreambuf_iterator<char>;
+    return a && b && stages.generation > 0 && stages.sort == 0 && std::equal(It(a), It{}, It(b), It{});
+}
+
 bool file_safety(bool raw)
 {
     auto dir = std::filesystem::temp_directory_path();
@@ -209,31 +255,44 @@ bool file_safety(bool raw)
     // reach the writer, even after accepting valid runs.
     auto replay = entry;
     replay.k = 28;
-    auto rejected = [&](pos2gpu::replay::Generate generate, std::string_view reason) {
+    auto rejected = [&](pos2gpu::replay::Generate generate, std::string_view reason, bool windowed = false) {
         try {
-            pos2gpu::write_replayed_plot_file(path.string(), replay, generate, 1, {}, {}, nullptr);
+            auto writer = windowed ? pos2gpu::write_windowed_plot_file : pos2gpu::write_replayed_plot_file;
+            writer(path.string(), replay, generate, 1, {}, {}, nullptr);
         } catch (std::runtime_error const& e) {
             return std::string_view(e.what()).find(reason) != std::string_view::npos && !std::filesystem::exists(path);
         }
         return false;
     };
-    if (!rejected([](auto receive) { receive(0, 1, {}); }, "out-of-order")) return false;
-    if (!rejected([](auto receive) {
-            receive(0, 0, std::array<uint64_t, 2>{2, 1});
-        }, "invalid sorted")) return false;
-    if (!rejected([](auto receive) {
-            receive(0, 0, std::array<uint64_t, 1>{uint64_t{1} << 52});
-        }, "invalid sorted")) return false;
     if (!rejected([](auto receive) {
             receive(0, 0, std::array<uint64_t, 4>{0, 0, UINT32_MAX, uint64_t{1} << 40});
         }, "incomplete")) return false;
-    {
-        pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+    for (bool windowed : {false, true}) {
+        if (!rejected([](auto receive) { receive(0, 1, {}); }, "out-of-order", windowed)) return false;
         if (!rejected([](auto receive) {
-                receive(0, 0, {});
+                receive(0, 0, std::array<uint64_t, 2>{2, 1});
+            }, "invalid sorted", windowed)) return false;
+        if (!rejected([](auto receive) {
+                receive(0, 0, std::array<uint64_t, 1>{uint64_t{1} << 52});
+            }, "invalid sorted", windowed)) return false;
+        std::array<uint64_t, 64> first{};
+        for (size_t i = 0; i < first.size(); ++i) first[i] = i + 1;
+        if (!rejected([&](auto receive) { receive(0, 0, first); }, "incomplete", windowed)) return false;
+        if (!rejected([&](auto receive) {
+                receive(0, 0, first);
+                receive(0, 0, first);
+            }, "out-of-order", windowed)) return false;
+        if (!rejected([&](auto receive) {
+                receive(0, 0, first);
+                throw std::runtime_error("cancelled replay");
+            }, "cancelled replay", windowed)) return false;
+        pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
+        if (!rejected([&](auto receive) {
+                receive(0, 0, first);
                 pos2gpu::record_async_error("replay readback failed");
-            }, "replay readback failed")) return false;
+            }, "replay readback failed", windowed)) return false;
     }
+    if (raw && !raw_windows(dir, replay)) return false;
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);
     // An inverted pair can fall inside a task or across a split. Reject
     // either before handing the input back to the next GPU member.
@@ -444,7 +503,7 @@ bool file_safety(bool raw)
 
 int main()
 {
-    bool all_ok = true;
+    bool all_ok = replay_merge();
     auto id = derive_group_id(123);
     try {
         (void)pos2gpu::cpu::Layout(28, 2).peak_bytes(18);

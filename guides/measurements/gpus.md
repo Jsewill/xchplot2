@@ -10,6 +10,45 @@ Use [Tiny replay](../development/gpu-memory.md#tiny-replay) when both
 host RAM and VRAM are scarce. If you have RAM to spare, ordinary Tiny
 is faster. Both layouts can run without disk scratch.
 
+### With 1 GiB each for RAM and VRAM
+
+Use this experimental setting only if the faster layouts will not fit.
+On native CUDA, halving both budgets made the same plot take **44 times
+as long**. Almost all that time went into rebuilding and matching rows.
+
+Each row is a separate Linux development run on an RTX 4090. `batch`
+timed one k28 strength-2 member through publication, with no warmup,
+disk scratch or swap. All three files matched the CPU reference byte
+for byte and passed full-proof verification over 100 challenges each.
+
+| Build | Budget per memory type | Seconds per plot | Peak process RAM | Sampled peak VRAM |
+|---|---:|---:|---:|---:|
+| Native CUDA | 1 GiB | 599.44 | 895 MiB | 992 MiB |
+| SYCL | 1 GiB | 672.05 | 1,007 MiB | 992 MiB |
+| Native CUDA | 2 GiB | 13.49 | 1,887 MiB | 2,026 MiB |
+
+A separate **strength-3** run with 1 GiB each took **799.54 seconds**
+on native CUDA at 895 MiB RAM and 992 MiB VRAM. It also matched its
+CPU reference and passed the same proof check.
+
+RAM is the process’s resident high-water mark rounded up to whole MiB.
+VRAM is the highest per-process sample from `nvidia-smi`. The SYCL
+strength-2 and CUDA strength-3 runs also reported larger changes in
+free memory across the shared GPU. The finished file occupied another
+0.934 GiB on the RAM drive. These measurements establish a plotting
+budget on this machine. A physical 1 GiB card still needs space for
+its driver and display.
+
+In a separate native CUDA `bench` run at strength 2, the first pass
+took **504.55 s/plot** with 1 GiB each. The additional `--compute-only`
+pass brought the total to 1,007.94 seconds for two plots in one process.
+Peak memory across both passes was 898 MiB RAM and 992 MiB VRAM.
+Both passes wrote to RAM. Use the fixed-input `batch` runs above to
+compare files.
+
+[Try one plot](../hardware.md#use-host-ram-and-disk-spill) ·
+[Repeat the file comparison](../development/ci.md#reproduce-a-1-gib-gpu-plot)
+
 ### With 2 GiB each for RAM and VRAM
 
 These Linux development builds selected Tiny replay automatically.

@@ -89,6 +89,12 @@ size_t write_cpu_plot_file(std::string const& filename, BatchEntry const& entry,
     uint64_t ram_bytes, std::function<void()> const& check, PlotVisibleCallback const& on_visible = {},
     PlotStageTimes* stages = nullptr);
 
+// A complete sorted range can be compressed as soon as the device
+// returns it. The same publication barrier covers all of the ranges.
+size_t write_windowed_plot_file(std::string const& filename, BatchEntry const& entry,
+    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages);
+
 // Merge GPU replay passes through the same bounded chunk writer.
 size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry,
     replay::Generate const& generate, unsigned threads, std::function<void()> const& check,

@@ -18,7 +18,7 @@
 #include "host/PoolSizing.hpp"
 #include "host/ResidentSizing.hpp"
 #include "host/BandTransfer.hpp"
-#include "host/ReplayMatch.hpp"
+#include "host/ReplayWindow.hpp"
 #include "host/TempFile.hpp"   // P1 host-RAM disk-offload
 #include "host/SpillCoverage.hpp"  // spill read guard — see header
 #include "host/SpillEngine.hpp"   // SpillEngine / SpillBuffer — see header
@@ -800,7 +800,8 @@ struct ResidentDevice {
                     bin = op.bin(i);
                     sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                      sycl::access::address_space::local_space> next(slots[bin]);
-                    index = next.fetch_add(1);
+                    if constexpr (requires { op.weight(i); }) index = next.fetch_add(op.weight(i));
+                    else index = next.fetch_add(1);
                 }
                 item.barrier(sycl::access::fence_space::local_space);
                 if (lane < 16) {
@@ -831,14 +832,15 @@ struct ResidentDevice {
                                 counter, scratch, &space, q);
     }
     uint64_t first_range(uint64_t* src, uint64_t n, uint64_t* meta, uint32_t* mi, uint32_t cap,
-                         uint32_t bucket, uint32_t width = 1, std::span<uint32_t const> left_xs = {})
+                         uint32_t bucket, uint32_t width = 1, std::span<uint32_t const> left_xs = {},
+                         bool reuse_targets = false)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
         p.left_rows = uint32_t(left_xs.size());
         p.fine_bits = 0;
         zero(counter, sizeof(*counter));
         launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), n,
-                              meta, mi, counter, cap, scratch, bucket, bucket + width, q, targets(), left_xs.data());
+                              meta, mi, counter, cap, scratch, bucket, bucket + width, q, targets(), left_xs.data(), reuse_targets);
         return read_match_count(q, counter, "T1 match count");
     }
     void xs(uint64_t* b, uint64_t* a, uint32_t cap)
@@ -4875,7 +4877,7 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
     ActiveGpuOutput active(sycl_backend::backend_name(device.get_backend()));
     sycl_backend::set_twophase_budget(worker, 0);
     StreamingStats stats;
-    stats.cap = resident::replay::peak(cfg.strength, plan.device_slots);
+    stats.cap = resident::replay::peak(cfg.strength, plan);
     stats.verbose = plot_runtime_options().gpu_trace;
     auto const mem = query_device_memory();
     if (!vram_fits(mem.free_bytes, stats.cap, vram_safety_margin()))
@@ -4898,7 +4900,9 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
         auto* window = s_malloc_host<uint64_t>(stats, resident::run_window_bytes, "h_replay_transfer", q);
         gpu.transfer = {window, &stats.sizes, nullptr};
     }
-    resident::replay::generate(gpu, buffers, receive, check, [&](uint64_t n) { validate_t1_count(n, cfg.k, q); });
+    auto const validate = [&](uint64_t n) { validate_t1_count(n, cfg.k, q); };
+    if (plan.windowed) resident::replay::window::generate(gpu, buffers, receive, check, validate);
+    else resident::replay::generate(gpu, buffers, receive, check, validate);
     sycl_backend::finish_queue(q);
     ordered.reset(); // Queue destruction can deliver asynchronous errors.
     check_gpu_output("k28 replay");

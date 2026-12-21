@@ -137,7 +137,7 @@ cudaError_t launch_t1_match_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream, uint32_t const* d_left_xs)
+    cudaStream_t stream, uint32_t const* d_left_xs, bool reuse_targets)
 {
     if (!plot_id_bytes || !d_sorted_xs || !d_out_meta || !d_out_mi || !d_out_count ||
         bucket_begin >= bucket_end || (d_left_xs && bucket_end - bucket_begin != 1)) return cudaErrorInvalidValue;
@@ -157,7 +157,7 @@ cudaError_t launch_t1_match_range(
             };
             if (d_left_xs) launch.template operator()<true>();
             else launch.template operator()<false>();
-        });
+        }, reuse_targets);
 }
 
 cudaError_t launch_t1_match(

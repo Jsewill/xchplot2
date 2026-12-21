@@ -47,8 +47,8 @@
 
 namespace pos2gpu {
 
-// The ordinary CPU producer writes its own file. A GPU can generate the
-// next member while its dedicated consumer finishes the preceding one.
+// CPU and replay workers write their own files. A GPU with a dedicated
+// consumer can generate the next member during the previous write.
 struct PlotStageTimes {
     double generation = 0, sort = 0, compression = 0, publication = 0, slot_wait = 0, transfer_wait = 0;
     double writer() const { return sort + compression + publication; }
@@ -69,9 +69,8 @@ struct WorkerTimeline {
     // completion is the epoch and init is excluded by construction.
     double work_start_seconds = 0.0;
     std::vector<double> completion_seconds;  // ascending, one per finished plot
-    // Which pipeline this worker actually ran: "pool", a streaming tier name
-    // ("plain" / "compact" / "minimal" / "tiny" / "pinned"), or "cpu". Empty
-    // when a strategy did not record one.
+    // The recorded pipeline can be a pool ("pool" or "pooled"), a streaming
+    // tier, a replay layout or "cpu". Empty when a strategy did not record one.
     //
     // This exists so a caller that runs two passes can tell whether it compared
     // like with like. The tier is chosen per worker from free VRAM at the
@@ -81,7 +80,26 @@ struct WorkerTimeline {
     // bench's --compute-only A/B is exactly that shape.
     std::string pipeline;
     std::vector<PlotStageTimes> stages = {};  // Same order as completion_seconds when requested.
+
+    bool replays() const { return pipeline == "tiny-replay" || pipeline == "tiny-windowed"; }
+    bool synchronous() const { return pipeline == "cpu" || replays(); }
 };
+
+// Repeat a uniform streaming tier for the RAM pass. Both replay layouts
+// select Tiny with the same memory limits. Compare the actual layouts
+// afterwards in case a device's available memory changed between passes.
+inline std::string bench_repeat_tier(std::vector<WorkerTimeline> const& workers)
+{
+    std::string tier;
+    for (auto const& w : workers) {
+        if (w.pipeline == "cpu") continue;
+        if (w.pipeline.empty() || w.pipeline == "pool" || w.pipeline == "pooled") return {};
+        auto const name = w.replays() ? "tiny" : std::string_view(w.pipeline);
+        if (!tier.empty() && tier != name) return {};
+        tier = name;
+    }
+    return tier;
+}
 
 inline bool matching_bench_pipelines(std::vector<WorkerTimeline> const& first,
                                      std::vector<WorkerTimeline> const& second)
@@ -266,7 +284,7 @@ inline BenchStats compute_bench_stats(
             double const count = static_cast<double>(kept.size());
             s.stages = {mean.generation / count, mean.sort / count, mean.compression / count,
                         mean.publication / count, mean.slot_wait / count, mean.transfer_wait / count};
-            s.service_floor = s.stages.seconds_per_plot(w.pipeline == "cpu");
+            s.service_floor = s.stages.seconds_per_plot(w.synchronous());
         }
         double const window = kept.back() - epoch;
         s.s_per_plot = window / static_cast<double>(kept.size());
@@ -323,7 +341,7 @@ inline BenchStats compute_bench_stats(
             for (std::size_t i = 0; i < workers.size(); ++i) {
                 auto t = out.workers[i].stages;
                 if (stage) t.*stage *= .5;
-                rate += 1.0 / t.seconds_per_plot(workers[i].pipeline == "cpu");
+                rate += 1.0 / t.seconds_per_plot(workers[i].synchronous());
             }
             return 1.0 / rate;
         };

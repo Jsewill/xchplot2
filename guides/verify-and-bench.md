@@ -65,11 +65,15 @@ time. The **writer** total includes sorting the exported fragments,
 compressing them and publishing the file. Publication includes buffered
 writes and waiting for the filesystem to make the file durable.
 
-A CPU worker generates and writes each plot in sequence. A GPU can generate
-the next plot while its writer finishes the previous one. For example,
-with 2 seconds of generation and 3 seconds of writing, full overlap would
-give about 3 seconds per plot. If the writer takes longer and the GPU waits
-for an output slot, try a faster destination before adding another GPU.
+A CPU worker or a GPU using [Tiny replay](hardware.md#use-host-ram-and-disk-spill)
+finishes writing each plot before starting the next. Look for `sequential`
+in the report. With 2 seconds of generation and 3 seconds of writing,
+that takes about 5 seconds per plot.
+
+A GPU with a separate writer can start generating the next plot while
+the previous one finishes. Full overlap in the same example gives about
+3 seconds per plot. If the writer takes longer and the GPU waits for an
+output slot, try a faster destination before adding another GPU.
 
 **Writer waiting for transfer** measures how long the writer had to wait
 for the GPU's output after taking a job. A zero can mean the transfer
@@ -88,8 +92,8 @@ report show how much faster the machine could plot if one stage ran at
 twice its current speed. Compare each number with the estimated baseline
 on the preceding line. For example, if doubling publication speed leaves
 the estimate unchanged, a faster output drive alone is unlikely to help.
-The calculation adds the workers' rates, assumes full overlap on each GPU
-and holds all other stage times constant. Look for
+The calculation adds the workers' rates, assumes full overlap only for
+workers with a separate writer and holds all other stage times constant. Look for
 `modeled_seconds_per_plot` in the JSON output. Use the measured rate
 for planning.
 

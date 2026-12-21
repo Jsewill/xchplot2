@@ -376,6 +376,20 @@ on automatic or choose `--tier tiny`. The group builder and distributed
 workers have separate memory requirements. A numeric RAM limit still
 allows spill on other layouts.
 
+**If you only have 1 GiB of each for plotting**, try the experimental
+k28 path in a development build after 0.17.0. It can take several minutes
+per member. Use a writable directory with room for the finished plot.
+On a RAM drive, the output needs about 0.94 GiB of additional system RAM.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 1GiB --max-vram 1GiB --no-auto-spill -o . -v
+```
+
+Keep `--no-auto-spill` with the numeric host limit to opt in. Check for
+`k28 Tiny replay` and `no spill` before starting a longer job. The plotter
+reports progress as it compresses each range. If you can spare 2 GiB
+of each, use the faster example above.
+
 **Packed k28 layouts.** At the lowest VRAM settings above, a single
 strength-2 worker with one output slot completed k28 plots with a **4 GiB
 host RAM limit on Minimal** and **6 GiB on Tiny**. Leave extra RAM for
@@ -464,8 +478,9 @@ publication and scratch times.
 
 Use `--drain-slots N` to fix the depth. To keep the batch in RAM, omit
 `--max-host-ram` and pass `--no-auto-spill`. An explicit host RAM limit
-allows eligible tables to use scratch. If scratch is unavailable, the
-plotter uses a ring that fits in RAM when one is available.
+allows eligible tables to use scratch outside Tiny replay. If scratch
+is unavailable, the plotter uses a ring that fits in RAM when one is
+available.
 GPU workers sharing one temp directory divide its available
 space, giving priority to plots that need disk to fit their RAM grant.
 If the preferred split would exclude a GPU, another worker can spill a

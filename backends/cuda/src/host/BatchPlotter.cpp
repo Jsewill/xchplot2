@@ -1268,7 +1268,8 @@ resident::Plan batch_layout(int k, int strength, StreamingTier tier, uint64_t ro
     });
 }
 
-replay::Plan prefer_replay(int k, int strength, std::optional<StreamingTier> requested, uint64_t host, DeviceMemInfo const& mem)
+replay::Plan prefer_replay(BatchOptions const& opts, int k, int strength, std::optional<StreamingTier> requested,
+                           uint64_t host, DeviceMemInfo const& mem)
 {
     auto const margin = vram_safety_margin();
     return resident::replay::prefer(k, strength, requested, host, mem.free_bytes, margin,
@@ -1279,7 +1280,7 @@ replay::Plan prefer_replay(int k, int strength, std::optional<StreamingTier> req
             input.budget = host;
             input.pending = 1;
             return plan_host_ram_spill(input, /*allow_disk=*/false).meets_budget;
-        });
+        }, false, opts.has_max_host_ram && !opts.auto_host_ram_spill);
 }
 
 struct SpillDirectory {
@@ -1422,7 +1423,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     // A GPU already owns its reservation through the batch worker plan.
     auto run_synchronous = [&](replay::Plan replaying) {
         BatchResult res;
-        res.pipeline = replaying ? "tiny-replay" : "cpu";
+        res.pipeline = replaying ? replaying.pipeline() : "cpu";
 
         // Pin before allocating tables or creating lanes so first-touch memory
         // and workers stay on the selected node. Restore the caller's mask on exit.
@@ -1592,8 +1593,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     if (!available) throw std::runtime_error(log_prefix + " no host RAM available after reservations");
     uint64_t const budget = opts.has_max_host_ram ? std::min(opts.max_host_ram, available) : available;
     auto const requested = requested_streaming_tier(opts, device_id);
-    if (auto plan = prefer_replay(k, strength, requested, budget, device))
-        return replay::run(vram, run_synchronous, plan, strength, log_prefix, verbose);
+    if (auto plan = prefer_replay(opts, k, strength, requested, budget, device))
+        return replay::run(vram, run_synchronous, plan, strength, log_prefix, opts);
     auto const margin = vram_safety_margin();
     std::unique_ptr<GpuBufferPool> pool_ptr;
     std::unique_ptr<NativeStreamingWorkspace> workspace;
@@ -2840,9 +2841,9 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
             bool const pool_fits = !requested && vram_fits(mem.free_bytes, pool_bytes, vram_safety_margin());
             bool const strict_minimum = opts.has_max_host_ram && !opts.max_host_ram;
             auto const host_cap = opts.has_max_host_ram ? opts.max_host_ram : UINT64_MAX;
-            if (auto plan = prefer_replay(k, strength, requested, host_cap, mem)) {
-                host_floors[id] = replay::host_bytes;
-                return std::pair{mem.free_bytes, resident::replay::peak(strength, plan.device_slots)};
+            if (auto plan = prefer_replay(opts, k, strength, requested, host_cap, mem)) {
+                host_floors[id] = plan.host_budget();
+                return std::pair{mem.free_bytes, resident::replay::peak(strength, plan)};
             }
             std::string spill_problem;
             auto const fit = std::find_if(native_tiers.begin(), native_tiers.end(), [&](StreamingTier t) {

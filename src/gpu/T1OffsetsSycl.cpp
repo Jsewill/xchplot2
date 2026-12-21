@@ -111,7 +111,7 @@ void launch_t1_match_all_buckets(
     uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs)
+    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets)
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
@@ -173,7 +173,7 @@ void launch_t1_match_all_buckets(
 
             sycl::nd_range<2> grid{sycl::range<2>{count, size_t{groups} * threads}, sycl::range<2>{1, threads}};
             submit_match_candidates<uint32_t, Replicated>(h, grid, compact, d_aes_tables, find_candidates, emit);
-        });
+        }, reuse_targets);
     };
     if (d_left_xs) launch.template operator()<true>();
     else launch.template operator()<false>();

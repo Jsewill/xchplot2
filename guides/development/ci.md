@@ -417,4 +417,25 @@ Use `correctness` on a shared desktop. Reserve strict `vram` and `physical`
 qualification for isolated GPUs; retrying until a shared-device counter passes
 does not establish memory attribution.
 
+### Reproduce a 1 GiB GPU plot
+
+The experimental 1 GiB replay check takes several minutes per member.
+To run it separately on Linux, use Bash in an empty, writable directory
+on a RAM drive with at least 2 GiB free. This uses the same k28 input
+and expected bytes as the [Apple Silicon check](../../scripts/test/apple-silicon.sh).
+
+```bash
+group=$(printf 'ab%.0s' {1..32})
+memo=$(printf '00%.0s' {1..112})
+printf '28 2 0 0 gplot-v2 %s %s . result.gplot\n' "$group" "$memo" > member.tsv
+xchplot2 batch member.tsv --compute off -d gpu0 --max-host-ram 1GiB --max-vram 1GiB --no-auto-spill --config /dev/null -v
+echo 'b9f895c47bd29855f47ec5d6668dfa035f5eefbb138fbe06cc089c86a42a1336  result.gplot' | sha256sum -c -
+xchplot2 verify result.gplot --full --trials 100 -d cpu --config /dev/null
+```
+
+Check for `no spill`, all 16 compressed ranges, a matching checksum and
+successful proof validation. Remove the test directory when finished.
+Measure the plotting process separately from verification. The finished
+file on the RAM drive also occupies about 0.934 GiB outside the process.
+
 [Contributor guide](../../CONTRIBUTING.md) · [Release packaging](releases.md)

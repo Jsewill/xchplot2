@@ -34,8 +34,30 @@ void check_gpu_replay()
     assert(!layout::prefer(28, 2, {}, host, room, margin, 0, minimal));
     assert(layout::prefer(28, 2, StreamingTier::Tiny, host, room, margin, 1, minimal));
     assert(!layout::prefer(28, 2, StreamingTier::Compact, host, room, margin, 0, no));
+    // Below the 2 GiB grant, a smaller worker produces complete
+    // output bands. Both boundaries include the same driver reserve.
+    constexpr auto budget = pos2gpu::replay::window_host_bytes;
+    assert(!layout::prefer(28, 2, {}, budget, budget, margin, 0, no));
     assert(!layout::prefer(28, 2, {}, host, room - 1, margin, 0, no));
     assert(!layout::prefer(28, 2, {}, host - 1, room, margin, 0, no));
+    auto windowed = [&](uint64_t ram, uint64_t vram) {
+        return layout::prefer(28, 2, {}, ram, vram, margin, 0, no, false, true);
+    };
+    auto const tiled = windowed(budget, budget);
+    assert(tiled && tiled.windowed && tiled.host_budget() == budget);
+    auto const minimum = layout::peak(2, tiled) + margin;
+    assert(minimum <= budget);
+    assert(windowed(budget, minimum).windowed);
+    assert(!windowed(budget, minimum - 1));
+    assert(!windowed(budget - 1, room));
+    assert(windowed(host, room - 1).windowed);
+    assert(windowed(host - 1, room).windowed);
+    assert(!windowed(host, room).windowed);
+    assert(!layout::prefer(28, 2, {}, budget, budget, margin, 0, minimal, false, true));
+    assert(!layout::prefer(28, 2, StreamingTier::Plain, budget, budget, margin, 0, no, false, true));
+    assert(!layout::prefer(28, 2, {}, budget, budget, margin, 2, no, false, true));
+    auto const tiny = layout::prefer(28, 2, StreamingTier::Tiny, budget, budget, margin, 1, no, true, true);
+    assert(tiny.windowed && tiny.stage_host);
     assert(!layout::prefer(28, 2, {}, 0, room, margin, 0, no));
     assert(!layout::prefer(28, 2, {}, host, room, margin, 2, no));
     assert(!layout::prefer(22, 2, {}, host, room, margin, 0, no));

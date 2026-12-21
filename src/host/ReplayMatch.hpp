@@ -37,6 +37,7 @@ struct Buffers {
     void* index = nullptr;
     uint32_t* work = nullptr;
     Word* rows = nullptr;
+    uint32_t* membership = nullptr;
     size_t index_size;
     pos2gpu::replay::Plan plan;
 
@@ -48,6 +49,7 @@ struct Buffers {
         allocate(counts, counts_bytes, "d_replay_counts");
         allocate(index, index_size, "d_replay_index");
         allocate(work, arena, "d_replay_arena");
+        if (plan.windowed) allocate(membership, window::membership, "d_replay_membership");
         allocate(rows, plan.device_slots * slot_bytes, "d_replay_rows");
     }
 };

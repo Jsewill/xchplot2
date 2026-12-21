@@ -19,6 +19,10 @@ Tiny replay averaged **11.50 s/plot on native CUDA** and **13.20 s/plot
 on SYCL** on a shared RTX 4090. Each Linux development build wrote ten
 plots without disk scratch. [Compare all four GPUs and the cost of replay](guides/measurements/gpus.md#december-21-tiny-replay).
 
+With **1 GiB of each**, the experimental layout took **9m 59s on native
+CUDA** and **11m 12s on SYCL** for one verified plot on the RTX 4090.
+Use the 2 GiB setting when possible. [See peak memory and the single-plot comparison](guides/measurements/gpus.md#with-1-gib-each-for-ram-and-vram).
+
 ### December 20, 2026
 
 On Linux SYCL development builds after 0.17.0, Auto averaged

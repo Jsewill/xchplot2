@@ -140,6 +140,13 @@ int main()
         all_ok = check(busy.model.baseline == 2 && busy.model.generation == 1 &&
                        busy.model.publication == 2 && busy.model.compression == 2,
                        "a faster writer cannot speed up a generation-bound GPU") && all_ok;
+        for (auto pipeline : {"tiny-replay", "tiny-windowed"}) {
+            single.pipeline = pipeline;
+            auto const serial = pos2gpu::compute_bench_stats({single}, 1);
+            all_ok = check(serial.workers[0].service_floor == 3 && serial.model.baseline == 3 &&
+                           serial.model.generation == 2 && serial.model.publication == 2.625,
+                           "replay includes its own writer in the service time") && all_ok;
+        }
         auto invalid = gpu;
         invalid.stages[1].sort = -.1;
         auto const missing = pos2gpu::compute_bench_stats({invalid, cpu}, 1);
@@ -165,6 +172,18 @@ int main()
         all_ok &= check(!matching_bench_pipelines({cpu, gpu}, {cpu}), "missing worker");
         all_ok &= check(!matching_bench_pipelines({gpu}, {compact}), "changed GPU pipeline");
         all_ok &= check(!matching_bench_pipelines({unknown}, {unknown}), "unrecorded pipeline");
+        using pos2gpu::bench_repeat_tier;
+        all_ok &= check(bench_repeat_tier({compact, cpu}) == "compact" &&
+                        bench_repeat_tier({gpu}).empty() && bench_repeat_tier({unknown, compact}).empty(),
+                        "the second pass can only pin a known streaming tier");
+        gpu.pipeline = "pooled";
+        all_ok &= check(bench_repeat_tier({gpu}).empty(), "native CUDA pool has no streaming tier");
+        auto replay = gpu;
+        replay.pipeline = "tiny-replay";
+        gpu.pipeline = "tiny-windowed";
+        all_ok &= check(bench_repeat_tier({cpu, replay, gpu}) == "tiny" &&
+                        bench_repeat_tier({gpu, compact}).empty() && !matching_bench_pipelines({gpu}, {replay}),
+                        "replay shares a tier but the measured layouts must still agree");
     }
 
     // ---------------------------------------------------------------------

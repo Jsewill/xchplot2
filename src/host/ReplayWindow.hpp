@@ -1,0 +1,511 @@
+// Rebuild only the rows needed by the next output window. All
+// matches use the ordinary exact GPU index. The partition is by source
+// edge, never by the position of a row in an unordered scatter.
+#pragma once
+
+#include "host/ReplayMatch.hpp"
+#include "host/SortedBin.hpp"
+
+#include <bit>
+
+namespace pos2gpu::resident::replay::window {
+
+// Four bit planes describe which X values belong to each band. A word
+// describes 32 X values, spaced one plane-width apart for coalesced reads.
+constexpr unsigned xs_count = 1u << 28;
+constexpr unsigned words = xs_count / 32;
+constexpr unsigned tile = 1u << 24;
+constexpr unsigned stride = tile / 32;
+static_assert(4 * words * sizeof(uint32_t) == membership);
+
+struct PackBands {
+    uint32_t const* keys;
+    uint32_t* planes;
+    POS2_DEVICE_INLINE void operator()(uint32_t i) const
+    {
+        uint32_t masks[4]{};
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            auto const bin = keys[i + bit * stride] >> 24;
+            for (unsigned j = 0; j < 4; ++j) masks[j] |= ((bin >> j) & 1) << bit;
+        }
+        for (unsigned j = 0; j < 4; ++j) planes[j * words + i] = masks[j];
+    }
+};
+
+// Only a right input has a prescribed key band. On the left we can
+// partition by X itself, visiting one quarter of the words and just the
+// two section bits. Every right band still sees the entire left section.
+template<bool Left>
+struct SelectXs {
+    uint32_t* counts;
+    uint32_t const* planes;
+    uint32_t* xs;
+    unsigned target;
+
+    POS2_DEVICE_INLINE unsigned bin(uint32_t) const { return 0; }
+    POS2_DEVICE_INLINE uint32_t mask(uint32_t i) const
+    {
+        uint32_t m = UINT32_MAX;
+        for (unsigned j = Left ? 2 : 0; j < 4; ++j) {
+            auto const plane = planes[j * words + i];
+            m &= (target >> j) & 1 ? plane : ~plane;
+        }
+        return m;
+    }
+    POS2_DEVICE_INLINE uint32_t weight(uint32_t i) const
+    {
+#ifdef __CUDA_ARCH__
+        return __popc(mask(i));
+#else
+        return std::popcount(mask(i));
+#endif
+    }
+    POS2_DEVICE_INLINE void store(uint32_t i, unsigned, unsigned dst) const
+    {
+        for (auto m = mask(i); m && dst < band; m &= m - 1) {
+#ifdef __CUDA_ARCH__
+            auto const bit = __ffs(m) - 1;
+#else
+            auto const bit = std::countr_zero(m);
+#endif
+            auto const base = Left ? (target % 4) * (xs_count / 4) : 0;
+            xs[dst++] = base + (i / stride) * tile + (i % stride) + bit * stride;
+        }
+    }
+};
+
+// A T1 input edge supplies a quarter of every output section. Save
+// four right runs for each page in the current half, and keep the last
+// left input on the device for the first probe.
+struct SelectFirst {
+    uint32_t* counts;
+    uint64_t const* pairs;
+    uint32_t const* keys;
+    Word* left;
+    Word* right;
+    unsigned section, neighbor;
+    POS2_DEVICE_INLINE unsigned bin(uint32_t i) const { return keys[i] >> 24; }
+    POS2_DEVICE_INLINE void store(uint32_t i, unsigned b, unsigned j) const
+    {
+        if (j >= rows_per_run) return;
+        auto const row = (b % 4) * rows_per_run + j;
+        if (left && b / 4 == section) left[row].put(pairs[i]);
+        if (right && b / 4 == neighbor) right[row].put(pairs[i]);
+    }
+};
+
+// One T2 slice comes from a quarter of the T1 left section and half
+// the T1 right section. Count across all four probes before transferring
+// the four selected bins. Store both columns in one contiguous allocation.
+constexpr unsigned bin_rows = 2 * rows_per_run;
+constexpr unsigned slice_rows = 4 * bin_rows;
+static_assert(2 * slice_rows * sizeof(Word) == second_slots * slot_bytes);
+struct SelectSecond {
+    uint32_t* counts;
+    uint64_t const* meta;
+    uint32_t const* keys;
+    uint32_t const* xs;
+    Word* dst;
+    unsigned section;
+    POS2_DEVICE_INLINE unsigned bin(uint32_t i) const { return keys[i] >> 24; }
+    POS2_DEVICE_INLINE void store(uint32_t i, unsigned b, unsigned j) const
+    {
+        if (b / 4 != section || j >= bin_rows) return;
+        auto const row = (b % 4) * bin_rows + j;
+        dst[row].put(meta[i]);
+        dst[row + slice_rows].put((uint64_t(keys[i] & 0xffffff) << 32) | xs[i]);
+    }
+};
+
+struct ReadLeft {
+    Word const* input;
+    uint64_t* meta;
+    uint32_t* xs;
+    POS2_DEVICE_INLINE void operator()(uint32_t i) const
+    {
+        meta[i] = input[i].get();
+        xs[i] = uint32_t(input[i + slice_rows].get());
+    }
+};
+
+struct SelectFragments {
+    uint32_t* counts;
+    uint64_t const* fragments;
+    uint64_t* dst;
+    unsigned first;
+    POS2_DEVICE_INLINE unsigned bin(uint32_t i) const { return unsigned(fragments[i] >> 52) & 15; }
+    POS2_DEVICE_INLINE void store(uint32_t i, unsigned b, unsigned j) const
+    {
+        if (b - first < pos2gpu::replay::window_bands && j < contribution)
+            dst[(b - first) * contribution + j] = fragments[i];
+    }
+};
+
+template<class Device>
+class Matcher {
+    Device& gpu;
+    Buffers const& buf;
+    std::function<void()> const& check;
+    Slots::Transfer host;
+    Word* first_right;
+    Word* second_right;
+    uint64_t* output;
+    Word* second_left;
+    uint64_t* offsets;
+    unsigned keys;
+    AesHashKeys hashes;
+    uint32_t first_sizes[producers / 2][4]{};
+    uint32_t left_sizes[first_slots]{};
+    uint32_t second_sizes[8][4]{};
+    // T1 uses the first 16 counter sets and the X gather uses the next.
+    // Keep the final set live across all probes of the current T3 input.
+    uint32_t* fragment_counts() const { return buf.counts + (producers - 1) * 16; }
+    SortedBin accumulated[pos2gpu::replay::window_bands];
+    uint32_t xs_sizes[2][16]{};
+    uint64_t first_counts[4]{};
+    uint64_t second_counts[4]{};
+    uint64_t emitted = 0;
+    unsigned window_start = 0;
+    unsigned left_edge = 0;
+
+    // Each tile stores 32 strided rows per word. The planes
+    // survive every pass. Rebuild full keys only for a sorted right band.
+    template<bool Left>
+    uint32_t select_xs(unsigned bin, uint32_t* xs)
+    {
+        auto* counts = buf.counts + 16 * 16;
+        gpu.zero(counts, 16 * sizeof(uint32_t));
+        auto const begin = Left ? (bin % 4) * (words / 4) : 0;
+        gpu.scatter(Left ? words / 4 : words, SelectXs<Left>{counts, buf.membership + begin, xs, bin});
+        uint32_t size;
+        gpu.read(&size, counts, sizeof(size));
+        if (!size || size > band) throw Overflow("k28 replay X band exceeded its row allowance");
+        auto& previous = xs_sizes[Left][bin];
+        if (previous && size != previous) throw std::runtime_error("inconsistent replay X band");
+        previous = size;
+        return size;
+    }
+
+    // Split the right input by source edge, rather than by key. That
+    // way each X edge contributes to only one half of the right input.
+    void first(unsigned edge, unsigned section, unsigned neighbor, bool keep_left, bool keep_right)
+    {
+        auto* cols = buf.work;
+        auto* input = cols + 4 * column;
+        auto* raw = reinterpret_cast<uint64_t*>(cols);
+        gpu.zero(buf.counts, 16 * 16 * sizeof(uint32_t));
+        for (unsigned part = 0; part < 4; ++part) {
+            check();
+            auto const bin = cycle[edge + 1] * 4 + part;
+            auto const nr = select_xs<false>(bin, input);
+            gpu.hash_rows(nr, XsKeys{hashes, input, raw});
+            auto* sorted = gpu.sort_words(raw, raw + band, nr, 24);
+            // Reuse whichever half the radix sort retired. Moving the
+            // sorted right band first would copy up to 130 MiB per probe.
+            auto* xs = sorted == raw ? input : cols;
+            auto* pairs = reinterpret_cast<uint64_t*>(xs + 3 * column);
+            auto* info = xs + 2 * column;
+            auto* packed = reinterpret_cast<Word*>(xs);
+            for (unsigned slice = 0; slice < 4; ++slice) {
+                auto const i = part * 4 + slice;
+                auto const nl = select_xs<true>(cycle[edge] * 4 + slice, xs);
+                set_offsets(gpu, offsets, cycle[edge], bin, nl, nr, 4, nullptr);
+                // Only the left input changes between slices. The sorted
+                // right input and its exact index live until the next sort.
+                auto const n = gpu.first_range(sorted, nr, pairs, info, page, cycle[edge] * 4 + part, 1,
+                                               {xs, nl}, slice != 0);
+                if (n > page) throw Overflow("k28 replay T1 exceeded its result page");
+                gpu.scatter(uint32_t(n), SelectFirst{buf.counts + i * 16, pairs, info,
+                    keep_left ? buf.rows + i * 4 * rows_per_run : nullptr, keep_right ? packed : nullptr,
+                    section, neighbor});
+                if (keep_right)
+                    gpu.copy(first_right + (16 * (edge % 2) + i) * 4 * rows_per_run, packed, 4 * slot_bytes);
+            }
+        }
+        uint32_t counts[16][16];
+        gpu.read(counts, buf.counts, sizeof(counts));
+        uint64_t total = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            for (auto n : counts[i]) {
+                if (n > rows_per_run) throw Overflow("k28 replay T1 run exceeded its row allowance");
+                total += n;
+            }
+            if (keep_left) std::copy_n(counts[i] + section * 4, 4, left_sizes + i * 4);
+            if (keep_right)
+                std::copy_n(counts[i] + neighbor * 4, 4, first_sizes[16 * (edge % 2) + i]);
+        }
+        if (!total || (first_counts[edge] && first_counts[edge] != total))
+            throw std::runtime_error("inconsistent k28 replay T1 count");
+        first_counts[edge] = total;
+        if (keep_left) left_edge = edge;
+    }
+
+    // The input columns retire as soon as the permutation is complete.
+    // This leaves columns 4..7 for the left rows and the result page.
+    uint64_t* sort_right(uint32_t*& sorted, uint32_t n, uint32_t* xs = nullptr)
+    {
+        auto* cols = buf.work;
+        sorted = gpu.sort(cols, cols + 2 * column, column, n);
+        auto* meta = reinterpret_cast<uint64_t*>(cols + 4 * column);
+        auto* other = reinterpret_cast<uint64_t*>(sorted == cols ? cols + 2 * column : cols);
+        gpu.apply(n, Permute{meta, xs, other, sorted + column});
+        return other;
+    }
+
+    uint64_t second(unsigned edge, unsigned section, uint32_t (&sizes)[4])
+    {
+        auto* cols = buf.work;
+        auto* input = reinterpret_cast<Word*>(cols + 2 * column);
+        auto* meta = reinterpret_cast<uint64_t*>(cols + 4 * column);
+        auto* out = reinterpret_cast<uint64_t*>(cols + 7 * column);
+        gpu.zero(buf.counts, 16 * sizeof(uint32_t));
+        for (unsigned part = 0; part < 4; ++part) {
+            auto const bin = cycle[edge + 1] * 4 + part;
+            auto const begin = cycle[edge] * keys + part * (keys / 4);
+            check();
+            uint32_t nr = 0;
+            for (unsigned i = 0; i < producers / 2; ++i) {
+                auto const n = first_sizes[i][part];
+                gpu.copy(input + nr, first_right + (4 * i + part) * rows_per_run, n * sizeof(Word));
+                nr += n;
+            }
+            if (!nr) continue;
+            gpu.hash_rows(nr, PairKeys{hashes, input, meta, cols, cols + column, gpu.cfg.strength - 2});
+            uint32_t* sorted;
+            auto* right = sort_right(sorted, nr);
+            auto* info = sorted + column;
+            auto* bits = info + page;
+            bool indexed = false;
+            gpu.begin_matches();
+            for (unsigned i = 0; i < first_slots; i += 8) {
+                uint32_t nl = 0;
+                auto* packed = reinterpret_cast<Word*>(cols + 5 * column);
+                for (unsigned r = i; r < i + 8; ++r) {
+                    auto const n = left_sizes[r];
+                    gpu.copy(packed + nl, buf.rows + r * rows_per_run, n * sizeof(Word));
+                    nl += n;
+                }
+                if (!nl) continue;
+                gpu.apply(nl, Unpack{packed, nullptr, meta, nullptr});
+                set_offsets(gpu, offsets, cycle[edge], bin, nl, nr, keys, sorted);
+                gpu.second(meta, nr, right, sorted, 0, out, info, bits, page, begin, begin + keys / 4, nl, indexed);
+                indexed = true;
+            }
+            auto const made = gpu.match_count();
+            if (made > page) throw Overflow("k28 replay T2 exceeded its result page");
+            gpu.scatter(uint32_t(made), SelectSecond{buf.counts, out, info, bits, second_left, section});
+        }
+        uint32_t counts[16];
+        gpu.read(counts, buf.counts, sizeof(counts));
+        uint64_t total = 0;
+        for (auto n : counts) {
+            if (n > bin_rows) throw Overflow("k28 replay T2 run exceeded its row allowance");
+            total += n;
+        }
+        std::copy_n(counts + section * 4, 4, sizes);
+        return total;
+    }
+
+    // One T2 input edge supplies the right side of all four bands.
+    // Probe it with each left slice exactly once, including the slice
+    // produced by that same edge. The matching section is still distinct.
+    void third(unsigned edge, uint32_t const (&left)[4])
+    {
+        auto* cols = buf.work;
+        auto* input = reinterpret_cast<Word*>(cols + 2 * column);
+        auto* meta = reinterpret_cast<uint64_t*>(cols + 4 * column);
+        // At most one page of right metadata fits in column 4.
+        // Use column 5 for X values so the T2 input in column 6 survives.
+        auto* xs = cols + 5 * column;
+        auto* out = reinterpret_cast<uint64_t*>(cols + 7 * column);
+        uint32_t nl = 0;
+        for (unsigned b = 0; b < 4; ++b) nl += left[b];
+        if (!nl) return;
+        for (unsigned part = 0; part < 4; ++part) {
+            check();
+            auto const bin = cycle[edge + 1] * 4 + part;
+            auto const begin = cycle[edge] * keys + part * (keys / 4);
+            uint32_t nr = 0;
+            for (unsigned i = 0; i < 8; ++i) {
+                auto const n = second_sizes[i][part];
+                auto* src = second_right + 2 * i * slice_rows + part * bin_rows;
+                gpu.copy(input + nr, src, n * sizeof(Word));
+                gpu.copy(input + page + nr, src + slice_rows, n * sizeof(Word));
+                nr += n;
+            }
+            if (!nr) continue;
+            gpu.apply(nr, Unpack{input, input + page, meta, xs, cols, cols + column, bin, 0});
+            uint32_t* sorted;
+            auto* right = sort_right(sorted, nr, xs);
+            uint32_t pos = 0;
+            for (unsigned b = 0; b < 4; ++b) {
+                gpu.apply(left[b], ReadLeft{second_left + b * bin_rows, meta + pos, xs + pos});
+                pos += left[b];
+            }
+            set_offsets(gpu, offsets, cycle[edge], bin, nl, nr, keys, sorted);
+            gpu.begin_matches();
+            gpu.third(meta, xs, nr, right, sorted + column, sorted, 0, out, page, begin, begin + keys / 4, nl);
+            auto const made = gpu.match_count();
+            if (made > page) throw Overflow("k28 replay T3 exceeded its result page");
+            gpu.scatter(uint32_t(made), SelectFragments{fragment_counts(), out, output, window_start});
+        }
+    }
+
+    // Generate a complete T2 source, retaining only the four bands
+    // needed by this T3 section. One pair of X edges supplies each
+    // right half. All four left edges must probe both halves.
+    template<class Visit>
+    void visit_source(unsigned source, unsigned section, bool reuse_last, Visit visit)
+    {
+        uint64_t rows = 0;
+        for (unsigned step = 0; step < 2; ++step) {
+            // The build leaves its last right half and one left input
+            // available for the first probe. Visit that half first.
+            auto const half = reuse_last ? 1 - step : step;
+            if (!reuse_last || step) {
+                first(2 * half, cycle[source], cycle[source + 1], false, true);
+                first(2 * half + 1, cycle[source], cycle[source + 1], true, true);
+            }
+            auto const retained = left_edge;
+            for (unsigned i = 0; i < 4; ++i) {
+                if (i) first((retained + i) % 4, cycle[source], cycle[source + 1], true, false);
+                uint32_t counts[4];
+                rows += second(source, section, counts);
+                visit(half * 4 + i, counts);
+            }
+        }
+        if (!rows || (second_counts[source] && second_counts[source] != rows))
+            throw std::runtime_error("inconsistent k28 replay T2 count");
+        second_counts[source] = rows;
+    }
+
+public:
+    Matcher(Device& device, Buffers const& buffers, std::function<void()> const& poll)
+        : gpu(device), buf(buffers), check(poll), host(Slots::allocate(table_bytes, buf.plan.stage_host)),
+          first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + 2 * producers * rows_per_run),
+          output(reinterpret_cast<uint64_t*>(buf.rows + first_slots * rows_per_run)),
+          second_left(reinterpret_cast<Word*>(buf.work + 6 * column)),
+          offsets(static_cast<uint64_t*>(buf.index)), keys(1u << gpu.cfg.strength), hashes(make_keys(gpu.cfg.plot_id.data())) {}
+
+    void prepare()
+    {
+        gpu.begin("replay membership");
+        // Transpose each group of 32 Xs across the full index so that
+        // consecutive lanes read consecutive keys in all 32 iterations.
+        for (unsigned i = 0; i < xs_count; i += tile) {
+            check();
+            gpu.generate(buf.work, buf.work + tile, i, tile);
+            gpu.apply(stride, PackBands{buf.work, buf.membership + i / 32});
+        }
+        gpu.end();
+    }
+
+    template<class Validate>
+    uint64_t match(unsigned start, Validate validate, pos2gpu::replay::Receive const& receive)
+    {
+        window_start = start;
+        uint64_t total = 0;
+        for (unsigned edge = 0; edge < 4; ++edge) {
+            for (unsigned source = 0; source < 4; ++source) {
+                gpu.zero(fragment_counts(), 16 * sizeof(uint32_t));
+                gpu.begin("replay right section");
+                visit_source(source, cycle[edge + 1], false, [&](unsigned index, auto const& counts) {
+                    std::copy_n(counts, 4, second_sizes[index]);
+                    gpu.copy(second_right + 2 * index * slice_rows, second_left, second_slots * slot_bytes);
+                });
+                if (!edge && !source && !start) {
+                    uint64_t pairs = 0;
+                    for (auto const& partition : xs_sizes) {
+                        uint64_t xs = 0;
+                        for (auto n : partition) xs += n;
+                        if (xs != xs_count) throw std::runtime_error("incomplete k28 replay X table");
+                    }
+                    for (auto n : first_counts) pairs += n;
+                    validate(pairs);
+                }
+                gpu.begin("replay left sections");
+                for (unsigned i = 0; i < 4; ++i)
+                    visit_source((source + i) % 4, cycle[edge], !i, [&](unsigned, auto const& counts) {
+                        third(edge, counts);
+                    });
+                gpu.end();
+                total += drain(edge == 3 && source == 3, receive);
+            }
+        }
+        return total;
+    }
+
+    uint64_t written() const { return emitted; }
+
+private:
+    // Both right tables are now retired. Merge each new sorted tail
+    // inside the first table, using the second for rare wide deltas.
+    // The last merge goes straight to the ordinary plot encoder.
+    uint64_t drain(bool last, pos2gpu::replay::Receive const& receive)
+    {
+        gpu.begin("replay window sort");
+        uint32_t counts[16];
+        gpu.read(counts, fragment_counts(), sizeof(counts));
+        uint64_t total = 0;
+        for (auto n : counts) {
+            if (n > contribution) throw Overflow("k28 replay output exceeded its band");
+            total += n;
+        }
+        auto* alternate = reinterpret_cast<uint64_t*>(buf.work);
+        auto* values = host.get();
+        auto* wide = values + right_bytes / sizeof(uint64_t);
+        for (unsigned i = 0; i < pos2gpu::replay::window_bands; ++i) {
+            check();
+            auto& run = accumulated[i];
+            auto const n = counts[window_start + i];
+            auto const count = run.count + n;
+            if (!n || count > (last ? band : saved_rows)) throw Overflow("invalid k28 replay output count");
+            auto* sorted = gpu.sort_words(output + i * contribution, alternate, n, 52);
+            auto* tail = values + run.count;
+            if (buf.plan.stage_host) gpu.copy(tail, sorted, n * sizeof(uint64_t));
+            else gpu.read(tail, sorted, n * sizeof(uint64_t));
+            auto const bin = window_start + i;
+            if ((tail[0] >> 52) != bin || (tail[n - 1] >> 52) != bin || !std::is_sorted(tail, tail + n))
+                throw std::runtime_error("invalid sorted GPU replay contribution");
+            auto const base = uint64_t(bin) << 52;
+            std::span rows(values, count);
+            run.merge(base, rows);
+            if (last) {
+                // The rows now live in the retired table. Release the
+                // delta buffer before starting the encoder's threads.
+                run = {};
+                receive(0, bin, rows);
+                emitted += count;
+            } else {
+                if (!run.words) run.words = std::make_shared_for_overwrite<uint32_t[]>(saved_rows);
+                run.count = count;
+                auto const extra = run.encode(base, rows, wide);
+                if (extra > escapes) throw Overflow("excess k28 replay deltas");
+                run.wide.assign(wide, wide + extra);
+                // Sparse first contributions have the widest gaps. Return
+                // that space as the sorted range fills up.
+                if (extra < run.wide.capacity() / 4) run.wide.shrink_to_fit();
+            }
+        }
+        gpu.end();
+        return total;
+    }
+};
+
+template<class Device, class Validate>
+void generate(Device& gpu, Buffers const& buffers, pos2gpu::replay::Receive const& receive,
+              std::function<void()> const& check, Validate validate)
+{
+    Matcher<Device> matcher(gpu, buffers, check);
+    matcher.prepare();
+    uint64_t expected = 0;
+    for (unsigned start = 0; start < pos2gpu::replay::bands; start += pos2gpu::replay::window_bands) {
+        auto const n = matcher.match(start, validate, receive);
+        if (!n || n > capacity || (start && expected != n))
+            throw std::runtime_error("inconsistent k28 replay fragment count");
+        expected = n;
+    }
+    if (matcher.written() != expected) throw std::runtime_error("incomplete k28 replay fragments");
+}
+
+} // namespace pos2gpu::resident::replay::window

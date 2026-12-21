@@ -15,7 +15,7 @@
 #include "host/GpuBufferPool.hpp"
 #include "host/PoolSizing.hpp"
 #include "host/ResidentSizing.hpp"
-#include "host/ReplayMatch.hpp"
+#include "host/ReplayWindow.hpp"
 #include "host/HostMatchOffsets.hpp"
 #include "host/VramBudget.hpp"
 #include "host/NativeStreamingWorkspace.hpp"
@@ -724,7 +724,8 @@ __global__ void scatter_rows(uint32_t count, Op op)
     uint32_t bin = 0, index = 0;
     if (i < count) {
         bin = op.bin(i);
-        index = atomicAdd(slots + bin, 1u);
+        if constexpr (requires { op.weight(i); }) index = atomicAdd(slots + bin, op.weight(i));
+        else index = atomicAdd(slots + bin, 1u);
     }
     __syncthreads();
     if (lane < 16) slots[lane] = atomicAdd(op.counts + lane, slots[lane]);
@@ -833,14 +834,15 @@ struct ResidentDevice {
                                       counter, scratch, &space, stream));
     }
     uint64_t first_range(uint64_t* src, uint64_t n, uint64_t* meta, uint32_t* mi, uint32_t cap,
-                         uint32_t bucket, uint32_t width = 1, std::span<uint32_t const> left_xs = {})
+                         uint32_t bucket, uint32_t width = 1, std::span<uint32_t const> left_xs = {},
+                         bool reuse_targets = false)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
         p.left_rows = uint32_t(left_xs.size());
         select_match_index(p, bytes);
         zero(counter, sizeof(*counter));
         CHECK(launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), n,
-                                    meta, mi, counter, cap, scratch, bucket, bucket + width, stream, left_xs.data()));
+                                    meta, mi, counter, cap, scratch, bucket, bucket + width, stream, left_xs.data(), reuse_targets));
         return read_match_count(counter, stream);
     }
     void xs(uint64_t* b, uint64_t* a, uint32_t cap)
@@ -1313,7 +1315,7 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
     StreamingStats stats;
     stats.cap = plot_runtime_options().max_vram;
     stats.verbose = plot_runtime_options().gpu_trace;
-    s_init_budget(stats, cfg.k, cfg.strength, StreamingTier::Tiny, resident::replay::peak(cfg.strength, plan.device_slots));
+    s_init_budget(stats, cfg.k, cfg.strength, StreamingTier::Tiny, resident::replay::peak(cfg.strength, plan));
     resident::replay::Buffers buffers(cfg.strength, plan,
         [&](auto*& ptr, size_t n, char const* name) { s_malloc(stats, ptr, n, name); });
     cudaStream_t stream = nullptr;
@@ -1335,7 +1337,9 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
     };
     ResidentDevice<decltype(start), decltype(finish)> gpu{cfg, stream, start, finish, buffers.counter,
         buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
-    resident::replay::generate(gpu, buffers, receive, check, [&](uint64_t n) { validate_t1_count(n, cfg.k); });
+    auto const validate = [&](uint64_t n) { validate_t1_count(n, cfg.k); };
+    if (plan.windowed) resident::replay::window::generate(gpu, buffers, receive, check, validate);
+    else resident::replay::generate(gpu, buffers, receive, check, validate);
     CHECK(cudaStreamSynchronize(stream));
 }
 

@@ -90,7 +90,7 @@ void launch_t1_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs)
+    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets)
 {
     (void)total;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
@@ -128,7 +128,7 @@ void launch_t1_match_range(
                 extra_rounds_bits, d.target_mask,
                 num_test_bits, num_info_bits,
                 d_out_meta, d_out_mi, d_out_count, capacity,
-                left_group, groups, first, end, q, d_targets, d_left_xs);
+                left_group, groups, first, end, q, d_targets, d_left_xs, reuse_targets);
         });
 }
 

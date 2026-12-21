@@ -98,6 +98,7 @@ cudaError_t launch_t1_match_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream = nullptr, uint32_t const* d_left_xs = nullptr);
+    cudaStream_t stream = nullptr, uint32_t const* d_left_xs = nullptr,
+    bool reuse_targets = false);
 
 } // namespace pos2gpu

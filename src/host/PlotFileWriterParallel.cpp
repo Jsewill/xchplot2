@@ -415,7 +415,7 @@ std::vector<std::vector<uint8_t>> compress_plot_chunks(
     if (t3_fragments.empty() || !range_per_chunk)
         throw std::invalid_argument("empty proof fragment range");
     auto const last_chunk = t3_fragments.back() / range_per_chunk;
-    if (last_chunk < first_chunk || last_chunk >= chunk_sizes.size())
+    if (last_chunk < first_chunk || last_chunk - first_chunk >= chunk_sizes.size())
         throw std::invalid_argument("proof fragments must be sorted");
     uint64_t const range_chunks = last_chunk + 1 - first_chunk;
     uint64_t const tasks_n = std::min<uint64_t>(thread_count, range_chunks);
@@ -469,7 +469,7 @@ std::vector<std::vector<uint8_t>> compress_plot_chunks(
                         compress_group_chunk(output, fragments, start,
                             k, table.get(), high, ans, low);
                     }
-                    chunk_sizes[first_chunk + i] = output.size() - offset;
+                    chunk_sizes[i] = output.size() - offset;
                 }
                 if (cursor != rows.size()) throw std::invalid_argument("proof fragments must be sorted");
             }));
@@ -517,10 +517,17 @@ void check_plot_destination(std::string const& filename, BatchEntry const& expec
     (void)open_plot_destination(filename, expected, false, held);
 }
 
+using ConsumeWindow = std::function<void(std::span<uint64_t const>)>;
+struct FragmentWindows {
+    std::function<void(ConsumeWindow const&)> visit;
+    uint64_t maximum;
+    bool generating = false;
+};
+
 static size_t write_plot_file(
     std::string const& filename,
     std::span<uint64_t const> t3_fragments,
-    cpu::FragmentBuckets* buckets, unsigned window_bins,
+    FragmentWindows const& windows,
     BatchEntry const& entry,
     unsigned thread_count,
     std::function<void()> const& check_cancelled,
@@ -553,8 +560,8 @@ static size_t write_plot_file(
 #endif
     uint8_t const k = static_cast<uint8_t>(entry.k);
     auto const& memo = entry.memo;
-    const auto maximum = buckets ? buckets->maximum() : t3_fragments.empty() ? 0 : t3_fragments.back();
-    if ((buckets ? !buckets->size() : t3_fragments.empty()) || (maximum >> (2 * k)))
+    const auto maximum = windows.visit ? windows.maximum : t3_fragments.empty() ? 0 : t3_fragments.back();
+    if ((!windows.visit && t3_fragments.empty()) || (maximum >> (2 * k)))
         throw std::invalid_argument("empty plot or proof fragment exceeds the plot's bit width");
 
     using Clock = std::chrono::steady_clock;
@@ -569,10 +576,13 @@ static size_t write_plot_file(
     if (!entry.raw && num_chunks != PlotGroupFile::getChunkCountForK(k))
         throw std::invalid_argument("incomplete group fragment range");
     auto const phase_begin = now();
-    std::vector<uint64_t> chunk_sizes(num_chunks);
-    Clock::duration compression{}, export_sort{};
+    // A windowed group can append its index bits as each range drains.
+    // Raw offsets are written at the front, so retain those sizes.
+    std::vector<uint64_t> chunk_sizes(windows.visit && !entry.raw ? 0 : num_chunks);
+    BitWriter group_index;
+    Clock::duration compression{}, export_sort{}, generation{};
     std::vector<std::vector<uint8_t>> compressed;
-    if (!buckets) {
+    if (!windows.visit) {
         compressed = compress_plot_chunks(t3_fragments, 0, range_per_chunk, k, entry.raw,
                                           thread_count, chunk_sizes, check_cancelled);
         if (timing) compression = Clock::now() - phase_begin;
@@ -603,43 +613,57 @@ static size_t write_plot_file(
     };
     // Raw v2 stores its offsets before the payload. A group stores its index
     // at the end and its index position in the header. Reserve only the prefix
-    // in the exclusive temporary file while CPU sort windows are consumed.
+    // in the exclusive temporary file while sorted windows are consumed.
     const auto prefix = entry.raw ? 51 + memo.size() + num_chunks * sizeof(uint64_t)
                                   : sizeof(PlotGroupFile::Header) + memo.size();
     auto seek_prefix = [&](long position) {
         if (std::fseek(temporary.file, position, SEEK_SET))
             throw std::system_error(errno, std::generic_category(), "seek " + temporary.path);
     };
-    if (buckets) {
+    if (windows.visit) {
         seek_prefix(long(prefix)); // At most one raw offset per 2^16 expected fragments.
         uint64_t first_chunk = 0;
         auto const before_windows = now();
         Clock::duration drains{};
-        buckets->visit(window_bins, check_cancelled, [&](auto window) {
+        windows.visit([&](auto window) {
             auto const begin = now();
+            if (window.empty()) throw std::invalid_argument("empty proof fragment range");
+            auto const end_chunk = window.back() / range_per_chunk + 1;
+            if (end_chunk <= first_chunk || end_chunk > num_chunks)
+                throw std::invalid_argument("proof fragments must be sorted");
+            if (!entry.raw) chunk_sizes.resize(end_chunk - first_chunk);
+            auto sizes = std::span(chunk_sizes).subspan(entry.raw ? first_chunk : 0, end_chunk - first_chunk);
             auto parts = compress_plot_chunks(window, first_chunk, range_per_chunk, k, entry.raw,
-                                              thread_count, chunk_sizes, check_cancelled);
+                                              thread_count, sizes, check_cancelled);
+            if (!entry.raw) gsz_encode(sizes, 1, group_index);
             if (timing) compression += Clock::now() - begin;
-            first_chunk = window.back() / range_per_chunk + 1;
+            first_chunk = end_chunk;
             write_payload(parts);
             if (timing) drains += Clock::now() - begin;
         });
-        if (timing) export_sort = Clock::now() - before_windows - drains;
+        if (first_chunk != num_chunks) throw std::runtime_error("incomplete plot fragment range");
+        if (timing) {
+            auto& source = windows.generating ? generation : export_sort;
+            source = Clock::now() - before_windows - drains;
+        }
     }
     uint8_t const strength = uint8_t(entry.strength);
     uint8_t const collection = uint8_t(entry.collection);
     uint8_t const memo_size = uint8_t(memo.size());
-    BitWriter group_index;
+    uint64_t group_offset = prefix;
     if (!entry.raw) {
-        auto const begin = now();
-        gsz_encode(chunk_sizes, 1, group_index);
-        if (timing) compression += Clock::now() - begin;
-        if (buckets) {
+        if (windows.visit) {
+            group_offset += bytes_written;
             auto const bytes = group_index.asBytes();
             write(bytes.data(), bytes.size());
+        } else {
+            auto const begin = now();
+            gsz_encode(chunk_sizes, 1, group_index);
+            for (auto size : chunk_sizes) group_offset += size;
+            if (timing) compression += Clock::now() - begin;
         }
     }
-    if (buckets) seek_prefix(0);
+    if (windows.visit) seek_prefix(0);
     if (entry.raw) {
         write("pos2", 4);
         uint8_t const version = PlotFile::FORMAT_VERSION;
@@ -659,15 +683,13 @@ static size_t write_plot_file(
             offset += size;
         }
     } else {
-        uint64_t offset = sizeof(PlotGroupFile::Header) + memo.size();
-        for (auto size : chunk_sizes) offset += size;
         PlotGroupFile::Header const header{PlotGroupFile::MAGIC,
             PlotGroupFile::FORMAT_VERSION, PlotGroupId(entry.group_id),
-            k, strength, 1, collection, offset, memo_size};
+            k, strength, 1, collection, group_offset, memo_size};
         write(&header, sizeof(header));
         write(memo.data(), memo.size());
     }
-    if (!buckets) {
+    if (!windows.visit) {
         write_payload(compressed);
         if (!entry.raw) {
             auto const bytes = group_index.asBytes();
@@ -730,8 +752,9 @@ static size_t write_plot_file(
     if (stages) {
         const auto elapsed = Clock::now() - phase_begin - callback;
         stages->compression = std::chrono::duration<double>(compression).count();
+        stages->generation += std::chrono::duration<double>(generation).count();
         stages->sort += std::chrono::duration<double>(export_sort).count();
-        stages->publication = std::chrono::duration<double>(elapsed - export_sort - compression).count();
+        stages->publication = std::chrono::duration<double>(elapsed - generation - export_sort - compression).count();
     }
     if (report) {
         auto const close = close_times.closed - close_times.closing;
@@ -742,8 +765,10 @@ static size_t write_plot_file(
         try {
             std::ostringstream line;
             line << "[phase-timing][writer] target=" << std::quoted(filename)
-                << " written_bytes=" << bytes_written << " compression_ns=" << ns(compression)
-                << " export_sort_ns=" << ns(export_sort) << " write_ns=" << ns(flush_begin - phase_begin - compression - export_sort)
+                << " written_bytes=" << bytes_written << " compression_ns=" << ns(compression);
+            if (windows.generating) line << " generation_ns=" << ns(generation);
+            line << " export_sort_ns=" << ns(export_sort)
+                << " write_ns=" << ns(flush_begin - phase_begin - generation - compression - export_sort)
                 << " flush_ns=" << ns(close_times.flushed - flush_begin)
                 << " file_sync_ns=" << ns(close_times.synced - close_times.flushed) << " close_ns=" << ns(close)
                 << " publish_ns=" << ns(publish) << '\n';
@@ -763,7 +788,7 @@ size_t write_plot_file_parallel(
     std::function<void()> const& on_consumed)
 {
     validate_batch_entry(entry);
-    return write_plot_file(filename, fragments, nullptr, 0, entry, threads, check, on_visible, stages, on_consumed);
+    return write_plot_file(filename, fragments, {}, entry, threads, check, on_visible, stages, on_consumed);
 }
 
 static size_t write_fragment_buckets(std::string const& filename, BatchEntry const& entry, unsigned threads,
@@ -783,9 +808,11 @@ static size_t write_fragment_buckets(std::string const& filename, BatchEntry con
         auto const sorting = stages ? Clock::now() : Clock::time_point{};
         auto fragments = buckets.collect(check);
         if (stages) stages->sort = std::chrono::duration<double>(Clock::now() - sorting).count();
-        return write_plot_file(filename, fragments, nullptr, 0, entry, threads, check, on_visible, stages);
+        return write_plot_file(filename, fragments, {}, entry, threads, check, on_visible, stages);
     }
-    return write_plot_file(filename, {}, &buckets, bins, entry, threads, check, on_visible, stages);
+    if (!buckets.size()) throw std::invalid_argument("empty plot or proof fragment exceeds the plot's bit width");
+    auto visit = [&](ConsumeWindow const& consume) { buckets.visit(bins, check, consume); };
+    return write_plot_file(filename, {}, {visit, buckets.maximum()}, entry, threads, check, on_visible, stages);
 }
 
 size_t write_cpu_plot_file(
@@ -802,6 +829,40 @@ size_t write_cpu_plot_file(
     auto buckets = cpu::generate_streaming(params, threads, ram_bytes, check);
     if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
     return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
+}
+
+size_t write_windowed_plot_file(std::string const& filename, BatchEntry const& entry,
+    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+{
+    validate_batch_entry(entry);
+    if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
+    constexpr uint64_t maximum = (uint64_t{1} << 56) - 1;
+    auto visit = [&](ConsumeWindow const& consume) {
+        unsigned next = 0;
+        generate([&](unsigned pass, unsigned band, std::span<uint64_t const> values) {
+            if (check) check();
+            check_gpu_output();
+            if (pass || band >= replay::bands || band != next)
+                throw std::runtime_error("out-of-order GPU replay band");
+            ++next;
+            if (values.empty() || (values.front() >> 52) != band || (values.back() >> 52) != band ||
+                !std::is_sorted(values.begin(), values.end()))
+                throw std::runtime_error("invalid sorted GPU replay band");
+            // Each slice covers complete raw and group chunks. Bound the
+            // encoder's live output while the matching tables are resident.
+            constexpr uint64_t step = uint64_t{1} << 48;
+            for (uint64_t end = (uint64_t(band) << 52) + step; !values.empty(); end += step) {
+                auto const n = std::lower_bound(values.begin(), values.end(), end) - values.begin();
+                if (n > 2 * (1 << 20)) throw std::length_error("GPU replay exceeds the writer window");
+                if (n) consume(values.first(n));
+                values = values.subspan(n);
+            }
+        });
+        check_gpu_output();
+        if (next != replay::bands) throw std::runtime_error("incomplete GPU replay output");
+    };
+    return write_plot_file(filename, {}, {visit, maximum, true}, entry, threads, check, on_visible, stages);
 }
 
 size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry,
@@ -823,7 +884,7 @@ size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& e
         if (pass >= replay::passes || band >= replay::bands || pass * replay::bands + band != next)
             throw std::runtime_error("out-of-order GPU replay band");
         ++next;
-        if (!band) retained = layout.buckets * sizeof(cpu::detail::SortedBin);
+        if (!band) retained = layout.buckets * sizeof(SortedBin);
         if (values.empty()) return;
         check_gpu_output();
         if ((values.front() >> 52) != band || (values.back() >> 52) != band ||

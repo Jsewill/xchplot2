@@ -49,18 +49,60 @@ constexpr size_t peak(int strength, unsigned device_slots = min_device_slots)
     return device_slots * slot_bytes + arena + index_bytes(strength, 0) + counts_bytes + sizeof(uint64_t);
 }
 
+// At the smallest grant a pass covers four final bands, not one T3
+// edge. The GPU caches each X band in four bits, one quarter of a T1
+// section and the newest output. The host holds half a T1 section,
+// a quarter of a T2 section and the preceding output in delta form.
+namespace window {
+constexpr size_t membership = size_t{1} << 27;
+constexpr unsigned first_slots = producers;
+constexpr unsigned second_slots = 4 * 2 * 2;
+constexpr size_t right_bytes = 2 * producers * slot_bytes;
+// One T3 edge and one T2 source edge contribute 1/16 of each band.
+// Only the newest contribution needs full-width rows. Store the rest
+// as 32-bit deltas, with at most 2^52 / UINT32_MAX escapes per band.
+constexpr unsigned sources = 16;
+constexpr unsigned contribution = band / sources;
+constexpr unsigned saved_rows = band - contribution;
+constexpr unsigned escapes = ((uint64_t{1} << 52) - 1) / UINT32_MAX;
+constexpr size_t tail_bytes = pos2gpu::replay::window_bands * contribution * sizeof(uint64_t);
+constexpr unsigned device_slots = first_slots + (tail_bytes + slot_bytes - 1) / slot_bytes;
+constexpr size_t table_bytes = 2 * right_bytes;
+constexpr size_t saved_bytes = pos2gpu::replay::window_bands *
+    (saved_rows * sizeof(uint32_t) + escapes * sizeof(uint64_t));
+static_assert(second_slots * slot_bytes <= column * sizeof(uint32_t));
+static_assert(right_bytes == 8 * second_slots * slot_bytes);
+static_assert(right_bytes >= band * sizeof(uint64_t));
+static_assert(table_bytes + saved_bytes + run_window_bytes + (size_t{256} << 20) <= pos2gpu::replay::window_host_bytes);
+}
+
+constexpr size_t peak(int strength, pos2gpu::replay::Plan plan)
+{
+    return peak(strength, plan.device_slots) + (plan.windowed ? window::membership : 0);
+}
+
 // A numeric host cap can permit disk spill. Prefer a single-pass
 // in-memory plan first, then replay before routing tables to disk.
 // The explicit "min" spill policy has a zero host budget.
 template<class Fits>
 pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> requested, uint64_t host,
-                            uint64_t free, uint64_t margin, unsigned drain_slots, Fits ordinary, bool stage_host = false)
+                            uint64_t free, uint64_t margin, unsigned drain_slots, Fits ordinary,
+                            bool stage_host = false, bool allow_window = false)
 {
-    if (k != 28 || host < pos2gpu::replay::host_bytes || host == UINT64_MAX || drain_slots > 1 ||
-        (requested && *requested != StreamingTier::Tiny) || !vram_fits(free, peak(strength), margin))
+    if (k != 28 || host < pos2gpu::replay::window_host_bytes || host == UINT64_MAX || drain_slots > 1 ||
+        (requested && *requested != StreamingTier::Tiny))
         return {};
     for (auto tier : {StreamingTier::Plain, StreamingTier::Compact, StreamingTier::Minimal, StreamingTier::Tiny})
         if ((!requested || tier == *requested) && ordinary(tier)) return {};
+
+    if (host < pos2gpu::replay::host_bytes || !vram_fits(free, peak(strength), margin)) {
+        // This last resort can take minutes per member. Keep normal
+        // spill and multi-worker choices unless diskless replay was requested.
+        if (!allow_window) return {};
+        pos2gpu::replay::Plan plan{window::device_slots, stage_host, true};
+        if (vram_fits(free, peak(strength, plan), margin)) return plan;
+        return {};
+    }
 
     // A staged host run incurs a CPU copy as well as a bus transfer.
     // Move whole runs to spare VRAM, retaining room for the driver even

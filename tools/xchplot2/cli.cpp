@@ -251,8 +251,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "    Manifest: one plot per non-empty/non-# line, whitespace-separated:\n"
         << "      k strength plot_index collection format group_id_hex memo_hex out_dir out_name\n"
         << "    The gplot-v2-grouped format adds a final member count.\n"
-        << "    Runs GPU compute and CPU FSE in a producer/consumer pipeline so they overlap\n"
-        << "    across consecutive plots. ~2x throughput vs separate `test` invocations.\n";
+        << "    GPU workers can overlap plotting with writing the previous file.\n"
+        << "    CPU workers and Tiny replay finish one file before starting the next.\n";
     if (all || command == "bench") out
         << "  " << prog << " bench [-k|--k K] [-s|--strength S] [-n|--num N] [-o|--out DIR] [-d|--devices SPEC]\n"
         << "         [--tier T] [--cpu] [--warmup W] [--keep]\n"
@@ -411,7 +411,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "    -t, --temp-dir PATH             : store spilled tables on this filesystem.\n"
         << "    --no-auto-spill                 : keep automatic plotting in RAM. The output ring\n"
         << "                                      shrinks to fit unless --drain-slots fixes its size.\n"
-        << "                                      An explicit --max-host-ram still allows disk spill.\n"
+        << "                                      With --max-host-ram 1GiB, a single k28 member\n"
+        << "                                      can use slower Tiny replay with 1 GiB VRAM.\n"
+        << "                                      Other layouts can still spill with a RAM limit.\n"
         << "    --auto-spill                    : allow automatic use of temporary storage.\n"
         << "    --no-quiet, --no-verbose        : reset the corresponding output setting.\n";
     if (all || grouped) out
@@ -1223,14 +1225,14 @@ void print_bench_measurement(char const* label,
         auto const& w = m.stats.workers[i];
         if (!w.service_floor) continue;
         auto const& t = w.stages;
-        const bool cpu = m.result.workers[i].pipeline == "cpu";
+        const bool sequential = m.result.workers[i].synchronous();
         std::fprintf(stderr, "[bench]   %s per plot   generate %.4f s   writer %.4f s   %s\n",
-            labels[i].c_str(), t.generation, t.writer(), cpu ? "sequential" :
+            labels[i].c_str(), t.generation, t.writer(), sequential ? "sequential" :
             t.generation > t.writer() ? "generation takes longer" :
             t.generation < t.writer() ? "writer takes longer" : "equal times");
         std::fprintf(stderr, "[bench]     writer   sort %.4f s   compress %.4f s   publish %.4f s\n",
             t.sort, t.compression, t.publication);
-        if (!cpu) std::fprintf(stderr,
+        if (!sequential) std::fprintf(stderr,
             "[bench]     output slot wait %.4f s   writer waiting for transfer %.4f s\n"
             "[bench]     with full overlap %.4f s/plot (estimate)\n",
             t.slot_wait, t.transfer_wait, w.service_floor);
@@ -2320,33 +2322,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #endif
                     tmpfs_scratch = compute_dir;  // remove the dir, not just its plots
                 }
-                // Pin the second pass to the pipeline the first one actually
-                // ran. The tier is auto-picked per worker from free VRAM at the
-                // moment that worker starts, so nothing guarantees two passes
-                // of the same binary on the same idle card agree — and when
-                // they don't, the wall-time difference is the tier's, not the
-                // disk's. Measured on a 4090 squeezed to ~9 GiB free at k=28:
-                // pass 1 plain, pass 2 compact, and the "disk overhead" line
-                // then reported the plain->compact gap with a straight face.
-                //
-                // Only GPU workers carry a tier, and only a streaming tier is
-                // forceable (there is no --tier pool), so this pins what it can
-                // and the check after the pass catches whatever it could not.
+                // Avoid measuring a change of GPU tier as disk overhead.
                 pos2gpu::BatchOptions compute_opts = opts;
-                {
-                    std::string tier;
-                    bool uniform = true;
-                    for (auto const& w : e2e.result.workers) {
-                        if (w.pipeline.empty() || w.pipeline == "cpu") continue;
-                        if (w.pipeline == "pool") { uniform = false; break; }
-                        if (tier.empty())          tier = w.pipeline;
-                        else if (tier != w.pipeline) { uniform = false; break; }
-                    }
-                    if (uniform && !tier.empty()) {
-                        compute_opts.streaming_tier = tier;
-                        compute_opts.per_device_tier.clear();
-                        compute_opts.all_gpus_tier.clear();
-                    }
+                if (auto tier = pos2gpu::bench_repeat_tier(e2e.result.workers); !tier.empty()) {
+                    compute_opts.streaming_tier = tier;
+                    compute_opts.per_device_tier.clear();
+                    compute_opts.all_gpus_tier.clear();
                 }
                 if (!run_bench_pass(compute, k, strength, testnet, plot_count, compute_dir, compute_opts, warmup_per_worker,
                                     keep && tmpfs_scratch.empty(), worker_count)) {

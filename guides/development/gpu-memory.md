@@ -163,7 +163,8 @@ in-memory layout fits. Replay needs one output slot. An explicit choice
 of a different tier, multiple drain slots or the `min` spill policy
 preserves the requested behavior. [Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
 
-Each of four passes produces one quarter of the final matching work.
+With 2 GiB available on each side, each of four passes produces one
+quarter of the final matching work.
 The GPU rebuilds the first two tables, retaining only the two sections
 needed by that pass. It stores 32-bit X values on the device and packs
 two 28-bit X values into the same 56-bit slot for left inputs to the
@@ -189,6 +190,31 @@ before retaining the last run, and merges the runs in bounded windows.
 The writer checks the order and range of incoming data before publication.
 The device allocation and the host-table lifetime are defined in
 [`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp).
+
+#### How smaller windows reduce both memory budgets
+
+At 1 GiB of RAM and 1 GiB of VRAM, even the X values alone would fill
+the device. The GPU keeps just four bits per X to identify its band.
+It reconstructs the X values and their keys when reading that band.
+This index occupies 128 MiB.
+
+Each pass builds a quarter of the final plot in output order. The GPU
+splits the right input by the section that produced it and probes each
+part with every corresponding left input. This preserves matches even
+when equal keys fall in different slices or the GPU returns rows in a
+different order between passes.
+
+The host merges one sorted contribution at a time, reusing the two
+input buffers for the merge and for unusually large differences. It
+retains unfinished ranges in the CPU plotter’s lossless delta format.
+Once a range is complete, the writer compresses whole chunks straight
+into the pending output file and builds the group index incrementally.
+A failed pass or an incomplete range prevents publication. Only the
+final plot needs space on the destination.
+
+Rebuilding rows for each range costs much more GPU time. The planner
+tries ordinary in-memory layouts and the larger replay layout first.
+The smaller windows require an explicit host limit and `--no-auto-spill`.
 
 ### Regular layouts
 
