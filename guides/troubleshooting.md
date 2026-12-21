@@ -184,6 +184,22 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
 
 ## Troubleshoot a GPU
 
+- **The Linux desktop froze or restarted during plotting.** Save any
+  existing driver messages before rebooting. From a source checkout
+  with the post-0.17.0 diagnostic script, run
+  `bash scripts/collect-gpu-diag.sh --logs-only`. This reads the current
+  boot's kernel messages without starting a plot or opening the GPU.
+  If you rebooted after the reset, add `--boot -1` to read the previous
+  boot. Review the output for private information before sharing it.
+  If the log is unavailable, ask the machine's administrator for GPU
+  errors near the time of the reset.
+
+  Avoid repeating the crash on a display GPU. To finish a saved batch,
+  use `xchplot2 batch /path/to/job.tsv --resume --devices cpu`. Add
+  `--cpu-workers auto` if your configuration disables CPU plotting.
+  [Verify completed files](check-a-plot.md#read-the-result) before relying
+  on them.
+
 - **Listing visible GPUs**: `xchplot2 devices` prints id, name, backend,
   VRAM, compute-unit count, and which sort path each device will use
   (CUB on cuda-backend devices when this build links CUB; SortSycl
@@ -236,6 +252,12 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
 
   After a device loss, verify a completed k28 plot with
   `xchplot2 verify FILE --full` before using that configuration for production.
+
+- **Radeon RX 6800 XT on Linux**. A [reported reset](https://github.com/Jsewill/xchplot2/issues/57)
+  includes `sq_intr` and `err_type 1`. Builds after 0.17.0 limit the
+  registered k28 writer window to 32 MiB on `gfx1030`. The cause of the
+  reset remains unconfirmed. The RX 6700 XT workaround below addresses
+  a different driver error.
 
 - **Radeon RX 6700 XT on Linux**. Ordinary k26 and k28 plotting uses a 32 MiB
   pinned transfer window and pageable writer slots on `gfx1031`. The

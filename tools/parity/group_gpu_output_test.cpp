@@ -209,6 +209,39 @@ void matching_device_loss()
     throw std::runtime_error("matching continued after a lost device");
 }
 
+void hip_output()
+{
+    using pos2gpu::GpuWriterWindow;
+    require(GpuWriterWindow::bounded_hip_writer("gfx1030", 28, true) &&
+            GpuWriterWindow::bounded_hip_writer("gfx1030:xnack-", 28, true) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx1030", 26, true) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx1030", 28, false) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx10300", 28, true) &&
+            GpuWriterWindow::bounded_hip_writer("gfx1031", 26, true) &&
+            GpuWriterWindow::bounded_hip_writer("gfx1031:xnack-", 28, false) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx1100", 28, true),
+            "HIP writer window did not follow the adapter and platform");
+
+    for (auto failure : {"hip_queue: wait failed (error code = HIP:702)", "hipErrorLaunchTimeOut",
+                         "hip_queue: wait failed (error code = HIP:710)", "hipErrorAssert"}) {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        pos2gpu::record_async_error("hip_allocator: allocation failed (error code = HIP:2)");
+        pos2gpu::record_async_error(failure);
+        require(pos2gpu::async_device_loss("hip") == failure && pos2gpu::async_device_loss("cuda").empty(),
+                "HIP execution failure lost behind allocation error");
+        bool stopped = false;
+        try { pos2gpu::check_gpu_output("T2 sort"); }
+        catch (pos2gpu::GpuOutputError const& error) {
+            std::string_view message(error.what());
+            stopped = error.device_loss == failure && message.find("T2 sort") != message.npos &&
+                message.find("amdgpu") != message.npos;
+        }
+        require(stopped, "HIP execution failure did not stop output with recovery advice");
+    }
+    require(!pos2gpu::is_gpu_device_loss("HIP:701)") && !pos2gpu::is_gpu_device_loss("HIP:7020)"),
+            "unrelated HIP resource or status code disabled the device");
+}
+
 void overlapped_output(std::span<uint64_t const> source)
 {
     // AdaptiveCpp can deliver a native error to a worker waiting on a different backend.
@@ -882,6 +915,7 @@ int main()
         rejects([&] { no_consumer.drain(source.size(), transfer); });
         match_readback();
         matching_device_loss();
+        hip_output();
         overlapped_output(source);
         sorted_device_output();
         member_output(source);

@@ -46,19 +46,27 @@ struct BandTransfer {
         }
     }
 
-    // Leave device columns in place. Keep each of the three possible host
-    // columns aligned, including when a slice needs only its X values.
-    template<class Device>
-    Run stage(Device& gpu, Run src) const
+    // Host columns share one registered upload and one completion check.
+    // Pack widest first so every possible subset remains aligned. Leave
+    // resident columns in place, including those between two host columns.
+    template<class Device, class Wait>
+    Run stage(Device& gpu, Run src, Wait finish_previous) const
     {
-        auto* xs = reinterpret_cast<uint32_t*>(device_run + rows_per_run);
-        auto* low = reinterpret_cast<uint16_t*>(xs + rows_per_run);
-        auto load = [&](auto* ptr, auto* target) {
+        size_t used = 0;
+        auto load = [&]<class T>(T* ptr) {
             if (!ptr || device(ptr)) return ptr;
-            gpu.copy(target, ptr, rows_per_run * sizeof(*ptr));
+            auto* target = reinterpret_cast<T*>(reinterpret_cast<uint8_t*>(device_run) + used);
+            size_t const bytes = rows_per_run * sizeof(T);
+            std::memcpy(reinterpret_cast<uint8_t*>(window) + used, ptr, bytes);
+            used += bytes;
             return target;
         };
-        return {load(src.meta, device_run), load(src.xs, xs), load(src.low, low)};
+        Run const result{load(src.meta), load(src.xs), load(src.low)};
+        // The preceding kernel reads device_run, never window. Finish
+        // preparing this host run before waiting to reuse the GPU buffer.
+        finish_previous();
+        if (used) gpu.write(device_run, window, used);
+        return result;
     }
 
     template<class Device>

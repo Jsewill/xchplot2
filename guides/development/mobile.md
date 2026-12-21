@@ -6,9 +6,10 @@ You can [check a fill from Android or iPhone](../dashboard.md#check-a-fill-from-
 through an existing SSH connection. The current release has no native
 mobile app, phone worker or built-in web server.
 
-The most useful first step is a shared web interface. A phone can tell
-you that a drive needs attention even if it never produces a plot. The
-next experiment is whether an idle phone can shorten a real fill.
+The first priority is to [reduce CPU plotting memory across platforms](cpu-memory.md#can-one-k28-member-fit-in-3-gib).
+Then test whether an idle phone can shorten a real fill. A shared web
+interface is useful independently. A phone can tell you that a drive
+needs attention even if it never produces a plot.
 
 ## Keep the farm working when the phone leaves
 
@@ -124,8 +125,11 @@ The [Pixel 7 Pro](https://support.google.com/pixelphone/answer/7158570?hl=en)
 has a Tensor G2 and 12 GB of RAM. Installed memory includes Android and
 other applications. A four-thread k28 strength-2 [CPU worker](cpu-memory.md)
 needs about 3.80 GiB with dense tables or 4.50 GiB with direct tables.
-Both figures exclude transport and the operating system. Measure
-the process on Android before offering any work to a broker.
+Both figures exclude transport and the operating system.
+[Android 17 introduced per-app memory limits on Pixels](https://developer.android.com/blog/posts/preparing-your-app-for-broader-memory-limits).
+On devices that enforce them, [check the limits](https://developer.android.com/about/versions/17/behavior-changes-all#mem-limit-test)
+for both visible and non-visible processes. Measure the whole worker,
+including transport, before offering any work to a broker.
 
 On phones with 8 GB or less, start with monitoring and small encoding
 tasks. Even on a 12 GB or 16 GB device, decide whether to offer a full

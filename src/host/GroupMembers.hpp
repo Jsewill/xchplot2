@@ -77,6 +77,11 @@ public:
     uint64_t storage_bytes() const
     { return uint64_t(capacity_) * (narrow_ ? sizeof(uint32_t) : sizeof(size_t)); }
     bool narrow() const { return narrow_; }
+    std::span<uint32_t const> narrow_values() const
+    {
+        group_tools::require(narrow_, "wide member boundaries cannot be transferred");
+        return {narrow_values_.get(), capacity_};
+    }
     void clear() { *this = FragmentBoundaries{}; }
 private:
     bool narrow_ = true;
@@ -602,6 +607,28 @@ public:
     // An already compact member keeps its identity; hash is used only when a
     // new compact representation is constructed.
     void compact(uint8_t k, MemberBatchHash* hash = nullptr);
+    // The wire prelude needs all boundaries before the first payload word.
+    // Take ownership even if the receiver disconnects partway through.
+    template<class Sink>
+    void drain_packed(size_t words_per_tile, Sink&& sink) &&
+    {
+        group_tools::require(compact() && words_per_tile &&
+            packed_.bytes() == PackedMemberBuffer::allocation_bytes(packed_words_),
+            "cannot transfer an incomplete compact member");
+        Member source(std::move(*this));
+        PackedMemberValidation validation{source.count_, source.validated_deltas_ ? 0u : PackedMemberValidation::wide_delta};
+        sink(PackedFragmentTile{source.boundaries_.narrow_values(), {}, validation}, source.count_);
+        // Small network frames should not force a system call per page.
+        constexpr size_t release_words = (1u << 20) / sizeof(uint64_t);
+        for (size_t first = 0; first < source.packed_words_;)
+        {
+            auto const count = std::min(words_per_tile, source.packed_words_ - first);
+            sink(PackedFragmentTile{{}, {source.packed_.get() + first, count}, {}}, source.count_);
+            if (first / release_words != (first + count) / release_words && first + count < source.packed_words_)
+                source.packed_.retain_suffix((first + count) * sizeof(uint64_t));
+            first += count;
+        }
+    }
     // The consumer has durably finished every chunk at or above this index.
     // Keep a boundary's shared page until all of its lower chunks are consumed.
     void release_after(uint64_t first_consumed)

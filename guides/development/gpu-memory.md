@@ -59,9 +59,12 @@ to skip unused rows, even when it reads only part of a band.
 On discrete Level Zero GPUs, the [transfer code](../../src/host/BandTransfer.hpp)
 keeps the matching kernels in device memory. A run of 532,480 rows fits
 in 7.11 MiB of VRAM, including metadata, X values and short keys. Columns
-already on the GPU stay in place. The CPU moves the other columns between
-the host tables and one fixed transfer window. Each copy finishes before
-the window is reused. This avoids writing to scattered addresses across
+already on the GPU stay in place. For each upload, the CPU packs the
+needed host columns into one fixed transfer window, widest first for
+alignment. While the GPU reads its copy of the previous run, the CPU
+can prepare the next one. Each transfer finishes before the host window
+is reused, and each kernel finishes before the next upload overwrites
+the device buffer. This avoids writing to scattered addresses across
 several GiB of host memory, which triggered compute engine resets on an
 Arc B580. A pageable batch writer lends its window during matching.
 Other paths reserve an additional 7.11 MiB of host RAM.

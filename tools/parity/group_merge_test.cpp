@@ -884,7 +884,7 @@ void native_cpu_fragment_order()
     // k28 member. Most bins are empty, one has a single fragment, and the
     // last spans several linked blocks on both lanes.
     using pos2gpu::cpu::Layout;
-    std::vector<Layout> layouts{Layout::low_memory(2)};
+    std::vector<Layout> layouts{Layout::low_memory(3)};
     for (auto k : {18u, 22u, 24u, 28u}) for (bool large : {false, true}) layouts.emplace_back(k, 2, large);
     for (auto const& layout : layouts)
     {
@@ -892,7 +892,7 @@ void native_cpu_fragment_order()
         auto const bits = 2 * k - layout.bucket_bits;
         auto const mask = (uint64_t{1} << bits) - 1;
         auto const base = uint64_t(layout.buckets - 1) << bits;
-        std::vector<uint64_t> expected{mask};
+        std::vector<uint64_t> expected{mask, base - 1};
         for (unsigned region = 1; region < layout.fragment_regions(); ++region)
         {
             auto const boundary = uint64_t(region * layout.buckets / layout.fragment_regions()) << bits;
@@ -909,11 +909,31 @@ void native_cpu_fragment_order()
             return pos2gpu::cpu::FragmentBuckets(layout, std::move(rows));
         };
         auto collected = input(), streamed = input();
+        // Leave just enough sort space for the last bin, then one row
+        // less. No window may silently overrun the destination grant.
+        auto const exact = layout.sort_budget() - 4096 * 2 * sizeof(uint64_t);
+        require(streamed.compact_window(exact) == 1 &&
+            !streamed.compact_window(exact + 2 * sizeof(uint64_t)),
+            "a skewed CPU output did not shrink or reject its compact window");
         std::sort(expected.begin(), expected.end());
         require(collected.collect({}) == expected, "CPU fragment collection changed order or multiplicity");
         std::vector<uint64_t> actual;
         streamed.visit(streamed.window_bins(), {}, [&](auto block) { actual.insert(actual.end(), block.begin(), block.end()); });
         require(actual == expected, "CPU fragment windows differ from a full sort");
+        if (layout.dense)
+        {
+            // Exercise two packers and one hash lane after a short window
+            // has left a partial word. Keep duplicates across the split.
+            expected.insert(expected.end(), 3 * compact_words_per_lane, base | mask);
+            auto buckets = input();
+            MemberBatchHash hash(1);
+            auto packed = compact_cpu_windows(buckets, uint8_t(k), &hash, {});
+            require(packed && packed->compact(), "dense CPU windows were not packed");
+            Members const result(&*packed, 1);
+            auto const digest = members_digest(uint8_t(k), Members(&expected, 1), nullptr, [] {});
+            require(hash.digest_for(result) == digest && members_digest(uint8_t(k), result, nullptr, [] {}) == digest,
+                "parallel CPU windows changed the packed fragments or their recovery hash");
+        }
     }
 }
 void native_cpu_shared_index()

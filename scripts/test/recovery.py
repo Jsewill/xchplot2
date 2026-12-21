@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check process cancellation and durable recovery with real CPU plots."""
+import argparse
 import ctypes
 import errno
 import filecmp
@@ -1094,10 +1095,9 @@ def check_ordinary_gpu_recovery(binary, out, farmer):
     assert original == (first.stat().st_ino, first.stat().st_mtime_ns, first.read_bytes()) and second.read_bytes() == missing
 
 
-def main(cancel_signal):
+def check_recovery(binary, scratch, cancel_signal):
     windows = os.name == "nt"
     label = "Windows Ctrl-Break" if windows else signal.Signals(cancel_signal).name
-    binary = str(Path(sys.argv[1]).resolve())
     # Public BLS12-381 generator; all keys and plots in this check are disposable.
     farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb"
     allocated_console = False
@@ -1107,7 +1107,7 @@ def main(cancel_signal):
         if not allocated_console and ctypes.get_last_error() != 5:
             raise ctypes.WinError(ctypes.get_last_error())
     try:
-        with tempfile.TemporaryDirectory(prefix="xchplot2 recovery é-") as directory:
+        with tempfile.TemporaryDirectory(prefix="xchplot2 recovery é-", dir=scratch) as directory:
             out = Path(directory)
             # These checks exercise local CPU plotting with its ordinary defaults.
             os.environ["XDG_CONFIG_HOME"] = str(out / "empty-compute-settings")
@@ -1390,6 +1390,12 @@ def main(cancel_signal):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--scratch", type=Path, default=Path.cwd(), help="existing directory on real disk")
+    args = parser.parse_args()
+    if not args.scratch.is_dir():
+        parser.error("--scratch must be an existing directory on disk")
     for cancel_signal in ([signal.CTRL_BREAK_EVENT] if os.name == "nt"
                           else [signal.SIGINT, signal.SIGTERM]):
-        main(cancel_signal)
+        check_recovery(str(args.binary.resolve()), args.scratch.resolve(), cancel_signal)

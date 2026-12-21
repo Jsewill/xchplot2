@@ -53,6 +53,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -553,6 +554,21 @@ sycl::event copy_registered_table(sycl::queue& q, T* to, T const* from, size_t c
     return q.memcpy(to, from, count * sizeof(T));
 }
 
+// Only Navi 22 has a confirmed SDMA fault with large registered tables.
+// A bounded writer slot on another adapter must not change its copy engine.
+bool needs_compute_copy(sycl::device const& device)
+{
+#ifdef __linux__
+    if (device.get_backend() == sycl::backend::hip) {
+        auto const arch = device.get_info<sycl::info::device::version>();
+        return arch == "gfx1031" || arch.starts_with("gfx1031:");
+    }
+#else
+    (void)device;
+#endif
+    return false;
+}
+
 // Raw grouped and staged callers can supply a registered output slot directly.
 // Use the same adapter limits as the writer, without allocating a second slot.
 void copy_pinned_fragments(sycl::queue& q, uint64_t* dest, uint64_t const* source,
@@ -565,7 +581,7 @@ void copy_pinned_fragments(sycl::queue& q, uint64_t* dest, uint64_t const* sourc
     }
     sycl_backend::finish_queue(q);
     check_gpu_output("final fragment sort");
-    bool const compute_copy = q.get_device().get_backend() == sycl::backend::hip;
+    bool const compute_copy = needs_compute_copy(q.get_device());
     for (uint64_t offset = 0; offset < count;) {
         auto const n = std::min<uint64_t>(window, count - offset);
         auto copy = copy_registered_table(q, dest + offset, source + offset, n, compute_copy);
@@ -587,7 +603,11 @@ struct PipelinePhases {
 
     int begin(char const* label) {
         current_phase = label;
-        if (!timing) return -1;
+        bool const trace = pos2gpu::plot_runtime_options().gpu_trace;
+        if (trace) std::fprintf(stderr, "[gpu] starting %s\n", label);
+        // A resident phase uses a nonnegative handle to request its
+        // completion check, even when only tracing is enabled.
+        if (!timing) return trace ? 0 : -1;
         queue.wait();
         starts.emplace_back(label, Clock::now());
         return static_cast<int>(starts.size() - 1);
@@ -596,9 +616,10 @@ struct PipelinePhases {
     void end(int index) {
         bool const guard = host_guard_on();
         if (index < 0 && !guard) return;
-        queue.wait();
+        sycl_backend::finish_queue(queue);
+        check_gpu_output(current_phase);
         if (guard) host_guard_check(current_phase);
-        if (index < 0) return;
+        if (!timing || index < 0) return;
         auto const& [name, start] = starts[index];
         records.emplace_back(name, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     }
@@ -653,7 +674,6 @@ struct ResidentDevice {
     void begin(char const* name)
     {
         if (phase >= 0) end();
-        if (pos2gpu::plot_runtime_options().gpu_trace) std::fprintf(stderr, "[resident] %s\n", name);
         phase = phases.begin(name);
     }
     uint32_t* targets() const
@@ -718,16 +738,21 @@ struct ResidentDevice {
                 transfer.restore(*this, fn, count);
                 return;
             } else if constexpr (requires { fn.load(0, fn.input(0)); }) {
+                std::optional<sycl::event> pending;
+                auto wait = [&] { if (pending) finish(*pending, operation); };
                 for (uint32_t i = 0; i < count; i += rows_per_run) {
                     auto input = fn.input(i);
                     if constexpr (std::is_same_v<F, LoadSlice>) {
                         if (!fn.meta) input.meta = nullptr;
                         input.low = nullptr;
+                    } else if constexpr (std::is_same_v<F, LoadRight>) {
+                        if (!fn.xs) input.xs = nullptr;
                     }
-                    auto const run = transfer.stage(*this, input);
-                    finish(q.parallel_for(sycl::range<1>(rows_per_run),
-                        [=](sycl::id<1> id) { fn.load(i + id[0], run); }), operation);
+                    auto const run = transfer.stage(*this, input, wait);
+                    pending = q.parallel_for(sycl::range<1>(rows_per_run),
+                        [=](sycl::id<1> id) { fn.load(i + id[0], run); });
                 }
+                wait();
                 return;
             } else if constexpr (requires { transfer.store(*this, fn, 0); }) {
                 for (uint32_t i = 0; i < count; i += rows_per_run)
@@ -1180,10 +1205,12 @@ size_t GpuWriterWindow::bytes_for(int k, StreamingTier tier)
 {
 #if defined(__linux__) || defined(_WIN32)
 #ifdef _WIN32
+    constexpr bool linux_host = false;
     // These tiers keep additional large HIP host allocations live. On Navi 22
     // two registered k28 writer slots can exhaust the driver's pinning budget.
     if (k != 28 || tier == StreamingTier::Plain || tier == StreamingTier::Compact) return 0;
 #else
+    constexpr bool linux_host = true;
     (void)tier;
 #endif
     // A k26 payload can already exceed 512 MiB on Linux Navi 22.
@@ -1199,7 +1226,7 @@ size_t GpuWriterWindow::bytes_for(int k, StreamingTier tier)
 #endif
         if (device.get_backend() == sycl::backend::hip) {
             auto const arch = device.get_info<sycl::info::device::version>();
-            if (arch == "gfx1031" || arch.starts_with("gfx1031:")) {
+            if (bounded_hip_writer(arch, k, linux_host)) {
                 // Use two 16 MiB chunks for the overlapped host copy.
                 return GpuFragmentSink::window_bytes / 2;
             }
@@ -1808,8 +1835,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     // Large host-table transfers on Navi 22 can fault in the Linux SDMA
     // engine. Grouped and staged callers use the same USM tables even when
     // they supply their own output slot or fragment consumer.
-    bool const compute_table_copy = device.get_backend() == sycl::backend::hip &&
-        GpuWriterWindow::bytes_for(cfg.k, tier) != 0;
+    bool const compute_table_copy = (cfg.k == 26 || cfg.k == 28) && needs_compute_copy(device);
     bool const overlap_tiles = cfg.k == 28 && device.get_backend() == sycl::backend::cuda;
     auto copy_table = [&]<typename T>(T* to, T const* from, size_t count) {
         return copy_registered_table(q, to, from, count, compute_table_copy);

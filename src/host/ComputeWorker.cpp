@@ -243,7 +243,10 @@ struct PackedWordValidation
         uint64_t bit = decoded * width;
         auto accept = [&](uint64_t value)
         {
-            require(value >= previous && (wide || value - previous < maximum_delta),
+            // A chunk starts with an absolute field. Only subsequent
+            // differences are covered by the producer's delta summary.
+            require(value >= previous && (wide || decoded == boundaries[decoded_chunk] ||
+                    value - previous < maximum_delta),
                 "compute member payload is unsorted or has an invalid delta summary");
             previous = value; ++decoded; bit += width;
         };
@@ -904,8 +907,8 @@ static uint64_t cpu_task_overhead(uint8_t k, uint8_t strength, uint64_t members,
 {
     using namespace worker_detail;
     require(members && members <= pool::max_generation_batch_members, "invalid CPU worker task membership");
-    return add(add(multiply(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), members - 1),
-        multiply(boundary_bytes(k), members)), transport_bytes);
+    auto const retained = Member::compact_bytes(k, fragment_count_bound(k, strength));
+    return add(add(multiply(retained, members - 1), boundary_bytes(k)), transport_bytes);
 }
 uint64_t minimum_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t transport_bytes)
 {
@@ -2141,12 +2144,12 @@ struct WorkerService::Impl
         for (uint8_t k = 18; k <= 28; k += 2)
             for (uint8_t strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
             {
-                uint64_t const raw = multiply(fragment_count_bound(k, strength), sizeof(uint64_t));
+                auto const bound = fragment_count_bound(k, strength);
                 pool::GenerationProfile cpu; cpu.kind = pool::Kind::GenerateCpu; cpu.k = k; cpu.strength = strength;
                 // Model a one-CPU task even while the live offer has zero
                 // lanes. Its positive demand cannot fit until CPU recovers.
                 cpu.cpu_threads = std::min(config.generation_threads, std::max(1u, capacity.cpu_threads));
-                cpu.member_host_bytes = add(raw, boundary_bytes(k));
+                cpu.member_host_bytes = Member::compact_bytes(k, bound);
                 cpu.max_batch_members = config.max_batch_members;
                 // The broker adds retained members to a single advertised
                 // base price. Keep every fitting batch eligible, then use the
@@ -2167,6 +2170,7 @@ struct WorkerService::Impl
                 if (selected || original != gpu_profiles.end() || (gpu_enabled && k == 18 && gpu_recovery.load()))
                 {
                     auto gpu = cpu; gpu.kind = pool::Kind::GenerateGpu;
+                    gpu.member_host_bytes = add(multiply(bound, sizeof(uint64_t)), boundary_bytes(k));
                     if (auto state = gpu_recovery.load(); state && selected) {
                         gpu.resources.host_bytes = add(add(child_host_bytes(*selected,k,strength),
                             add(boundary_bytes(k),worker_gpu::header_bytes)),config.max_task_bytes);
@@ -2422,7 +2426,8 @@ struct WorkerService::Impl
                 while (cursor < raw.size() && (raw[cursor] >> width) == chunk)
                 {
                     require(raw[cursor] >= previous, "worker produced unsorted member fragments");
-                    if (raw[cursor] - previous >= maximum_delta) validation.flags |= PackedMemberValidation::wide_delta;
+                    if (cursor != boundaries[chunk] && raw[cursor] - previous >= maximum_delta)
+                        validation.flags |= PackedMemberValidation::wide_delta;
                     previous = raw[cursor++];
                 }
             }
@@ -2568,7 +2573,7 @@ struct WorkerService::Impl
                     }
                     return symbols;
                 };
-                if (manifest || count > 1)
+                if (manifest || count > 1 || !compact.empty())
                 {
                     CpuWork cpu(offered_cpu, scheduler.get(), cancel);
                     std::vector<FragmentRegion> row(count);
@@ -2585,7 +2590,8 @@ struct WorkerService::Impl
                 }
                 auto reserve_codec = [&](uint64_t bytes)
                 {
-                    auto const needed = add(add(add(resident, indexes), bytes), generated_retained);
+                    // A compact member already owns its chunk index.
+                    auto const needed = add(add(add(resident, compact.empty() ? indexes : 0), bytes), generated_retained);
                     if (grant && needed > add(grant->host_bytes, native_credit))
                         throw pool::UnsupportedResources("initial contribution codec exceeds leased host memory");
                     auto const dynamic = needed > task_retained ? needed - task_retained : indexes;
@@ -2848,16 +2854,34 @@ struct WorkerService::Impl
                             pos2gpu::format_cpu_list(config.cpu_affinity).c_str());
                     }
                 }
-                owned.reserve(ids.size());
+                if (!packed_sink)
+                {
+                    compact.reserve(ids.size());
+                    if (manifest) hash = std::make_unique<MemberBatchHash>(ids.size());
+                }
+                auto const check = [&] { cancel.check(); };
                 for (auto const& id : ids)
                 {
-                    cancel.check();
-                    CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
-                    owned.push_back(pos2gpu::cpu::generate(parameters(k, strength, id), compute.threads(),
-                        dynamic_peak - cpu_overhead, [&] { cancel.check(); }, config.fixed_generation_threads));
-                    cancel.check();
-                    require(owned.back().size() <= bound, "worker CPU output exceeds admitted fragment bound");
-                    members.push_back(owned.back());
+                    auto member = [&]
+                    {
+                        CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
+                        auto buckets = pos2gpu::cpu::generate_buckets(parameters(k, strength, id), compute.threads(),
+                            dynamic_peak - cpu_overhead, check, config.fixed_generation_threads);
+                        require(buckets.size() <= bound, "worker CPU output exceeds admitted fragment bound");
+                        if (auto packed = compact_cpu_windows(buckets, k, hash.get(), check))
+                            return std::move(*packed);
+                        // Release the fragment table before compacting the raw member.
+                        Member raw(buckets.collect(check));
+                        raw.compact(k, hash.get());
+                        return raw;
+                    }();
+                    check();
+                    // No generation permits may be held across a blocking
+                    // sink. Its transport can need the same CPU permit.
+                    if (packed_sink)
+                        std::move(member).drain_packed((config.tls.max_frame_bytes - 128) / sizeof(uint64_t),
+                            [&](auto const& tile, size_t count) { check(); packed_sink(tile, count); });
+                    else compact.push_back(std::move(member));
                 }
             }
             auto const generated = profile ? Clock::now() : Clock::time_point{};
@@ -3678,7 +3702,9 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
     }
     // Retain the minimum RAM cost and any committed CPUs without offering a new slot.
     if (!sampled.cpu_available) { result.demand.cpu_threads = result.demand.slots = 0; return result; }
-    result.member_host_bytes = add(multiply(fragment_count_bound(k, strength), sizeof(uint64_t)), boundary_bytes(k));
+    auto const bound = fragment_count_bound(k, strength);
+    result.member_host_bytes = gpu_bytes ? add(multiply(bound, sizeof(uint64_t)), boundary_bytes(k)) :
+        Member::compact_bytes(k, bound);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (impl_->gpu_recovery.load()) result.member_host_bytes = add(result.member_host_bytes, worker_gpu::header_bytes);
 #endif

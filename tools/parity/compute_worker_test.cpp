@@ -57,6 +57,8 @@ void packed_word_validation()
         fields.back() = fields[fields.size() - 2] + uint64_t(72 - k) * (178ull << (k - 8));
         rejects([&] { check(pack(), 1); });
         require(check(pack(), 1, true), "packed stream rejected an allowed wide delta");
+        for (auto& field : fields) field = (uint64_t{1} << width) - 1;
+        require(check(pack(), 1), "first absolute field of a chunk was treated as a delta");
     }
 }
 
@@ -147,7 +149,18 @@ void generation()
     require(actual == expected, "worker CPU compact stream differs from original reference TU");
     require(peak.load() <= baseline + 1, "linked original reference defeated worker CPU fanout limit");
     rejects([&] { service.generate_local(18, 2, id, [](auto const&, uint64_t) { throw std::runtime_error("owner stopped reading"); }); });
+    size_t tiles = 0;
+    rejects([&] { service.generate_local(18, 2, id, [&](PackedFragmentTile const& tile, uint64_t)
+    {
+        if (!tile.words.empty() && ++tiles == 4) throw std::runtime_error("receiver disconnected mid-member");
+    }); });
+    require(tiles == 4, "worker did not stop at the failed output window");
     require(collect() == expected, "worker could not be reused after a failed consumer");
+    Member interrupted{std::vector<uint64_t>(expected)};
+    interrupted.compact(18);
+    rejects([&] { std::move(interrupted).drain_packed(1, [](auto const& tile, uint64_t)
+        { if (!tile.words.empty()) throw std::runtime_error("receiver stopped"); }); });
+    require(interrupted.empty() && !interrupted.storage_bytes(), "a failed transfer left a partially consumed member");
     uint64_t next_chunk = 0;
     ChunkCodec codec(18, uint64_t(1) << 20);
     std::array<std::array<uint8_t, 32>, 2> ids{id, id};
@@ -1079,6 +1092,10 @@ void fitted_broker_budget()
         "automatic broker transport fitting consumed supported execution memory");
 
     auto const reserve = cpu_task_overhead(28, 2, 1, options.max_task_bytes);
+    auto const retained = Member::compact_bytes(28, fragment_count_bound(28, 2));
+    require(cpu_task_overhead(28, 2, 3, options.max_task_bytes) == reserve + 2 * retained &&
+        retained < fragment_count_bound(28, 2) * sizeof(uint64_t),
+        "CPU worker reserved raw members or double-counted compact indexes");
     auto const limit = (uint64_t{4} << 30) + reserve;
     auto const dense = cpu_task_grant(28, 2, 16, limit, reserve);
     require(dense.cpu_threads == 16 && dense.host_bytes <= limit &&

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # collect-gpu-diag.sh — one-shot diagnostic bundle for a GPU that fails to plot.
 #
-# Runs a fixed sequence of probes and writes everything to a single file.
-# Nothing is uploaded; nothing is deleted. Run it once, send the file.
+# The default runs probes and writes a diagnostic file. After a desktop
+# reset, use --logs-only to print existing GPU messages without probing.
+# Nothing is uploaded. Review the output before sharing it.
 #
 #   ./scripts/collect-gpu-diag.sh [--devices N] [--k 28] [--no-build]
+#   ./scripts/collect-gpu-diag.sh --logs-only [--boot -1]
 #
 # With --no-build, minutes. A full run is dominated by compiling parity tests.
 # Every step is bounded (see PROBE_LIMIT / PARITY_LIMIT below), so it cannot
@@ -33,20 +35,81 @@ DEVICES=""
 K=28
 SMALL_K=22
 DO_BUILD=1
+LOGS_ONLY=0
+BOOT=""
 # Per-step ceilings. A diagnostic that outlives the attention of the person
 # running it collects nothing. These are deliberately tight: on a healthy host
 # every one of these steps finishes in seconds.
 PROBE_LIMIT=${PROBE_LIMIT:-420}      # one plot attempt
 PARITY_LIMIT=${PARITY_LIMIT:-240}    # one parity binary
 while [ $# -gt 0 ]; do
+    # A missing probe argument must never swallow --logs-only.
+    if [[ $1 == --devices || $1 == --k || $1 == --small-k ]]; then
+        if [[ -z ${2:-} || $2 == --* ]]; then
+            echo "$1 needs a value." >&2
+            exit 2
+        fi
+    fi
     case "$1" in
         --devices)  DEVICES="$2"; shift 2 ;;
         --k)        K="$2";       shift 2 ;;
         --small-k)  SMALL_K="$2"; shift 2 ;;
         --no-build) DO_BUILD=0;   shift ;;
+        --logs-only) LOGS_ONLY=1; shift ;;
+        --boot)
+            BOOT=${2:-}
+            if [[ ! $BOOT =~ ^(0|-[1-9][0-9]*)$ ]]; then
+                echo "Use --boot 0 for this boot or --boot -1 for the previous boot." >&2
+                exit 2
+            fi
+            shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+# A display GPU may have already reset. Do not run a command that opens
+# the device, builds the plotter or requests additional log privileges.
+if [ -n "$BOOT" ] && [ "$LOGS_ONLY" != 1 ]; then
+    echo "Use --boot with --logs-only to read existing GPU messages." >&2
+    exit 2
+fi
+if [ "$LOGS_ONLY" = 1 ]; then
+    BOOT=${BOOT:-0}
+    echo "Existing GPU events from boot $BOOT"
+    # Long-lived farm hosts can have a large journal. Keep only the most
+    # recent driver events, and distinguish an empty log from a clean log.
+    gpu_events() {
+        awk '
+        {
+            line = tolower($0)
+            driver = line ~ /(^|[[:space:]])(amdgpu|xe|i915|nvrm|kfd)(:|[[:space:]])/
+            fault = line ~ /fault|error|reset|timeout|timedout|preempt|hang|xid|failed|evict|quiesce/
+            if ((driver && fault) || line ~ /sq_intr:|gpu reset|vram is lost|xchplot2\[[[:digit:]]+\]: segfault/)
+                events[n++ % 80] = $0
+        }
+        END {
+            if (!NR) exit 1
+            for (i = (n > 80 ? n - 80 : 0); i < n; i++) print events[i % 80]
+        }'
+    }
+    if ! matches=$(journalctl -k -b "$BOOT" --no-pager -q -o short-monotonic --no-hostname 2>/dev/null | gpu_events); then
+        if [ "$BOOT" != 0 ]; then
+            echo "Cannot read kernel messages for boot $BOOT. Check available boots with journalctl --list-boots." >&2
+            exit 1
+        fi
+        if ! matches=$(dmesg 2>/dev/null | gpu_events); then
+            echo "Cannot read the kernel log as this user. Check the system journal on the GPU host." >&2
+            exit 1
+        fi
+    fi
+    if [ -n "$matches" ]; then
+        printf '%s\n' "$matches" | sed -E 's#/home/[^/[:space:]]+#~#g'
+        echo "Review these lines for personal information before sharing."
+    else
+        echo "No matching GPU events in the readable kernel log."
+    fi
+    exit 0
+fi
 
 OUT="xchplot2-diag-$(date +%Y%m%d-%H%M%S).txt"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -214,9 +277,8 @@ for v in ZES_ENABLE_SYSMAN NEOReadDebugKeys ACPP_TARGETS ACPP_VISIBILITY_MASK \
     echo "env $v=${!v-<unset>}"
 done
 
-# Kernel log. dmesg is root-only under kernel.dmesg_restrict on most distros
-# now, but journalctl -k is frequently readable by a normal user, and a GPU
-# page fault or engine reset appears ONLY here.
+# Kernel access varies by distribution. The journal may be readable when
+# dmesg is restricted. These probes are separate from the logs-only path.
 klog() {
     dmesg -T 2>/dev/null \
         || journalctl -k --no-pager -q 2>/dev/null \
@@ -584,13 +646,14 @@ sec "9. KERNEL LOG AFTER  (GPU page faults, engine resets, OOM kills)"
 ka="$(klog)"
 if [ -z "$ka" ]; then
     cat <<'EOM'
-  UNREADABLE via dmesg and journalctl -k, and passwordless sudo is not
-  available. This section carries more diagnostic weight than any other:
-  a GPU page fault, an engine reset and an OOM kill appear ONLY here, and
-  they are what distinguish "the kernel computed the wrong answer" from
-  "the kernel touched memory it does not own". Please run and include:
+  Could not read the kernel log. Ask the machine's administrator for GPU
+  faults, resets or out-of-memory messages around the time of the failure.
+  If the desktop froze or restarted, avoid repeating the test. To read
+  existing GPU errors without running any probes, use
 
-      sudo dmesg -T | tail -150
+      bash scripts/collect-gpu-diag.sh --logs-only
+
+  Add --boot -1 for the previous boot. Review the output before sharing.
 EOM
 else
     echo "-- lines matching fault/reset/hang/oom --"

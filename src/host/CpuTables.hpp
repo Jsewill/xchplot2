@@ -40,6 +40,8 @@ class Work {
 public:
     Work(unsigned lanes, std::function<void()> const& check) : lanes_(lanes), check_(check) {}
 
+    unsigned lanes() const { return lanes_; }
+
     ~Work()
     {
         {
@@ -1260,8 +1262,25 @@ public:
         return bytes <= grant && largest_window(bins) <= (grant - bytes) / bytes_per_row;
     }
 
+    // Compact consumers accept a cut at any bucket. Shrink the window for
+    // skewed input before considering the separately budgeted raw path.
+    unsigned compact_window(uint64_t bytes) const
+    {
+        auto bins = window_bins();
+        while (bins && !fits_destination(bytes, bins)) bins /= 2;
+        return bins;
+    }
+
     template<class F>
     void visit(unsigned bins, std::function<void()> const& check, F&& consume)
+    {
+        visit_parallel(bins, check, [&](auto window, auto&) { consume(window); });
+    }
+
+    // The sort team is idle between windows. A packer holding the same
+    // CPU lease may use it without allocating or acquiring another team.
+    template<class F>
+    void visit_parallel(unsigned bins, std::function<void()> const& check, F&& consume)
     {
         detail::Work work(layout_.lanes, check);
         const auto capacity = largest_window(bins);
@@ -1284,7 +1303,7 @@ public:
             const auto region = first / region_bins;
             const auto end = (first + bins) / region_bins;
             if (region != end) rows_->discard(region, end);
-            if (!window.empty()) consume(std::span<const uint64_t>(window));
+            if (!window.empty()) consume(std::span<const uint64_t>(window), work);
         }
         rows_.reset();
         work.poll();

@@ -155,7 +155,7 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 | `--max-vram SIZE` | Limit local GPU memory admission. Zero uses measured headroom. | `POS2GPU_MAX_VRAM_MB` |
 | `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
 | `--phase-timing on\|off` | Print stage times. Each completed ordinary plot reports compression, buffered writing, stdio flush, file sync, close and publication including directory durability. Group jobs report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
-| `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
+| `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. The SYCL build reports each Pool and streaming stage as it starts and checks for device errors at stage boundaries. This can affect timings. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
 | `--check-vram on\|off` | Warn by default when sampled dedicated GPU memory use exceeds the modeled budget. Set to `on` to make the check fatal. | `POS2GPU_ASSERT_VRAM` |
 | `--reserve-ram SIZE` | Keep host memory available during single-member CPU and streaming GPU admission. Streaming reserves at least 512 MiB. | `XCHPLOT2_CPU_RESERVE_MB`, `XCHPLOT2_HOST_RESERVE_MB` |
 | `--drain-slots N` | Request one to three output slots for a single-member GPU batch. At the default of zero, Pool reuses free slots and grows within its budget. Streaming tiers budget the slots and scratch together. | `XCHPLOT2_DRAIN_SLOTS` |

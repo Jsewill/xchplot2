@@ -284,6 +284,28 @@ private:
 // Raw and already-packed transfers share the same work granularity and
 // CPU accounting. Each task borrows part of the tile until run_ranges joins.
 inline constexpr size_t compact_words_per_lane = 256 * 1024;
+
+// Local groups and workers already hold the CPU grant for sorting. Reuse
+// those lanes to pack each window before its storage is reused. A caller
+// with a separate raw-member allowance can still handle a skewed bucket.
+template<class Buckets>
+std::optional<Member> compact_cpu_windows(Buckets& buckets, uint8_t k, MemberBatchHash* hash,
+                                          std::function<void()> const& check)
+{
+    auto const bins = buckets.compact_window(Member::compact_bytes(k, buckets.size()));
+    if (!bins) return {};
+    CompactMemberBuilder builder(k, buckets.size(), hash);
+    buckets.visit_parallel(bins, check, [&](auto values, auto& team)
+    {
+        auto const lanes = std::min<size_t>(team.lanes(), values.size() / compact_words_per_lane);
+        builder.append_parallel(values, lanes, [&](size_t count, auto pack)
+        {
+            team.parallel(count, [&](unsigned, size_t task) { pack(task); });
+        });
+    });
+    return builder.finish();
+}
+
 template<class Operation>
 void run_compact_lanes(CodecScheduler& scheduler, size_t count, CpuTime* cpu, Operation operation)
 {

@@ -4,6 +4,58 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 20 Arc and Radeon
+
+Use **Auto** when plotting speed matters most. It selected Pool on
+both cards. On the Arc B580, Minimal at 4,140 MiB finished faster than
+Compact at 5,700 MiB. Tiny completed ten plots even with a 1,800 MiB
+VRAM limit.
+
+| Tier | VRAM limit | Arc B580, s/plot | RX 6700 XT, s/plot |
+|---|---:|---:|---:|
+| Auto (Pool) | Automatic | 4.388 | 3.779 |
+| Plain | Automatic | 4.617 | 4.081 |
+| Compact | 5,700 MiB | 7.464 | 4.195 |
+| Minimal | 4,140 MiB | 6.905 | 4.348 |
+| Tiny | 1,800 MiB | 8.757 | 4.675 |
+| Pinned | Automatic | 8.592 | 4.552 |
+
+Each row shows one ten-plot mean after one warmup on a Linux SYCL
+development build after 0.17.0. Tests used k28, strength 2, an 8 GiB
+host RAM limit and one output slot. CPU plotting and disk spill were
+off. Times include CPU compression and publication to RAM. VRAM limits
+are plotting budgets. The driver and desktop need additional space.
+
+The Arc completed Tiny and Pinned with the [fixed transfer window](../development/gpu-memory.md#minimal-tiny-and-pinned)
+introduced after [the 0.17.0 test](#december-17-intel-arc-b580).
+With automatic VRAM budgeting, Tiny averaged 8.586 s/plot on the Arc.
+The Radeon results cover the RX 6700 XT. The [RX 6800 XT reset](https://github.com/Jsewill/xchplot2/issues/57)
+remains under investigation.
+
+In a separate Arc comparison, preparing the next transfer while the
+GPU processed the current one saved about **1%**. Minimal at 4,140 MiB
+went from 7.00 to 6.91 s/plot. With automatic VRAM budgets, Tiny went
+from 8.69 to 8.58 and Pinned from 8.69 to 8.60 s/plot. Each build ran
+ten measured plots per tier. Both already included the Arc reset fix.
+
+### Two members in one group
+
+These times include group assembly and publication to RAM. Each cell
+shows **seconds per member**, averaged over two groups of two k28
+strength-2 members. Double the time for one complete group.
+
+| GPU and host CPU | GPU Auto | GPU Minimal | CPU only |
+|---|---:|---:|---:|
+| Arc B580 and Ryzen 5 7500X3D | 5.65 | 8.77 | 18.24 |
+| RX 6700 XT and Ryzen 9 5950X | 5.09 | 5.92 | 20.01 |
+
+Each machine ran the three configurations in both orders after an
+initial group per configuration. Each batch used four CPU threads,
+compact member storage, an 8 GiB host RAM limit and automatic VRAM
+budgeting. Each initial group passed CPU proof verification. Every
+repeat matched the same reference file byte for byte. For these small
+groups, startup takes a larger share of the time than in a long fill.
+
 ## December 17 k28 plotting with less memory
 
 **For a shared GPU**, leave `--tier auto` on and set

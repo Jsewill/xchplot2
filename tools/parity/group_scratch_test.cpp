@@ -1095,6 +1095,39 @@ void rotating_bandwidth(fs::path const& directory)
     require(writeback > 0 && competing.bandwidth(pair[1], begin + seconds(4)) < writeback / 5,
         "deferred own writeback or its flush hid a subsequent outside writer");
 }
+void lookup_forecast_parity()
+{
+    using namespace group_grow::farm;
+    // SHA-256 prefixes for the zero group ID followed by 32 bytes of
+    // 0, 1 or 2. Enumerate every point independently of the skip logic.
+    constexpr uint32_t earlier = 0xf5a5fd42, previous = 0x5c85955f, current = 0x36b7217f;
+    for (bool extended : {false, true})
+    for (unsigned index : {1u, 15u, 16u, 63u})
+    for (unsigned base : {0u, 2u, 8u, 32u})
+    {
+        FarmingFilterAnchor a;
+        a.index = index; a.total = 64; a.window_size = 16;
+        a.min_strength = 2; a.max_strength = 8; a.base_bits = uint8_t(base); a.max_effective_bits = 32;
+        if (index >= 16) a.challenge.fill(1);
+        if (extended) { a.slots.emplace(); a.slots->previous.fill(1); a.slots->current.fill(2); }
+        auto const end = extended ? 144 : (index / 16 + 1) * 16;
+        FarmingFilterScores scores;
+        for (unsigned strength : {2u, 3u, 8u})
+        for (unsigned collection = 0; collection < 256; ++collection)
+        {
+            auto const mask = (uint64_t{1} << std::min(32u, base + strength - 2)) - 1;
+            std::vector<uint32_t> expected, actual;
+            for (unsigned p = index + 1; p < end; ++p)
+            {
+                auto const score = p < 16 ? earlier : p < 80 ? previous : current;
+                if (((score ^ collection ^ (p % 16)) & mask) == 0) expected.push_back(p);
+            }
+            FarmingFilterPlot plot{"plot", {}, uint8_t(strength), uint8_t(collection)};
+            scores.visit(a, plot, [&](uint32_t p) { actual.push_back(p); return true; });
+            require(actual == expected, "lookup forecast disagreed with point-by-point filter evaluation");
+        }
+    }
+}
 void extended_lookup_forecast(fs::path const& directory)
 {
     using namespace group_grow::farm;
@@ -1768,7 +1801,8 @@ int main() try
     staged_topology(directory, true, false); staged_topology(directory, false, false); staged_topology(directory, true, true);
     staged_aliases(directory); saved_staging(directory); staged_distributed(directory);
     distributed(directory); automatic_storage(directory); guards(directory); headroom(directory); many_owners(directory); ssd_backlog(directory);
-    rotating_bandwidth(directory); disk_feedback(directory); sustained_writes(directory); extended_lookup_forecast(directory);
+    rotating_bandwidth(directory); disk_feedback(directory); sustained_writes(directory);
+    lookup_forecast_parity(); extended_lookup_forecast(directory);
     for (std::string const name : {"a", "b", "c", "d", "e", "f"})
         require(fs::is_empty(directory / name), "capacity discovery or admission wrote to a supplied directory");
     fs::remove_all(directory);

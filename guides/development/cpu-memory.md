@@ -216,9 +216,73 @@ the match indexes together and releases sorted input in sections.
 The file still needs separate space on the RAM filesystem. Allow
 headroom for the full application if you set a hard process limit.
 
-## What remains to measure
+## Experiments below 4 GiB
 
-A lower Linux memory requirement makes a full member worth testing on
-smaller machines. It does not establish the usable memory, thermal
-limits or sustained transfer rate of an Android or iOS device. See
-[the proposed Pixel 7 Pro trial](mobile.md#the-first-device-trial).
+### Can one k28 member fit in 3 GiB?
+
+**Yes, in a standalone experiment.** The CLI still needs the
+[ordinary worker allowance](#how-much-memory-to-allow). The prototype
+trades speed for space. On a Core Ultra 7 270K Plus, generating, sorting
+and writing the [strength-2 reference file](#reference-file) took
+**478.69 seconds** at 3 GiB, compared with 18.88 seconds in the earlier
+3,904 MiB test.
+
+| Four CPU threads, 3 GiB process limit | Generate and sort | Write | Verify | Peak resident RAM |
+|---|---:|---:|---:|---:|
+| Core Ultra 7 270K Plus | 476.49 s | 2.20 s | 29.96 s | 2.71 GiB |
+| Ryzen 9 5950X | 602.73 s | 3.76 s | 44.27 s | 2.71 GiB |
+
+Each row shows one run on December 20 with two allocator arenas, 2 MiB
+thread stacks and a Linux address-space limit. The output needed another
+956 MiB on a RAM filesystem outside that limit. Both runs used no swap
+or disk scratch. Each file matched the reference SHA-256 and passed
+all 50 full-proof checks.
+
+The prototype rebuilt only the rows needed for each part of the
+final match. It kept the initial X values in four bytes each, rebuilt
+their match slots on demand and stored completed sections as sorted
+differences. Large differences used extra words. The final merge
+preserved duplicate fragments. Reusing the initial table across
+adjacent sections whenever they fit reduced the number of passes over
+the X values from 408 to 270. In one run per version on the Core Ultra,
+generation and sorting fell from 550.73 to 476.49 seconds.
+
+A smaller k20 test scaled the row budget down to 8 MiB, equivalent
+to 2 GiB of row space at k28. It ran out of space in the last section.
+A full k28 run under 2 GiB remains unproven.
+
+### What remains to measure
+
+The current [memory model](../../src/host/CpuPlotMemory.hpp) puts matching
+at **3,890 MiB** and sorting at **3,832 MiB** for this worker, rounded up
+with worker overhead. These phases run in sequence. Both must fit.
+Dropping to one thread saves only 26 MiB on the overall allowance.
+These are allocation estimates. Measure the whole process separately,
+including any network buffers and assembly running in it.
+
+1. **Measure delivery over a busy network.** The [CPU pool worker](../../src/host/ComputeWorker.cpp)
+   now packs [sorted windows](../../src/host/CpuTables.hpp) and sends
+   the chunk index before the packed words. A slow receiver holds at
+   most one outgoing member. The worker releases sent pages and waits
+   for delivery before generating the next member. Joint encoding still
+   needs all the requested members, which the worker keeps in compact
+   form. The [initial tests](../measurements/processors.md#december-20-cpu-worker-delivery)
+   used an in-process receiver and a rate-limited local pipe. Measure
+   how much time the worker spends waiting on an actual network.
+2. **Reuse more of each pass.** At the nominal 2²⁸ rows, the second
+   table alone takes 2,816 MiB at 11 bytes per row, before counts and
+   temporary space. Measure how many sections can share an initial
+   table. Compare the time saved with the extra space needed for
+   partially filled buckets and the final merge.
+3. **Compare recomputation with sequential scratch.** On machines with
+   suitable scratch, test writing only the sections that exceed the RAM
+   budget. One nominal quarter of the second table is 704 MiB before
+   indexing. Account for reads, writes and the user's scratch limits.
+   Keep the [Pixel trial](mobile.md#the-first-device-trial) free of
+   internal flash scratch.
+
+Compare ten members after warmup at each limit. Check output bytes
+against the current generator and verify full proofs. Measure peak
+resident memory, swap, scratch traffic and seconds per published member
+for single files, groups and pool deliveries. Repeat on physical phones
+to check application memory limits, sustained speed and thermal throttling.

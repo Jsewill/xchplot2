@@ -67,7 +67,8 @@ inline std::string_view lost_gpu_backend(std::string_view error) noexcept
     if (has({"CUDA_ERROR_CONTEXT_IS_DESTROYED", "CUDA_ERROR_ILLEGAL_ADDRESS", "CUDA_ERROR_LAUNCH_FAILED",
              "cudaErrorIllegalAddress", "cudaErrorLaunchFailure", "CUDA:700)", "CUDA:709)", "CUDA:719)"})) return "cuda";
     if (has({"hipErrorContextIsDestroyed", "hipErrorIllegalAddress", "hipErrorLaunchFailure",
-             "HIP:700)", "HIP:709)", "HIP:719)"})) return "hip";
+             "hipErrorLaunchTimeOut", "hipErrorAssert",
+             "HIP:700)", "HIP:702)", "HIP:709)", "HIP:710)", "HIP:719)"})) return "hip";
     // Metal can reject further submissions after repeated command-buffer failures.
     if (has({"kIOGPUCommandBufferCallbackErrorSubmissionsIgnored"})) return "metal";
     return {};
@@ -244,6 +245,9 @@ inline void check_gpu_output(std::string_view phase = {}, std::string_view opera
         message += "\nDevice loss: " + log.device_loss;
     if (log.loss_backend == "level_zero")
         message += "\nLevel Zero lost the GPU. On Linux, check the xe or i915 kernel log for an engine reset.";
+    if (log.loss_backend == "hip")
+        message += "\nHIP reported a GPU execution failure. On Linux, check the amdgpu kernel log for a reset "
+                   "before retrying. Use --devices cpu to continue without the GPU.";
     throw GpuOutputError(message, log.device_loss);
 }
 

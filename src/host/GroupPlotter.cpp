@@ -2707,25 +2707,13 @@ struct Backend
         (void)lease;
         (void)previous_hash;
 #endif
-        return generate_cpu(identity, index, args, cpu, [&](auto& buckets, auto const& check, auto without_compute)
+        return generate_cpu(identity, index, args, cpu, [&](auto& buckets, auto const& check, auto)
         {
             if (args.member_storage == "compact")
             {
                 auto const k = uint8_t(identity.params.get_k());
-                auto const bins = buckets.window_bins();
-                if (buckets.fits_destination(group_grow::Member::compact_bytes(k, buckets.size()), bins))
-                {
-                    group_grow::CompactMemberBuilder member(k, buckets.size(), hash);
-                    buckets.visit(bins, check, [&](auto values)
-                    {
-                        without_compute([&]
-                        {
-                            group_grow::append_compact_tile(member, values, cpu_scheduler.get(),
-                                cpu.lanes ? cpu.lanes : cpu_threads(args), nullptr, check);
-                        });
-                    });
-                    return member.finish();
-                }
+                if (auto member = group_grow::compact_cpu_windows(buckets, k, hash, check))
+                    return std::move(*member);
             }
             return group_grow::Member(buckets.collect(check));
         });

@@ -33,14 +33,18 @@ void check_band_transfers()
     struct Transfers {
         BandTransfer transfer;
         size_t submissions = 0;
+        void write(void* to, void const* from, size_t size)
+        {
+            assert(size && size <= run_window_bytes);
+            assert(transfer.device(to) || to == transfer.window);
+            assert(transfer.device(from) || from == transfer.window);
+            std::memcpy(to, from, size);
+            ++submissions;
+        }
         void copy(void* dst, void const* src, size_t n)
         {
             transfer.copy(dst, src, n, [&](void* to, void const* from, size_t size) {
-                assert(size <= run_window_bytes);
-                assert(transfer.device(to) || to == transfer.window);
-                assert(transfer.device(from) || from == transfer.window);
-                std::memcpy(to, from, size);
-                ++submissions;
+                write(to, from, size);
             });
         }
     } gpu{{window.data(), &allocations, device.data()}};
@@ -48,8 +52,8 @@ void check_band_transfers()
     // host columns move. Compaction must ignore the unused tail.
     host[0] = (uint64_t{5} << 56) | 9;
     host[rows_per_run - 1] = 31;
-    auto const run = gpu.transfer.stage(gpu, {host.data(), xs.data(), low.data()});
-    assert(gpu.submissions == 2 && run.xs == xs.data());
+    auto const run = gpu.transfer.stage(gpu, {host.data(), xs.data(), low.data()}, [] {});
+    assert(gpu.submissions == 1 && run.xs == xs.data());
     assert(gpu.transfer.device(run.meta) && gpu.transfer.device(run.low));
     assert(run.meta[rows_per_run - 1] == 31 && run.low[rows_per_run - 1] == 19);
     uint32_t prefix[] = {4, 5}, bits[2]{}, keys[2]{}, indices[2]{};
@@ -59,6 +63,16 @@ void check_band_transfers()
     load.load(1, run);
     assert(meta[0] == 9 && bits[0] == 17 && keys[0] == 0x07050013 && meta[1] == 42);
     assert(indices[0] == 0);
+    bool waited = false;
+    auto const slice = gpu.transfer.stage(gpu, {nullptr, xs.data(), nullptr}, [&] { waited = true; });
+    assert(waited && gpu.submissions == 1 && slice.xs == xs.data() && !slice.meta && !slice.low);
+    auto host_xs = std::vector<uint32_t>(rows_per_run, 37);
+    auto const all = gpu.transfer.stage(gpu, {host.data(), host_xs.data(), low.data()}, [&] {
+        assert(gpu.submissions == 1 && run.low[0] == 19);
+        assert(reinterpret_cast<uint32_t*>(window.data() + rows_per_run)[0] == 37);
+    });
+    assert(gpu.submissions == 2 && all.meta == device.data() && all.xs[rows_per_run - 1] == 37);
+    assert(all.low[rows_per_run - 1] == 19 && all.meta[0] == host[0]);
 
     // Cross the window boundary in both directions, preserving guards.
     host[window.size() + 1] = 83;

@@ -600,6 +600,13 @@ void      streaming_free_pinned_uint32(uint32_t* ptr);
 class GpuWriterWindow {
 public:
     using Transfer = std::shared_future<std::span<uint64_t const>>;
+    // The runtime may append target features such as ":xnack-" to the ISA.
+    static constexpr bool bounded_hip_writer(std::string_view target, int k, bool linux_host)
+    {
+        auto const arch = target.substr(0, target.find(':'));
+        return (arch == "gfx1031" && (k == 28 || (linux_host && k == 26))) ||
+               (arch == "gfx1030" && linux_host && k == 28);
+    }
     static size_t bytes_for(int k, StreamingTier tier);
     static void reserve_slot(std::vector<uint64_t>& slot, int k);
     explicit GpuWriterWindow(size_t bytes);

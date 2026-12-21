@@ -6,6 +6,33 @@ Compare CPU-only runs at the same k, strength, output device and worker count. T
 
 ## Native CPU plotting
 
+### December 20 CPU worker delivery
+
+A CPU worker now sends each packed member before generating the next
+one. On a Ryzen 9 5950X, this cut the wait for the first member by
+**52%** and reduced peak worker RAM by **about 2 GiB** for a two-member
+request.
+
+| Two k28 members, strength 2 | Before | With compact delivery |
+|---|---:|---:|
+| First member ready to send | 38.51 s | 18.42 s |
+| Both payloads delivered | 40.74 s | 38.07 s |
+| Peak resident memory | 6,472 MiB | 4,433 MiB |
+
+This Linux comparison used four CPU threads and an 8 GiB worker
+allowance. Each version ran twice, in opposite orders, with no warmup.
+Times are means. Memory is the highest process peak in either run.
+An in-process receiver hashed the boundaries and packed words. All
+four runs delivered identical data. These times exclude network transfer,
+group assembly and publication.
+
+**What happens when the receiver is slow?** In a separate test on a
+Core Ultra 7 270K Plus, a second process read the same two members
+through a local pipe capped at 100 MiB/s. The worker released memory
+as the receiver read the data. Its resident memory fell from 1,118 MiB
+to 110 MiB during the first GiB of delivery. The full payload matched
+the earlier runs. See [how CPU workers use RAM](../development/cpu-memory.md).
+
 ### December 16 CPU memory comparison
 
 Use this comparison to decide how much RAM to leave for a CPU worker.

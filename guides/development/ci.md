@@ -69,6 +69,11 @@ SIGTERM, saved manifest and completed-file preservation on resume, forced
 publication failure, partial cleanup, and full proofs. Windows uses the same
 harness with Ctrl-Break and keeps its Unicode benchmark checks.
 
+Run `python3 scripts/test/recovery.py /path/to/xchplot2` from a
+disk-backed directory, or pass `--scratch /path/to/test-disk`. The
+suite creates its own temporary directory there. Recovery checks need
+durable scratch even on systems where `/tmp` lives in RAM.
+
 ### Select install jobs for a change
 
 On PRs and `main` pushes, application changes, including `keygen-rs` dependency

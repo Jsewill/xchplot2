@@ -12,6 +12,17 @@ and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting
 
 ## Single-GPU plotting
 
+### December 20, 2026
+
+On Linux SYCL development builds after 0.17.0, Auto averaged
+**4.388 s/plot on the Intel Arc B580** and **3.779 s/plot on the
+Radeon RX 6700 XT**. With a 1,800 MiB VRAM limit, Tiny averaged
+8.757 and 4.675 s/plot respectively. Both cards completed Pool and
+all five streaming tiers.
+
+Each run measured ten plots after one warmup, with an 8 GiB host
+RAM limit and one output slot. See [all tiers and two-member groups](guides/measurements/gpus.md#december-20-arc-and-radeon).
+
 ### December 17, 2026
 
 Start with the default, `--tier auto`. With no VRAM limit, it selected
@@ -169,6 +180,7 @@ The archived build that originally reached **1.633 s/plot** and a later developm
 
 ### CPU plotting measurements
 
+- [Time and memory to deliver two members from a CPU worker](guides/measurements/processors.md#december-20-cpu-worker-delivery)
 - <a name="native-cpu-plotting"></a>[Native CPU plotting](guides/measurements/processors.md#native-cpu-plotting)
 - [Batched CPU lookups on six cores](guides/measurements/processors.md#batched-cpu-lookups-on-six-cores)
 - [Farm planning on one CPU core](guides/measurements/processors.md#farm-planning-on-one-cpu-core)

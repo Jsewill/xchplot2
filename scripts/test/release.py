@@ -77,6 +77,7 @@ def check_cli_suites(binary, work):
     service_options = ["--service-manager"] if os.name == "nt" else []
 
     def run_suite(script, options, timeout):
+        options = ["--scratch", work, *options]
         label = " ".join(map(str, (script, *options)))
         print(f"Running {label}", flush=True)
         try:
@@ -88,7 +89,7 @@ def check_cli_suites(binary, work):
             return f"{label} timed out after {timeout} seconds"
 
     def run_group(suite, timeout):
-        options = ["--suite", suite, "--scratch", work]
+        options = ["--suite", suite]
         if suite == "groups" and sys.platform != "linux":
             options.append("--automatic-compute")
         return run_suite("group-cli.py", options, timeout)
@@ -106,7 +107,7 @@ def check_cli_suites(binary, work):
             farm = pool.submit(run_group, "farm", 60 * 60)
             results.append(run_group("groups", 60 * 60))
             results.append(farm.result())
-    results.append(run_suite("compute-cli.py", ["--scratch", work, *service_options], 15 * 60))
+    results.append(run_suite("compute-cli.py", service_options, 15 * 60))
     failures = [error for error in results if error]
     if failures:
         raise SystemExit("\n".join(failures))
