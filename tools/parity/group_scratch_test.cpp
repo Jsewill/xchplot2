@@ -1184,11 +1184,12 @@ void extended_lookup_forecast(fs::path const& directory)
     require(!governor->farming_service(a.at + seconds(2)).forecast_plots &&
         governor->scratch_time_ns(first.device, 4e9L, a.at + seconds(2)) == 4e9L, "a stale observation still affected routing");
     FarmingFilterSchedule limited;
-    DiskIoGovernor small({}, 8, DiskIoGovernor::Mode::observed_farm);
+    DiskIoGovernor limited_governor({}, 8, DiskIoGovernor::Mode::observed_farm);
     limited.prepare(a, plots, 256, resolve);
     ++a.index; a.at += seconds(1);
-    limited.update(small, 0, 4000000000, a, plots, 256);
-    require(small.farming_service(a.at).forecast_plots == 1 && small.lookup_due(first.device, a.at + milliseconds(950)),
+    limited.update(limited_governor, 0, 4000000000, a, plots, 256);
+    require(limited_governor.farming_service(a.at).forecast_plots == 1 &&
+        limited_governor.lookup_due(first.device, a.at + milliseconds(950)),
         "a small grant lost a known near lookup or counted a disk beyond its budget");
     schedule.update(*governor, 0, 4000000000, a, plots, 4096);
     require(governor->lookup_due(alias, a.at + milliseconds(950)), "last point in a window lost its imminent lookup hold");
