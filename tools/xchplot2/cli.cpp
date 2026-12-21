@@ -278,7 +278,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "    -k, --k K                       : k size: 28 for farming (default); smaller sizes for testing.\n"
         << "    -n, --num N                     : number of output files (default 1).\n"
         << "    --group-members N               : members per file, 1..65535.\n"
-        << "                                      -n still counts files; default is one member per file.\n"
+        << "                                      -n counts files. An explicit 1 uses the same\n"
+        << "                                      single-member path as the default unless grouped\n"
+        << "                                      construction is requested (e.g. --construction auto).\n"
         << "    -s, --strength S                : v2 PoS strength (default 2).\n"
         << "    -o, --out DIR                   : output directory (default current directory).\n"
         << "    --manifest FILE                 : save/reuse this job manifest (default: unique\n"
@@ -1521,10 +1523,12 @@ bool group_value_option(std::string_view option)
         std::find(std::begin(options), std::end(options), option) != std::end(options);
 }
 
-// Automatic offers and explicit defaults must preserve single-member manifest semantics.
 constexpr char single_member_pool_help[] =
     "--tier pool requires grouped plotting. Use --tier auto for ordinary single members to select the pool when it fits.";
+constexpr char grouped_manifest_help[] =
+    "group construction options require a grouped manifest. Use plot --construction auto for a new one-member group";
 
+// Automatic offers and explicit defaults must preserve single-member manifest semantics.
 bool requests_group_executor(std::vector<std::string> const& options)
 {
     std::map<std::string_view, std::string_view> effective;
@@ -2588,7 +2592,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     throw std::invalid_argument("--compute requires auto or off");
                 if (opts.streaming_tier == "pool") throw std::invalid_argument(single_member_pool_help);
                 if (requests_group_executor(group_options))
-                    throw std::invalid_argument("group construction options require a grouped manifest created with plot --group-members");
+                    throw std::invalid_argument(grouped_manifest_help);
                 recovery.manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
 #ifdef XCHPLOT2_GROUP_COMMANDS
                 pos2gpu::locate_saved_plot_outputs(entries, opts);
@@ -2864,7 +2868,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         int strength = 2;
         int num = 1;
         int group_members = 1;
-        bool group_requested = false;
+        bool group_members_set = false;
         std::vector<std::string> group_options;
         std::string single_member_tuning;
         int plot_index_base = 0;
@@ -2924,7 +2928,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             };
             if (a == "--group-members" && need(1)) {
                 if (!parse_integer_arg(argv[++i], group_members, a)) return 1;
-                group_requested = true;
+                group_members_set = true;
             }
             else if (group_value_option(a) && need(1)) {
                 group_options.insert(group_options.end(), {a, argv[++i]});
@@ -3067,9 +3071,12 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
 
         if (!check_plot_parameters(k, strength)) return 1;
-        bool const grouped_manifest_requested = group_requested;
         bool const group_executor_requested = requests_group_executor(group_options);
-        group_requested = grouped_manifest_requested || group_executor_requested;
+        // A count of one alone is the default. Keep the grouped-only pool tier
+        // available to callers that explicitly selected a one-member group.
+        bool group_requested = group_members > 1 || group_executor_requested ||
+                               (group_members_set && plot_streaming_tier == "pool");
+        bool const grouped_manifest_requested = group_members_set && group_requested;
         std::string compute = "auto", requested_owner;
         std::filesystem::path compute_directory;
         for (size_t i = 0; i + 1 < group_options.size(); i += 2) {
@@ -3386,7 +3393,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 if (!have_base_seed) check_saved_plot_keys(entries);
                 group_requested = entries.front().grouped;
                 if (!group_requested && group_executor_requested)
-                    throw std::invalid_argument("group construction options require a grouped manifest created with plot --group-members");
+                    throw std::invalid_argument(grouped_manifest_help);
             }
 #ifdef XCHPLOT2_GROUP_COMMANDS
             else if (!group_requested && compute != "off") group_requested = enrolled();

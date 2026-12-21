@@ -11,7 +11,7 @@ Select the network in Chia.
 Create a fixed number of plot files, recover an interrupted batch, or add members to a published group.
 
 On [Apple Silicon](../INSTALL.md#apple-silicon), use `plot` or `batch` for
-single-member files. Omit `--group-members`, even for a single member.
+single-member files. You can omit `--group-members` or set it to `1`.
 Grouped construction, farm commands and compute pools require Linux or Windows.
 
 | Goal | Command or option |
@@ -70,6 +70,12 @@ with 256 members in total. `--collection 7` would give **both** files
 index 7 and independent group IDs. For one HDD, [coordinate separate runs](#coordinate-separate-plot-runs)
 or [use `fill`](farm-layout.md#start-a-collection-sequence-on-each-drive).
 
+For a new local job, `--group-members 1` alone uses the same single-member
+writer and filenames as omitting the option. To use grouped construction
+for one member, add `--construction auto`. Group-specific options such as
+`--workers`, the combination `--group-members 1 --tier pool`, and active
+shared plotting also select grouped construction.
+
 | Option | Meaning |
 |---|---|
 | `-k`, `--k K` | 28 for farming (default); even sizes 18..26 for testing |
@@ -123,10 +129,13 @@ in that directory and in account storage.
 If several saved jobs match, select one with `--manifest FILE`. The original keys,
 plot parameters, count, and output directory must match. The saved job selects
 its plotting engine even if the machine's compute enrollment has changed.
+This includes one-member grouped manifests saved by earlier releases.
 Devices and memory settings can change. Resuming an unseeded job requires
 its original manifest, whether selected automatically or with `--manifest`.
 A fixed `--seed` can reconstruct missing manifests when used with the
-original storage owner and plotting options. New grouped manifests identify
+original storage owner and plotting options. If an older release selected
+grouped construction from `--group-members 1` alone, add `--construction auto`
+when reconstructing that missing manifest. New grouped manifests identify
 whether their seed was local or owner-scoped. An older grouped manifest in a
 shared directory can leave its owner ambiguous. In that case, select the
 original manifest path with `--manifest FILE`.
@@ -259,7 +268,7 @@ for a temporary member consumed by the group assembler. `group_id_hex` is
 `group_id || u16_be(index) || collection`, using the group ID bytes, the
 two-byte big-endian member index and the one-byte collection number.
 `memo_hex` encodes up to 255 bytes (`""` represents an empty memo).
-`plot --group-members N` and automatic shared plotting save `gplot-v2-grouped`
+Grouped construction, including automatic shared plotting, saves `gplot-v2-grouped`
 rows with a tenth field, the member count. This explicit format prevents older
 binaries from silently treating a grouped job as single-member output. Grouped
 rows start at index zero; `batch` selects grouped construction for that format.

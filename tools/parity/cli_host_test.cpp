@@ -1413,6 +1413,38 @@ int main(int argc, char** argv)
     assert(capture(seeded_collection).first == 0 && last_entries == collection_entries);
     seeded_collection[seeded_collection.size() - 3] = "--meta-group";
     assert(capture(seeded_collection).first == 1);
+    // Spelling out the default count must not opt into grouped construction.
+    {
+        auto const single_job = dir / "single.tsv";
+        std::vector<std::string> single = {"plot", "--config", config.string(), "-k", "18",
+            "-f", std::string(96, 'a'), "--pool-ph", std::string(64, 'b'), "-o", (dir / "single").string(),
+            "--devices", "gpu0", "--compute", "off", "--group-members", "1", "--quiet"};
+        auto ordinary = single;
+        ordinary.insert(ordinary.end(), {"--manifest", single_job.string()});
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        int const before = group_calls;
+#endif
+        assert(capture(ordinary).first == 0);
+        auto const saved = pos2gpu::parse_manifest(single_job.string());
+        assert(saved.size() == 1 && !saved.front().grouped && saved.front().group_members == 1);
+        ordinary.push_back("--resume");
+        assert(capture(ordinary).first == 0 && last_entries == saved);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        assert(group_calls == before);
+        // An older explicit-one job has a grouped manifest. Resume it as saved.
+        auto grouped = single;
+        grouped.insert(grouped.end(), {"--manifest", (dir / "one-group.tsv").string()});
+        auto construct = grouped;
+        construct.insert(construct.end(), {"--construction", "auto"});
+        assert(capture(construct).first == 0 && group_calls == before + 1);
+        auto const prior = last_entries;
+        assert(prior.front().grouped && prior.front().group_members == 1);
+        grouped.push_back("--resume");
+        assert(capture(grouped).first == 0 && last_entries == prior && group_calls == before + 2);
+        single.insert(single.end(), {"--tier", "pool"});
+        assert(capture(single).first == 0 && group_calls == before + 3 && last_group_options.tier == "pool");
+#endif
+    }
     // Grouped jobs retain membership in durable manifests, including one-member
     // jobs, so an old batch runner cannot silently treat them as ordinary jobs.
     auto grouped_entry = entry; grouped_entry.grouped = true; grouped_entry.group_members = 7;

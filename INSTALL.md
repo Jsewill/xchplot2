@@ -72,8 +72,8 @@ with `--devices gpu0`. A k18 check exercises the runtime. It cannot predict
 k28 speed or memory requirements.
 
 Use `plot` and `batch` for single-member files and `verify` to check them.
-Skip `--group-members`. Grouped plotting, `plan`, `fill`, replotting and
-compute pools require Linux or Windows.
+The default and `--group-members 1` both work. Grouped plotting, `plan`,
+`fill`, replotting and compute pools require Linux or Windows.
 
 ### Verify the download and start the CLI
 

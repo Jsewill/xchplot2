@@ -3037,7 +3037,7 @@ def check_plot_membership_recovery(run, root, keys):
     enrollment = root / "resume enrollment"
     plain = ["plot", "-k", 18, *keys, "--devices", "cpu", "-M", "512M", "--compute-directory", enrollment, "--quiet"]
     shared = root / "local grouped recovery"
-    local = [*plain, "-o", shared, "--group-members", 1, "--compute", "off"]
+    local = [*plain, "-o", shared, "--group-members", 1, "--construction", "auto", "--compute", "off"]
     first = Path(run(*local, "-S", SEED).stdout.strip())
     first_job, = shared.glob("*.tsv")
     second = Path(run(*local, "-S", "bb" * 32).stdout.strip())
@@ -3078,7 +3078,7 @@ def check_plot_membership_recovery(run, root, keys):
     args, ordinary, original_job = originals[-1]
     membership = json.loads(run("compute", "status", "--directory", enrollment, "--json").stdout)
     run("compute", "plotting", "remove-pool", membership["pool_id"], "--directory", enrollment)
-    scoped = Path(run(*args, "--group-members", 1).stdout.strip())
+    scoped = Path(run(*args, "--group-members", 1, "--construction", "auto").stdout.strip())
     assert scoped != ordinary
     scoped_job, = set(scoped.parent.glob("*.tsv")) - {original_job}
     before = snapshot(scoped.parent)
@@ -3103,7 +3103,7 @@ def check_plot_membership_recovery(run, root, keys):
     scoped_job.write_text(saved.replace(owner_header, "# xchplot2 seed-owner-hex 7374616c65"), encoding="utf-8")
     before = snapshot(scoped.parent)
     for recovery in ([], ["--resume"]):
-        run(*args, "--group-members", 1, "--manifest", scoped_job, *recovery, code=2)
+        run(*args, "--group-members", 1, "--construction", "auto", "--manifest", scoped_job, *recovery, code=2)
         assert snapshot(scoped.parent) == before
 
     # Older scoped jobs have no owner comment. The original setup or the
@@ -3131,7 +3131,7 @@ def check_physical_plot_paths(run, root, keys):
     expected, other = (physical, lexical) if parent.samefile(physical) else (lexical, physical)
     assert parent.samefile(expected)
     runtime = ["--compute", "off", "--devices", "cpu", "-M", "512M", "--quiet"]
-    for fmt, grouped, suffix in (("gplot-v2", [], ""), ("gplot-v2-grouped", ["--group-members", 1], " 1")):
+    for fmt, grouped, suffix in (("gplot-v2", [], ""), ("gplot-v2-grouped", ["--construction", "auto"], " 1")):
         dest = parent / fmt
         path = Path(run("plot", "-k", 18, *keys, "-S", SEED, "-o", dest, *grouped, *runtime).stdout.strip())
         assert (expected / fmt / path.name).is_file() and not (other / fmt).exists()
@@ -4219,6 +4219,12 @@ printf '%s\n' "${COMPREPLY[@]}"
     ordinary_one = Path(ordinary_result.stdout.strip())
     check_quiet_plot_warning(ordinary_result, "plot")
     assert digest(grouped_one) == digest(ordinary_one)
+    explicit = root / "explicit single"
+    explicit_one = Path(run("plot", "-k", 18, *keys, "-S", SEED, "-o", explicit,
+                            "--group-members", 1, "--compute", "off", "--devices", "cpu", "--quiet").stdout.strip())
+    assert explicit_one.name == ordinary_one.name and digest(explicit_one) == digest(ordinary_one)
+    explicit_job, = explicit.glob("xchplot2-job-*.tsv")
+    assert " gplot-v2 " in explicit_job.read_text(encoding="utf-8")
     ordinary_job, = single.glob("xchplot2-job-*.tsv")
     blocked_output = root / "reserved manifest output"
     refused = run("plot", "-k", 18, *keys, "-o", blocked_output, "--manifest", blocked_output / ".xchplot2",
