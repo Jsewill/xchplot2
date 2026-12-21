@@ -84,7 +84,11 @@ if [ "$LOGS_ONLY" = 1 ]; then
             line = tolower($0)
             driver = line ~ /(^|[[:space:]])(amdgpu|xe|i915|nvrm|kfd)(:|[[:space:]])/
             fault = line ~ /fault|error|reset|timeout|timedout|preempt|hang|xid|failed|evict|quiesce/
-            if ((driver && fault) || line ~ /sq_intr:|gpu reset|vram is lost|xchplot2\[[[:digit:]]+\]: segfault/)
+            # Some KFD recovery messages have no driver prefix. Preserve
+            # their order relative to the first GPU error and process exit.
+            recovery = line ~ /sq_intr:|gpu reset|vram is lost|mode[012] reset|queue preemption failed|failed to evict process queues|failed to quiesce kfd/
+            crash = line ~ /(^|[[:space:]])xchplot2(-cuda)?(\[[[:digit:]]+\])?: segfault/
+            if ((driver && fault) || recovery || crash)
                 events[n++ % 80] = $0
         }
         END {

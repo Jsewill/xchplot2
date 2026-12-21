@@ -253,11 +253,13 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
   After a device loss, verify a completed k28 plot with
   `xchplot2 verify FILE --full` before using that configuration for production.
 
-- **Radeon RX 6800 XT on Linux**. A [reported reset](https://github.com/Jsewill/xchplot2/issues/57)
-  includes `sq_intr` and `err_type 1`. Builds after 0.17.0 limit the
-  registered k28 writer window to 32 MiB on `gfx1030`. The cause of the
-  reset remains unconfirmed. The RX 6700 XT workaround below addresses
-  a different driver error.
+- **Radeon RX 6800 XT on Linux**. If you see `sq_intr` with `err_type 1`,
+  keep the messages **before** the reset. The [Linux GFX10 driver](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdkfd/kfd_int_process_v10.c#L59-L64)
+  classifies this as an illegal GPU instruction. In [the reported incident](https://github.com/Jsewill/xchplot2/issues/57#issuecomment-7900981907),
+  these errors came first. The process crashed after the reset began.
+  The log showed no SDMA0 page fault. Avoid rerunning the benchmark on
+  a display GPU. The 32 MiB writer window for Linux `gfx1030` k28 plots
+  in builds after 0.17.0 is a precaution. The cause remains unconfirmed.
 
 - **Radeon RX 6700 XT on Linux**. Ordinary k26 and k28 plotting uses a 32 MiB
   pinned transfer window and pageable writer slots on `gfx1031`. The
