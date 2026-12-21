@@ -1104,6 +1104,71 @@ void fitted_broker_budget()
     auto const floor = minimum_cpu_task_bytes(28, 2, options.max_task_bytes);
     auto const narrow = cpu_task_grant(28, 2, 16, floor - 1, reserve);
     require(narrow.cpu_threads == 1 && narrow.host_bytes == floor, "worker understated its minimum task memory");
+    namespace cpu = pos2gpu::cpu;
+    const auto ordinary = cpu::minimum_worker_bytes(28, 2) + reserve;
+    require(floor == reserve + cpu::replay::required_bytes && floor < ordinary &&
+        cpu_task_grant(28, 2, 16, floor, reserve).cpu_threads == cpu::replay::max_lanes &&
+        cpu_task_grant(28, 2, 2, ordinary - 1, reserve).cpu_threads == 2 &&
+        cpu_task_grant(28, 2, 4, ordinary, reserve).host_bytes == ordinary,
+        "CPU replay displaced a fitting dense worker or lost its thread cap");
+    require(minimum_cpu_task_bytes(28, 3, options.max_task_bytes) == reserve + cpu::minimum_worker_bytes(28, 3) &&
+        minimum_cpu_task_bytes(26, 2, options.max_task_bytes) ==
+            cpu_task_overhead(26, 2, 1, options.max_task_bytes) + cpu::minimum_worker_bytes(26, 2),
+        "CPU replay was offered for an unsupported shape");
+}
+void cpu_replay()
+{
+    namespace cpu = pos2gpu::cpu;
+    namespace tables = cpu::detail;
+    auto layout = cpu::Layout::low_memory(2);
+    std::function<void()> const check;
+    tables::Work work(layout.lanes, check);
+    tables::RowPool pool(layout);
+    // A partial walk retains sorted differences across passes. Exercise
+    // empty bins, a repeated fragment, the escape word and a wider gap.
+    const auto base = uint64_t{1} << (2 * layout.k - layout.bucket_bits);
+    std::vector<uint64_t> expected{0, UINT32_MAX, UINT32_MAX, base - 1, base, 3 * base + UINT32_MAX + 1};
+    tables::Fragments source(layout);
+    for (auto it = expected.rbegin(); it != expected.rend(); ++it) source.append(pool, 0, *it);
+    cpu::replay::SavedFragments saved;
+    const auto used = saved.save(layout, work, source, cpu::replay::table_bytes);
+    rejects([&] { cpu::replay::SavedFragments{}.save(layout, work, source, used - 1); });
+    auto rows = std::make_unique<tables::Fragments>(layout);
+    saved.restore(layout, work, pool, *rows);
+    cpu::FragmentBuckets result(layout, std::move(rows), 128);
+    rejects([&] { result.collect(check); });
+    require(result.compact_window(64) == 1 && !result.compact_window(65),
+        "CPU replay ignored the sort budget for a compact destination");
+    std::vector<uint64_t> actual;
+    result.visit(result.window_bins(), check, [&](auto block) { actual.insert(actual.end(), block.begin(), block.end()); });
+    require(actual == expected, "CPU replay lost a duplicate or wide fragment");
+
+    PlotGroupParams const group(PlotGroupId(std::string(64, 'b')), 28, 2, 0);
+    auto const params = group.get_plot_params_for_index(0);
+    // Put both extreme prefixes in a single bin. The runs cross storage
+    // blocks and the transition must skip all the empty prefixes between.
+    tables::HashBatch<8> hashes(params.get_plot_id());
+    cpu::replay::FirstTable<8> first(layout, hashes);
+    std::vector<uint64_t> pairs, restored;
+    for (unsigned i = 0; i < 4 * layout.block + 1; ++i) {
+        const auto prefix = i % 3 ? 0u : 255u;
+        const auto pair = (uint64_t{0xa5} << 48) | (uint64_t{prefix} << 40) | (uint64_t{i} << 30) | i;
+        pairs.push_back(pair);
+        first.append(pool, i % layout.lanes, {0x0f000000u, uint32_t(pair), uint32_t(pair >> 32)});
+    }
+    first.pack(pool, work);
+    first.blocks(0xfa5, [&](auto block) {
+        first.expand(block, [&](auto keys) {
+            for (auto const& key : keys) restored.push_back(meta(key));
+        });
+    });
+    std::sort(pairs.begin(), pairs.end());
+    std::sort(restored.begin(), restored.end());
+    require(restored == pairs, "CPU replay changed packed first-table rows across block boundaries");
+
+    bool cancelled = false;
+    rejects([&] { cpu::replay::generate_buckets(params, 1, [&] { cancelled = true; throw std::runtime_error("stop"); }); });
+    require(cancelled, "CPU replay ignored cancellation before generation");
 }
 
 void transport_limits()
@@ -1282,7 +1347,7 @@ int main(int argc, char** argv)
         catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
     }
 #endif
-    try { scoped_threads(); packed_word_validation(); budget(); refresh_fairness(); fitted_broker_budget(); transport_limits(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
+    try { scoped_threads(); packed_word_validation(); budget(); refresh_fairness(); fitted_broker_budget(); cpu_replay(); transport_limits(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
         else if (argc == 2 && std::string_view(argv[1]) == "--network")
         { pool_test::Directory directory; auto ca = pool_test::issue(directory.path, "worker-ca");
           auto identity = pool_test::issue(directory.path, "worker-host", &ca);

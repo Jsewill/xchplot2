@@ -78,6 +78,12 @@ That takes about 4.50 GiB for four threads or 4.63 GiB for 16.
 The plotter chooses the layout automatically. Leave the RAM limit
 unset unless you need to protect other work.
 
+**Lending a CPU to a compute pool?** If dense tables won't fit, a k28
+strength-2 worker can rebuild tables using 3,052 MiB and up to four
+threads. Each member takes longer. Allow extra RAM for the service
+and transfers. The standalone `plot` and `bench` commands still need
+the ordinary CPU allowance.
+
 The allowance covers the worker. Leave extra room for the OS, group
 assembly, compute pool transfers and files on a RAM drive. A machine
 with 4 GiB of installed RAM will have less than 4 GiB available.
@@ -124,7 +130,8 @@ alternatives again. A single slow member won't trigger another trial.
 
 Use `--phase-timing on` to see the thread count, CPU affinity, page
 policy and table layout for each member. Look for `tables=dense` when
-RAM is tight and `tables=direct` for the faster layout. `table_pages=prefer-large`
+RAM is tight and `tables=direct` for the faster layout. A CPU pool worker
+reports `tables=replay` when it rebuilds tables to fit. `table_pages=prefer-large`
 means Linux accepted the request. The kernel decides which pages to supply.
 
 ```text

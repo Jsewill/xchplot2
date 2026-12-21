@@ -26,8 +26,10 @@ public:
     using Slab = std::unique_ptr<std::byte[], TableRowDelete<std::byte>>;
     static_assert(sizeof(Slab) <= 16);
 
-    explicit RowPool(Layout const& layout)
-        : limit_(layout.slab_limit()), bytes_(layout.slab_bytes), pages_(layout.pages)
+    explicit RowPool(Layout const& layout) : RowPool(layout, layout.slab_limit()) {}
+
+    RowPool(Layout const& layout, size_t slabs)
+        : limit_(slabs), bytes_(layout.slab_bytes), pages_(layout.pages)
     {
         free_.reserve(limit_);
     }

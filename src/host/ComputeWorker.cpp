@@ -10,7 +10,7 @@
 #include "host/GroupGpu.hpp"
 #include "host/GroupWriter.hpp"
 #include "host/ComputeThreads.hpp"
-#include "host/CpuTables.hpp"
+#include "host/CpuReplay.hpp"
 #include "host/GroupFarmResources.hpp"
 #include "host/GroupFarmAdapters.hpp"
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -913,7 +913,9 @@ static uint64_t cpu_task_overhead(uint8_t k, uint8_t strength, uint64_t members,
 uint64_t minimum_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t transport_bytes)
 {
     (void)parameters(k, strength);
-    return add(cpu_task_overhead(k, strength, 1, transport_bytes), pos2gpu::cpu::minimum_worker_bytes(k, strength));
+    auto const generation = pos2gpu::cpu::replay::supported(k, strength)
+        ? pos2gpu::cpu::replay::required_bytes : pos2gpu::cpu::minimum_worker_bytes(k, strength);
+    return add(cpu_task_overhead(k, strength, 1, transport_bytes), generation);
 }
 uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes, unsigned threads)
 {
@@ -921,7 +923,14 @@ uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, ui
 }
 static pool::Resources cpu_task_grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes, uint64_t overhead)
 {
-    auto const [width, peak] = pos2gpu::cpu::worker_grant(k, strength, threads, bytes - std::min(bytes, overhead));
+    auto const available = bytes - std::min(bytes, overhead);
+    auto const [width, peak] = pos2gpu::cpu::worker_grant(k, strength, threads, available);
+    // Rebuilding tables is worthwhile only when even one dense lane
+    // cannot fit. Keep the same positive floor for an infeasible offer.
+    namespace replay = pos2gpu::cpu::replay;
+    if (peak > available && replay::supported(k, strength))
+        return {available < replay::required_bytes ? 1u : std::min(threads, replay::max_lanes),
+                1, add(overhead, replay::required_bytes), 0};
     return {width, 1, add(overhead, peak), 0};
 }
 pool::Resources WorkerLocalOffer::grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes) const
@@ -2152,8 +2161,8 @@ struct WorkerService::Impl
                 cpu.member_host_bytes = Member::compact_bytes(k, bound);
                 cpu.max_batch_members = config.max_batch_members;
                 // The broker adds retained members to a single advertised
-                // base price. Keep every fitting batch eligible, then use the
-                // remaining RAM for the widest team under that price.
+                // base price. Size batches against the ordinary table floor.
+                // Never force replay just to fit a larger speculative batch.
                 auto const overhead = add(boundary_bytes(k), config.max_task_bytes);
                 auto const minimum = add(pos2gpu::cpu::minimum_worker_bytes(k, strength), overhead);
                 auto const room = capacity.host_bytes - std::min(capacity.host_bytes, minimum);
@@ -2860,21 +2869,43 @@ struct WorkerService::Impl
                     if (manifest) hash = std::make_unique<MemberBatchHash>(ids.size());
                 }
                 auto const check = [&] { cancel.check(); };
-                for (auto const& id : ids)
+                auto const bytes = dynamic_peak - cpu_overhead;
+                bool const replay = pos2gpu::cpu::replay::supported(k, strength) &&
+                    bytes < pos2gpu::cpu::minimum_worker_bytes(k, strength);
+                auto generate_cpu = [&](auto const& id)
                 {
-                    auto member = [&]
+                    CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
+                    auto const params = parameters(k, strength, id);
+                    try
                     {
-                        CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
-                        auto buckets = pos2gpu::cpu::generate_buckets(parameters(k, strength, id), compute.threads(),
-                            dynamic_peak - cpu_overhead, check, config.fixed_generation_threads);
+                        auto buckets = replay
+                            ? pos2gpu::cpu::replay::generate_buckets(params, compute.threads(), check)
+                            : pos2gpu::cpu::generate_buckets(params, compute.threads(), bytes, check, config.fixed_generation_threads);
                         require(buckets.size() <= bound, "worker CPU output exceeds admitted fragment bound");
                         if (auto packed = compact_cpu_windows(buckets, k, hash.get(), check))
                             return std::move(*packed);
+                        if (replay) throw pool::UnsupportedResources("CPU replay needs more RAM to pack this member");
                         // Release the fragment table before compacting the raw member.
                         Member raw(buckets.collect(check));
                         raw.compact(k, hash.get());
                         return raw;
-                    }();
+                    }
+                    catch (std::length_error const& error)
+                    {
+                        // A skewed replay can exhaust a bounded table. Let
+                        // the broker try a larger worker for the same IDs.
+                        if (!replay) throw;
+                        throw pool::UnsupportedResources(error.what());
+                    }
+                    catch (std::bad_alloc const&)
+                    {
+                        if (!replay) throw;
+                        throw pool::UnsupportedResources("not enough host RAM for CPU replay");
+                    }
+                };
+                for (auto const& id : ids)
+                {
+                    auto member = generate_cpu(id);
                     check();
                     // No generation permits may be held across a blocking
                     // sink. Its transport can need the same CPU permit.

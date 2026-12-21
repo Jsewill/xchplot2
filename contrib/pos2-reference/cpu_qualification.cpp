@@ -1,6 +1,6 @@
 // Standalone qualification of production CPU generation and ordinary single-member group files.
+#include "host/CpuReplay.hpp"
 #include "full_proofs.hpp"
-#include "host/CpuTables.hpp"
 #include "host/HostMemory.hpp"
 #include "host/PlotOutputTemp.hpp"
 #include "plot/PlotFile.hpp"
@@ -21,12 +21,15 @@
 
 int main(int argc, char** argv)
 try {
-    if (argc != 3 || (std::string_view(argv[1]) != "18" && std::string_view(argv[1]) != "28")) {
-        std::cerr << "Usage: xchplot2_cpu_qualification 18|28 path/to/new/member.gplot\n";
+    const bool replay = argc > 1 && std::string_view(argv[1]) == "--low-memory";
+    const std::string_view size = argc == (replay ? 4 : 3) ? argv[argc - 2] : "";
+    if (size != "28" && (replay || size != "18")) {
+        std::cerr << "Usage: xchplot2_cpu_qualification 18|28 path/to/new/member.gplot\n"
+                     "       xchplot2_cpu_qualification --low-memory 28 path/to/new/member.gplot\n";
         return 2;
     }
-    unsigned const k = std::string_view(argv[1]) == "18" ? 18 : 28;
-    std::filesystem::path const destination(argv[2]);
+    unsigned const k = size == "18" ? 18 : 28;
+    std::filesystem::path const destination(argv[argc - 1]);
     if (std::filesystem::exists(std::filesystem::symlink_status(destination)))
         throw std::runtime_error("output already exists: " + destination.string());
 
@@ -35,7 +38,9 @@ try {
     auto const memory = group_grow::profile_detail::memory_bound();
     if (!memory.observed) throw std::runtime_error("could not measure available host RAM");
     unsigned const limit = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
-    auto const [threads, required] = pos2gpu::cpu::worker_grant(k, strength, limit, memory.available);
+    auto const [threads, required] = replay
+        ? std::pair{limit, pos2gpu::cpu::replay::required_bytes}
+        : pos2gpu::cpu::worker_grant(k, strength, limit, memory.available);
     if (required > memory.available)
         throw std::runtime_error("k" + std::to_string(k) + " needs at least " +
             std::to_string((required + mib - 1) / mib) + " MiB of available host RAM. Only " +
@@ -56,7 +61,9 @@ try {
         // Use the same sorted windows as the production writer. Keeping a
         // whole uncompressed member alongside growing chunk vectors can
         // otherwise exceed the grant after generation has finished.
-        auto buckets = pos2gpu::cpu::generate_buckets(group.get_plot_params_for_index(0), threads, required);
+        auto const params = group.get_plot_params_for_index(0);
+        auto buckets = replay ? pos2gpu::cpu::replay::generate_buckets(params, threads)
+                              : pos2gpu::cpu::generate_buckets(params, threads, required);
         const auto bits = k + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
         const auto bins = buckets.window_bins(uint64_t{1} << bits);
         ChunkedProofFragments plot;

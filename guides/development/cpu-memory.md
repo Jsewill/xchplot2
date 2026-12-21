@@ -4,7 +4,9 @@ A k28 strength-2 CPU worker can generate, sort and write a member with
 a **4 GiB worker allowance** and up to **24 threads**. Leave RAM
 management on automatic unless you need to reserve space for other
 work. When less RAM is available, the plotter can pack the second
-match table more densely and reduce the thread count.
+match table more densely and reduce the thread count. A CPU compute
+worker with even less room can [rebuild the tables](#can-one-k28-member-fit-in-3-gib)
+in three passes.
 
 Both the SYCL and native CUDA binaries use the same CPU generator.
 This applies to local plots, grouped jobs and compute workers.
@@ -25,12 +27,18 @@ smaller rows can let more threads work at the same time.
 | 16 | 4,734 | 3,994 |
 | 24 | 4,779 | 4,063 |
 
+For **CPU compute workers** only, a third layout called **replay**
+needs 3,052 MiB for generation and uses up to four threads. It applies
+to k28 at strength 2. The worker chooses it only when the task cannot
+fit one dense thread. It keeps the ordinary layout when choosing a
+larger batch would force it to rebuild tables.
+
 The allowance covers generation, sorting and worker overhead. The OS,
 other programs, transfers, group assembly and RAM-backed output also
 need space. The plotter's RAM budget controls how much work it admits.
 Actual process memory also depends on the runtime and allocator.
 
-To test the smaller layout, use an existing output directory and run
+To test the dense layout, use an existing output directory and run
 one synthetic CPU plot. The benchmark removes the output afterward.
 
 ```bash
@@ -45,8 +53,8 @@ See [CPU workers and memory](../hardware.md#cpu-worker-count-and-numa).
 ## Where the memory went
 
 The generator matches rows in three stages. Holding both input and
-output tables in full used to set the peak. Three changes reduce the
-amount that must be live at once.
+output tables in full used to set the peak. The direct and dense
+layouts reduce the amount that must be live at once in three ways.
 
 - **Keep only the bits needed later.** A bucket identifies the high bits
   of a match value. The first and second match tables now use 9 and 13
@@ -216,36 +224,46 @@ the match indexes together and releases sorted input in sections.
 The file still needs separate space on the RAM filesystem. Allow
 headroom for the full application if you set a hard process limit.
 
-## Experiments below 4 GiB
+## CPU compute workers below 4 GiB
 
 ### Can one k28 member fit in 3 GiB?
 
-**Yes, in a standalone experiment.** The CLI still needs the
-[ordinary worker allowance](#how-much-memory-to-allow). The prototype
-trades speed for space. On a Core Ultra 7 270K Plus, generating, sorting
-and writing the [strength-2 reference file](#reference-file) took
-**478.69 seconds** at 3 GiB, compared with 18.88 seconds in the earlier
-3,904 MiB test.
+**Yes, for generation.** Keep extra space for the pool service, network
+buffers and any previous members needed for joint encoding. A 3 GiB
+total offer leaves too little room for all of them. The standalone
+`plot` and `bench` commands use the [ordinary layouts](#how-much-memory-to-allow).
+
+The smaller layout trades time for memory. On a Core Ultra 7 270K Plus,
+generating, sorting and writing the [strength-2 reference file](#reference-file)
+took **42.08 seconds** with replay. The earlier dense test took 18.88
+seconds with a 3,904 MiB process limit. Leave RAM management on automatic
+unless you need to reserve memory for other work.
 
 | Four CPU threads, 3 GiB process limit | Generate and sort | Write | Verify | Peak resident RAM |
 |---|---:|---:|---:|---:|
-| Core Ultra 7 270K Plus | 476.49 s | 2.20 s | 29.96 s | 2.71 GiB |
-| Ryzen 9 5950X | 602.73 s | 3.76 s | 44.27 s | 2.71 GiB |
+| Core Ultra 7 270K Plus | 39.88 s | 2.20 s | 28.11 s | 2.71 GiB |
+| Ryzen 9 5950X | 58.12 s | 3.85 s | 43.85 s | 2.71 GiB |
 
 Each row shows one run on December 20 with two allocator arenas, 2 MiB
 thread stacks and a Linux address-space limit. The output needed another
 956 MiB on a RAM filesystem outside that limit. Both runs used no swap
 or disk scratch. Each file matched the reference SHA-256 and passed
-all 50 full-proof checks.
+all 50 full-proof checks. [Reproduce the comparison](../../contrib/pos2-reference/README.md#qualify-standalone-cpu-generation)
 
-The prototype rebuilt only the rows needed for each part of the
-final match. It kept the initial X values in four bytes each, rebuilt
-their match slots on demand and stored completed sections as sorted
-differences. Large differences used extra words. The final merge
-preserved duplicate fragments. Reusing the initial table across
-adjacent sections whenever they fit reduced the number of passes over
-the X values from 408 to 270. In one run per version on the Core Ultra,
-generation and sorting fell from 550.73 to 476.49 seconds.
+### Why replay takes three passes
+
+The worker stores each initial X value in four bytes and rebuilds its
+match slot when needed. Rows in the first match table share two prefix
+bytes with their neighbors. Each row then needs only five bytes of its
+own. The second table keeps just the sections needed for the current pass.
+
+The first pass produces half of the final fragments. The worker sorts
+them and stores the differences between neighbors. The remaining RAM
+now holds enough rows to finish a quarter at a time. The final merge
+preserves duplicates and large differences. This cuts the initial table
+scans from 270 in the earlier prototype to three. For the same reference
+file, the earlier prototype took 478.69 seconds through writing on the
+Core Ultra and 606.49 seconds on the Ryzen.
 
 A smaller k20 test scaled the row budget down to 8 MiB, equivalent
 to 2 GiB of row space at k28. It ran out of space in the last section.
@@ -253,7 +271,7 @@ A full k28 run under 2 GiB remains unproven.
 
 ### What remains to measure
 
-The current [memory model](../../src/host/CpuPlotMemory.hpp) puts matching
+The dense [memory model](../../src/host/CpuPlotMemory.hpp) puts matching
 at **3,890 MiB** and sorting at **3,832 MiB** for this worker, rounded up
 with worker overhead. These phases run in sequence. Both must fit.
 Dropping to one thread saves only 26 MiB on the overall allowance.
@@ -266,14 +284,14 @@ including any network buffers and assembly running in it.
    most one outgoing member. The worker releases sent pages and waits
    for delivery before generating the next member. Joint encoding still
    needs all the requested members, which the worker keeps in compact
-   form. The [initial tests](../measurements/processors.md#december-20-cpu-worker-delivery)
-   used an in-process receiver and a rate-limited local pipe. Measure
-   how much time the worker spends waiting on an actual network.
-2. **Reuse more of each pass.** At the nominal 2²⁸ rows, the second
-   table alone takes 2,816 MiB at 11 bytes per row, before counts and
-   temporary space. Measure how many sections can share an initial
-   table. Compare the time saved with the extra space needed for
-   partially filled buckets and the final merge.
+   form. The [1 GbE comparison](../measurements/processors.md#december-20-cpu-plotting-under-3-gib)
+   streamed packed data over SSH. Repeat it with the native pool
+   transport while a farm is active and measure how much time the
+   worker spends waiting for the receiver.
+2. **Try two passes.** At the nominal 2²⁸ rows, the second table alone
+   takes 2,816 MiB at 11 bytes per row, before counts and temporary
+   space. Measure whether a second half can fit alongside the first
+   half's saved fragments without spilling to disk.
 3. **Compare recomputation with sequential scratch.** On machines with
    suitable scratch, test writing only the sections that exceed the RAM
    budget. One nominal quarter of the second table is 704 MiB before

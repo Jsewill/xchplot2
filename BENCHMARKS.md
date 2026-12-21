@@ -93,6 +93,10 @@ Each figure averages two ten-plot runs with RAM output. See the
 [December 16 comparison of four CPUs at 4 GiB and 5 GiB](guides/measurements/processors.md#december-16-cpu-memory-comparison)
 for earlier timings, peak memory and the command to repeat the test.
 
+For machines with less RAM, see the [four-thread CPU comparison under a 3 GiB process limit](guides/measurements/processors.md#december-20-cpu-plotting-under-3-gib).
+The replay layout used 37% less peak resident RAM than direct tables.
+It is a fallback for CPU compute workers and takes longer per member.
+
 The SYCL build’s native C++ CPU plotter ran with GPU plotting off. The one-worker
 column uses the December 13 comparison. The two-worker column shows the
 **combined output rate** when automatic scheduling chose two workers.

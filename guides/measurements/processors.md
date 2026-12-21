@@ -6,6 +6,44 @@ Compare CPU-only runs at the same k, strength, output device and worker count. T
 
 ## Native CPU plotting
 
+### December 20 CPU plotting under 3 GiB
+
+For a CPU compute worker that cannot fit dense tables, replay trades
+extra work for **37% lower peak resident memory** than the direct layout
+in this test. Leave RAM management on automatic when speed matters.
+
+| Ryzen 9 5950X, four threads | Direct | Replay |
+|---|---:|---:|
+| Process address-space limit | 5 GiB | 3 GiB |
+| Mean generation and sorting | 21.54 s | 58.08 s |
+| Mean write | 3.89 s | 3.87 s |
+| Mean time through writing | 25.43 s | 61.94 s |
+| Fastest to slowest | 25.37–25.50 s | 61.81–62.11 s |
+| Peak resident RAM | 4,421 MiB | 2,773 MiB |
+
+These are ten different k28 strength-2 members per layout, each in a
+fresh Linux process. The standalone CPU test used a RAM filesystem and
+alternated which layout ran first. All ten pairs had matching file
+digests. Neither layout used swap or disk scratch. The output file was
+outside the process limit. These times exclude proof verification,
+network transfer and multi-member assembly. The regular `bench` command
+uses a different writer. See the [fixed reference test and memory allowances](../development/cpu-memory.md#can-one-k28-member-fit-in-3-gib).
+
+On a Core Ultra 7 270K Plus, the broker, worker and client shared a
+**3.25 GiB Linux memory limit** with swap disabled. The broker assigned
+two members one at a time. The worker delivered both over the local pool
+connection in 168.44 seconds. The process peaked at 2,799 MiB of resident
+RAM. The packed bytes matched the ordinary generator. This test ended at
+delivery, before group assembly.
+
+On a **1 GbE link**, the Ryzen sent the same two packed members over
+SSH in 73.30 seconds with direct tables and 170.56 seconds with replay,
+including generation. The first GiB took about 9.2 seconds to transfer
+in either run. Both streams matched the reference digest. This single
+pair of runs used four threads and no plot files. It measures worker
+generation, packing and transfer, excluding the pool protocol, assembly
+and publication.
+
 ### December 20 CPU worker delivery
 
 A CPU worker now sends each packed member before generating the next

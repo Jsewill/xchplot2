@@ -273,6 +273,13 @@ On a worker, `compute join --offer-ram 8G` caps that launch. A background join
 remembers its launch options across service restarts. A later join can change
 the offer within the machine-wide ceilings set by `compute configure`.
 
+For k28 strength 2, a CPU worker short on RAM can rebuild parts of the
+plot in three passes. This happens automatically when the faster tables
+won't fit. Allow [3,052 MiB for generation](development/cpu-memory.md#can-one-k28-member-fit-in-3-gib)
+plus room for the worker service, transfers and any other members held
+for group encoding. Leave `--offer-ram` unset to let the worker use
+available memory.
+
 Use `compute join --lend-when idle` to admit new work after five seconds
 with CPU activity at or below 10%. A worker lending a GPU also measures that
 adapter against the same threshold. A missing activity reading for an offered

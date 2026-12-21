@@ -28,7 +28,7 @@ function(pos2_grow_identity target upstream_dir)
     endforeach()
     set(local_sources)
     foreach(name CpuPlotMemory.hpp CpuTableStorage.hpp CpuTables.hpp GroupPlotter.cpp GroupPlotter.hpp GroupOptions.hpp GroupGpu.hpp GroupConstructionCache.hpp GroupDashboard.hpp DashboardAppearance.hpp DashboardPreferences.hpp GroupDashboardStyle.hpp ConfigFile.hpp GroupDashboardFeed.hpp ComputePoolChoice.hpp GroupHardwareTelemetry.hpp GroupFarmService.hpp GroupComputeSettings.hpp GroupEngine.hpp GroupCodec.hpp GroupMembers.hpp GroupPacked.hpp
-                 CpuPlotTuning.hpp NumaTopology.hpp NumaTopology.cpp HostCgroup.hpp
+                 CpuPlotTuning.hpp CpuReplay.hpp NumaTopology.hpp NumaTopology.cpp HostCgroup.hpp
                  GroupStaging.hpp GroupStorage.hpp GroupStorageTopology.hpp GroupVolumeCapacity.hpp GroupFilePlacement.hpp
                  GroupMergerfsFile.hpp GroupMounts.hpp GroupMergeState.hpp GroupMerge.hpp GroupExternal.hpp
                  GroupScratch.hpp GroupScratchBudget.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp

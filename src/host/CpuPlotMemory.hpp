@@ -128,7 +128,7 @@ struct Layout {
 
     // Pack after three sections and both halves of the final section.
     // Each pass leaves at most one partial run per bin.
-    uint32_t run_limit() const { return 5 * storage_bins + bound / run_rows; }
+    uint32_t run_limit(unsigned indexed_bins) const { return 5 * indexed_bins + bound / run_rows; }
 
     unsigned fragment_regions() const { return dense ? 4 : 1; }
 
@@ -169,7 +169,7 @@ struct Layout {
         auto workspace = std::max(scratch(2, 8), scratch(strength, 16));
         if (dense) {
             directories += pending_layout().directory_bytes(13) + directory_bytes(7);
-            directories += uint64_t(run_limit()) * (run_bytes + 32) + uint64_t(storage_bins) * 64;
+            directories += uint64_t(run_limit(storage_bins)) * (run_bytes + 32) + uint64_t(storage_bins) * 64;
             // The T2 right index remains live during packing.
             workspace += uint64_t(lanes) * (run_rows * (13 + 11) + run_groups * sizeof(uint32_t));
         }

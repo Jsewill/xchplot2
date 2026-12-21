@@ -533,6 +533,7 @@ class DenseSecondTable {
         uint32_t next;
     };
     struct Chain { uint32_t first = 0, last = 0; };
+    unsigned run_limit_;
     std::unique_ptr<Run[]> runs_;
     std::atomic<uint32_t> next_run_{0};
     std::vector<Chain> bins_;
@@ -543,7 +544,7 @@ class DenseSecondTable {
         offsets.fill(0);
         for (unsigned i = 0; i < size; ++i) ++offsets[temp.input[i].match_value(0) >> 4];
         const auto id = next_run_.fetch_add(1, std::memory_order_relaxed);
-        if (id >= layout_.run_limit()) throw std::length_error("CPU match table exceeds admitted run count");
+        if (id >= run_limit_) throw std::length_error("CPU match table exceeds admitted run count");
         auto& run = runs_[id];
         auto* next = run.counts.data();
         uint32_t end = 0;
@@ -566,14 +567,25 @@ class DenseSecondTable {
         rows_.append(pool, lane, bin, std::span<const Stored>(temp.output.data(), size));
     }
 
+protected:
+    DenseSecondTable(Layout const& layout, unsigned indexed_bins)
+        : layout_(layout), pending_(layout.pending_layout(), layout.bound, layout.storage_bins, Layout::regions),
+          rows_(layout, layout.bound, layout.storage_bins, Layout::regions),
+          run_limit_(layout.run_limit(indexed_bins)), runs_(std::make_unique_for_overwrite<Run[]>(run_limit_)),
+          bins_(layout.storage_bins) {}
+
+    // A bin used exclusively on the left needs neither a slot index
+    // nor a run histogram. Never mix indexed and unindexed rows in a bin.
+    void append_left(RowPool& pool, unsigned lane, Second row)
+    {
+        rows_.append(pool, lane, row.info >> 16, Stored::pack(PackedMatch<Second>::pack(row)));
+    }
+
 public:
     using RowType = Second;
     using Block = std::span<const Stored>;
 
-    explicit DenseSecondTable(Layout const& layout)
-        : layout_(layout), pending_(layout.pending_layout(), layout.bound, layout.storage_bins, Layout::regions),
-          rows_(layout, layout.bound, layout.storage_bins, Layout::regions),
-          runs_(std::make_unique_for_overwrite<Run[]>(layout.run_limit())), bins_(layout.storage_bins) {}
+    explicit DenseSecondTable(Layout const& layout) : DenseSecondTable(layout, layout.storage_bins) {}
 
     void append(RowPool& pool, unsigned lane, Second row)
     {
@@ -903,10 +915,17 @@ inline std::unique_ptr<Table<LeftKey>> keep_left_keys(Layout const& layout, Work
     return keys;
 }
 
+// A partial final match walks a contiguous path through the same cycle.
+// The first right section is never needed as a left section on that path.
+struct MatchRange { unsigned first = 0, end = 4; };
+
 template<unsigned Stage, class Input, class Output, class Hash>
 void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
-           ProofCore& proof, Work& work, RowPool& pool, Input& input, Output& output)
+           ProofCore& proof, Work& work, RowPool& pool, Input& input, Output& output,
+           MatchRange steps = {})
 {
+    if (steps.first >= steps.end || steps.end > 4 || (Stage != 3 && (steps.first || steps.end != 4)))
+        throw std::logic_error("invalid CPU matching section range");
     using Row = typename Input::RowType;
     const unsigned shift = layout.k - layout.bucket_bits;
     const unsigned section_bins = layout.buckets / params.get_num_sections();
@@ -946,7 +965,9 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
         if (batch.count == Hash::width) flush(lane);
     };
 
-    constexpr bool pack_second = std::is_same_v<Output, DenseSecondTable>;
+    constexpr bool pack_second = std::is_base_of_v<DenseSecondTable, Output>;
+    constexpr bool rebuild = requires { input.prepare_right(pool, work, 0u); };
+    constexpr bool save_keys = pack_second && !rebuild;
     // New T2 output can open a partial block in every destination bin.
     // Return query slabs during the probe so that burst doesn't have to
     // fit alongside a full wave. Keep enough bins to occupy all lanes.
@@ -964,8 +985,9 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
     if (params.get_num_sections() != 4) throw std::logic_error("unexpected CPU matching section count");
     std::unique_ptr<Table<LeftKey>> saved;
     unsigned section = 0;
-    for (unsigned step = 0; step < 4; ++step) {
-        const bool last_keys = pack_second && step == 3;
+    for (unsigned step = 0; step < steps.first; ++step) section = proof.inverse_matching_section(section);
+    for (unsigned step = steps.first; step < steps.end; ++step) {
+        const bool last_keys = save_keys && step == 3;
         std::vector<typename Input::Block> left;
         std::vector<std::span<const LeftKey>> keys_only;
         if (last_keys) keys_only.reserve(layout.blocks(layout.bound, section_bins));
@@ -984,15 +1006,19 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 const auto start = task * blocks_per_task;
                 for (size_t i = start; i < std::min(count, start + blocks_per_task); ++i) {
                     if (i == start || (Stage == 1 && params.get_strength() > 8)) work.poll();
-                    if constexpr (pack_second) {
+                    if constexpr (save_keys) {
                         if (last_keys) {
                             hashes.template targets<Stage>(keys_only[first + i], proof, key, target_rounds, mask, present,
                                 [&](LeftKey const& row, uint32_t target) { emit(lane, row.decode(), target); });
                             continue;
                         }
                     }
-                    hashes.template targets<Stage>(left[first + i], proof, key, target_rounds, mask, present,
-                        [&](auto const& row, uint32_t target) { emit(lane, input.decode(row), target); });
+                    auto probe = [&](auto block) {
+                        hashes.template targets<Stage>(block, proof, key, target_rounds, mask, present,
+                            [&](auto const& row, uint32_t target) { emit(lane, input.decode(row), target); });
+                    };
+                    if constexpr (rebuild) input.expand(left[first + i], probe);
+                    else probe(left[first + i]);
                 }
             });
         };
@@ -1004,10 +1030,17 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 if (step == 3 && key == keys / 2) output.pack(pool, work);
             const uint32_t base = (right_section * keys + key) << target_bits;
             const unsigned first_bin = base >> shift;
+            const unsigned region = right_section * 4 + key * 4 / keys;
+            const bool release = (step || steps.end < 4) && (key + 1) * 4 % keys == 0;
+            if constexpr (rebuild) {
+                // The rebuilt right index owns its rows. Retire the source
+                // before allocating a wave of queries and their results.
+                input.prepare_right(pool, work, first_bin);
+                if (release) input.release(pool, region, region + 1);
+            }
             auto retire = [&] {
-                // The last key in each quarter retires its whole region.
-                const unsigned region = right_section * 4 + key * 4 / keys;
-                if (step && (key + 1) * 4 % keys == 0) input.release(pool, region, region + 1);
+                if constexpr (rebuild) input.clear_right(pool);
+                else if (release) input.release(pool, region, region + 1);
             };
             // A single index can be shared read-only. Larger buckets
             // use successive tiles without allocating a query table.
@@ -1074,7 +1107,7 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 }
                 // No later key will read these blocks. Retire each quarter
                 // as soon as its targets have been copied into the queries.
-                if (step == 3 && key + 1 == keys) {
+                if (step + 1 == steps.end && key + 1 == keys) {
                     while (retired < 4 && first >= region_ends[retired]) {
                         if (last_keys) saved->release(pool, retired, retired + 1);
                         else input.release(pool, section * 4 + retired, section * 4 + retired + 1);
@@ -1105,14 +1138,14 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
             }
             retire();
         }
-        if (step == 3 && retired < 4) {
+        if (step + 1 == steps.end && retired < 4) {
             if (last_keys) saved->release(pool, retired, 4);
             else input.release(pool, section * 4 + retired, section * 4 + 4);
         }
-        if constexpr (pack_second) {
+        if constexpr (pack_second)
             if (step != 3) output.pack(pool, work);
+        if constexpr (save_keys)
             if (!step) saved = keep_left_keys(layout, work, pool, input, right_section);
-        }
         section = proof.inverse_matching_section(section);
     }
     for (unsigned lane = 0; lane < layout.lanes; ++lane) {
@@ -1182,13 +1215,9 @@ inline void sort_fragments(Fragments const& table, unsigned bin, std::span<uint6
     }
 }
 
-template<unsigned Width>
-std::unique_ptr<Fragments> generate_tables(Layout& layout, PlotProofParams const& params, Work& work)
+template<unsigned Width, class Output>
+void generate_xs(Layout const& layout, HashBatch<Width> const& hashes, Work& work, RowPool& pool, Output& xs)
 {
-    ProofCore proof(params);
-    const HashBatch<Width> hashes(params.get_plot_id());
-    RowPool pool(layout);
-    auto xs = std::make_unique<MatchTable<Xs>>(layout);
     constexpr unsigned tile = 8192;
     static_assert(tile % Width == 0);
     work.parallel(layout.n / tile, [&](unsigned lane, size_t part) {
@@ -1200,10 +1229,20 @@ std::unique_ptr<Fragments> generate_tables(Layout& layout, PlotProofParams const
             hashes.hash(states, AES_G_ROUNDS);
             for (unsigned i = 0; i < Width; ++i) {
                 const uint32_t info = uint32_t(rx_vec_i128_x(states[i])) & (layout.n - 1);
-                xs->append(pool, lane, Xs{info, x + i});
+                xs.append(pool, lane, Xs{info, x + i});
             }
         }
     });
+}
+
+template<unsigned Width>
+std::unique_ptr<Fragments> generate_tables(Layout& layout, PlotProofParams const& params, Work& work)
+{
+    ProofCore proof(params);
+    const HashBatch<Width> hashes(params.get_plot_id());
+    RowPool pool(layout);
+    auto xs = std::make_unique<MatchTable<Xs>>(layout);
+    generate_xs(layout, hashes, work, pool, *xs);
     auto t1 = std::make_unique<MatchTable<First>>(layout);
     match<1>(layout, params, hashes, proof, work, pool, *xs, *t1);
     xs.reset();
@@ -1220,14 +1259,31 @@ std::unique_ptr<Fragments> generate_tables(Layout& layout, PlotProofParams const
     return fragments;
 }
 
+template<class F>
+auto with_hash_width(F&& produce)
+{
+#ifdef XCHPLOT2_CPU_VAES
+    // The compiler checks OS support for the corresponding register file.
+    unsigned eax, ebx, ecx, edx;
+    if (__builtin_cpu_supports("avx2") && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) &&
+        (ecx & bit_VAES)) {
+        if (__builtin_cpu_supports("avx512f")) return produce.template operator()<32>();
+        return produce.template operator()<16>();
+    }
+#undef XCHPLOT2_CPU_VAES
+#endif
+    return produce.template operator()<8>();
+}
+
 } // namespace detail
 
 // Owns the final table until collect or visit consumes it. A visited window
 // remains valid only until its callback returns.
 class FragmentBuckets {
 public:
-    FragmentBuckets(Layout layout, std::unique_ptr<detail::Fragments> rows)
-        : layout_(layout), rows_(std::move(rows)), offsets_(layout.buckets + 1)
+    FragmentBuckets(Layout layout, std::unique_ptr<detail::Fragments> rows, uint64_t sort_limit = UINT64_MAX)
+        : layout_(layout), rows_(std::move(rows)), offsets_(layout.buckets + 1),
+          sort_budget_(std::min(sort_limit, layout.sort_budget()))
     {
         for (unsigned bin = 0; bin < layout_.buckets; ++bin)
             offsets_[bin + 1] = offsets_[bin] + rows_->size(bin);
@@ -1258,8 +1314,7 @@ public:
     bool fits_destination(uint64_t bytes, unsigned bins,
                           unsigned bytes_per_row = 2 * sizeof(uint64_t)) const
     {
-        const auto grant = layout_.sort_budget();
-        return bytes <= grant && largest_window(bins) <= (grant - bytes) / bytes_per_row;
+        return bytes <= sort_budget_ && largest_window(bins) <= (sort_budget_ - bytes) / bytes_per_row;
     }
 
     // Compact consumers accept a cut at any bucket. Shrink the window for
@@ -1284,8 +1339,10 @@ public:
     {
         detail::Work work(layout_.lanes, check);
         const auto capacity = largest_window(bins);
+        if (capacity > sort_budget_ / sizeof(uint64_t))
+            throw std::length_error("CPU fragment window exceeds the sort budget");
         auto values = std::make_unique_for_overwrite<uint64_t[]>(capacity);
-        const size_t available = layout_.sort_budget() / sizeof(uint64_t) - capacity;
+        const size_t available = sort_budget_ / sizeof(uint64_t) - capacity;
         const size_t scratch = std::min(capacity, available);
         const auto region_bins = layout_.buckets / layout_.fragment_regions();
         auto temp = std::make_unique_for_overwrite<uint64_t[]>(scratch);
@@ -1313,6 +1370,8 @@ public:
     {
         detail::Work work(layout_.lanes, check);
         work.poll();
+        if (size() + layout_.sort_scratch() > sort_budget_ / sizeof(uint64_t))
+            throw std::length_error("CPU member needs more RAM for a full raw sort");
         std::vector<uint64_t> result(size());
         const size_t scratch = std::min<size_t>(largest_window(1), layout_.sort_scratch() / layout_.lanes);
         auto temp = std::make_unique_for_overwrite<uint64_t[]>(scratch * layout_.lanes);
@@ -1339,6 +1398,7 @@ private:
     Layout layout_;
     std::unique_ptr<detail::Fragments> rows_;
     std::vector<size_t> offsets_;
+    uint64_t sort_budget_;
 };
 
 inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned threads, uint64_t ram_bytes,
@@ -1348,16 +1408,9 @@ inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned 
     auto& layout = placement.layout;
     detail::Work work(layout.lanes, check);
     work.poll();
-    auto generate = detail::generate_tables<8>;
-#ifdef XCHPLOT2_CPU_VAES
-    // The compiler checks OS support for the corresponding register file.
-    unsigned eax, ebx, ecx, edx;
-    if (__builtin_cpu_supports("avx2") && __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) &&
-        (ecx & bit_VAES))
-        generate = __builtin_cpu_supports("avx512f") ? detail::generate_tables<32> : detail::generate_tables<16>;
-#undef XCHPLOT2_CPU_VAES
-#endif
-    auto fragments = generate(layout, params, work);
+    auto fragments = detail::with_hash_width([&]<unsigned Width> {
+        return detail::generate_tables<Width>(layout, params, work);
+    });
     placement.finish();
     return FragmentBuckets(layout, std::move(fragments));
 }
