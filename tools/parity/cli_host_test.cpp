@@ -580,6 +580,8 @@ int main(int argc, char** argv)
         auto const [full_code, full] = capture({command, "--help-all", "--config", config.string()});
         assert(full_code == 0 && full.starts_with("Usage:"));
         if (name == "plot") assert(help.find("--group-members") != help.npos);
+        if (name == "bench" || name == "batch")
+            assert(help.find("--max-host-ram") != help.npos && help.find("'min'") != help.npos);
 #ifdef XCHPLOT2_GROUP_COMMANDS
         if (name == "plot" || name == "batch") assert(full.find("--tier pool|") != full.npos);
 #endif

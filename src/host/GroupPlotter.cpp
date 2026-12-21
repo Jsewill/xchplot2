@@ -45,7 +45,7 @@
 #include "host/GroupFarmReplotResources.hpp"
 #include "host/GroupWriter.hpp"
 #include "host/Random.hpp"
-#include "host/CpuTables.hpp"
+#include "host/CpuReplay.hpp"
 #include "pos2_keygen.h"
 #include "host/GroupPlotter.hpp"
 #include "gpu/DeviceIds.hpp"
@@ -2583,7 +2583,8 @@ struct Backend
         if (mode != "cpu") return {};
         auto const threads = cpu_threads(args);
         require(threads, "CPU producer has no plotting CPU allowance");
-        auto const [lanes, reserved] = pos2gpu::cpu::worker_grant(identity.params.get_k(), identity.params.get_strength(), threads,
+        auto const grant = args.member_storage == "compact" ? pos2gpu::cpu::streaming_grant : pos2gpu::cpu::worker_grant;
+        auto const [lanes, reserved] = grant(identity.params.get_k(), identity.params.get_strength(), threads,
             bytes - std::min(bytes, fallback_retained));
         return {lanes, reserved};
     }
@@ -2615,7 +2616,10 @@ struct Backend
         (void)borrow;
 #endif
         // Compact CPU export fits its destination inside the sort grant.
-        // A skewed window can fall back to converting a complete owned member.
+        // Replay always uses windows. Only ordinary tables can fall back
+        // to converting a complete owned member when a window is skewed.
+        if (cpu.bytes && compact && pos2gpu::cpu::replay::selected(k, identity.params.get_strength(), cpu.bytes))
+            return sum(cpu.bytes, fallback_retained);
         return sum(std::max(cpu.bytes ? cpu.bytes : cpu_peak(identity.params, cpu_threads(args)), sum(raw, compact)), fallback_retained);
     }
     uint64_t retained() const
@@ -2656,7 +2660,7 @@ struct Backend
 #endif
         const auto params = identity.params.get_plot_params_for_index(index);
         const auto bytes = cpu.bytes ? cpu.bytes : cpu_peak(identity.params, threads);
-        auto buckets = pos2gpu::cpu::generate_buckets(params, threads, bytes, check);
+        auto buckets = pos2gpu::cpu::generate_streaming(params, threads, bytes, check);
         // Sinks acquire their own codec permits and release them for storage
         // I/O. Resume the full generation grant for the next parallel sort.
         auto without_compute = [&](auto&& consume)

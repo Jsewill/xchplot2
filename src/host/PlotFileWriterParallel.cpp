@@ -15,7 +15,7 @@
 #include "host/PlotOutputTemp.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/Cancel.hpp"
-#include "host/CpuTables.hpp"
+#include "host/CpuReplay.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/BoundedProofSampling.hpp"
 #include "host/VerifyCandidateSearch.hpp"
@@ -520,7 +520,7 @@ void check_plot_destination(std::string const& filename, BatchEntry const& expec
 static size_t write_plot_file(
     std::string const& filename,
     std::span<uint64_t const> t3_fragments,
-    cpu::FragmentBuckets* buckets,
+    cpu::FragmentBuckets* buckets, unsigned window_bins,
     BatchEntry const& entry,
     unsigned thread_count,
     std::function<void()> const& check_cancelled,
@@ -615,7 +615,7 @@ static size_t write_plot_file(
         uint64_t first_chunk = 0;
         auto const before_windows = now();
         Clock::duration drains{};
-        buckets->visit(buckets->window_bins(range_per_chunk), check_cancelled, [&](auto window) {
+        buckets->visit(window_bins, check_cancelled, [&](auto window) {
             auto const begin = now();
             auto parts = compress_plot_chunks(window, first_chunk, range_per_chunk, k, entry.raw,
                                               thread_count, chunk_sizes, check_cancelled);
@@ -763,7 +763,7 @@ size_t write_plot_file_parallel(
     std::function<void()> const& on_consumed)
 {
     validate_batch_entry(entry);
-    return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible, stages, on_consumed);
+    return write_plot_file(filename, fragments, nullptr, 0, entry, threads, check, on_visible, stages, on_consumed);
 }
 
 size_t write_cpu_plot_file(
@@ -777,7 +777,7 @@ size_t write_cpu_plot_file(
     auto const params = PlotProofParams::create_raw(PlotId(entry.plot_id.data()), uint8_t(entry.k), uint8_t(entry.strength));
     using Clock = std::chrono::steady_clock;
     auto const start = stages ? Clock::now() : Clock::time_point{};
-    auto buckets = cpu::generate_buckets(params, threads, ram_bytes, check);
+    auto buckets = cpu::generate_streaming(params, threads, ram_bytes, check);
     if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
     unsigned const bits = entry.raw ? PlotFile::CHUNK_SPAN_RANGE_BITS : PlotGroupFile::PROOFS_PER_CHUNK_BITS;
     uint64_t const range = uint64_t{1} << (entry.k + bits);
@@ -786,13 +786,14 @@ size_t write_cpu_plot_file(
     // for concurrent low fields, high/FSE buffers and growing encoded output.
     // The persistent chunk sizes, window boundaries and encoded prefixes also
     // fit in the sort grant. Skew can instead use the ordinary whole-span writer.
-    if (!buckets.fits_destination(chunks * 128, buckets.window_bins(range), 80)) {
+    const auto bins = buckets.destination_window(chunks * 128, range, 64);
+    if (!bins) {
         auto const sorting = stages ? Clock::now() : Clock::time_point{};
         auto fragments = buckets.collect(check);
         if (stages) stages->sort = std::chrono::duration<double>(Clock::now() - sorting).count();
-        return write_plot_file(filename, fragments, nullptr, entry, threads, check, on_visible, stages);
+        return write_plot_file(filename, fragments, nullptr, 0, entry, threads, check, on_visible, stages);
     }
-    return write_plot_file(filename, {}, &buckets, entry, threads, check, on_visible, stages);
+    return write_plot_file(filename, {}, &buckets, bins, entry, threads, check, on_visible, stages);
 }
 
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full, VerifyDevices const& devices)

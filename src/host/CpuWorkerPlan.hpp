@@ -5,8 +5,26 @@
 #include "host/NumaTopology.hpp"
 
 #include <span>
+#include <string>
 
 namespace pos2gpu::cpu {
+
+inline std::string ram_setting(uint64_t bytes)
+{
+    if (!bytes) return "min";
+    if (bytes % (uint64_t{1} << 30) == 0) return std::to_string(bytes >> 30) + "G";
+    if (bytes % (uint64_t{1} << 20) == 0) return std::to_string(bytes >> 20) + "M";
+    return std::to_string(bytes);
+}
+
+inline std::string insufficient_batch_ram(unsigned k, uint64_t minimum, uint64_t limit, bool gpu_peer)
+{
+    const auto mib = std::to_string((minimum + (1u << 20) - 1) >> 20);
+    auto detail = "one k" + std::to_string(k) + " CPU worker needs at least " + mib + " MiB";
+    if (gpu_peer) return detail + " in addition to GPU reservations";
+    if (limit && limit < minimum) return detail + ". If RAM is available, try --max-host-ram " + mib + "M";
+    return detail + ". Free up RAM or reduce the reservation and retry";
+}
 
 inline unsigned automatic_workers(unsigned k, unsigned threads, bool gpu_peer, bool adaptive)
 {
@@ -41,7 +59,7 @@ inline BatchTeam split_batch_workers(unsigned k, unsigned strength, std::span<Nu
     // Prefer independent direct workers. When even one direct table
     // would leave CPUs idle, size one worker against the whole budget.
     const auto direct = worker_peak(k, 1, strength);
-    const auto minimum = budget >= direct ? direct : minimum_worker_bytes(k, strength);
+    const auto minimum = budget >= direct ? direct : minimum_streaming_bytes(k, strength);
     auto const count = std::min<uint64_t>({threads, jobs, budget / minimum});
     if (!count) return team;
 
@@ -70,7 +88,7 @@ inline BatchTeam split_batch_workers(unsigned k, unsigned strength, std::span<Nu
         auto& worker = team.workers.front();
         const auto width = worker.cpus.empty() ? threads : std::min(threads, unsigned(worker.cpus.size()));
         const auto limit = Layout(k, width).lanes;
-        const auto grant = worker_grant(k, strength, limit, budget);
+        const auto grant = streaming_grant(k, strength, limit, budget);
         team.lanes = worker.lanes = grant.first;
         team.bytes = grant.second;
         team.memory_limited = grant.first < limit;

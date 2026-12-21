@@ -32,8 +32,8 @@ std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts
                      int(entry.k), layout.lanes, layout.lanes == 1 ? "" : "s");
     namespace io = group_grow::file_io;
     auto const path = io::native_path(entry.out_dir) / io::native_path(entry.out_name);
-    return write_cpu_plot_file(io::path_text(path), entry, layout.lanes,
-        bytes - std::min(bytes, cpu::worker_overhead), [] {
+    return write_cpu_plot_file(io::path_text(path), entry, layout.lanes, bytes,
+        [] {
             if (cancel_requested()) throw std::runtime_error("CPU plotting cancelled");
         }, opts.on_plot_visible, stages);
 }

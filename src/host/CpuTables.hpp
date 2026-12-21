@@ -966,7 +966,7 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
     };
 
     constexpr bool pack_second = std::is_base_of_v<DenseSecondTable, Output>;
-    constexpr bool rebuild = requires { input.prepare_right(pool, work, 0u); };
+    constexpr bool rebuild = requires { input.prepare_right(pool, work, 0u, 0u); };
     constexpr bool save_keys = pack_second && !rebuild;
     // New T2 output can open a partial block in every destination bin.
     // Return query slabs during the probe so that burst doesn't have to
@@ -991,7 +991,7 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
         std::vector<typename Input::Block> left;
         std::vector<std::span<const LeftKey>> keys_only;
         if (last_keys) keys_only.reserve(layout.blocks(layout.bound, section_bins));
-        else left.reserve(layout.blocks(layout.bound, layout.storage_bins));
+        else left.reserve(layout.blocks(layout.bound / 4, layout.storage_bins / 4));
         std::array<size_t, 4> region_ends{};
         for (unsigned i = 0; i < section_bins; ++i) {
             if (last_keys) saved->visit(i, [&](auto block) { keys_only.push_back(block); });
@@ -1031,14 +1031,19 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
             const uint32_t base = (right_section * keys + key) << target_bits;
             const unsigned first_bin = base >> shift;
             const unsigned region = right_section * 4 + key * 4 / keys;
-            const bool release = (step || steps.end < 4) && (key + 1) * 4 % keys == 0;
+            const bool release = step || steps.end < 4;
+            const bool end_region = (key + 1) * 4 % keys == 0;
             if constexpr (rebuild) {
-                // The rebuilt right index owns its rows. Retire the source
-                // before allocating a wave of queries and their results.
-                input.prepare_right(pool, work, first_bin);
-                if (release) input.release(pool, region, region + 1);
+                // Above strength 2, several keys share one region. Rebuild
+                // once using the same pairing rounds as T1, retire the
+                // source and keep the index through the region's last key.
+                if (key * 4 % keys == 0) {
+                    input.prepare_right(pool, work, first_bin, AES_PAIRING_ROUNDS << (params.get_strength() - 2));
+                    if (release) input.release(pool, region, region + 1);
+                }
             }
             auto retire = [&] {
+                if (!end_region) return;
                 if constexpr (rebuild) input.clear_right(pool);
                 else if (release) input.release(pool, region, region + 1);
             };
@@ -1275,18 +1280,48 @@ auto with_hash_width(F&& produce)
     return produce.template operator()<8>();
 }
 
+// Earlier replay passes are already sorted. Keep each bin compressed
+// until its output window is ready, including repeated values.
+struct SortedBin {
+    std::shared_ptr<uint32_t[]> words;
+    std::vector<uint64_t> wide;
+    uint32_t count = 0;
+    uint64_t maximum = 0;
+
+    void merge(uint64_t base, std::span<uint64_t> values) const
+    {
+        // The first count slots are vacant. Copying from the sorted tail
+        // moves both cursors, so output can never overtake unread input.
+        size_t out = 0, tail = count, extra = 0;
+        uint64_t value = base;
+        for (size_t i = 0; i < count; ++i) {
+            const auto delta = words[i];
+            value += delta == UINT32_MAX ? wide.at(extra++) : delta;
+            while (tail < values.size() && values[tail] < value) values[out++] = values[tail++];
+            values[out++] = value;
+        }
+        // The rest of the tail is already in place.
+    }
+};
+
+using SortedRun = std::vector<SortedBin>;
+
 } // namespace detail
 
 // Owns the final table until collect or visit consumes it. A visited window
 // remains valid only until its callback returns.
 class FragmentBuckets {
 public:
-    FragmentBuckets(Layout layout, std::unique_ptr<detail::Fragments> rows, uint64_t sort_limit = UINT64_MAX)
+    FragmentBuckets(Layout layout, std::unique_ptr<detail::Fragments> rows, uint64_t sort_limit = UINT64_MAX,
+                    std::vector<detail::SortedRun> saved = {})
         : layout_(layout), rows_(std::move(rows)), offsets_(layout.buckets + 1),
-          sort_budget_(std::min(sort_limit, layout.sort_budget()))
+          sort_budget_(std::min(sort_limit, layout.sort_budget())), saved_(std::move(saved))
     {
-        for (unsigned bin = 0; bin < layout_.buckets; ++bin)
+        for (unsigned bin = 0; bin < layout_.buckets; ++bin) {
             offsets_[bin + 1] = offsets_[bin] + rows_->size(bin);
+            for (auto const& run : saved_) offsets_[bin + 1] += run[bin].count;
+        }
+        if (size() > layout_.bound) throw std::length_error("CPU table exceeds admitted row count");
     }
 
     size_t size() const { return offsets_.back(); }
@@ -1295,35 +1330,28 @@ public:
     {
         const auto last = std::lower_bound(offsets_.begin(), offsets_.end(), size());
         uint64_t value = 0;
-        if (last != offsets_.begin()) rows_->visit(unsigned(last - offsets_.begin() - 1),
-            [&](auto block) { value = std::max(value, *std::max_element(block.begin(), block.end())); });
+        if (last != offsets_.begin()) {
+            const auto bin = unsigned(last - offsets_.begin() - 1);
+            rows_->visit(bin, [&](auto block) { value = std::max(value, *std::max_element(block.begin(), block.end())); });
+            for (auto const& run : saved_) value = std::max(value, run[bin].maximum);
+        }
         return value;
     }
 
-    // A window ends on both a sort-bucket and a consumer chunk boundary.
-    // In particular, a raw file chunk can span several small-k sort buckets.
-    unsigned window_bins(uint64_t chunk_range = 1) const
+    unsigned window_bins() const { return layout_.buckets / 16; }
+
+    // A window must end on both a sort-bucket and a consumer chunk
+    // boundary. Raw file chunks can span several small-k sort buckets.
+    // Allow for both sort rows and any additional per-row encoder scratch.
+    unsigned destination_window(uint64_t bytes, uint64_t chunk_range = 1, unsigned encoder_bytes = 0) const
     {
+        if (bytes > sort_budget_) return 0;
+        const auto capacity = (sort_budget_ - bytes) / (2 * sizeof(uint64_t) + encoder_bytes);
         const auto bucket_range = uint64_t{1} << (2 * layout_.k - layout_.bucket_bits);
-        return std::max(unsigned(std::max(uint64_t{1}, chunk_range / bucket_range)),
-                        layout_.buckets / 16);
-    }
-
-    // A skewed window can contain most of the member. The consumer can
-    // fall back to owned raw output if its destination would exceed the sort grant.
-    bool fits_destination(uint64_t bytes, unsigned bins,
-                          unsigned bytes_per_row = 2 * sizeof(uint64_t)) const
-    {
-        return bytes <= sort_budget_ && largest_window(bins) <= (sort_budget_ - bytes) / bytes_per_row;
-    }
-
-    // Compact consumers accept a cut at any bucket. Shrink the window for
-    // skewed input before considering the separately budgeted raw path.
-    unsigned compact_window(uint64_t bytes) const
-    {
-        auto bins = window_bins();
-        while (bins && !fits_destination(bytes, bins)) bins /= 2;
-        return bins;
+        const auto minimum = unsigned(std::max(uint64_t{1}, chunk_range / bucket_range));
+        for (auto bins = std::max(minimum, window_bins()); bins >= minimum; bins /= 2)
+            if (largest_window(bins) <= capacity) return bins;
+        return 0;
     }
 
     template<class F>
@@ -1352,8 +1380,7 @@ public:
                 const auto bin = first + i;
                 const auto begin = offsets_[bin] - offsets_[first];
                 auto rows = window.subspan(begin, offsets_[bin + 1] - offsets_[bin]);
-                detail::sort_fragments(*rows_, unsigned(bin), rows, begin + rows.size() <= scratch ? temp.get() + begin : nullptr,
-                                       layout_.k * 2 - layout_.bucket_bits, work);
+                sort_bin(unsigned(bin), rows, begin + rows.size() <= scratch ? temp.get() + begin : nullptr, work);
             });
             // The writer may retain each completed chunk. Release its
             // source pages before handing over the last window in a region.
@@ -1379,7 +1406,7 @@ public:
             auto rows = std::span(result).subspan(offsets_[bin], offsets_[bin + 1] - offsets_[bin]);
             if (rows.empty()) return;
             auto tile = rows.size() <= scratch ? temp.get() + lane * scratch : nullptr;
-            detail::sort_fragments(*rows_, unsigned(bin), rows, tile, layout_.k * 2 - layout_.bucket_bits, work);
+            sort_bin(unsigned(bin), rows, tile, work);
         });
         rows_.reset();
         work.poll();
@@ -1387,6 +1414,22 @@ public:
     }
 
 private:
+    void sort_bin(unsigned bin, std::span<uint64_t> values, uint64_t* temp, detail::Work& work)
+    {
+        const auto bits = layout_.k * 2 - layout_.bucket_bits;
+        size_t first = 0;
+        for (auto const& run : saved_) first += run[bin].count;
+        detail::sort_fragments(*rows_, bin, values.subspan(first), temp, bits, work);
+        for (auto it = saved_.rbegin(); it != saved_.rend(); ++it) {
+            auto& prior = (*it)[bin];
+            if (!prior.count) continue;
+            work.poll();
+            first -= prior.count;
+            prior.merge(uint64_t(bin) << bits, values.subspan(first));
+            prior = {};
+        }
+    }
+
     size_t largest_window(unsigned bins) const
     {
         size_t largest = 0;
@@ -1399,6 +1442,7 @@ private:
     std::unique_ptr<detail::Fragments> rows_;
     std::vector<size_t> offsets_;
     uint64_t sort_budget_;
+    std::vector<detail::SortedRun> saved_;
 };
 
 inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned threads, uint64_t ram_bytes,

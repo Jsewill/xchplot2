@@ -3636,6 +3636,13 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert "per-plot spread:" in detailed.stderr and "progress:" not in detailed.stderr
     assert "progress:" in quiet.stderr and "steady-state:" in quiet.stderr and "warmup:" not in quiet.stderr
     assert all("test-only" in result.stderr and "test-size rate" in result.stderr for result in (measured, detailed, quiet))
+    # The suggested RAM limit must be usable as printed on this host.
+    too_small = run(*bench, "-M", "1M", code=2)
+    retry = re.search(r"try --max-host-ram (\d+M)", too_small.stderr)
+    assert retry, too_small.stderr
+    for limit in ("min", retry[1]):
+        report = json.loads(run(*bench, "--max-host-ram", limit).stdout)
+        assert report["queue_plots"] == 1 and len(report["passes"][0]["workers"]) == 1, report
     if hasattr(os, "sched_getaffinity"):
         inherited = os.sched_getaffinity(0)
         try:

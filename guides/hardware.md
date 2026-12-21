@@ -78,18 +78,31 @@ That takes about 4.50 GiB for four threads or 4.63 GiB for 16.
 The plotter chooses the layout automatically. Leave the RAM limit
 unset unless you need to protect other work.
 
-**Lending a CPU to a compute pool?** If dense tables won't fit, a k28
-strength-2 worker can rebuild tables using 3,052 MiB and up to four
-threads. Each member takes longer. Allow extra RAM for the service
-and transfers. The standalone `plot` and `bench` commands still need
-the ordinary CPU allowance.
+**Short on RAM?** A k28 CPU worker can generate a member with **3 GiB**
+by rebuilding parts of the plot. Giving it 3,456 MiB saves one of the
+three passes. At 3,840 MiB it finishes in a single pass. This works for
+single files, groups using compact members and compute pool workers.
+Groups that keep raw members need the larger tables.
+
+To try it without plotting keys, replace `/mnt/plots` with an existing
+directory. The benchmark writes one synthetic member there and removes
+it afterward.
+
+```bash
+xchplot2 bench -d cpu --cpu-workers 1 -k 28 -s 2 --max-host-ram 3GiB --warmup 0 -n 1 -o /mnt/plots
+```
+
+For CPU-only `bench` or `batch`, `--max-host-ram min` selects a single
+worker with the smallest supported allowance. Add `--phase-timing on`
+to see the thread count and, for replay, the number of passes.
 
 The allowance covers the worker. Leave extra room for the OS, group
 assembly, compute pool transfers and files on a RAM drive. A machine
 with 4 GiB of installed RAM will have less than 4 GiB available.
 If a service or container also limits the process, leave room above
 the worker allowance for the runtime and memory allocator.
-[CPU memory requirements and measurements](development/cpu-memory.md)
+See [CPU memory requirements and measurements](development/cpu-memory.md)
+for the thread limits at each setting.
 
 Before each new plot, a batch worker checks available RAM again. If even
 one thread cannot fit, it waits for memory to return. After five minutes
@@ -130,8 +143,9 @@ alternatives again. A single slow member won't trigger another trial.
 
 Use `--phase-timing on` to see the thread count, CPU affinity, page
 policy and table layout for each member. Look for `tables=dense` when
-RAM is tight and `tables=direct` for the faster layout. A CPU pool worker
-reports `tables=replay` when it rebuilds tables to fit. `table_pages=prefer-large`
+RAM is tight and `tables=direct` for the faster layout. With
+`tables=replay`, `passes` tells you how many times the worker builds
+the first table for one member (1, 2 or 3). `table_pages=prefer-large`
 means Linux accepted the request. The kernel decides which pages to supply.
 
 ```text

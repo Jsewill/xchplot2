@@ -292,7 +292,7 @@ template<class Buckets>
 std::optional<Member> compact_cpu_windows(Buckets& buckets, uint8_t k, MemberBatchHash* hash,
                                           std::function<void()> const& check)
 {
-    auto const bins = buckets.compact_window(Member::compact_bytes(k, buckets.size()));
+    auto const bins = buckets.destination_window(Member::compact_bytes(k, buckets.size()));
     if (!bins) return {};
     CompactMemberBuilder builder(k, buckets.size(), hash);
     buckets.visit_parallel(bins, check, [&](auto values, auto& team)

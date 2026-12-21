@@ -39,7 +39,7 @@ try {
     if (!memory.observed) throw std::runtime_error("could not measure available host RAM");
     unsigned const limit = std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
     auto const [threads, required] = replay
-        ? std::pair{limit, pos2gpu::cpu::replay::required_bytes}
+        ? std::pair{limit, pos2gpu::cpu::replay::three_pass.bytes()}
         : pos2gpu::cpu::worker_grant(k, strength, limit, memory.available);
     if (required > memory.available)
         throw std::runtime_error("k" + std::to_string(k) + " needs at least " +
@@ -62,10 +62,10 @@ try {
         // whole uncompressed member alongside growing chunk vectors can
         // otherwise exceed the grant after generation has finished.
         auto const params = group.get_plot_params_for_index(0);
-        auto buckets = replay ? pos2gpu::cpu::replay::generate_buckets(params, threads)
-                              : pos2gpu::cpu::generate_buckets(params, threads, required);
+        auto buckets = pos2gpu::cpu::generate_streaming(params, threads, required);
         const auto bits = k + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
-        const auto bins = buckets.window_bins(uint64_t{1} << bits);
+        const auto bins = buckets.destination_window(PlotGroupFile::getChunkCountForK(k) * 128, uint64_t{1} << bits, 64);
+        if (!bins) throw std::length_error("CPU plot needs more RAM for encoding");
         ChunkedProofFragments plot;
         plot.proof_fragments_chunks.resize(PlotGroupFile::getChunkCountForK(k));
         buckets.visit(bins, {}, [&](std::span<const uint64_t> window) {

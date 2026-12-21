@@ -390,7 +390,13 @@ Choose how multiple GPUs cooperate on one plot and check the supported strategie
 
 ## Memory requirements
 
-`-M` / `--max-host-ram SIZE` caps plotting RAM. GPU memory is separate.
+`-M` / `--max-host-ram SIZE` caps plotting RAM. Omit it to use available
+memory. With `bench -d cpu` or `batch -d cpu`, `--max-host-ram min` runs
+one worker at its lowest supported allowance. For group construction,
+specify a positive size or leave the option out.
+[CPU worker limits](guides/hardware.md#cpu-worker-count-and-numa)
+
+GPU memory is separate.
 `fill --max-vram SIZE` caps GPU memory and `--vram-margin SIZE` leaves
 headroom above the modeled peak (default `128M`).
 [Memory by tier](guides/hardware.md#memory-requirements)

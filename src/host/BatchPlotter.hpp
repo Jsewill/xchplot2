@@ -347,9 +347,6 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
 // have to agree on what a worker is called, or they cannot be read together.
 std::vector<std::string> worker_labels(std::vector<int> const& device_ids);
 
-// Host allocation bound, including the per-worker runtime allowance.
-std::uint64_t cpu_worker_peak_bytes(int k, int strength);
-
 // Resolve BatchOptions' device selection to the concrete id list
 // run_batch will use (use_all_devices → enumerate, device_ids →
 // as-given, cpu_workers → append that many kCpuDeviceId entries;

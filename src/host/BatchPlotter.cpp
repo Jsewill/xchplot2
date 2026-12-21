@@ -369,7 +369,7 @@ class CpuMemoryGate {
 public:
     CpuMemoryGate(unsigned k, unsigned strength, std::uint64_t physical_at_start, std::uint64_t ceiling,
                   std::optional<std::uint64_t> available)
-        : k_(k), strength_(strength), minimum_(cpu::minimum_worker_bytes(k, strength))
+        : k_(k), strength_(strength), minimum_(cpu::minimum_streaming_bytes(k, strength))
         , physical_at_start_(physical_at_start)
         , ceiling_(ceiling)
         // Both halves probed at the same instant, or their sum means nothing.
@@ -412,7 +412,7 @@ public:
         for (;;) {
             auto const budget = uint64_t(budget_now_locked());
             auto const spare = budget - std::min(budget, committed_);
-            auto const grant = cpu::worker_grant(k_, strength_, lanes, spare);
+            auto const grant = cpu::streaming_grant(k_, strength_, lanes, spare);
             if (grant.second <= spare) {
                 committed_ += grant.second;
                 ++holders_;
@@ -3309,8 +3309,8 @@ struct GpuHostReservations {
 std::uint64_t cpu_budget_ceiling(BatchOptions const& opts, int k, int strength, GpuHostReservations const& gpus)
 {
     if (!opts.has_max_host_ram) return INT64_MAX;
-    // "min" requests the lowest footprint. Native generation needs one in-memory member.
-    if (!opts.max_host_ram) return gpus.floors.empty() ? cpu_worker_peak_bytes(k, strength) : 0;
+    // "min" admits just one producer at its smallest supported layout.
+    if (!opts.max_host_ram) return gpus.floors.empty() ? cpu::minimum_streaming_bytes(k, strength) : 0;
     return opts.max_host_ram - std::min(opts.max_host_ram, gpus.minimum);
 }
 
@@ -3367,7 +3367,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
     auto const budget = cpu_budget_bytes(available, ceiling, gpus);
     team = cpu::plan_batch_workers(k, strength, nodes, node_limits, host_cores, jobs, budget, is_auto);
     auto const fits = team.workers.size();
-    auto const minimum = cpu::minimum_worker_bytes(k, strength);
+    auto const minimum = cpu::minimum_streaming_bytes(k, strength);
 
     auto gib = [](std::uint64_t b) {
         char buf[32];
@@ -3379,7 +3379,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
     if (note) {
         auto const host = available ? ", host has " + gib(*available) + " GiB available" : ", available host RAM unknown";
         auto reserves = [&](std::string& s) {
-            if (opts.has_max_host_ram) s += ", --max-host-ram " + (opts.max_host_ram ? std::to_string(opts.max_host_ram) + " bytes" : "min");
+            if (opts.has_max_host_ram) s += ", --max-host-ram " + cpu::ram_setting(opts.max_host_ram);
             if (gpu_count > 0) {
                 s += ", " + std::to_string(gpu_count) + " GPU worker" +
                      (gpu_count == 1 ? " reserves " : "s reserve ") +
@@ -3396,6 +3396,10 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
             detail = std::to_string(fits) + " CPU worker" + (fits == 1 ? "" : "s") +
                 " sharing " + std::to_string(lanes) + " CPU lane" + (lanes == 1 ? "" : "s") +
                 ", " + gib(team.bytes) + " GiB total at k=" + std::to_string(k);
+            if (fits == 1 && cpu::replay::selected(k, strength, team.bytes)) {
+                const auto passes = cpu::replay::plan(team.bytes, team.lanes).passes;
+                detail += " (low-memory CPU, " + std::to_string(passes) + (passes == 1 ? " pass)" : " passes)");
+            }
             if (fits < target) {
                 if (is_auto && fits < budget / minimum)
                     detail += " (auto chose fewer workers to use more CPU threads)";
@@ -3405,8 +3409,7 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
             if (is_auto && gpu_peer && pos2gpu::plot_runtime_options().adaptive_cpu)
                 detail += " — active count follows GPU throughput";
         } else {
-            detail = "no CPU worker fits: one lane needs at least " + std::to_string(minimum) +
-                " bytes at k=" + std::to_string(k);
+            detail = cpu::insufficient_batch_ram(k, minimum, opts.has_max_host_ram ? opts.max_host_ram : 0, gpu_peer);
         }
         if (!note->empty()) *note += "; ";
         *note += detail + host;
@@ -3418,13 +3421,6 @@ int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, GpuHostR
 }
 
 }  // namespace
-
-std::uint64_t cpu_worker_peak_bytes(int k, int strength)
-{
-    validate_plot_parameters(k, strength);
-    // Workers may narrow the inherited affinity to a selected NUMA node.
-    return cpu::worker_peak(unsigned(k), std::max(1u, available_cpu_threads()), unsigned(strength));
-}
 
 std::vector<std::string> worker_labels(std::vector<int> const& device_ids)
 {

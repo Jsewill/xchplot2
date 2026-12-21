@@ -6,6 +6,51 @@ Compare CPU-only runs at the same k, strength, output device and worker count. T
 
 ## Native CPU plotting
 
+### CPU plotting with a 3 to 4 GiB allowance
+
+The Ryzen 9 5950X needed three passes at 3 GiB. At 3,456 MiB it
+finished each member in two passes. At **3.75 GiB** one pass was enough.
+This was the fastest setting on this CPU in this test. Leave RAM
+management on automatic unless you need to reserve memory for other work.
+
+| `--max-host-ram` | CPU threads | Passes | Seconds per plot | Peak resident RAM |
+|---|---:|---:|---:|---:|
+| `3GiB` | 16 | 3 | 22.93 | 2,870 MiB |
+| `3456MiB` | 16 | 2 | 16.43 | 3,344 MiB |
+| `3584MiB` | 24 | 2 | 16.07 | 3,417 MiB |
+| `3840MiB` | 16 | 1 | 10.62 | 3,837 MiB |
+| `4GiB` | 16 or 24 | 1 | 11.00 | 3,932 MiB |
+
+These December 21 runs used `bench` on Linux with the native CUDA
+executable and **only the CPU selected**. Each process generated one
+warmup plot, then ten measured k28 strength-2 plots. Times include
+writing each single-member file to RAM. They exclude disk latency,
+network transfers and group assembly. Peak resident memory includes the
+runtime and allocator and excludes the RAM filesystem. No run used swap.
+At 4 GiB the plotter tried 16 physical cores for two plots and used 24
+threads for the other eight.
+
+To repeat the test, choose an existing directory with enough space for
+the output. Change `3GiB` to any of the limits above. The benchmark
+removes its synthetic files when it finishes.
+
+```bash
+xchplot2 bench -d cpu --cpu-workers 1 -k 28 -s 2 -n 10 --warmup 1 --max-host-ram 3GiB --phase-timing on -o /mnt/plots
+```
+
+#### Comparing the CPU generator at 3 GiB
+
+With the same standalone reference writer as the earlier four-thread
+test below, the 16-thread implementation cut the average from **61.94 to
+28.19 seconds** per member. That includes 24.33 seconds for generation
+and sorting and 3.86 seconds for writing. The reference writer takes
+longer than the parallel writer used by `bench`.
+
+Each reference member ran in a fresh process under a 3 GiB address-space
+limit. Peak resident RAM was 2,790 MiB. The output needed about 956 MiB
+on a RAM filesystem. All ten files matched their reference digests, and
+the first member passed full proof checks. See [CPU memory allowances](../development/cpu-memory.md#how-much-memory-to-allow).
+
 ### December 20 CPU plotting under 3 GiB
 
 For a CPU compute worker that cannot fit dense tables, replay trades

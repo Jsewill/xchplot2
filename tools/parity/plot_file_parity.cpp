@@ -108,7 +108,7 @@ bool run_one(char const* label, uint32_t seed, int k, int strength, bool raw, un
         // and the failed GPU output must remain fenced after the retry.
         pos2gpu::ScopedAsyncErrors gpu_errors(std::make_shared<pos2gpu::AsyncErrorLog>());
         pos2gpu::record_async_error("injected GPU setup failure");
-        auto const bytes = pos2gpu::write_cpu_plot_file(streamed.string(), entry, lanes, memory, {});
+        auto const bytes = pos2gpu::write_cpu_plot_file(streamed.string(), entry, lanes, memory + pos2gpu::cpu::worker_overhead, {});
         try { pos2gpu::check_gpu_output(); return false; }
         catch (std::runtime_error const& e) {
             if (std::string_view(e.what()).find("injected GPU setup failure") == std::string_view::npos) return false;
@@ -292,7 +292,7 @@ bool file_safety(bool raw)
         try {
             if (native)
                 pos2gpu::write_cpu_plot_file(path.string(), entry, 1,
-                    pos2gpu::cpu::Layout(entry.k, 1).peak_bytes(entry.strength), cancel_replacement);
+                    pos2gpu::cpu::worker_peak(entry.k, 1, entry.strength), cancel_replacement);
             else pos2gpu::write_plot_file_parallel(path.string(), fragments, entry, 1, cancel_replacement);
             return false;
         } catch (pos2gpu::PlotInterrupted const&) {}

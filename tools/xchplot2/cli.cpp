@@ -406,6 +406,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "                                      Streaming GPU tiers can spill cold tables\n"
         << "                                      to --temp-dir. Accepts 8G, 8192M, bytes\n"
         << "                                      or 'min' for the lowest working footprint.\n"
+        << "                                      With CPU only, 'min' uses one worker.\n"
+        << "                                      Group construction needs a positive size.\n"
         << "    -t, --temp-dir PATH             : store spilled tables on this filesystem.\n"
         << "    --no-auto-spill                 : keep automatic plotting in RAM. The output ring\n"
         << "                                      shrinks to fit unless --drain-slots fixes its size.\n"
@@ -506,7 +508,8 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "Run or resume a saved plotting job.\n"
             "  -r, --resume          preserve completed plots and recover unfinished work\n"
             "  -d, --devices SPEC    cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
-            "  -M, --max-host-ram N  host RAM budget (for example, 14G)\n";
+            "  -M, --max-host-ram N  host RAM budget (for example, 14G)\n"
+            "                        'min' runs one CPU worker at its lowest allowance with -d cpu\n";
     else if (command == "bench")
         out << " [OPTIONS]\n"
             "Measure plotting throughput using disposable synthetic plots.\n"
@@ -514,6 +517,8 @@ void print_command_help(char const* prog, std::string_view command, std::ostream
             "  -n N                 measured queue allowance per worker, default 10\n"
             "  --warmup N           warmup plots per worker, default 1\n"
             "  -d, --devices SPEC   cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
+            "  -M, --max-host-ram N host RAM budget (default automatic)\n"
+            "                       use 'min' with -d cpu for one low-memory worker\n"
             "  -o, --out DIR        benchmark output directory\n"
             "  --keep               retain benchmark files\n"
             "  --compute-only       also measure a RAM-backed pass when available\n"

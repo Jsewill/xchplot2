@@ -1,12 +1,9 @@
 # How CPU plotting uses less RAM
 
-A k28 strength-2 CPU worker can generate, sort and write a member with
-a **4 GiB worker allowance** and up to **24 threads**. Leave RAM
-management on automatic unless you need to reserve space for other
-work. When less RAM is available, the plotter can pack the second
-match table more densely and reduce the thread count. A CPU compute
-worker with even less room can [rebuild the tables](#can-one-k28-member-fit-in-3-gib)
-in three passes.
+A k28 CPU worker can generate, sort and write a member with a
+**3 GiB worker allowance**. More RAM lets it skip work and often use
+more threads. Leave RAM management on automatic unless you need to
+reserve memory for another application.
 
 Both the SYCL and native CUDA binaries use the same CPU generator.
 This applies to local plots, grouped jobs and compute workers.
@@ -27,11 +24,26 @@ smaller rows can let more threads work at the same time.
 | 16 | 4,734 | 3,994 |
 | 24 | 4,779 | 4,063 |
 
-For **CPU compute workers** only, a third layout called **replay**
-needs 3,052 MiB for generation and uses up to four threads. It applies
-to k28 at strength 2. The worker chooses it only when the task cannot
-fit one dense thread. It keeps the ordinary layout when choosing a
-larger batch would force it to rebuild tables.
+For k28, **replay** packs the first table more tightly. If the second
+table won't fit alongside it, the worker rebuilds the first table
+for each part of the second.
+It works for standalone files, compact groups and compute pool workers.
+A consumer that requests a complete array of raw fragments still needs
+the dense or direct layout.
+
+| Minimum worker allowance | Maximum threads | Passes per member |
+|---|---:|---:|
+| 3,052 MiB | 16 | 3 |
+| 3,456 MiB | 16 | 2 |
+| 3,552 MiB | 24 | 2 |
+| 3,840 MiB | 16 | 1 |
+
+Each thread needs space for partially filled blocks and a temporary index.
+At 3,456 MiB, limiting the team to 16 threads makes room for half a
+member at a time. At 3,840 MiB the same trade-off saves another pass.
+Once dense tables allow as many threads, the worker prefers those.
+The scheduler avoids requesting a larger batch just to fill spare RAM
+when that would force the worker to repeat generation.
 
 The allowance covers generation, sorting and worker overhead. The OS,
 other programs, transfers, group assembly and RAM-backed output also
@@ -45,8 +57,12 @@ one synthetic CPU plot. The benchmark removes the output afterward.
 xchplot2 bench -d cpu --cpu-workers 1 --max-host-ram 4GiB -k 28 -s 2 -n 1 --warmup 0 -o /mnt/plots
 ```
 
-Use `--phase-timing on` to see `tables=dense` or `tables=direct`. For a
-longer comparison, use `-n 10 --warmup 1`. Repeat without the RAM limit
+Change `4GiB` to `3840MiB`, `3584MiB`, `3456MiB` or `3GiB` to try the smaller layouts.
+With CPU-only `bench` and `batch`, `--max-host-ram min` selects one
+worker at its smallest supported allowance.
+Add `--phase-timing on` to see `tables=direct`, `tables=dense` or
+`tables=replay` with the pass count. For a longer comparison, use
+`-n 10 --warmup 1`. Repeat without the RAM limit
 to see what the machine can do when more memory is available.
 See [CPU workers and memory](../hardware.md#cpu-worker-count-and-numa).
 
@@ -228,12 +244,18 @@ headroom for the full application if you set a hard process limit.
 
 ### Can one k28 member fit in 3 GiB?
 
-**Yes, for generation.** Keep extra space for the pool service, network
-buffers and any previous members needed for joint encoding. A 3 GiB
-total offer leaves too little room for all of them. The standalone
-`plot` and `bench` commands use the [ordinary layouts](#how-much-memory-to-allow).
+**Yes, for generation.** A standalone benchmark can also write the
+member in that allowance. The writer sorts and compresses smaller
+windows as needed, keeping whole file chunks together. With `fill`,
+allow additional memory for group assembly. A compute pool offer must
+also cover the service, network buffers and any previous members needed
+for joint encoding.
 
-The smaller layout trades time for memory. On a Core Ultra 7 270K Plus,
+The smaller layout trades time for memory. See the
+[ten-plot comparison from 3 to 4 GiB](../measurements/processors.md#cpu-plotting-with-a-3-to-4-gib-allowance)
+for the effect of worker allowance and thread count.
+
+In an earlier four-thread test on a Core Ultra 7 270K Plus,
 generating, sorting and writing the [strength-2 reference file](#reference-file)
 took **42.08 seconds** with replay. The earlier dense test took 18.88
 seconds with a 3,904 MiB process limit. Leave RAM management on automatic
@@ -250,20 +272,32 @@ thread stacks and a Linux address-space limit. The output needed another
 or disk scratch. Each file matched the reference SHA-256 and passed
 all 50 full-proof checks. [Reproduce the comparison](../../contrib/pos2-reference/README.md#qualify-standalone-cpu-generation)
 
-### Why replay takes three passes
+### How the plotter reduces the pass count
 
 The worker stores each initial X value in four bytes and rebuilds its
 match slot when needed. Rows in the first match table share two prefix
 bytes with their neighbors. Each row then needs only five bytes of its
-own. The second table keeps just the sections needed for the current pass.
+own. At 3,840 MiB all four sections of the second table fit, so the
+worker can generate every fragment in one pass.
 
-The first pass produces half of the final fragments. The worker sorts
-them and stores the differences between neighbors. The remaining RAM
-now holds enough rows to finish a quarter at a time. The final merge
-preserves duplicates and large differences. This cuts the initial table
-scans from 270 in the earlier prototype to three. For the same reference
-file, the earlier prototype took 478.69 seconds through writing on the
-Core Ultra and 606.49 seconds on the Ryzen.
+With a smaller allowance the first pass produces half of the final
+fragments. The worker sorts them and stores the differences between
+neighbors. If enough room remains, the second pass finishes the other
+half. Otherwise two more passes each produce one quarter.
+
+The writer sorts only the last pass. As it prepares each output window,
+it merges in the earlier fragments, preserving repeated values. Each
+difference occupies one 32-bit word. A reserved value marks wider gaps,
+which the worker keeps separately.
+
+Neighboring buckets share a block of memory. The last reader of a block
+releases it as soon as the writer has consumed those buckets. This keeps
+the allocator from holding hundreds of MiB in small buffers when the
+next member starts.
+
+An earlier prototype needed 270 initial table scans. For the same
+reference file, it took 478.69 seconds through writing on the Core Ultra
+and 606.49 seconds on the Ryzen.
 
 A smaller k20 test scaled the row budget down to 8 MiB, equivalent
 to 2 GiB of row space at k28. It ran out of space in the last section.
@@ -288,10 +322,9 @@ including any network buffers and assembly running in it.
    streamed packed data over SSH. Repeat it with the native pool
    transport while a farm is active and measure how much time the
    worker spends waiting for the receiver.
-2. **Try two passes.** At the nominal 2²⁸ rows, the second table alone
-   takes 2,816 MiB at 11 bytes per row, before counts and temporary
-   space. Measure whether a second half can fit alongside the first
-   half's saved fragments without spilling to disk.
+2. **Try two passes under 3 GiB.** The second pass must fit alongside
+   the saved fragments from the first half. Measure how much time a
+   denser representation saves after including the extra packing work.
 3. **Compare recomputation with sequential scratch.** On machines with
    suitable scratch, test writing only the sections that exceed the RAM
    budget. One nominal quarter of the second table is 704 MiB before

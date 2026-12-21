@@ -232,6 +232,60 @@ inline uint64_t minimum_worker_bytes(unsigned k, unsigned strength)
     return worker_grant(k, strength, 1, 0).second;
 }
 
+namespace replay {
+
+// A partial walk trades repeated generation for smaller live tables.
+// Saved fragments share the slab budget. Keep directories, run counts,
+// per-lane index and packing scratch outside it, as in Layout::peak_bytes.
+struct Plan {
+    unsigned passes, lanes;
+    uint64_t table_bytes, workspace;
+    constexpr uint64_t bytes() const { return table_bytes + workspace + worker_overhead; }
+};
+
+inline constexpr Plan three_pass{3, 16, uint64_t{2700} << 20, uint64_t{224} << 20};
+// A narrower team leaves fewer partially filled blocks and needs less
+// indexing scratch. Spend that space on the second half of the member.
+inline constexpr Plan two_pass{2, 16, uint64_t{3104} << 20, uint64_t{224} << 20};
+inline constexpr Plan wide_two_pass{2, Layout::dense_lanes, uint64_t{3136} << 20, uint64_t{288} << 20};
+// A packed T1 can coexist with all four T2 sections before a full
+// dense team fits. Its larger run index leaves room for fewer lanes.
+inline constexpr Plan single_pass{1, 16, uint64_t{3456} << 20, uint64_t{256} << 20};
+
+inline bool supported(unsigned k, unsigned strength) { return k == 28 && supported_plot_strength(k, strength); }
+inline Plan plan(uint64_t bytes, unsigned threads)
+{
+    if (bytes >= single_pass.bytes()) return single_pass;
+    if (bytes >= wide_two_pass.bytes() && threads > two_pass.lanes) return wide_two_pass;
+    return bytes >= two_pass.bytes() ? two_pass : three_pass;
+}
+
+inline bool selected(unsigned k, unsigned strength, uint64_t bytes)
+{
+    return supported(k, strength) && bytes < minimum_worker_bytes(k, strength);
+}
+
+} // namespace replay
+
+// Only windowed consumers can use replay. A raw member must still have
+// enough room for all its sorted fragments at once.
+inline std::pair<unsigned, uint64_t> streaming_grant(unsigned k, unsigned strength, unsigned threads, uint64_t bytes)
+{
+    const auto ordinary = worker_grant(k, strength, threads, bytes);
+    if (!replay::supported(k, strength)) return ordinary;
+    const auto plan = replay::plan(bytes, threads);
+    const auto lanes = std::min(threads, plan.lanes);
+    // Just above the dense minimum, packing T1 still lets a wider
+    // team finish in one pass. Prefer ordinary tables on equal widths.
+    if (ordinary.second <= bytes && ordinary.first >= lanes) return ordinary;
+    return {bytes < plan.bytes() ? 1u : lanes, plan.bytes()};
+}
+
+inline uint64_t minimum_streaming_bytes(unsigned k, unsigned strength)
+{
+    return streaming_grant(k, strength, 1, 0).second;
+}
+
 // Each observation is available host memory plus process RSS. The part of
 // the initial observation outside the physical grant stays reserved.
 inline uint64_t live_worker_budget(uint64_t physical, uint64_t ceiling, uint64_t initial, uint64_t current)

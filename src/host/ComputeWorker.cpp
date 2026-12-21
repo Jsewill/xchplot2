@@ -913,8 +913,7 @@ static uint64_t cpu_task_overhead(uint8_t k, uint8_t strength, uint64_t members,
 uint64_t minimum_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t transport_bytes)
 {
     (void)parameters(k, strength);
-    auto const generation = pos2gpu::cpu::replay::supported(k, strength)
-        ? pos2gpu::cpu::replay::required_bytes : pos2gpu::cpu::minimum_worker_bytes(k, strength);
+    auto const generation = pos2gpu::cpu::minimum_streaming_bytes(k, strength);
     return add(cpu_task_overhead(k, strength, 1, transport_bytes), generation);
 }
 uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes, unsigned threads)
@@ -924,13 +923,7 @@ uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, ui
 static pool::Resources cpu_task_grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes, uint64_t overhead)
 {
     auto const available = bytes - std::min(bytes, overhead);
-    auto const [width, peak] = pos2gpu::cpu::worker_grant(k, strength, threads, available);
-    // Rebuilding tables is worthwhile only when even one dense lane
-    // cannot fit. Keep the same positive floor for an infeasible offer.
-    namespace replay = pos2gpu::cpu::replay;
-    if (peak > available && replay::supported(k, strength))
-        return {available < replay::required_bytes ? 1u : std::min(threads, replay::max_lanes),
-                1, add(overhead, replay::required_bytes), 0};
+    auto const [width, peak] = pos2gpu::cpu::streaming_grant(k, strength, threads, available);
     return {width, 1, add(overhead, peak), 0};
 }
 pool::Resources WorkerLocalOffer::grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes) const
@@ -2870,17 +2863,15 @@ struct WorkerService::Impl
                 }
                 auto const check = [&] { cancel.check(); };
                 auto const bytes = dynamic_peak - cpu_overhead;
-                bool const replay = pos2gpu::cpu::replay::supported(k, strength) &&
-                    bytes < pos2gpu::cpu::minimum_worker_bytes(k, strength);
+                bool const replay = pos2gpu::cpu::replay::selected(k, strength, bytes);
                 auto generate_cpu = [&](auto const& id)
                 {
                     CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
                     auto const params = parameters(k, strength, id);
                     try
                     {
-                        auto buckets = replay
-                            ? pos2gpu::cpu::replay::generate_buckets(params, compute.threads(), check)
-                            : pos2gpu::cpu::generate_buckets(params, compute.threads(), bytes, check, config.fixed_generation_threads);
+                        auto buckets = pos2gpu::cpu::generate_streaming(params, compute.threads(), bytes, check,
+                            config.fixed_generation_threads);
                         require(buckets.size() <= bound, "worker CPU output exceeds admitted fragment bound");
                         if (auto packed = compact_cpu_windows(buckets, k, hash.get(), check))
                             return std::move(*packed);

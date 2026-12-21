@@ -1,4 +1,4 @@
-// Low-memory k28, strength-2 CPU generation for compact worker delivery.
+// Low-memory k28 CPU generation for windowed delivery.
 // Reuse the CPU match engine, but build only part of the final table per pass.
 #pragma once
 
@@ -7,15 +7,6 @@
 namespace pos2gpu::cpu::replay {
 
 using namespace detail;
-
-// Saved fragments and the next pass share this allowance. At four lanes
-// reserve another 224 MiB for directories, blocks, two sections of run
-// counts and index scratch. The host probe already deducts existing mappings.
-inline constexpr uint64_t table_bytes = uint64_t{2700} << 20;
-inline constexpr uint64_t required_bytes = table_bytes + (uint64_t{224} << 20) + worker_overhead;
-inline constexpr unsigned max_lanes = 4;
-
-inline bool supported(unsigned k, unsigned strength) { return k == 28 && strength == 2; }
 
 // The initial bucket is known at insertion. Keep just X and reproduce its
 // match slot when building the right side. Left probes need only X.
@@ -77,7 +68,7 @@ class FirstTable {
     static constexpr unsigned region_bins = 256;
     Layout const& layout_;
     HashBatch<Width> const& hashes_;
-    Table<Incoming> incoming_;
+    std::unique_ptr<Table<Incoming>> incoming_;
     Table<Stored> rows_;
     std::vector<Offsets> ends_;
     MatchTable<First> right_;
@@ -94,7 +85,7 @@ public:
 
     FirstTable(Layout const& layout, HashBatch<Width> const& hashes)
         : layout_(layout), hashes_(hashes),
-          incoming_(layout, layout.bound, layout.buckets, Layout::regions),
+          incoming_(std::make_unique<Table<Incoming>>(layout, layout.bound, layout.buckets, Layout::regions)),
           rows_(layout, layout.bound, layout.buckets, Layout::regions),
           ends_(layout.buckets), right_(layout, layout.buckets, Layout::regions)
     {
@@ -107,10 +98,10 @@ public:
         const auto pair = meta(row);
         Incoming low;
         std::memcpy(low.data(), &pair, low.size());
-        incoming_.append(pool, lane, ((row.info >> 24) << 8) | unsigned(pair >> 48), low);
+        incoming_->append(pool, lane, ((row.info >> 24) << 8) | unsigned(pair >> 48), low);
     }
 
-    uint32_t size() const { return incoming_.size(); }
+    uint32_t size() const { return incoming_ ? incoming_->size() : rows_.size(); }
     void release(RowPool& pool, unsigned first, unsigned end) { rows_.release(pool, first, end); }
     static First decode(LeftKey const& row) { return row.decode(); }
 
@@ -118,7 +109,7 @@ public:
     {
         unsigned largest = 0;
         for (unsigned bin = 0; bin < layout_.buckets; ++bin)
-            largest = std::max(largest, incoming_.size(bin));
+            largest = std::max(largest, incoming_->size(bin));
         if (uint64_t(largest) * layout_.lanes * sizeof(Stored) > (uint64_t{16} << 20))
             throw std::length_error("CPU replay first-table bin exceeds packing scratch");
         auto scratch = std::make_unique_for_overwrite<Stored[]>(size_t(largest) * layout_.lanes);
@@ -127,7 +118,7 @@ public:
                 const auto bin = i * region_bins + unsigned(index);
                 auto& offsets = ends_[bin];
                 work.poll();
-                incoming_.visit(bin, [&](auto block) {
+                incoming_->visit(bin, [&](auto block) {
                     for (auto const& row : block) ++offsets[row.back()];
                 });
                 uint32_t count = 0;
@@ -138,7 +129,7 @@ public:
                 }
                 // Advancing the scatter cursors leaves cumulative run ends.
                 auto* sorted = scratch.get() + size_t(lane) * largest;
-                incoming_.visit(bin, [&](auto block) {
+                incoming_->visit(bin, [&](auto block) {
                     for (auto const& row : block) {
                         auto& value = sorted[offsets[row.back()]++];
                         std::memcpy(value.data(), row.data(), value.size());
@@ -146,8 +137,9 @@ public:
                 });
                 rows_.append(pool, lane, bin, std::span<const Stored>(sorted, count));
             });
-            incoming_.release(pool, i, i + 1);
+            incoming_->release(pool, i, i + 1);
         }
+        incoming_.reset();
     }
 
     template<class F>
@@ -179,12 +171,13 @@ public:
 
     // Recreate one right region from its X pairs. Only this region needs
     // complete slots. The other fifteen stay in their five-byte form.
-    void prepare_right(RowPool& pool, Work& work, unsigned first)
+    void prepare_right(RowPool& pool, Work& work, unsigned first, unsigned rounds)
     {
         work.parallel(region_bins, [&](unsigned lane, size_t index) {
             work.poll();
             blocks(first + unsigned(index), [&](Block block) {
                 expand(block, [&](auto keys) {
+                    if (rounds > (AES_PAIRING_ROUNDS << 6)) work.poll();
                     for (size_t i = 0; i < keys.size(); i += Width) {
                         typename HashBatch<Width>::States states{};
                         const auto count = std::min<size_t>(Width, keys.size() - i);
@@ -193,7 +186,7 @@ public:
                             states[j] = rx_set_int_vec_i128(0, int32_t(pair & (layout_.n - 1)),
                                                            0, int32_t(pair >> layout_.k));
                         }
-                        hashes_.hash(states, AES_PAIRING_ROUNDS);
+                        hashes_.hash(states, rounds);
                         for (unsigned j = 0; j < count; ++j) {
                             auto row = keys[i + j].decode();
                             row.info = uint32_t(rx_vec_i128_x(states[j])) & (layout_.n - 1);
@@ -213,10 +206,15 @@ public:
 // In a partial walk, the last left section never appears on the right.
 // Only retain T2 sections that will actually be read by this pass.
 class SelectedTable : public DenseSecondTable {
+    // The last section needs only 56 metadata bits and 28 X bits. Use
+    // the same nine-byte packing as a T1 row with X in the slot field.
+    // Its upper 12 bits select the bin, saving two bytes per row.
+    Table<PackedMatch<First>> left_;
     unsigned right_ = 0, last_ = 0;
 public:
     SelectedTable(Layout const& layout, ProofCore& proof, MatchRange steps)
-        : DenseSecondTable(layout, (steps.end - steps.first) * (layout.storage_bins / 4))
+        : DenseSecondTable(layout, (steps.end - steps.first) * (layout.storage_bins / 4)),
+          left_(layout.pending_layout(), layout.bound, layout.storage_bins, Layout::regions)
     {
         unsigned section = 0;
         for (unsigned i = 0; i < steps.end; ++i) {
@@ -231,95 +229,118 @@ public:
     void append(RowPool& pool, unsigned lane, Second row)
     {
         const auto section = row.info >> 26;
-        if (section == last_) append_left(pool, lane, row);
+        if (section == last_)
+            left_.append(pool, lane, row.xbits >> 16, PackedMatch<First>::pack({row.xbits, row.lo, row.hi}));
         else if (right_ & (1u << section)) DenseSecondTable::append(pool, lane, row);
+    }
+
+    // Only after T1 has gone is there room for the ordinary left blocks.
+    // No right probe visits these bins, so the order within the section
+    // and the discarded match slots do not affect the result.
+    void restore_left(RowPool& pool, Work& work)
+    {
+        left_.size();
+        for (unsigned region = 0; region < Layout::regions; ++region) {
+            work.parallel(256, [&](unsigned lane, size_t i) {
+                work.poll();
+                const auto bin = region * 256 + unsigned(i);
+                left_.visit(bin, [&](auto values) {
+                    for (auto const& packed : values) {
+                        const auto row = packed.unpack(packed.match_value(bin << 16));
+                        append_left(pool, lane, {(last_ << 26) | ((bin / 4) << 16), row.lo, row.hi, row.info});
+                    }
+                });
+            });
+            left_.release(pool, region, region + 1);
+        }
+        size();
     }
 };
 
 // Sort each completed bucket independently. Most differences fit in one
 // word. Escape larger ones, including the marker itself, and keep zero
 // differences so identical fragments retain their full multiplicity.
-class SavedFragments {
-    std::vector<std::vector<uint32_t>> bins_;
-
-public:
-    size_t save(Layout const& layout, Work& work, Fragments const& rows, uint64_t allowance)
-    {
-        bins_.resize(layout.buckets);
-        const auto shift = 2 * layout.k - layout.bucket_bits;
-        size_t largest = 0;
-        for (unsigned bin = 0; bin < layout.buckets; ++bin)
-            largest = std::max(largest, size_t(rows.size(bin)));
-        if (2 * largest * layout.lanes * sizeof(uint64_t) > (uint64_t{16} << 20))
-            throw std::length_error("CPU replay fragment bin exceeds sorting scratch");
-        auto scratch = std::make_unique_for_overwrite<uint64_t[]>(2 * largest * layout.lanes);
-        std::atomic<uint64_t> bytes{bins_.capacity() * sizeof(bins_.front())};
-        work.parallel(layout.buckets, [&](unsigned lane, size_t i) {
-            const auto bin = unsigned(i);
-            auto* data = scratch.get() + 2 * largest * lane;
-            auto values = std::span<uint64_t>(data, rows.size(bin));
-            sort_fragments(rows, bin, values, data + largest, shift, work);
-            auto& words = bins_[bin];
-            uint64_t previous = uint64_t(bin) << shift;
-            size_t count = values.size();
-            for (auto value : values) {
-                if (value - previous >= UINT32_MAX) count += 2;
-                previous = value;
-            }
-            const auto added = count * sizeof(uint32_t);
-            if (bytes.fetch_add(added, std::memory_order_relaxed) + added > allowance)
-                throw std::length_error("CPU replay fragments exceed the table budget");
-            words.reserve(count);
-            previous = uint64_t(bin) << shift;
-            for (auto value : values) {
-                const auto delta = value - previous;
-                if (delta >= UINT32_MAX) {
-                    words.push_back(UINT32_MAX);
-                    words.push_back(uint32_t(delta >> 32));
-                }
-                words.push_back(uint32_t(delta));
-                previous = value;
-            }
-        });
-        return size_t(bytes.load(std::memory_order_relaxed));
+inline size_t save_fragments(Layout const& layout, Work& work, Fragments const& rows,
+                             uint64_t allowance, SortedRun& bins)
+{
+    bins = SortedRun(layout.buckets);
+    const auto shift = 2 * layout.k - layout.bucket_bits;
+    // One word per row, with rare wide differences stored separately.
+    // Share pages within a region so consuming its last bin returns the
+    // pages instead of stranding thousands of buffers in thread arenas.
+    uint64_t reserved = bins.capacity() * sizeof(bins.front());
+    if (reserved > allowance) throw std::length_error("CPU replay fragments exceed the table budget");
+    const auto region_bins = layout.buckets / layout.fragment_regions();
+    const auto alignment = layout.slab_bytes / sizeof(uint32_t);
+    size_t largest = 0;
+    for (unsigned first = 0; first < layout.buckets; first += region_bins) {
+        size_t count = 0;
+        for (unsigned bin = first; bin < first + region_bins; ++bin) {
+            bins[bin].count = rows.size(bin);
+            count += bins[bin].count;
+            largest = std::max(largest, size_t(bins[bin].count));
+        }
+        if (!count) continue;
+        count = (count + alignment - 1) / alignment * alignment;
+        reserved += count * sizeof(uint32_t);
+        if (reserved > allowance) throw std::length_error("CPU replay fragments exceed the table budget");
+        auto pages = layout.pages;
+        std::shared_ptr<uint32_t[]> region = table_rows<uint32_t>(count, pages);
+        auto* next = region.get();
+        for (unsigned bin = first; bin < first + region_bins; ++bin) {
+            auto& saved = bins[bin];
+            if (saved.count) saved.words = {region, next};
+            next += saved.count;
+        }
     }
-
-    void restore(Layout const& layout, Work& work, RowPool& pool, Fragments& rows) const
-    {
-        const auto shift = 2 * layout.k - layout.bucket_bits;
-        work.parallel(layout.buckets, [&](unsigned lane, size_t bin) {
-            work.poll();
-            auto const& words = bins_[bin];
-            uint64_t value = uint64_t(bin) << shift;
-            for (size_t i = 0; i < words.size(); ++i) {
-                if (words[i] == UINT32_MAX) {
-                    value += uint64_t(words.at(++i)) << 32;
-                    ++i;
-                }
-                value += words.at(i);
-                rows.append(pool, lane, value);
-            }
-        });
-    }
-};
+    if (2 * largest * layout.lanes * sizeof(uint64_t) > (uint64_t{16} << 20))
+        throw std::length_error("CPU replay fragment bin exceeds sorting scratch");
+    auto scratch = std::make_unique_for_overwrite<uint64_t[]>(2 * largest * layout.lanes);
+    std::atomic<uint64_t> bytes{reserved};
+    work.parallel(layout.buckets, [&](unsigned lane, size_t i) {
+        const auto bin = unsigned(i);
+        auto& saved = bins[bin];
+        if (!saved.count) return;
+        auto* data = scratch.get() + 2 * largest * lane;
+        auto values = std::span<uint64_t>(data, saved.count);
+        sort_fragments(rows, bin, values, data + largest, shift, work);
+        saved.maximum = values.back();
+        // The second half of this lane's sort scratch is now free.
+        auto* wide = data + largest;
+        size_t count = 0;
+        uint64_t previous = uint64_t(bin) << shift;
+        for (size_t j = 0; j < values.size(); ++j) {
+            const auto delta = values[j] - previous;
+            saved.words[j] = uint32_t(std::min<uint64_t>(delta, UINT32_MAX));
+            if (delta >= UINT32_MAX) wide[count++] = delta;
+            previous = values[j];
+        }
+        if (!count) return;
+        const auto added = count * sizeof(uint64_t);
+        if (bytes.fetch_add(added, std::memory_order_relaxed) + added > allowance)
+            throw std::length_error("CPU replay fragments exceed the table budget");
+        saved.wide.assign(wide, wide + count);
+    });
+    return size_t(bytes.load(std::memory_order_relaxed));
+}
 
 template<unsigned Width>
-std::unique_ptr<Fragments> generate(Layout& layout, PlotProofParams const& params, Work& work)
+FragmentBuckets generate(Layout& layout, PlotProofParams const& params, Work& work, Plan plan)
 {
     ProofCore proof(params);
     HashBatch<Width> hashes(params.get_plot_id());
-    // At first we can afford three of the four T2 sections. After
-    // saving half the fragments, there is only space for two at a time.
-    constexpr MatchRange passes[] = {{0, 2}, {2, 3}, {3, 4}};
-    std::array<SavedFragments, std::size(passes) - 1> saved;
+    // A full walk uses the ordinary indexed T2. Partial walks start
+    // with half the result, then finish in one or two more passes.
+    const MatchRange passes[] = {{0, 2}, {2, plan.passes == 2 ? 4u : 3u}, {3, 4}};
+    std::vector<SortedRun> saved(plan.passes - 1);
     uint64_t retained = 0;
     std::unique_ptr<Fragments> rows;
-    for (unsigned pass = 0; pass < std::size(passes); ++pass) {
+    for (unsigned pass = 0; pass < plan.passes; ++pass) {
         const auto steps = passes[pass];
-        if (retained >= table_bytes) throw std::length_error("saved CPU fragments exceed the table budget");
+        if (retained >= plan.table_bytes) throw std::length_error("saved CPU fragments exceed the table budget");
         rows = std::make_unique<Fragments>(layout);
         {
-            RowPool pool(layout, (table_bytes - retained) / layout.slab_bytes);
+            RowPool pool(layout, (plan.table_bytes - retained) / layout.slab_bytes);
             auto first = std::make_unique<FirstTable<Width>>(layout, hashes);
             {
                 InitialTable<Width> xs(layout, hashes);
@@ -327,43 +348,64 @@ std::unique_ptr<Fragments> generate(Layout& layout, PlotProofParams const& param
                 match<1>(layout, params, hashes, proof, work, pool, xs, *first);
             }
             first->pack(pool, work);
-            SelectedTable second(layout, proof, steps);
-            match<2>(layout, params, hashes, proof, work, pool, *first, second);
-            first.reset();
-            match<3>(layout, params, hashes, proof, work, pool, second, *rows, steps);
-            if (pass == saved.size()) {
-                for (auto const& run : saved) run.restore(layout, work, pool, *rows);
-                rows->size();
-                break;
-            }
+            auto finish = [&](auto&& second, MatchRange range) {
+                match<2>(layout, params, hashes, proof, work, pool, *first, second);
+                first.reset();
+                if constexpr (requires { second.restore_left(pool, work); }) second.restore_left(pool, work);
+                match<3>(layout, params, hashes, proof, work, pool, second, *rows, range);
+            };
+            if (plan.passes == 1) finish(DenseSecondTable(layout), {});
+            else finish(SelectedTable(layout, proof, steps), steps);
+            if (pass + 1 == plan.passes) break;
         }
         // Drop unused matching slabs before allocating the sorted run.
         const auto source = uint64_t(layout.slabs(rows->size(), layout.buckets, 6, layout.fragment_regions()))
             * layout.slab_bytes;
-        retained += saved[pass].save(layout, work, *rows, table_bytes - std::min(table_bytes, retained + source));
+        const auto available = plan.table_bytes - std::min(plan.table_bytes, retained + source);
+        retained += save_fragments(layout, work, *rows, available, saved[pass]);
     }
-    return rows;
+    // Retain only the last pass in slabs. Earlier sorted runs are merged
+    // directly into the writer's windows, without rebuilding a full table.
+    const auto source = uint64_t(layout.slabs(rows->size(), layout.buckets, 6, layout.fragment_regions()))
+        * layout.slab_bytes + layout.directory_bytes(6) + retained;
+    const auto budget = plan.bytes() - worker_overhead;
+    if (source > budget) throw std::length_error("CPU replay fragments exceed the sort budget");
+    return FragmentBuckets(layout, std::move(rows), budget - source, std::move(saved));
 }
 
-inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned threads,
+inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned threads, Plan plan,
                                         std::function<void()> const& check = {})
 {
     if (!supported(params.get_k(), params.get_strength()) || params.get_num_sections() != 4 ||
-        params.get_num_match_keys(2) != 4 || threads > max_lanes)
-        throw std::invalid_argument("CPU replay requires k28, strength 2 and at most four threads");
+        !plan.passes || plan.passes > 3 || threads > plan.lanes)
+        throw std::invalid_argument("CPU replay requires a supported k28 CPU grant");
+    if (const auto capacity = available_cpu_threads()) threads = std::min(threads, capacity);
     auto layout = Layout::low_memory(threads);
     Work work(layout.lanes, check);
     work.poll();
     auto const start = std::chrono::steady_clock::now();
-    auto rows = with_hash_width([&]<unsigned Width> { return generate<Width>(layout, params, work); });
+    auto rows = with_hash_width([&]<unsigned Width> { return generate<Width>(layout, params, work, plan); });
     if (plot_runtime_options().phase_timing)
-        std::fprintf(stderr, "[cpu-tables] k=28 strength=2 lanes=%u affinity=inherited table_pages=system tables=replay generation_ms=%.3f\n",
-            layout.lanes, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-    // The ordinary dense sort grant can accommodate a full raw result.
-    // Replay has room only for windows alongside the packed destination.
-    const auto source = uint64_t(layout.slabs(layout.bound, layout.buckets, 6, layout.fragment_regions()))
-        * layout.slab_bytes + layout.directory_bytes(6);
-    return FragmentBuckets(layout, std::move(rows), required_bytes - worker_overhead - source);
+        std::fprintf(stderr, "[cpu-tables] k=28 strength=%u lanes=%u affinity=inherited table_pages=system tables=replay passes=%u generation_ms=%.3f\n",
+            unsigned(params.get_strength()), layout.lanes, plan.passes,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    return rows;
 }
 
 } // namespace pos2gpu::cpu::replay
+
+namespace pos2gpu::cpu {
+
+// All consumers pass the complete grant, including worker overhead.
+inline FragmentBuckets generate_streaming(PlotProofParams const& params, unsigned threads, uint64_t bytes,
+                                          std::function<void()> const& check = {}, bool fixed_threads = false)
+{
+    if (replay::selected(params.get_k(), params.get_strength(), bytes)) {
+        const auto plan = replay::plan(bytes, threads);
+        if (bytes < plan.bytes()) throw std::length_error("insufficient RAM for CPU replay");
+        return replay::generate_buckets(params, threads, plan, check);
+    }
+    return generate_buckets(params, threads, bytes - std::min(bytes, worker_overhead), check, fixed_threads);
+}
+
+} // namespace pos2gpu::cpu

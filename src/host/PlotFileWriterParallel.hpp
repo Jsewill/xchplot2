@@ -83,6 +83,7 @@ std::vector<uint64_t> native_cpu_fragments(uint8_t const* plot_id, uint8_t k, ui
     unsigned threads, uint64_t ram_bytes, std::function<void()> const& check);
 
 // Sort and compress CPU fragment buckets into the same ordinary publication.
+// ram_bytes includes worker overhead, just as in the batch admission grant.
 size_t write_cpu_plot_file(std::string const& filename, BatchEntry const& entry, unsigned threads,
     uint64_t ram_bytes, std::function<void()> const& check, PlotVisibleCallback const& on_visible = {},
     PlotStageTimes* stages = nullptr);

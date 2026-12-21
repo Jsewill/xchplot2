@@ -92,7 +92,7 @@ use member and collection zero, group ID byte `ab` repeated 32 times and a
 112-byte zero memo. The build needs a C++20 compiler, CMake, Git and the
 pinned pos2-chip checkout. The executable uses the system C and C++ runtimes.
 
-To check the CPU pool worker's low-memory layout, run the k28 fixture
+To check the CPU plotter’s three-pass layout, run the k28 fixture
 twice. Use the same build and a new file for each run. Allow about 2 GiB
 of free storage and 4.5 GiB of available RAM for the ordinary run.
 On Linux, the subshell caps the second process at 3 GiB.
@@ -110,7 +110,7 @@ cmp "$fixture/ordinary.gplot" "$fixture/replay.gplot"
 
 Each run should print `PASS`. A successful `cmp` prints nothing.
 The files are synthetic test fixtures. You can delete both after the
-comparison. Only this test tool accepts `--low-memory`. Pool workers
+comparison. Only this test tool accepts `--low-memory`. The plotting commands
 [select the layout automatically](../../guides/development/cpu-memory.md#can-one-k28-member-fit-in-3-gib).
 
 ## Experimental grouped jobs

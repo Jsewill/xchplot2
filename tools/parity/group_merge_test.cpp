@@ -912,9 +912,14 @@ void native_cpu_fragment_order()
         // Leave just enough sort space for the last bin, then one row
         // less. No window may silently overrun the destination grant.
         auto const exact = layout.sort_budget() - 4096 * 2 * sizeof(uint64_t);
-        require(streamed.compact_window(exact) == 1 &&
-            !streamed.compact_window(exact + 2 * sizeof(uint64_t)),
+        require(streamed.destination_window(exact) == 1 &&
+            !streamed.destination_window(exact + 2 * sizeof(uint64_t)),
             "a skewed CPU output did not shrink or reject its compact window");
+        const auto encoder = layout.sort_budget() - 4096 * 80;
+        require(streamed.destination_window(encoder, mask + 1, 64) == 1 &&
+            !streamed.destination_window(encoder + 1, mask + 1, 64) &&
+            !streamed.destination_window(encoder, 2 * (mask + 1), 64),
+            "CPU writer split a file chunk or exceeded the encoding allowance");
         std::sort(expected.begin(), expected.end());
         require(collected.collect({}) == expected, "CPU fragment collection changed order or multiplicity");
         std::vector<uint64_t> actual;

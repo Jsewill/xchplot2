@@ -125,8 +125,9 @@ The [Pixel 7 Pro](https://support.google.com/pixelphone/answer/7158570?hl=en)
 has a Tensor G2 and 12 GB of RAM. Installed memory includes Android and
 other applications. A four-thread k28 strength-2 [CPU worker](cpu-memory.md)
 needs about 3.80 GiB with dense tables or 4.50 GiB with direct tables.
-A pool worker can [rebuild tables in three passes](cpu-memory.md#can-one-k28-member-fit-in-3-gib)
-with 3,052 MiB for generation. These allowances exclude transport and
+The CPU plotter can [pack the first table](cpu-memory.md#can-one-k28-member-fit-in-3-gib)
+and finish in one pass with 3,840 MiB, two passes with 3,456 MiB or
+three passes with 3,052 MiB. These allowances exclude transport and
 the operating system. Phone performance and memory limits still need
 testing on the device.
 [Android 17 introduced per-app memory limits on Pixels](https://developer.android.com/blog/posts/preparing-your-app-for-broader-memory-limits).

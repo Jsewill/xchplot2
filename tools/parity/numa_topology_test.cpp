@@ -86,11 +86,11 @@ int main()
         team = plan_batch_workers(22, 2, nodes, limits, 4, 1, UINT64_MAX);
         all_ok = check(team.workers.size() == 1 && team.workers.front().lanes == 4,
                        "one pending plot keeps the whole available node") && all_ok;
-        auto const floor = minimum_worker_bytes(28, 2);
+        auto const floor = minimum_streaming_bytes(28, 2);
         team = plan_batch_workers(28, 2, nodes, limits, 4, 2, floor);
-        all_ok = check(team.workers.size() == 1 && team.bytes == floor && team.workers[0].lanes == 1 &&
+        all_ok = check(team.workers.size() == 1 && team.bytes == floor && team.workers[0].lanes == 4 &&
                        plan_batch_workers(28, 2, nodes, limits, 4, 2, floor - 1).workers.empty(),
-                       "one k28 lane fits at the exact minimum") && all_ok;
+                       "a streaming k28 worker fits at the exact minimum") && all_ok;
         nodes.push_back({5, {9}});
         limits.push_back(2);
         team = plan_batch_workers(28, 3, nodes, limits, 4, 10, UINT64_MAX);
@@ -204,6 +204,33 @@ int main()
         all_ok = check(worker_grant(28, 2, 16, minimum_worker_bytes(28, 2) - 1).second == minimum_worker_bytes(28, 2) &&
                        minimum_worker_bytes(22, 2) == worker_peak(22, 1, 2),
                        "workers: report the actual floor, leaving small k unchanged") && all_ok;
+        const auto low = replay::three_pass.bytes(), middle = replay::two_pass.bytes(), high = replay::wide_two_pass.bytes();
+        all_ok = check(low <= (uint64_t{3} << 30) && high <= (uint64_t{7} << 29) &&
+                       low < middle && middle < high && high < replay::single_pass.bytes() &&
+                       streaming_grant(28, 2, 32, low - 1) == std::pair{1u, low} &&
+                       streaming_grant(28, 2, 32, low) == std::pair{replay::three_pass.lanes, low} &&
+                       streaming_grant(28, 2, 32, middle - 1) == std::pair{replay::three_pass.lanes, low} &&
+                       streaming_grant(28, 2, 32, middle) == std::pair{replay::two_pass.lanes, middle} &&
+                       streaming_grant(28, 2, 32, high - 1) == std::pair{replay::two_pass.lanes, middle} &&
+                       streaming_grant(28, 2, 32, high) == std::pair{replay::wide_two_pass.lanes, high} &&
+                       streaming_grant(28, 2, 32, small) == full,
+                       "workers: choose a fitting replay width and keep a full dense team") && all_ok;
+        for (unsigned strength = 2; strength <= 17; ++strength) {
+            const auto ordinary = minimum_worker_bytes(28, strength);
+            const auto single = replay::single_pass.bytes();
+            all_ok = check(single < ordinary &&
+                           streaming_grant(28, strength, 16, single - 1).second == middle &&
+                           streaming_grant(28, strength, 24, single - 1).second == high &&
+                           streaming_grant(28, strength, 16, single) == std::pair{16u, single} &&
+                           streaming_grant(28, strength, 16, ordinary) == std::pair{16u, single} &&
+                           streaming_grant(28, strength, 1, ordinary).second == ordinary,
+                           "workers: prefer a wider single pass at the dense threshold") && all_ok;
+        }
+        all_ok = check(streaming_grant(28, 2, 1, low).first == 1 &&
+                       streaming_grant(28, 2, 4, high).first == 4 &&
+                       minimum_streaming_bytes(22, 2) == minimum_worker_bytes(22, 2) &&
+                       worker_grant(28, 2, 4, high).second > high,
+                       "workers: respect CPU limits and keep raw and small-k admission unchanged") && all_ok;
         Layout normal(28, 12);
         normal.pages = TablePages::prefer_large;
         auto const grant = normal.peak_bytes();

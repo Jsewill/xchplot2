@@ -39,7 +39,8 @@ comparing settings.
 | `-o DIR`, `--out DIR` | Directory for real output writes; default current directory |
 | `-d`/`--devices SPEC`, `--cpu`, `--cpu-workers N` | Select the [devices and CPU workers](hardware.md#identify-your-device) to measure |
 | `--tier T` | Force a [streaming tier](hardware.md#memory-requirements), even when the pool fits |
-| `-M`/`--max-host-ram SIZE`, `-t`/`--temp-dir DIR`, `--no-auto-spill` | Use the normal [host memory and spill policy](hardware.md#use-host-ram-and-disk-spill) |
+| `-M`/`--max-host-ram SIZE` | Limit plotting RAM. With `-d cpu`, `min` selects [one worker at its lowest allowance](hardware.md#cpu-worker-count-and-numa) |
+| `-t`/`--temp-dir DIR`, `--no-auto-spill` | Control [disk spill for GPU plotting](hardware.md#use-host-ram-and-disk-spill) |
 | `--keep` | Retain synthetic output files on disk for inspection |
 | `--json` | Also emit a JSON report to stdout for saving or comparing runs |
 | `--compute-only` | Add a second pass using RAM-backed output when available |

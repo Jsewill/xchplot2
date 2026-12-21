@@ -1106,15 +1106,17 @@ void fitted_broker_budget()
     require(narrow.cpu_threads == 1 && narrow.host_bytes == floor, "worker understated its minimum task memory");
     namespace cpu = pos2gpu::cpu;
     const auto ordinary = cpu::minimum_worker_bytes(28, 2) + reserve;
-    require(floor == reserve + cpu::replay::required_bytes && floor < ordinary &&
-        cpu_task_grant(28, 2, 16, floor, reserve).cpu_threads == cpu::replay::max_lanes &&
+    require(floor == reserve + cpu::replay::three_pass.bytes() && floor < ordinary &&
+        cpu_task_grant(28, 2, 16, floor, reserve).cpu_threads == cpu::replay::three_pass.lanes &&
         cpu_task_grant(28, 2, 2, ordinary - 1, reserve).cpu_threads == 2 &&
-        cpu_task_grant(28, 2, 4, ordinary, reserve).host_bytes == ordinary,
-        "CPU replay displaced a fitting dense worker or lost its thread cap");
-    require(minimum_cpu_task_bytes(28, 3, options.max_task_bytes) == reserve + cpu::minimum_worker_bytes(28, 3) &&
+        cpu_task_grant(28, 2, 1, ordinary, reserve).host_bytes == ordinary &&
+        cpu_task_grant(28, 2, 16, ordinary, reserve).host_bytes == reserve + cpu::replay::single_pass.bytes(),
+        "CPU worker chose the wrong layout or lost its thread cap");
+    require(minimum_cpu_task_bytes(28, 3, options.max_task_bytes) ==
+            cpu_task_overhead(28, 3, 1, options.max_task_bytes) + cpu::replay::three_pass.bytes() &&
         minimum_cpu_task_bytes(26, 2, options.max_task_bytes) ==
             cpu_task_overhead(26, 2, 1, options.max_task_bytes) + cpu::minimum_worker_bytes(26, 2),
-        "CPU replay was offered for an unsupported shape");
+        "CPU replay admission depends on the wrong member shape");
 }
 void cpu_replay()
 {
@@ -1127,21 +1129,44 @@ void cpu_replay()
     // A partial walk retains sorted differences across passes. Exercise
     // empty bins, a repeated fragment, the escape word and a wider gap.
     const auto base = uint64_t{1} << (2 * layout.k - layout.bucket_bits);
-    std::vector<uint64_t> expected{0, UINT32_MAX, UINT32_MAX, base - 1, base, 3 * base + UINT32_MAX + 1};
-    tables::Fragments source(layout);
-    for (auto it = expected.rbegin(); it != expected.rend(); ++it) source.append(pool, 0, *it);
-    cpu::replay::SavedFragments saved;
-    const auto used = saved.save(layout, work, source, cpu::replay::table_bytes);
-    rejects([&] { cpu::replay::SavedFragments{}.save(layout, work, source, used - 1); });
-    auto rows = std::make_unique<tables::Fragments>(layout);
-    saved.restore(layout, work, pool, *rows);
-    cpu::FragmentBuckets result(layout, std::move(rows), 128);
+    const std::vector<uint64_t> expected{0, 7, UINT32_MAX, UINT32_MAX, UINT32_MAX, base - 1,
+                                         base, base + 1, 3 * base + UINT32_MAX + 1};
+    tables::Fragments source(layout), next(layout);
+    source.append(pool, 0, expected.back());
+    source.append(pool, 0, UINT32_MAX);
+    source.append(pool, 1, UINT32_MAX);
+    source.append(pool, 0, 0);
+    next.append(pool, 1, base - 1);
+    next.append(pool, 0, 7);
+    std::vector<tables::SortedRun> saved(2);
+    const auto budget = cpu::replay::three_pass.table_bytes;
+    const auto used = cpu::replay::save_fragments(layout, work, source, budget, saved[0]);
+    cpu::replay::save_fragments(layout, work, next, budget - used, saved[1]);
+    rejects([&] {
+        tables::SortedRun limited;
+        cpu::replay::save_fragments(layout, work, source, used - 1, limited);
+    });
+    auto last = [&] {
+        auto rows = std::make_unique<tables::Fragments>(layout);
+        rows->append(pool, 1, base + 1);
+        rows->append(pool, 0, base);
+        rows->append(pool, 1, UINT32_MAX);
+        return rows;
+    };
+    require(cpu::FragmentBuckets(layout, last(), UINT64_MAX, saved).collect(check) == expected,
+        "CPU replay full sort lost a saved fragment");
+    std::weak_ptr<uint32_t[]> first_region = saved[0][0].words;
+    require(!first_region.expired(), "CPU replay did not retain its first region");
+    cpu::FragmentBuckets result(layout, last(), 160, std::move(saved));
+    require(result.size() == expected.size() && result.maximum() == expected.back(),
+        "CPU replay did not include a saved-only bin");
     rejects([&] { result.collect(check); });
-    require(result.compact_window(64) == 1 && !result.compact_window(65),
+    require(result.destination_window(64) == 1 && !result.destination_window(65),
         "CPU replay ignored the sort budget for a compact destination");
     std::vector<uint64_t> actual;
     result.visit(result.window_bins(), check, [&](auto block) { actual.insert(actual.end(), block.begin(), block.end()); });
     require(actual == expected, "CPU replay lost a duplicate or wide fragment");
+    require(first_region.expired(), "CPU replay kept a consumed region alive");
 
     PlotGroupParams const group(PlotGroupId(std::string(64, 'b')), 28, 2, 0);
     auto const params = group.get_plot_params_for_index(0);
@@ -1166,8 +1191,43 @@ void cpu_replay()
     std::sort(restored.begin(), restored.end());
     require(restored == pairs, "CPU replay changed packed first-table rows across block boundaries");
 
+    // In a one-section walk, section zero is only read on the left.
+    // Keep the high X bits from the bin and every bit of metadata.
+    ProofCore proof(params);
+    cpu::replay::SelectedTable second(layout, proof, {0, 1});
+    std::vector<uint32_t> xs{0, 1, 65535, 65536, 65536, (1u << 28) - 1}, got;
+    for (const auto x : xs) second.append(pool, 0, {0, 0x89abcdef, 0xfedcba, x});
+    const auto indexed = unsigned(proof.matching_section(0)) << 26;
+    second.append(pool, 1, {indexed | 123, 1, 2, 3});
+    second.pack(pool, work);
+    second.restore_left(pool, work);
+    for (unsigned bin = 0; bin < layout.buckets / 4; ++bin)
+        second.blocks(bin, [&](auto block) {
+            for (auto const& packed : block) {
+                const auto row = second.decode(packed);
+                require(tables::meta(row) == 0xfedcba89abcdefULL, "CPU replay changed second-table metadata");
+                got.push_back(row.xbits);
+            }
+        });
+    std::sort(got.begin(), got.end());
+    require(got == xs && second.size() == xs.size() + 1, "CPU replay lost second-table X bits");
+    unsigned seen = 0;
+    second.visit(indexed >> 16, [&](auto rows) {
+        for (auto const& row : rows) {
+            require(row.info == (indexed | 123) && row.xbits == 3, "CPU replay changed an indexed row");
+            ++seen;
+        }
+    });
+    require(seen == 1, "CPU replay lost a right row");
+
     bool cancelled = false;
-    rejects([&] { cpu::replay::generate_buckets(params, 1, [&] { cancelled = true; throw std::runtime_error("stop"); }); });
+    rejects([&] { cpu::generate_streaming(params, 1, cpu::replay::three_pass.bytes() - 1); });
+    rejects([&] {
+        cpu::generate_streaming(params, 1, cpu::replay::three_pass.bytes(), [&] {
+            cancelled = true;
+            throw std::runtime_error("stop");
+        });
+    });
     require(cancelled, "CPU replay ignored cancellation before generation");
 }
 

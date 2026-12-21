@@ -87,15 +87,17 @@ single interval in a run is never used as the average.
 
 ## Ten-plot CPU benchmark
 
-With a **4 GiB** worker limit, k28 strength 2 took **6.96 s/plot** on
-the Core Ultra 7 270K Plus and **11.41 s/plot** on the Ryzen 9 5950X.
-Each figure averages two ten-plot runs with RAM output. See the
-[December 16 comparison of four CPUs at 4 GiB and 5 GiB](guides/measurements/processors.md#december-16-cpu-memory-comparison)
-for earlier timings, peak memory and the command to repeat the test.
+In the [December 21 Ryzen 9 5950X comparison](guides/measurements/processors.md#cpu-plotting-with-a-3-to-4-gib-allowance),
+one CPU worker averaged **22.93 s/plot at 3 GiB**, **16.43 s/plot at
+3,456 MiB** and **10.62 s/plot at 3.75 GiB**. At 4 GiB it averaged
+11.00 s/plot. Each setting used ten k28 strength-2 plots after one warmup.
+See [CPU memory allowances](guides/development/cpu-memory.md#how-much-memory-to-allow)
+to try these settings with `bench`.
 
-For machines with less RAM, see the [four-thread CPU comparison under a 3 GiB process limit](guides/measurements/processors.md#december-20-cpu-plotting-under-3-gib).
-The replay layout used 37% less peak resident RAM than direct tables.
-It is a fallback for CPU compute workers and takes longer per member.
+In the [December 16 comparison of four CPUs](guides/measurements/processors.md#december-16-cpu-memory-comparison),
+the Core Ultra 7 270K Plus averaged **6.96 s/plot** and the Ryzen 9 5950X
+averaged **11.41 s/plot** at 4 GiB. Each figure averages two ten-plot runs
+with RAM output.
 
 The SYCL build’s native C++ CPU plotter ran with GPU plotting off. The one-worker
 column uses the December 13 comparison. The two-worker column shows the
