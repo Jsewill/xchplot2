@@ -1,6 +1,7 @@
 // Reusable GPU producer for ordinary group construction.
 #pragma once
 #include "host/GroupPacked.hpp"
+#include "host/GpuReplay.hpp"
 
 #include <array>
 #include <atomic>
@@ -121,6 +122,15 @@ struct GpuProducerOptions
     // Zero requests minimum staging for a fixed grant. Admission still
     // checks the complete peak, including the destination.
     uint64_t host_workspace_budget = UINT64_MAX;
+    // Charge a raw lease by default. A controller or isolated producer
+    // already budgets its destination and sets zero. A worker that packs
+    // replay tiles itself supplies the size of its compact payload.
+    uint64_t replay_output_bytes = UINT64_MAX;
+    // A group builder can budget its destination separately and allocate
+    // it on the first tile. A preallocated sink leaves this zero.
+    uint64_t reserved_output_bytes = 0;
+    // An accepted worker grant fixes the split between host and device.
+    pos2gpu::replay::Plan replay{};
 };
 
 struct GpuProducerPreflight
@@ -133,6 +143,7 @@ struct GpuProducerPreflight
     std::string physical_identity;
     // Native CUDA includes all match scratch in device_bytes.
     uint64_t match_bytes = 0, staged_match_bytes = 0;
+    pos2gpu::replay::Plan replay{};
 };
 
 // Construct, generate and destroy on the same thread. Device generation is
@@ -208,8 +219,10 @@ public:
     static std::string device_loss(std::exception_ptr, std::string_view backend);
     int device_id() const;
     std::string const& tier() const;
+    pos2gpu::replay::Plan replay_plan() const;
     bool profile_enabled() const;
-    BorrowedFragments generate_borrowed(std::array<uint8_t, 32> const& plot_id);
+    BorrowedFragments generate_borrowed(std::array<uint8_t, 32> const& plot_id,
+                                        std::function<void()> const& check_replay = {});
     // before_copy releases compute permits before waiting for the prior
     // consumer of the pinned slot. wait_for_output() drains the last callback.
     void generate_borrowed_into(std::array<uint8_t, 32> const& plot_id,
@@ -226,8 +239,11 @@ public:
     // constant and permits allocating a compact destination before appending.
     // Release a prior full-size slot first. Packed streaming tiers can
     // use retired metadata as the window after the last match.
+    // Long replay passes check the current job's cancellation between
+    // rebuilds, even when there is no output to consume yet.
     uint64_t generate_into(std::array<uint8_t, 32> const& plot_id,
-        std::function<void(std::span<uint64_t const>, uint64_t total_count)> const& consume);
+        std::function<void(std::span<uint64_t const>, uint64_t total_count)> const& consume,
+        std::function<void()> const& check_replay = {});
     bool member_overlap_available() const;
     // Requires member_overlap_available(). Owns one independent device output
     // slot and the existing transfer window. The next call may generate through
@@ -256,12 +272,14 @@ public:
     // generation calls also wait. Destruction waits without throwing.
     void wait_for_output();
     // Owns its fragments and survives reuse or destruction of the producer.
-    std::vector<uint64_t> generate(std::array<uint8_t, 32> const& plot_id);
+    std::vector<uint64_t> generate(std::array<uint8_t, 32> const& plot_id,
+                                   std::function<void()> const& check_replay = {});
 
 private:
     uint64_t generate_tiled_output(std::array<uint8_t, 32> const& plot_id,
         std::function<void(std::span<uint64_t const>, uint64_t)> const& consume,
-        std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed);
+        std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed,
+        std::function<void()> const& check_replay = {});
     std::shared_future<uint64_t> generate_output_async(std::array<uint8_t, 32> const& plot_id,
         std::function<void(std::span<uint64_t const>, uint64_t)> consume,
         std::function<void(PackedFragmentTile const&, uint64_t)> consume_packed, std::function<void()> before_wait = {});

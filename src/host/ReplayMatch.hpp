@@ -89,10 +89,16 @@ struct Slots : SlotMap {
 
     explicit Slots(Buffers const& buffers)
         : SlotMap(buffers.plan.packing), plan(buffers.plan),
-          prefix_end(plan.packed() ? shape.total_slots : plan.device_slots < table_slots / 4 ? quarter_keep : slots),
+          prefix_end(plan.packed() ? (plan.released_before_output ?
+              shape.readback_end(plan.device_slots, plan.sliced()) : shape.total_slots) :
+              plan.device_slots < table_slots / 4 ? quarter_keep : slots),
           host(allocate((prefix_end - plan.device_slots) * shape.slot_size, plan.stage_host)),
-          tail(allocate(prefix_end < slots ? (slots - prefix_end) * shape.slot_size : 0, plan.stage_host)),
-          device(buffers.rows) {}
+          tail(allocate(((plan.packed() ? shape.total_slots : slots) - prefix_end) * shape.slot_size, plan.stage_host)),
+          device(buffers.rows)
+    {
+        if (plan.released_before_output && (!plan.packed() || plan.released_before_output != shape.releasable(plan)))
+            throw std::logic_error("invalid k28 replay output reservation");
+    }
 
     Word* address(unsigned slot) const
     {
@@ -134,14 +140,24 @@ struct Slots : SlotMap {
                     bool const in_readback = slot >= first && slot < first + count;
                     if (!in_readback && !(last && slot >= prefix_end)) continue;
                     auto const dst = take();
-                    if (last && dst >= prefix_end) throw std::logic_error("k28 replay quarter exceeds retained slots");
+                    if (last && dst >= prefix_end) throw std::logic_error("k28 replay exceeds retained slots");
                     if (dst < first && last && !plan.stage_host) gpu.write(address(dst), address(slot), shape.slot_size);
                     else if (dst < first) gpu.copy(address(dst), address(slot), shape.slot_size);
                     else std::memcpy(address(dst), address(slot), shape.slot_size);
                     slot = dst;
                 }
             }
-            if (last) tail.reset();
+            if (last)
+            {
+                // The next allocation depends on this release. Propagate
+                // any driver failure before inviting the consumer to grow.
+                if (auto const bytes = tail.get_deleter().bytes)
+                {
+                    auto* ptr = tail.release();
+                    checked_gpu_free(bytes, &GpuCleanupCharges::host, [&] { streaming_free_pinned_uint64(ptr); });
+                }
+                else tail.reset();
+            }
             return host.get();
         }
         for (auto& bin : result.at) {
@@ -537,7 +553,7 @@ public:
             for (unsigned i = 0; i < 4; ++i) storage.retire(second, left * 4 + i, 3);
             t3 = finish(fragments);
         }
-        auto* output = storage.readback(gpu, fragments, pass + 1 == pos2gpu::replay::passes);
+        auto* output = storage.readback(gpu, fragments, buf.plan.released_before_output || pass + 1 == pos2gpu::replay::passes);
 
         gpu.begin("replay sort");
         auto* input = reinterpret_cast<Word*>(buf.work);
@@ -572,7 +588,7 @@ public:
                     std::swap(sorted, other);
                 }
             }
-            receive(pass, bin, {sorted, n});
+            receive(pass, bin, {sorted, n}, t3);
         }
         gpu.end();
         return {t1, t2, t3};

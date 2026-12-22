@@ -4,6 +4,35 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 22 grouped plotting with limited VRAM
+
+If you have little free VRAM, leaving more system RAM available can
+save several GPU passes. In development builds after 0.17.0, `fill`
+and compute workers can reuse the RAM a GPU table releases before the
+group builder needs the result. That let the same jobs switch from
+four passes to one.
+
+| RTX 4090, 512 MiB plotting VRAM | Host limit | Before reuse | With reuse |
+|---|---:|---:|---:|
+| Native CUDA, local `fill` | 6.25 GiB | 22.28 s | 10.92 s |
+| Native CUDA, compute worker | 8.5 GiB | 25.12 s | 12.42 s |
+| SYCL, compute worker | 8.5 GiB | 25.69 s | 12.98 s |
+
+Each cell times one k28 strength-2 member from process start through
+group publication and exit. The shared GPU used automatic tier
+selection, four CPU threads and a RAM drive. The worker sent a packed
+member over loopback, so a remote worker would also depend on the
+network. The faster layout used about 1 GiB more resident RAM within
+the same limit. Sampled GPU process memory reached 628 MiB on CUDA
+and 716 MiB on SYCL, including runtime overhead.
+
+On an RTX 3070 that was also farming, a two-member `fill` with 10 GiB
+of host RAM and the same VRAM limit took **21.47 s/member** to publish
+on native CUDA. Each published file matched a CPU reference byte for
+byte and passed full proof checks. These short runs show where a change
+of layout helps. For sustained throughput on your drives, compare
+[time to publish a plot group](#time-to-publish-a-plot-group).
+
 ## December 21 Tiny replay
 
 Use [Tiny replay](../development/gpu-memory.md#tiny-replay) when the

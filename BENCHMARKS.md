@@ -10,6 +10,11 @@ member**. That includes group assembly, transfers and the wait for the
 destination drive. See [timings through group publication](guides/measurements/gpus.md#time-to-publish-a-plot-group)
 and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting).
 
+**Plotting while farming?** With a 512 MiB plotting VRAM limit, an
+RTX 3070 that was also farming published a two-member group at
+**21.47 s/member**. The GPU runtime needs additional memory.
+[See the grouped tests and memory limits](guides/measurements/gpus.md#december-22-grouped-plotting-with-limited-vram).
+
 ## Single-GPU plotting
 
 ### December 21, 2026

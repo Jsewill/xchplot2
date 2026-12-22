@@ -9,6 +9,7 @@ namespace worker_gpu_test
 inline bool child = false;
 inline bool shared_load = false;
 inline uint64_t extra_host_bytes(int strength) { return strength == 3 ? 8ull << 20 : 0; }
+inline constexpr uint64_t released_before_output = 512ull << 10;
 inline std::atomic<int> usable_mib{32}, resident_mib{0}, probes{0}, setups{0};
 inline std::string active_tier;
 inline std::atomic<bool> fast_buffers{false}, fail_trim{false}, test_packed{false};
@@ -76,6 +77,9 @@ GpuProducer::GpuProducer(int k,int strength,GpuProducerOptions options)
     : impl_(new Impl{k,strength,options.device_id}) {
     if (worker_gpu_test::shared_load) {
         auto profile = preflight(k,strength,options);
+        if (profile.replay)
+            group_tools::require(options.replay == profile.replay && !options.replay_output_bytes &&
+                options.host_workspace_budget == profile.tiled_host_bytes, "worker lost its replay grant");
         worker_gpu_test::active_tier = profile.tier;
         worker_gpu_test::workspace_budget = options.host_workspace_budget;
         worker_gpu_test::fast_buffers = worker_budget_class(k,strength,profile,options.max_vram_bytes);
@@ -111,6 +115,13 @@ GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOpti
         (worker_gpu_test::child && std::filesystem::exists(worker_gpu_test::directory()/"child-tiers"))) {
         uint64_t available = pos2gpu::worker_gpu_headroom(options.device_id,0).value_or(options.max_vram_bytes);
         if (options.max_vram_bytes) available = std::min(available, options.max_vram_bytes);
+        if (k == 18 && options.tier == "tiny" && available >= (10ull << 20))
+        {
+            GpuProducerPreflight result{"tiny", 12ull << 20, 11ull << 20, 10ull << 20, "gpu"};
+            result.replay.method = pos2gpu::replay::Method::packed;
+            result.replay.released_before_output = worker_gpu_test::released_before_output;
+            return result;
+        }
         int const pool = k == 18 ? 40 : k == 20 ? 56 : 96;
         int const plain = k == 18 ? 12 : k == 20 ? 44 : 72;
         if ((options.tier == "auto" || options.tier == "pool") && available >= (uint64_t(pool)<<20))
@@ -128,6 +139,11 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int streng
 {
     auto const extra = worker_gpu_test::extra_host_bytes(strength);
     ++worker_gpu_test::tier_queries;
+    if (worker_gpu_test::shared_load && options.tier == "tiny")
+    {
+        if (k != 18 || strength != 2) return {};
+        return {preflight(k, strength, options)};
+    }
     if (!worker_gpu_test::shared_load &&
         !(worker_gpu_test::child && std::filesystem::exists(worker_gpu_test::directory()/"child-tiers")))
     {
@@ -178,8 +194,10 @@ GpuProducer::BorrowedFragments::BorrowedFragments(std::span<uint64_t const> word
 GpuProducer::BorrowedFragments::~BorrowedFragments() { if (borrowed_) borrowed_->store(false); }
 GpuProducer::BorrowedFragments::BorrowedFragments(BorrowedFragments&& other) noexcept
     : fragments_(other.fragments_), borrowed_(std::exchange(other.borrowed_,nullptr)) {}
-std::vector<uint64_t> GpuProducer::generate(std::array<uint8_t,32> const& id)
+std::vector<uint64_t> GpuProducer::generate(std::array<uint8_t,32> const& id,
+                                            std::function<void()> const& check)
 {
+    if (check) check();
     if (worker_gpu_test::shared_load && id[0]==0xaa) {
         worker_gpu_test::entered=true;
         auto limit=Clock::now()+std::chrono::seconds(8);
@@ -204,9 +222,10 @@ std::vector<uint64_t> GpuProducer::generate(std::array<uint8_t,32> const& id)
     }
     return worker_original_reference(uint8_t(impl_->k), uint8_t(impl_->strength), id);
 }
-GpuProducer::BorrowedFragments GpuProducer::generate_borrowed(std::array<uint8_t,32> const& id)
+GpuProducer::BorrowedFragments GpuProducer::generate_borrowed(std::array<uint8_t,32> const& id,
+                                                               std::function<void()> const& check)
 {
-    impl_->words = generate(id); return BorrowedFragments(impl_->words,impl_->borrowed);
+    impl_->words = generate(id, check); return BorrowedFragments(impl_->words,impl_->borrowed);
 }
 void GpuProducer::generate_borrowed_into(std::array<uint8_t,32> const& id,
     std::function<void(std::span<uint64_t const>)> sink, std::function<void()> const& before)
@@ -233,8 +252,16 @@ std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(std::array<
     return impl_->handoff.launch([this, id, consume = std::move(consume)] { return generate_packed_into(id, consume); });
 }
 uint64_t GpuProducer::generate_into(std::array<uint8_t,32> const& id,
-    std::function<void(std::span<uint64_t const>,uint64_t)> const& sink)
+    std::function<void(std::span<uint64_t const>,uint64_t)> const& sink, std::function<void()> const& check_replay)
 {
+    if (worker_gpu_test::shared_load && tier() == "tiny")
+    {
+        check_replay();
+        uint64_t const rows[]{id.front(), id.front() + 1ull, (1ull << 36) - 1};
+        sink(std::span(rows).first(1), 3);
+        sink(std::span(rows).last(2), 3);
+        return 3;
+    }
     group_tools::require(worker_gpu_test::child && impl_->device == 0, "recovery reused the failed process or wrong GPU");
     if (id[0] == 0xfb)
     {
@@ -514,19 +541,30 @@ inline void shared_capacity()
     ::setenv("XCHPLOT2_TEST_GPU_STATE", path.c_str(), 1);
 #endif
     std::ofstream(directory.path / "allow-probe").put('1');
+    for (bool replay : {false, true})
     {
         // The only CPU permit must be released before the inline tile consumer
         // frames its output. An extra GPU output slot cannot be used here.
         auto serial = config();
-        serial.backend = "gpu"; serial.tier = "plain";
+        serial.backend = "gpu"; serial.tier = replay ? "tiny" : "plain";
         serial.capacity.cpu_threads = serial.generation_threads = 1;
         default_worker_resources(serial);
         serial.available_resources = pool_test::fixed_resources(serial.capacity);
         serial.cpu_scheduler = std::make_shared<CodecScheduler>(1);
         WorkerService worker(serial);
+        if (replay)
+        {
+            auto const one = worker.local_generation_offer(18, 2, 1);
+            auto const two = worker.local_generation_offer(18, 2, 2);
+            auto const payload = Member::compact_bytes(18, fragment_count_bound(18, 2));
+            require(one.member_host_bytes == payload && two.demand.slots &&
+                    one.demand.host_bytes == (10ull << 20) + serial.max_task_bytes + payload - released_before_output &&
+                    two.demand.host_bytes == one.demand.host_bytes + payload,
+                    "worker replay charged a full raw output or lost a compact member");
+        }
         std::array<uint8_t, 32> id{}; id.front() = 42;
         std::optional<CompactMemberReceiver> receiver;
-        test_packed = true;
+        test_packed = !replay;
         worker.generate_local(18, 2, id, [&](PackedFragmentTile const& tile, uint64_t count)
         {
             auto const deadline = Clock::now() + std::chrono::seconds(5);
@@ -536,7 +574,9 @@ inline void shared_capacity()
             receiver->append(tile);
         }, {}, pool::Kind::GenerateGpu);
         test_packed = false;
-        require(receiver && unpack(receiver->finish()) == std::vector<uint64_t>{id.front()},
+        std::vector<uint64_t> const expected = replay ? std::vector<uint64_t>{42, 43, (1ull<<36)-1} :
+            std::vector<uint64_t>{id.front()};
+        require(receiver && unpack(receiver->finish()) == expected,
                 "one-permit worker failed to deliver synchronous packed tiles");
     }
     for (bool before_setup : {true, false})

@@ -6,45 +6,6 @@
 
 #include <optional>
 #include <stdexcept>
-#include <string>
-
-namespace pos2gpu::replay {
-
-// How many independent right sorts make up one T1 band. All packed
-// layouts emit their final ranges in order, without retaining other runs.
-enum class Packing : unsigned { whole = 1, halves = 2, fourths = 4, eighths = 8 };
-enum class Method { none, quarters, packed, windows };
-
-struct Plan {
-    unsigned device_slots = 0;
-    bool stage_host = false;
-    Method method = Method::none;
-    uint64_t ram = host_bytes;
-    Packing packing = Packing::whole;
-    unsigned width = window_bands;
-    unsigned cached = 1;
-    bool stage_inputs = false;
-
-    constexpr bool packed() const { return method == Method::packed; }
-    constexpr bool windowed() const { return method == Method::windows; }
-    constexpr bool sliced() const { return packing > Packing::whole; }
-    constexpr bool ordered() const { return windowed() || packed(); }
-    std::string pipeline() const
-    {
-        // A repeated bench pass can be admitted with different available
-        // memory. Distinguish the resulting work and transfer counts.
-        if (windowed())
-            return "tiny-replay-window-" + std::to_string(width) + "x" + std::to_string(cached) +
-                   (stage_inputs ? "-staged" : "");
-        if (packed())
-            return "tiny-replay-packed-" + std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots);
-        return "tiny-replay-quarters-" + std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots);
-    }
-    constexpr uint64_t host_budget() const { return ram; }
-    constexpr explicit operator bool() const { return method != Method::none; }
-};
-
-} // namespace pos2gpu::replay
 
 namespace pos2gpu::resident::replay {
 
@@ -136,6 +97,18 @@ struct Shape {
     constexpr uint64_t host(unsigned device_slots) const
     {
         return std::max<uint64_t>(pos2gpu::replay::window_host_bytes, (total_slots - device_slots) * slot_size + packed_overhead);
+    }
+
+    // Each T3 run has one slot per band. Keep space for all of those
+    // fragments plus the contiguous readback ranges in host RAM.
+    constexpr unsigned readback_end(unsigned device_slots, bool sliced) const
+    {
+        return std::max(device_slots, 16 * runs) + (sliced ? 2 : 1) * range_slots;
+    }
+    constexpr uint64_t releasable(pos2gpu::replay::Plan const& plan) const
+    {
+        auto const keep = readback_end(plan.device_slots, plan.sliced());
+        return keep < total_slots ? (total_slots - keep) * slot_size : 0;
     }
 };
 static_assert(Shape{}.work_size == arena && Shape{}.x_slots == xs_slots && Shape{}.range_slots == readback_slots);

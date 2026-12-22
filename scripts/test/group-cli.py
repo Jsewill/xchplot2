@@ -2851,7 +2851,11 @@ def check_collection_sequence(run, root):
     plan = json.loads(run("plan", destination, *options, "--max-groups", 2, "--max-total-members", 4,
                           "--save-plan", saved, "--json").stdout)
     assert plan["collection_order"] == "consecutive" and plan["collection_start"] == 254, plan
-    run("fill", saved, "-f", FARMER, "--pool-ph", POOL, *runtime)
+    started = run("fill", saved, "-f", FARMER, "--pool-ph", POOL, *runtime, "--verbose")
+    progress = [line for line in started.stderr.splitlines() if " cpu member " in line]
+    assert progress and all("grow-group-" not in line and " member 0" not in line for line in progress), progress
+    assert any("group 1: generating cpu member 1" in line for line in progress), progress
+    assert "Member limit reached." in started.stderr and "total-member-limit" not in started.stderr, started.stderr
 
     def published(directory=destination):
         plots = {}
@@ -2869,7 +2873,9 @@ def check_collection_sequence(run, root):
     assert len({family for family, _, _ in after.values()}) == 1 and all(p[1] == 2 for p in after.values()), after
     run("fill", destination, *runtime)
     assert published() == after, "resume replaced a completed collection"
-    run("fill", destination, "--update", "--group-members", 1, "--max-groups", 5, "--max-total-members", 9, *runtime)
+    added = run("fill", destination, "--update", "--group-members", 1, "--max-groups", 5, "--max-total-members", 9,
+                *runtime, "--verbose")
+    assert "1 new durable member in " in added.stderr and "1 new durable members" not in added.stderr, added.stderr
     revised = published()
     assert revised.keys() - after.keys() == {2} and revised[2][1] == 1 and all(revised[c] == after[c] for c in after), revised
     run("fill", destination, "--update", "--collection", 50, "--max-groups", 6, "--max-total-members", 10, *runtime)

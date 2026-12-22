@@ -3,6 +3,7 @@
 #include "host/GroupGpu.hpp"
 #include "host/GpuCleanup.hpp"
 #include "host/GroupGpuPacked.hpp"
+#include "host/GroupGpuReplay.hpp"
 #include "gpu/GpuDeviceList.hpp"
 #include "gpu/CudaError.hpp"
 #include "host/GpuBufferPool.hpp"
@@ -53,6 +54,15 @@ pos2gpu::resident::Plan group_layout(int k, int strength, std::string_view tier,
     return pos2gpu::host_streaming_plan(selected, budget, select, [&](auto packed) {
         return host_peak(k, strength, tier, packed);
     });
+}
+
+auto group_profiles(detail::GroupProfiles const& request)
+{
+    return request.collect(native_tier, [&](auto name, auto room) {
+        return group_layout(request.k, request.strength, name, room, request.options.host_workspace_budget);
+    }, [&](auto name, auto packed, bool tiled) {
+        return host_peak(request.k, request.strength, name, packed, tiled);
+    }, [] { return detail::ReplayTransfer::direct; });
 }
 
 int bind_device(int k, int strength, GpuProducerOptions const& options)
@@ -221,6 +231,7 @@ struct GpuProducer::Impl
     unsigned initial_device_modes = 0;
     bool profile = false, locked_output = false, prepared_borrowed_output = false;
     uint64_t profile_member = 0;
+    detail::GroupReplay replay;
     detail::OutputHandoff handoff;
     std::string selected;
     std::unique_ptr<pos2gpu::GpuBufferPool> pool;
@@ -285,23 +296,14 @@ struct GpuProducer::Impl
 
     bool select_streaming_tier(uint64_t room, uint64_t margin)
     {
-        bool eligible = selected.empty();
-        for (auto tier : pos2gpu::native_tiers)
-        {
-            auto const name = pos2gpu::native_tier_name(tier);
-            // The same tier may still fit with a smaller k28 layout.
-            if (selected == name) eligible = true;
-            if (!eligible) continue;
-            if (options.tier != "auto" && options.tier != name) continue;
-            auto const layout = group_layout(k, strength, name, room, options.host_workspace_budget);
-            auto const peak = layout.peak;
-            if (!pos2gpu::vram_fits(room, peak, margin)) continue;
-            selected = name;
-            packed_workspace = layout.workspace;
-            base_device_floor = pos2gpu::vram_peak_with_margin(peak, margin);
-            return true;
-        }
-        return false;
+        auto const profiles = group_profiles({k, strength, options, room, margin, runtime_host_bytes + sizeof(Impl),
+            capacity, transfer_window_bytes, true, {}, &packed_workspace, selected});
+        if (profiles.empty()) return false;
+        auto const& profile = profiles.front();
+        selected = profile.tier;
+        replay.plan = profile.replay;
+        base_device_floor = profile.device_bytes;
+        return true;
     }
 
     ~Impl()
@@ -414,6 +416,7 @@ struct GpuProducer::Impl
 
     void release_full_output()
     {
+        replay.release_output();
         if (pool) pool->release_pinned(0);
         else release(output);
     }
@@ -486,6 +489,7 @@ struct GpuProducer::Impl
     uint64_t retained() const
     {
         uint64_t bytes = runtime_host_bytes + sizeof(Impl) + output_bytes();
+        bytes += replay.output.capacity() * sizeof(uint64_t);
         if (workspace)
         {
             auto const& buffers = workspace->scratch();
@@ -519,45 +523,8 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         if (options.max_vram_bytes) room = std::min(room, options.max_vram_bytes);
     }
     auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
-    auto const margin = pos2gpu::vram_safety_margin();
-    auto const identity = pos2gpu::gpu_physical_identity(device);
-    std::vector<GpuProducerPreflight> result;
-    auto const window = std::min<uint64_t>(capacity * sizeof(uint64_t), transfer_window_bytes);
-    auto append = [&](char const* tier, uint64_t device, uint64_t host, uint64_t tiled, bool lend)
-    {
-        if (!pos2gpu::vram_fits(room, device, margin)) return;
-        // A less-preferred mode with the same or a greater floor can never
-        // become the automatic choice at any amount of free memory.
-        if (!result.empty() && device + margin >= result.back().device_bytes) return;
-        result.push_back({tier, host, std::max(tiled, adapter_host_bytes) + (lend ? 0 : window), device + margin, identity});
-    };
-    if (options.tier == "auto" || options.tier == "pool")
-    {
-        auto offer = [&](uint64_t budget) {
-            auto const sizing = pos2gpu::GpuBufferPool::sizing_for_budget(k, false, strength, budget);
-            append("pool", sizing.device_bytes(), adapter_host_bytes + sizing.pinned_bytes, adapter_host_bytes, false);
-        };
-        offer(room);
-        if (!current && k == 28) offer(0);
-        if (current && !result.empty()) return result;
-    }
-    for (auto tier : pos2gpu::native_tiers)
-    {
-        auto const name = pos2gpu::native_tier_name(tier);
-        if (options.tier != "auto" && options.tier != name) continue;
-        auto select = [&](uint64_t available) {
-            return group_layout(k, strength, name, available, options.host_workspace_budget);
-        };
-        pos2gpu::streaming_profiles(k, room, margin, current, select, [&](auto const& layout) {
-            auto const packed = layout.workspace;
-            auto const host = host_peak(k, strength, name, packed);
-            auto const tiled = host_peak(k, strength, name, packed, true);
-            append(name, layout.peak, std::max(host, adapter_host_bytes + capacity * sizeof(uint64_t)),
-                   tiled, packed.can_lend_output(tier));
-        });
-        if (current && !result.empty()) break;
-    }
-    return result;
+    return group_profiles({k, strength, options, room, pos2gpu::vram_safety_margin(), adapter_host_bytes,
+        capacity, transfer_window_bytes, current, pos2gpu::gpu_physical_identity(device)});
 }
 
 std::vector<GpuProducerPreflight> GpuProducer::preflight_tiers(int k, int strength, GpuProducerOptions const& options)
@@ -585,7 +552,8 @@ bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const&
     if (p.selected != profile.tier || p.base_device_floor != profile.device_bytes || room < p.base_device_floor)
         return false;
     // Different splits of keys and sorting space can have the same device floor.
-    if (p.packed_workspace && (host_borrowed_generation_peak_bytes() > profile.borrowed_host_bytes ||
+    if (p.replay.plan != profile.replay) return false;
+    if ((p.replay.plan || p.packed_workspace) && (host_borrowed_generation_peak_bytes() > profile.borrowed_host_bytes ||
                                host_tiled_generation_peak_bytes() > profile.tiled_host_bytes)) return false;
     if (device_modes(p.k, p.capacity, bool(p.pool), p.base_device_floor, room, p.options.member_overlap,
                      p.options.compact_transfer) != p.initial_device_modes) return false;
@@ -604,7 +572,7 @@ bool GpuProducer::use_lower_streaming_tier(uint64_t available)
     if (p.options.tier != "auto" || p.pool || available >= p.base_device_floor) return false;
     if (!p.select_streaming_tier(available, pos2gpu::vram_safety_margin())) return false;
     p.workspace.reset();
-    if (p.can_lend_output())
+    if (p.replay.plan || p.can_lend_output())
     {
         p.release_full_output();
         p.release(p.transfer);
@@ -614,10 +582,13 @@ bool GpuProducer::use_lower_streaming_tier(uint64_t available)
 
 uint64_t GpuProducer::host_generation_peak_bytes() const
 {
+    if (impl_->replay.plan) return host_borrowed_generation_peak_bytes();
     return host_borrowed_generation_peak_bytes() + impl_->capacity * sizeof(uint64_t);
 }
 uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
 {
+    if (impl_->replay.plan)
+        return host_tiled_generation_peak_bytes() + impl_->replay.plan.extra_output_bytes(impl_->capacity * sizeof(uint64_t));
     auto const retained = impl_->retained() -
         (impl_->transfer ? impl_->transfer_capacity() * sizeof(uint64_t) : 0);
     bool const need_output = !impl_->output_bytes() && !impl_->can_lend_output();
@@ -634,6 +605,7 @@ uint64_t GpuProducer::host_borrowed_generation_peak_bytes() const
 }
 uint64_t GpuProducer::host_tiled_generation_peak_bytes() const
 {
+    if (impl_->replay.plan) return runtime_host_bytes + sizeof(Impl) + impl_->replay.plan.host_budget();
     // Exclude the previous output mode, then charge a separate window
     // only when the final match cannot lend its metadata table.
     auto const window = impl_->transfer_capacity() * sizeof(uint64_t);
@@ -679,6 +651,7 @@ uint64_t GpuProducer::device_resident_bytes() const
 }
 int GpuProducer::device_id() const { return impl_->options.device_id; }
 std::string const& GpuProducer::tier() const { return impl_->selected; }
+pos2gpu::replay::Plan GpuProducer::replay_plan() const { return impl_->replay.plan; }
 bool GpuProducer::profile_enabled() const { return impl_->profile; }
 
 GpuProducer::BorrowedFragments::BorrowedFragments(
@@ -705,7 +678,8 @@ GpuProducer::BorrowedFragments& GpuProducer::BorrowedFragments::operator=(Borrow
     return *this;
 }
 
-GpuProducer::BorrowedFragments GpuProducer::generate_borrowed(std::array<uint8_t, 32> const& plot_id)
+GpuProducer::BorrowedFragments GpuProducer::generate_borrowed(std::array<uint8_t, 32> const& plot_id,
+                                                               std::function<void()> const& check_replay)
 {
     impl_->check_generation();
     OutputWallTimings wall(impl_->profile, "generation-borrowed", impl_->next_profile_member());
@@ -713,6 +687,12 @@ GpuProducer::BorrowedFragments GpuProducer::generate_borrowed(std::array<uint8_t
     BorrowedFragments borrowed({}, impl_->handoff.borrowed());
     impl_->release(impl_->transfer);
     auto const config = impl_->config(plot_id);
+    if (impl_->replay.plan)
+    {
+        borrowed.fragments_ = impl_->replay.borrow(config, check_replay);
+        wall.complete = true;
+        return borrowed;
+    }
     pos2gpu::GpuPipelineResult result;
     if (impl_->pool)
         result = pos2gpu::run_gpu_pipeline(config, *impl_->pool, 0);
@@ -792,11 +772,12 @@ std::shared_future<uint64_t> GpuProducer::generate_borrowed_into_async(std::arra
     return pending;
 }
 uint64_t GpuProducer::generate_into(std::array<uint8_t, 32> const& plot_id,
-    std::function<void(std::span<uint64_t const>, uint64_t)> const& consume)
+    std::function<void(std::span<uint64_t const>, uint64_t)> const& consume,
+    std::function<void()> const& check_replay)
 {
     impl_->check_generation();
     if (!consume) throw std::invalid_argument("GPU producer requires an output consumer");
-    return generate_tiled_output(plot_id, consume, {});
+    return generate_tiled_output(plot_id, consume, {}, check_replay);
 }
 uint64_t GpuProducer::generate_packed_into(std::array<uint8_t, 32> const& plot_id,
     std::function<void(PackedFragmentTile const&, uint64_t)> const& consume)
@@ -808,12 +789,20 @@ uint64_t GpuProducer::generate_packed_into(std::array<uint8_t, 32> const& plot_i
 }
 uint64_t GpuProducer::generate_tiled_output(std::array<uint8_t, 32> const& plot_id,
     std::function<void(std::span<uint64_t const>, uint64_t)> const& consume,
-    std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed)
+    std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed,
+    std::function<void()> const& check_replay)
 {
     OutputWallTimings wall(impl_->profile, consume_packed ? "generation-packed" : "generation-tiled", impl_->next_profile_member());
     wall.observes_copy_wait = bool(consume_packed);
     wall.slot_wait_ns += impl_->finish_output(wall.member);
     BorrowedFragments const lease({}, impl_->handoff.borrowed());
+    if (impl_->replay.plan)
+    {
+        impl_->release_full_output();
+        auto const count = impl_->replay.generate(impl_->config(plot_id), consume, check_replay);
+        wall.complete = true;
+        return count;
+    }
     impl_->prepare_tiled_output();
     struct Context
     {
@@ -964,9 +953,11 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         throw;
     }
 }
-std::vector<uint64_t> GpuProducer::generate(std::array<uint8_t, 32> const& plot_id)
+std::vector<uint64_t> GpuProducer::generate(std::array<uint8_t, 32> const& plot_id,
+                                            std::function<void()> const& check_replay)
 {
-    auto const borrowed = generate_borrowed(plot_id);
+    auto const borrowed = generate_borrowed(plot_id, check_replay);
+    if (impl_->replay.plan) return std::move(impl_->replay.output);
     auto const fragments = borrowed.fragments();
     std::vector<uint64_t> owned(fragments.begin(), fragments.end());
     if (owned.capacity() > impl_->capacity)

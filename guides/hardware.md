@@ -371,10 +371,16 @@ the limits off for speed. [Compare memory use and plot times](measurements/gpus.
 
 [Tiny replay](development/gpu-memory.md#tiny-replay) works with native
 CUDA and with the CUDA, HIP and Level Zero backends in the SYCL build.
-It applies to single-member `plot`, `batch` and `bench` jobs. Leave the tier
-on automatic or choose `--tier tiny`. The group builder and distributed
-workers have separate memory requirements. A numeric RAM limit still
-allows spill on other layouts.
+Leave the tier on automatic or choose `--tier tiny`. A numeric RAM
+limit still allows spill on other layouts.
+
+**Filling a drive or building a group?** In development builds after
+0.17.0, grouped `plot` and `fill` can also use replay. Leave room in
+system RAM for the group builder as well as the GPU tables. For example,
+an 8 GiB host budget and a 512 MiB plotting VRAM limit worked for a
+two-member k28 group on NVIDIA. Look for **Tiny packed** or **Tiny replay**
+in the producer line. Group assembly can still need scratch space even
+when GPU generation uses none.
 
 **Short on VRAM but have more system RAM?** Give the plotting worker
 as much RAM as you can spare. With a 1 GiB VRAM allowance, try a

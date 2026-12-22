@@ -2,6 +2,7 @@
 
 #include "host/BandedMatch.hpp"
 #include "host/ReplayLayout.hpp"
+#include "host/GroupGpuReplay.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -19,6 +20,117 @@ struct HostDispatch {
         for (uint32_t i = 0; i < count; ++i) fn(i);
     }
 };
+
+void check_group_replay()
+{
+    using namespace group_grow;
+    using detail::ReplayTransfer;
+    namespace layout = pos2gpu::resident::replay;
+    constexpr uint64_t gib = uint64_t{1} << 30, margin = gib / 4, runtime = gib + (17 << 20);
+    constexpr uint64_t raw = pos2gpu::resident::capacity * sizeof(uint64_t);
+    GpuProducerOptions options;
+    options.replay_output_bytes = 0;
+    options.host_workspace_budget = runtime + 4 * gib;
+    auto profiles = [&](uint64_t room, bool current = true, ReplayTransfer transfer = ReplayTransfer::direct,
+                        std::vector<GpuProducerPreflight> initial = {}) {
+        detail::group_replay_profiles(initial, 28, 2, options, current, room, margin, runtime, "gpu", transfer);
+        return initial;
+    };
+    assert(profiles(gib, true, ReplayTransfer::unsupported).empty());
+    auto const single = profiles(gib);
+    assert(single.size() == 1 && single[0].replay.packed());
+    auto const& profile = single.front();
+    assert(profile.tiled_host_bytes <= options.host_workspace_budget);
+    assert(profile.borrowed_host_bytes == profile.tiled_host_bytes + raw);
+    assert(profile.device_bytes == layout::peak(2, profile.replay) + margin);
+    assert(profile.device_bytes <= gib && profile.physical_identity == "gpu");
+    // A regular tier wins if it fits both grants. Its host peak alone
+    // can force replay even when the ordinary VRAM floor is affordable.
+    GpuProducerPreflight ordinary{"tiny", runtime + 6 * gib, runtime + 4 * gib, gib, "gpu"};
+    assert(!profiles(gib, true, ReplayTransfer::direct, {ordinary})[0].replay);
+    ++ordinary.tiled_host_bytes;
+    assert(profiles(gib, true, ReplayTransfer::direct, {ordinary})[0].replay == profile.replay);
+    options.replay_output_bytes = UINT64_MAX;
+    auto const borrowed = profiles(gib);
+    assert(borrowed.size() == 1 && borrowed.front().replay.packed());
+    assert(borrowed.front().tiled_host_bytes + raw > options.host_workspace_budget);
+    assert(borrowed.front().borrowed_host_bytes <= options.host_workspace_budget);
+    assert(borrowed.front().replay.released_before_output);
+    options.host_workspace_budget += raw;
+    options.max_vram_bytes = gib;
+    for (auto transfer : {ReplayTransfer::direct, ReplayTransfer::staged})
+    {
+        auto const offers = profiles(UINT64_MAX, false, transfer);
+        assert(!offers.empty());
+        auto last = gib + 1;
+        for (auto const& offer : offers)
+        {
+            assert(offer.replay && offer.device_bytes < last && offer.borrowed_host_bytes <= options.host_workspace_budget);
+            assert(offer.replay.stage_host == (transfer == ReplayTransfer::staged));
+            last = offer.device_bytes;
+            // A worker can have more room at dispatch than when it
+            // advertised this lease. Honor the exact accepted layout.
+            auto const original = options;
+            options.replay = offer.replay;
+            options.host_workspace_budget = offer.borrowed_host_bytes;
+            auto const bound = profiles(gib, true, transfer);
+            assert(bound.size() == 1 && bound[0].replay == offer.replay);
+            try { (void)profiles(last - 1, true, transfer); assert(false); }
+            catch (pos2gpu::InsufficientVramError const&) {}
+            options = original;
+        }
+    }
+    options.replay_output_bytes = 0;
+    options.host_workspace_budget = runtime + gib;
+    assert(profiles(gib).empty());
+    auto advice = [&](uint64_t room) -> std::string_view {
+        detail::GroupProfiles request{28, 2, options, room, margin, runtime, raw / sizeof(uint64_t), 0, true, {}};
+        return request.replay_advice(ReplayTransfer::direct);
+    };
+    assert(advice(gib).find("--tier tiny") != std::string_view::npos);
+    assert(advice(margin).find("--max-vram") != std::string_view::npos);
+    options.tier = "tiny";
+    assert(profiles(gib).front().replay.windowed());
+    --options.host_workspace_budget;
+    assert(profiles(gib).empty());
+    assert(advice(gib).find("--max-host-ram") != std::string_view::npos);
+    options.host_workspace_budget = runtime + 8 * gib;
+    options.tier = "compact";
+    assert(profiles(gib).empty());
+
+    // A private worker has room for the full table, but cannot keep
+    // that table alongside a second copy of the finished member.
+    options.tier = "auto";
+    options.host_workspace_budget = runtime + 5 * gib;
+    options.replay_output_bytes = gib + gib / 4;
+    auto const worker = profiles(gib / 2);
+    assert(worker.size() == 1 && worker.front().replay.packed());
+    auto const& offered = worker.front();
+    auto const before = offered.tiled_host_bytes + options.replay_output_bytes;
+    assert(before > options.host_workspace_budget && offered.tiled_host_bytes <= options.host_workspace_budget);
+    assert(before - offered.replay.released_before_output <= options.host_workspace_budget);
+    options.replay = offered.replay;
+    options.replay_output_bytes = 0;
+    options.host_workspace_budget = offered.tiled_host_bytes;
+    assert(profiles(gib / 2).front().replay == offered.replay);
+
+    // The direct compact builder has the same peak as the worker, but
+    // its grant excludes the separately budgeted destination.
+    options.replay = {};
+    options.reserved_output_bytes = gib + gib / 4;
+    options.host_workspace_budget = runtime + 5 * gib - options.reserved_output_bytes;
+    auto const direct = profiles(gib / 2);
+    assert(direct.size() == 1 && direct.front().replay == offered.replay);
+    options.reserved_output_bytes = 0;
+    auto const preallocated = profiles(gib / 2);
+    assert(preallocated.empty() || !preallocated.front().replay.packed());
+
+    options.host_workspace_budget = runtime + 4 * gib - raw;
+    options.reserved_output_bytes = raw;
+    options.replay_output_bytes = UINT64_MAX;
+    auto const owned = profiles(gib);
+    assert(owned.size() == 1 && owned.front().replay == borrowed.front().replay);
+}
 
 void check_gpu_replay()
 {
@@ -166,6 +278,13 @@ void check_gpu_replay()
         assert(shape.slot_size % sizeof(uint64_t) == 0);
         assert(shape.runs * shape.rows * sizeof(uint32_t) <= shape.x_slots * shape.slot_size);
         assert(shape.runs * shape.rows * sizeof(uint64_t) <= shape.range_slots * shape.slot_size);
+        auto const sliced = packing != Packing::whole;
+        auto const ranges = shape.range_slots * (sliced ? 2 : 1);
+        for (unsigned n = 0; n + ranges <= shape.total_slots; ++n)
+        {
+            auto const keep = shape.readback_end(n, sliced);
+            assert(keep <= shape.total_slots && keep >= n + ranges && keep >= 16 * shape.runs + ranges);
+        }
         unsigned visits[4][layout::Shape::max_runs][4]{};
         unsigned pages[layout::Shape::max_runs / 4]{};
         for (unsigned step = 0; step < plan.steps(); ++step) {
@@ -219,6 +338,7 @@ void check_gpu_replay()
 void check_resident_match()
 {
     check_gpu_replay();
+    check_group_replay();
     using namespace pos2gpu;
     using namespace pos2gpu::resident;
     static_assert(staging_bytes(StreamingTier::Plain) == 0);

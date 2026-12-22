@@ -831,65 +831,66 @@ size_t write_cpu_plot_file(
     return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
 }
 
-size_t write_windowed_plot_file(std::string const& filename, BatchEntry const& entry,
-    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
-    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+namespace {
+template<class Visit>
+uint64_t read_replay(replay::Generate const& generate, unsigned passes,
+                     std::function<void()> const& check, Visit visit)
 {
-    validate_batch_entry(entry);
-    if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
-    constexpr uint64_t maximum = (uint64_t{1} << 56) - 1;
-    auto visit = [&](ConsumeWindow const& consume) {
-        unsigned next = 0;
-        generate([&](unsigned pass, unsigned band, std::span<uint64_t const> values) {
-            if (check) check();
-            check_gpu_output();
-            if (pass || band >= replay::bands || band != next)
-                throw std::runtime_error("out-of-order GPU replay band");
-            ++next;
-            if (values.empty() || (values.front() >> 52) != band || (values.back() >> 52) != band ||
-                !std::is_sorted(values.begin(), values.end()))
-                throw std::runtime_error("invalid sorted GPU replay band");
-            // Each slice covers complete raw and group chunks. Bound the
-            // encoder's live output while the matching tables are resident.
-            constexpr uint64_t step = uint64_t{1} << 48;
-            for (uint64_t end = (uint64_t(band) << 52) + step; !values.empty(); end += step) {
-                auto const n = std::lower_bound(values.begin(), values.end(), end) - values.begin();
-                if (n > 2 * (1 << 20)) throw std::length_error("GPU replay exceeds the writer window");
-                if (n) consume(values.first(n));
-                values = values.subspan(n);
-            }
-        });
+    unsigned next = 0;
+    uint64_t expected = 0, seen = 0, total = 0;
+    generate([&](unsigned pass, unsigned band, std::span<uint64_t const> values, uint64_t count) {
+        if (check) check();
         check_gpu_output();
-        if (next != replay::bands) throw std::runtime_error("incomplete GPU replay output");
-    };
-    return write_plot_file(filename, {}, {visit, maximum, true}, entry, threads, check, on_visible, stages);
+        if (pass >= passes || band >= replay::bands || pass * replay::bands + band != next)
+            throw std::runtime_error("out-of-order GPU replay band");
+        ++next;
+        if (!band) {
+            expected = count;
+            seen = 0;
+        }
+        if (!expected || expected != count || values.size() > expected - seen)
+            throw std::runtime_error("inconsistent GPU replay fragment count");
+        seen += values.size();
+        if (band + 1 == replay::bands && seen != expected)
+            throw std::runtime_error("incomplete GPU replay pass");
+        if (values.empty() ? passes == 1 : (values.front() >> 52) != band || (values.back() >> 52) != band ||
+            !std::is_sorted(values.begin(), values.end()))
+            throw std::runtime_error("invalid sorted GPU replay band");
+        total += values.size();
+        visit(pass, band, values, count);
+    });
+    check_gpu_output();
+    if (next != passes * replay::bands) throw std::runtime_error("incomplete GPU replay output");
+    return total;
 }
 
-size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry,
-    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
-    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+uint64_t visit_ordered(replay::Generate const& generate, std::function<void()> const& check,
+                       replay::Consume const& consume)
 {
-    validate_batch_entry(entry);
-    if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
+    return read_replay(generate, 1, check, [&](unsigned, unsigned band, auto values, uint64_t total) {
+        // Each slice covers complete raw and group chunks. Bound the
+        // encoder's live output while the matching tables are resident.
+        constexpr uint64_t step = uint64_t{1} << 48;
+        for (uint64_t end = (uint64_t(band) << 52) + step; !values.empty(); end += step) {
+            auto const n = std::lower_bound(values.begin(), values.end(), end) - values.begin();
+            if (n > 2 * (1 << 20)) throw std::length_error("GPU replay exceeds the writer window");
+            if (n) consume(values.first(n), total);
+            values = values.subspan(n);
+        }
+    });
+}
+
+cpu::FragmentBuckets replay_buckets(replay::Generate const& generate, unsigned threads,
+                                    std::function<void()> const& check)
+{
     auto layout = cpu::Layout::low_memory(threads);
     auto const shift = 2 * layout.k - layout.bucket_bits;
     auto const width = layout.buckets / replay::bands;
     std::vector<cpu::detail::SortedRun> saved(replay::passes, cpu::detail::SortedRun(layout.buckets));
-    unsigned next = 0;
     uint64_t retained = 0;
-    using Clock = std::chrono::steady_clock;
-    auto const start = stages ? Clock::now() : Clock::time_point{};
-    generate([&](unsigned pass, unsigned band, std::span<uint64_t const> values) {
-        if (check) check();
-        if (pass >= replay::passes || band >= replay::bands || pass * replay::bands + band != next)
-            throw std::runtime_error("out-of-order GPU replay band");
-        ++next;
+    read_replay(generate, replay::passes, check, [&](unsigned pass, unsigned band, auto values, uint64_t) {
         if (!band) retained = layout.buckets * sizeof(SortedBin);
         if (values.empty()) return;
-        check_gpu_output();
-        if ((values.front() >> 52) != band || (values.back() >> 52) != band ||
-            !std::is_sorted(values.begin(), values.end()))
-            throw std::runtime_error("invalid sorted GPU replay band");
         // Each band contains whole writer bins. Keep one allocation alive
         // until the last of its bins has been consumed, as on CPU replay.
         auto const align = layout.slab_bytes / sizeof(uint32_t);
@@ -913,11 +914,46 @@ size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& e
             row = end;
         }
     });
-    check_gpu_output();
-    if (next != replay::passes * replay::bands) throw std::runtime_error("incomplete GPU replay output");
-    if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
     constexpr auto budget = replay::host_bytes - replay::passes * replay::run_bytes - cpu::worker_overhead;
-    cpu::FragmentBuckets buckets(layout, std::make_unique<cpu::detail::Fragments>(layout), budget, std::move(saved));
+    return cpu::FragmentBuckets(layout, std::make_unique<cpu::detail::Fragments>(layout), budget, std::move(saved));
+}
+
+} // namespace
+
+uint64_t replay::visit(Generate const& generate, bool ordered, std::function<void()> const& check, Consume const& consume)
+{
+    if (ordered) return visit_ordered(generate, check, consume);
+    // The consumer owns the group codec team. Merge on the producing
+    // thread so a waiting tile cannot be blocked by its own CPU lease.
+    auto buckets = replay_buckets(generate, 1, check);
+    auto const total = buckets.size();
+    buckets.visit(buckets.window_bins(), check, [&](auto tile) { consume(tile, total); });
+    return total;
+}
+
+size_t write_windowed_plot_file(std::string const& filename, BatchEntry const& entry,
+    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+{
+    validate_batch_entry(entry);
+    if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
+    constexpr uint64_t maximum = (uint64_t{1} << 56) - 1;
+    auto visit = [&](ConsumeWindow const& consume) {
+        visit_ordered(generate, check, [&](auto tile, uint64_t) { consume(tile); });
+    };
+    return write_plot_file(filename, {}, {visit, maximum, true}, entry, threads, check, on_visible, stages);
+}
+
+size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry,
+    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
+    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+{
+    validate_batch_entry(entry);
+    if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
+    using Clock = std::chrono::steady_clock;
+    auto const start = stages ? Clock::now() : Clock::time_point{};
+    auto buckets = replay_buckets(generate, threads, check);
+    if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
     return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
 }
 

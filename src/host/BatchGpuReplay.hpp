@@ -30,8 +30,8 @@ inline size_t plot(std::string const& filename, BatchEntry const& entry, BatchOp
     return writer(filename, entry, [&](Receive const& receive) {
         if (!plan.windowed() || !opts.verbose || opts.quiet)
             return generate(cfg, plan, receive, check_plot_cancelled);
-        generate(cfg, plan, [&](unsigned pass, unsigned band, auto rows) {
-            receive(pass, band, rows);
+        generate(cfg, plan, [&](unsigned pass, unsigned band, auto rows, uint64_t total) {
+            receive(pass, band, rows, total);
             if ((band + 1) % plan.width == 0)
                 std::fprintf(stderr, "[batch] k28 Tiny replay: compressed %u of %u output ranges\n", band + 1, bands);
         }, check_plot_cancelled);

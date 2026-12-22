@@ -157,11 +157,20 @@ and [memory requirements](../hardware.md#memory-requirements).
 
 ### Tiny replay
 
-The k28 batch worker can trade additional GPU work for a lower combined
+The k28 plotter can trade additional GPU work for a lower combined
 RAM and VRAM requirement. It first checks whether an ordinary
-in-memory layout fits. Replay needs one output slot. An explicit choice
-of a different tier, multiple drain slots or the `min` spill policy
-preserves the requested behavior. [Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
+in-memory layout fits. In a batch, replay needs one output slot. An
+explicit choice of a different tier, multiple drain slots or the `min`
+spill policy preserves the requested behavior.
+[Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
+
+Grouped jobs budget the producer and the destination separately.
+Each pass announces its row count before handing off its first tile.
+The group builder can then pack the sorted rows directly, or merge
+four runs first. A raw member needs room for a full output table.
+Automatic selection considers one-pass and four-pass replay. Only
+an explicit `--tier tiny` request allows the much slower windowed
+rebuilds for groups.
 
 #### One pass with extra host RAM
 
@@ -251,7 +260,8 @@ final plot needs space on the destination.
 
 Rebuilding rows for each range costs much more GPU time. The planner
 tries ordinary in-memory layouts and the larger replay layout first.
-The smaller windows require an explicit host limit and `--no-auto-spill`.
+For batch jobs, the smaller windows require an explicit host limit
+and `--no-auto-spill`.
 
 ### Regular layouts
 

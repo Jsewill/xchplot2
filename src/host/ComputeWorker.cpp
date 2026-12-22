@@ -1010,6 +1010,7 @@ int run_worker_gpu_child(char const* handle, char const* bytes)
         GpuProducerOptions options;
         options.device_id = device; options.host_threads = r.threads; options.tier = r.tier;
         options.max_vram_bytes = r.safe_gpu_bytes;
+        options.replay_output_bytes = 0;
         auto const output_bytes = mapping->output().size_bytes();
         // A recovery probe advertises the smallest usable workspace.
         // Real work may keep a separate column if the lease permits it.
@@ -1212,6 +1213,21 @@ static uint64_t worker_gpu_limit(uint64_t offered, pos2gpu::GpuDeviceInfo const&
     auto const cap = pos2gpu::plot_runtime_options().max_vram;
     return cap ? std::min<uint64_t>(offered, cap) : offered;
 }
+// Replay can compact each ordered tile as it arrives. Other native GPU
+// tiers can lend their last full member and need an index for each member.
+static uint64_t native_gpu_member_bytes(uint8_t k, bool replay)
+{
+    auto const count = pos2gpu::cpu::member_bound(k);
+    return replay ? Member::compact_bytes(k, count) : add(multiply(count, sizeof(uint64_t)), boundary_bytes(k));
+}
+static uint64_t native_gpu_peak(GpuProducerPreflight const& profile, uint8_t k, size_t members)
+{
+    auto const member = native_gpu_member_bytes(k, bool(profile.replay));
+    auto const first = profile.replay ?
+        add(profile.tiled_host_bytes, profile.replay.extra_output_bytes(member)) :
+        add(profile.borrowed_host_bytes, boundary_bytes(k));
+    return add(first, multiply(member, members - 1));
+}
 static auto worker_gpu_tiers(WorkerConfig const& config, uint64_t capacity, uint8_t k, uint8_t strength,
     uint64_t baseline)
 {
@@ -1220,6 +1236,9 @@ static auto worker_gpu_tiers(WorkerConfig const& config, uint64_t capacity, uint
     options.member_overlap = options.compact_transfer = options.preserve_match_scratch = true;
     auto const fixed = add(baseline, add(boundary_bytes(k), config.max_task_bytes));
     options.host_workspace_budget = config.capacity.host_bytes - std::min(config.capacity.host_bytes, fixed);
+    // The ordinary preflight already charged a full index above.
+    auto const compact = native_gpu_member_bytes(k, true);
+    options.replay_output_bytes = compact - std::min(compact, boundary_bytes(k));
     auto tiers = GpuProducer::preflight_tiers(k, strength, options);
     std::erase_if(tiers, [&](auto const& tier) { return tier.device_bytes > capacity; });
     return tiers;
@@ -1227,9 +1246,8 @@ static auto worker_gpu_tiers(WorkerConfig const& config, uint64_t capacity, uint
 static uint64_t gpu_singleton_bytes(WorkerConfig const& config, GpuProducerPreflight const& profile,
     uint8_t k, uint64_t retained)
 {
-    auto const indexes = boundary_bytes(k);
-    auto const peak = add(add(profile.borrowed_host_bytes, indexes), config.max_task_bytes);
-    return peak > retained ? peak - retained : indexes;
+    auto const peak = add(native_gpu_peak(profile, k, 1), config.max_task_bytes);
+    return peak > retained ? peak - retained : boundary_bytes(k);
 }
 static uint64_t worker_gpu_task_bytes(WorkerConfig const& config, uint64_t baseline)
 {
@@ -2067,11 +2085,8 @@ struct WorkerService::Impl
             return add(add(add(child_host_bytes(profile,k,strength), multiply(raw,members-1)),
                 multiply(add(boundary_bytes(k), worker_gpu::header_bytes), members)), config.max_task_bytes);
         }
-        if (members == 1) return gpu_singleton_bytes(config, profile, k, retained);
-        auto const indexes = multiply(boundary_bytes(k), members);
-        auto const raw = multiply(fragment_count_bound(k, strength), sizeof(uint64_t));
-        auto const peak = add(add(add(profile.borrowed_host_bytes, multiply(raw, members - 1)), indexes), config.max_task_bytes);
-        return peak > retained ? peak - retained : indexes;
+        auto const peak = add(native_gpu_peak(profile, k, members), config.max_task_bytes);
+        return peak > retained ? peak - retained : multiply(boundary_bytes(k), members);
     }
     uint64_t minimum_gpu_host_bytes(uint8_t k, uint8_t strength, size_t members, uint64_t retained) const
     {
@@ -2172,7 +2187,7 @@ struct WorkerService::Impl
                 if (selected || original != gpu_profiles.end() || (gpu_enabled && k == 18 && gpu_recovery.load()))
                 {
                     auto gpu = cpu; gpu.kind = pool::Kind::GenerateGpu;
-                    gpu.member_host_bytes = add(multiply(bound, sizeof(uint64_t)), boundary_bytes(k));
+                    gpu.member_host_bytes = native_gpu_member_bytes(k, selected && selected->replay);
                     if (auto state = gpu_recovery.load(); state && selected) {
                         gpu.resources.host_bytes = add(add(child_host_bytes(*selected,k,strength),
                             add(boundary_bytes(k),worker_gpu::header_bytes)),config.max_task_bytes);
@@ -2481,7 +2496,6 @@ struct WorkerService::Impl
         if (admitted_context && !admitted_context->gpu_bytes) throw pool::TransientTransport("GPU is recovering");
 #endif
         auto const bound = fragment_count_bound(k, strength);
-        uint64_t const raw_bytes = multiply(bound, sizeof(uint64_t));
         uint64_t const indexes = multiply(boundary_bytes(k), retained_members);
         uint64_t const prior_retained = retained_gpu_host.load();
         uint64_t native_credit = use_gpu ? prior_retained : 0;
@@ -2525,6 +2539,16 @@ struct WorkerService::Impl
             bool delivered_packed = false;
             std::vector<Member> compact;
             std::unique_ptr<MemberBatchHash> hash;
+            auto accept_compact = [&](Member member)
+            {
+                cancel.check();
+                // Release generation permits before a blocking sink. Its
+                // transport may need the same CPU permit.
+                if (packed_sink)
+                    std::move(member).drain_packed((config.tls.max_frame_bytes - 128) / sizeof(uint64_t),
+                        [&](auto const& tile, size_t count) { cancel.check(); packed_sink(tile, count); });
+                else compact.push_back(std::move(member));
+            };
             uint64_t isolated_resident = 0;
             std::vector<std::vector<uint64_t>> owned;
             std::vector<std::span<uint64_t const>> members; members.reserve(ids.size());
@@ -2734,8 +2758,7 @@ struct WorkerService::Impl
                     auto const room = std::min(allowed, native_headroom(0));
                     selected = native_tier({k, strength}, room);
                     if (!selected) throw GenerationCapacityChanged("GPU tier no longer fits available device memory");
-                    auto const need = add(add(selected->borrowed_host_bytes, multiply(raw_bytes, retained_members - 1)),
-                        add(indexes, config.max_task_bytes));
+                    auto const need = add(native_gpu_peak(*selected, k, retained_members), config.max_task_bytes);
                     if (grant && need > add(grant->host_bytes, prior_retained))
                         throw GenerationCapacityChanged("GPU tier exceeds leased host memory");
                     CpuWork compute(offered_cpu, scheduler.get(), cancel, threads, true);
@@ -2744,7 +2767,9 @@ struct WorkerService::Impl
                         throw GenerationCapacityChanged("GPU generation no longer has a separate codec thread");
                     GpuProducerOptions options; options.device_id = config.device; options.tier = selected->tier;
                     options.max_vram_bytes = room;
-                    options.host_workspace_budget = selected->borrowed_host_bytes;
+                    options.replay = selected->replay;
+                    options.host_workspace_budget = selected->replay ? selected->tiled_host_bytes : selected->borrowed_host_bytes;
+                    if (selected->replay) options.replay_output_bytes = 0;
                     // Only the pooled tier overlaps a separate output consumer.
                     options.host_threads = selected->tier == "pool" ? std::max(1u, threads - 1) : threads;
                     options.member_overlap = threads > 1;
@@ -2756,10 +2781,12 @@ struct WorkerService::Impl
                     }
                     gpu_k = k; gpu_strength = strength; gpu_threads = threads;
                 }
-                // Only earlier members need a separate copy. The last member can
-                // keep the producer's pinned output until encoding and sending finish.
-                auto const generation = add(gpu->host_borrowed_generation_peak_bytes(), multiply(raw_bytes, retained_members - 1));
-                auto const peak = add(add(generation, indexes), config.max_task_bytes);
+                // Verify the actual layout before accepting even the first tile.
+                auto actual = *selected;
+                actual.borrowed_host_bytes = gpu->host_borrowed_generation_peak_bytes();
+                actual.tiled_host_bytes = gpu->host_tiled_generation_peak_bytes();
+                auto const peak = add(native_gpu_peak(actual, k, retained_members), config.max_task_bytes);
+                auto const generation = peak - config.max_task_bytes - indexes;
                 if (grant && peak > add(grant->host_bytes, prior_retained))
                     throw pool::UnsupportedResources("GPU generation model exceeds leased host memory");
                 memory.resize(peak > gpu_retained.bytes ? peak - gpu_retained.bytes : indexes);
@@ -2788,6 +2815,27 @@ struct WorkerService::Impl
                         gpu->wait_for_output();
                     }
                     catch (...) { try { gpu->wait_for_output(); } catch (...) {} throw; }
+                }
+                else if (selected->replay)
+                {
+                    if (!packed_sink) compact.reserve(ids.size());
+                    if (manifest) hash = std::make_unique<MemberBatchHash>(ids.size());
+                    auto generate_replay = [&](auto const& id)
+                    {
+                        CpuWork compute(offered_cpu, scheduler.get(), cancel);
+                        std::optional<CompactMemberBuilder> builder;
+                        auto const count = gpu->generate_into(id, [&](auto tile, uint64_t total)
+                        {
+                            cancel.check();
+                            require(total <= bound, "worker GPU output exceeds admitted fragment bound");
+                            if (!builder) builder.emplace(k, size_t(total), hash.get());
+                            builder->append(tile);
+                        }, [&] { cancel.check(); });
+                        require(builder && count <= bound, "missing worker GPU replay output");
+                        return builder->finish();
+                    };
+                    for (auto const& id : ids) accept_compact(generate_replay(id));
+                    delivered_packed = true;
                 }
                 else if ((packed_sink || manifest) && gpu->compact_transfer_available() &&
                     add(gpu->host_tiled_generation_peak_bytes(),
@@ -2894,17 +2942,7 @@ struct WorkerService::Impl
                         throw pool::UnsupportedResources("not enough host RAM for CPU replay");
                     }
                 };
-                for (auto const& id : ids)
-                {
-                    auto member = generate_cpu(id);
-                    check();
-                    // No generation permits may be held across a blocking
-                    // sink. Its transport can need the same CPU permit.
-                    if (packed_sink)
-                        std::move(member).drain_packed((config.tls.max_frame_bytes - 128) / sizeof(uint64_t),
-                            [&](auto const& tile, size_t count) { check(); packed_sink(tile, count); });
-                    else compact.push_back(std::move(member));
-                }
+                for (auto const& id : ids) accept_compact(generate_cpu(id));
             }
             auto const generated = profile ? Clock::now() : Clock::time_point{};
             if (packed_sink)
@@ -3729,6 +3767,9 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
         Member::compact_bytes(k, bound);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (impl_->gpu_recovery.load()) result.member_host_bytes = add(result.member_host_bytes, worker_gpu::header_bytes);
+    else if (gpu_bytes)
+        if (auto const selected = impl_->gpu_profile(k, strength); selected && selected->replay)
+            result.member_host_bytes = native_gpu_member_bytes(k, true);
 #endif
     result.max_batch_members = impl_->config.max_batch_members;
     return result;

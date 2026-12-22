@@ -2387,7 +2387,7 @@ struct Backend
         return {};
 #endif
     }
-    std::string mode = "idle", tier, fallback, gpu_label;
+    std::string mode = "idle", tier, fallback, gpu_label, gpu_pipeline;
     std::string producer_description(Arguments const& args) const
     {
         if (mode == "gpu") return gpu_label;
@@ -2402,6 +2402,19 @@ struct Backend
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     std::unique_ptr<group_grow::GpuProducer> gpu;
     std::optional<std::pair<int, int>> gpu_shape;
+
+    void describe_gpu(Arguments const& args)
+    {
+        tier = gpu->tier();
+        gpu_label = pos2gpu::gpu_display_label(gpu->device_id());
+        auto const replay = gpu->replay_plan();
+        gpu_pipeline = replay ? replay.pipeline() : tier;
+        if (!replay) return;
+        gpu_label += replay.packed() ? " (Tiny packed)" : " (Tiny replay)";
+        if (replay.windowed() && !args.quiet)
+            construction_notice(args, "Tiny replay rebuilds tables for each output range. "
+                "Allow extra time or raise the RAM or VRAM limit to reduce repeated work.");
+    }
 #endif
 
     bool different_gpu_shape(Identity const& identity) const
@@ -2424,7 +2437,7 @@ struct Backend
             fallback_retained = group_grow::GpuProducer::runtime_host_allowance_bytes();
         }
         gpu_shape.reset();
-        mode = "idle"; tier.clear(); fallback.clear();
+        mode = "idle"; tier.clear(); gpu_pipeline.clear(); fallback.clear();
 #endif
     }
 
@@ -2529,6 +2542,7 @@ struct Backend
             options.member_overlap = args.generation_overlap && args.member_storage == "compact";
             options.preserve_match_scratch = args.generation_overlap_auto;
             options.compact_transfer = args.member_storage == "compact";
+            if (input || options.compact_transfer) options.replay_output_bytes = 0;
             // A raw lease needs no destination copy. Compact results
             // and explicitly overlapped raw members own their buffers.
             bool const owned = options.compact_transfer || (generation_overlap && !args.generation_overlap_auto);
@@ -2536,6 +2550,7 @@ struct Backend
             auto room = args.max_ram - std::min(args.max_ram, fixed);
             if (auto live = available_host_bytes()) room = std::min(room, *live);
             options.host_workspace_budget = args.migration_stage ? 0 : room - std::min(room, output);
+            if (!args.migration_stage) options.reserved_output_bytes = output;
             gpu = std::make_unique<group_grow::GpuProducer>(identity.params.get_k(),
                 identity.params.get_strength(), options);
             auto const available = available_host_bytes();
@@ -2546,8 +2561,7 @@ struct Backend
                 throw std::runtime_error(gpu_memory_error(gpu->tier(), sum(fixed, rejected_peak), args.max_ram,
                     rejected_peak - std::min(rejected_peak, held), available));
             mode = "gpu";
-            gpu_label = pos2gpu::gpu_display_label(gpu->device_id());
-            tier = gpu->tier();
+            describe_gpu(args);
             fallback_retained = 0;
         }
         catch (std::exception const& error)
@@ -2557,6 +2571,7 @@ struct Backend
             mode = "cpu";
             generation_overlap = false;
             tier.clear();
+            gpu_pipeline.clear();
             fallback = "gpu-unavailable-or-over-budget";
             if (detailed_output(args)) std::cerr << "auto backend selected CPU: " << error.what() << '\n';
         }
@@ -2609,7 +2624,7 @@ struct Backend
         if (gpu)
         {
             if (args.member_storage == "compact")
-                return sum(gpu->host_tiled_generation_peak_bytes(), compact);
+                return sum(gpu->host_tiled_generation_peak_bytes(), gpu->replay_plan().extra_output_bytes(compact));
             return borrow ? gpu->host_borrowed_generation_peak_bytes() : gpu->host_generation_peak_bytes();
         }
 #else
@@ -2695,17 +2710,18 @@ struct Backend
                     output.consume(tile, total);
                 };
                 auto const count = gpu->compact_transfer_available() && !output.prefer_host_packing(args) ?
-                    gpu->generate_packed_into(plot_id, consume) : gpu->generate_into(plot_id, consume);
+                    gpu->generate_packed_into(plot_id, consume) :
+                    gpu->generate_into(plot_id, consume, [&] { check_cancel(args); });
                 auto member = output.take(count);
                 report_compact_cpu(index, output.compact_cpu, output.profile);
                 return member;
             }
             if (lease)
             {
-                lease->fragments.emplace(gpu->generate_borrowed(plot_id));
+                lease->fragments.emplace(gpu->generate_borrowed(plot_id, [&] { check_cancel(args); }));
                 return group_grow::Member::borrowed(lease->fragments->fragments());
             }
-            return group_grow::Member(gpu->generate(plot_id));
+            return group_grow::Member(gpu->generate(plot_id, [&] { check_cancel(args); }));
         }
 #else
         (void)lease;
@@ -2739,6 +2755,16 @@ struct Producer
     // Keep a grant on the individual producer. Concurrent group probes
     // share a backend but can have different engine and prefix allocations.
     Backend::CpuGrant cpu_grant{};
+    unsigned member_number(uint16_t index) const
+    {
+        // Keep zero-based indices in fixture output and machine traces.
+        return args.command.empty() ? index : index + 1;
+    }
+    void report_member(std::string const& progress, uint16_t index) const
+    {
+        if (args.command.empty() || args.verbose)
+            std::osyncstream(std::cerr) << progress << member_number(index) << '\n';
+    }
     void size_cpu(uint64_t retained, std::optional<uint64_t> available, uint64_t pending = 0)
     {
         if (backend.mode != "cpu") return;
@@ -3060,7 +3086,7 @@ struct Producer
                 for (uint16_t offset = 0; offset < count; ++offset)
                 {
                     auto const index = uint16_t(first + member + offset);
-                    if (!resubmit && (args.command.empty() || args.verbose)) std::osyncstream(std::cerr) << progress << index << '\n';
+                    if (!resubmit) report_member(progress, index);
                     plot_ids.push_back(identity.params.get_plot_params_for_index(index).get_plot_id().data());
                 }
                 if (controller_profile())
@@ -3429,7 +3455,7 @@ struct Producer
                 { accepting = false; fill_stop = FillStop::memory; break; }
                 uint64_t const allocation = sum(next_peak(index) - backend.retained(), completed_metadata + 256);
                 generation_peak = std::max(generation_peak, next_peak(index));
-                if (args.command.empty() || args.verbose) std::osyncstream(std::cerr) << progress << index << '\n';
+                report_member(progress, index);
                 auto const deadline = scheduled < repriced_until ? repriced.deadline : std::chrono::steady_clock::time_point::max();
                 pending.push_back({scheduled, std::async(std::launch::async, [&, index, deadline, reserved_singleton = std::move(reserved_singleton)]
                     { return backend.generate_pool(identity, index, args, &cancelled, other_work.at(index), deadline, immediate_remote); }), allocation});
@@ -3497,8 +3523,8 @@ struct Producer
                 exhausted.total_bytes = error.total_bytes;
                 throw exhausted;
             }
-            backend.tier = backend.gpu->tier();
-            auto const decision = "Selecting the " + backend.tier + " GPU tier for member " + std::to_string(index);
+            backend.describe_gpu(args);
+            auto const decision = "Selecting the " + backend.tier + " GPU tier for member " + std::to_string(member_number(index));
             if (args.dashboard_job) args.dashboard_job->decision(decision, error.what());
             construction_notice(args, decision + ". " + error.what());
             return false;
@@ -3641,7 +3667,7 @@ struct Producer
                 fill_stop = FillStop::memory;
                 break;
             }
-            if (args.command.empty() || args.verbose) std::cerr << progress << index << '\n';
+            report_member(progress, index);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
             if (!considered_borrowed)
             {
@@ -3793,7 +3819,7 @@ struct Producer
             uint16_t const index = uint16_t(first + member);
             require(fits_input(index, other_retained), "prepared member producer exceeds --max-host-ram or host headroom");
             generation_peak = std::max(generation_peak, input_peak(index));
-            if (args.command.empty() || args.verbose) std::cerr << progress << index << '\n';
+            report_member(progress, index);
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
             if (backend.gpu)
             {
@@ -3824,7 +3850,8 @@ struct Producer
                                 [sink](group_grow::PackedFragmentTile const& tile, uint64_t total) { sink->packed(tile, total); });
                         else
                             backend.gpu->generate_into(plot_id,
-                                [sink](std::span<uint64_t const> tile, uint64_t total) { sink->raw(tile, total); });
+                                [sink](std::span<uint64_t const> tile, uint64_t total) { sink->raw(tile, total); },
+                                [&] { check_cancel(args); });
                     })) continue;
                     progress_generated(backend.progress);
                 }
@@ -6526,6 +6553,7 @@ uint64_t prefetch_memory(Arguments const& args, Identity const& identity, group_
 struct GroupSuccessor
 {
     fs::path path;
+    std::optional<uint64_t> ordinal;
     Identity requested;
     uint16_t maximum = 0, batch_cap = 0;
     uint64_t capacity = 0, fixed = 0, engine_bytes = 0, owner = 0, pool_growth = 0, metadata_bytes = 0;
@@ -6539,8 +6567,9 @@ struct GroupSuccessor
     std::unique_ptr<Construction> engine;
     Metrics metrics;
 
-    GroupSuccessor(fs::path name, Identity identity, uint16_t count, uint64_t room)
-        : path(std::move(name)), requested(std::move(identity)), maximum(count), capacity(room) {}
+    GroupSuccessor(fs::path name, Identity identity, uint16_t count, uint64_t room, std::optional<uint64_t> group)
+        : path(std::move(name)), ordinal(group), requested(std::move(identity)), maximum(count), capacity(room) {}
+    std::string label() const { return ConstructionTarget{ordinal ? path.parent_path() : path, ordinal}.label(); }
     void close()
     {
         if (engine)
@@ -6812,7 +6841,7 @@ group_grow::NotifiedFuture<Producer::Generated> receive_successor_contributions(
     require(next.engine && next.io && next.contribution_bytes, "successor receive lost its scratch or RAM admission");
     input = prepare_pool_contributions(*next.engine->external, next.requested, next.maximum, next.capacity);
     if (!input) return {};
-    auto const progress = file_io::path_text(next.path) + ": receiving next group's contributions ";
+    auto const progress = next.label() + ": receiving contributions for member ";
     return group_grow::NotifiedFuture<Producer::Generated>::launch(wake,
         [&, sink = input.get(), requested = next.requested, bytes = next.contribution_bytes, owner = next.owner, fixed, held, progress, other_work]
     {
@@ -6886,7 +6915,7 @@ uint32_t stage_successor(GroupSuccessor& next, Arguments const& args, Backend& b
         if (!stop_generation())
             next.metrics.generated_members = sum(next.metrics.generated_members,
                 producer.fill(members, uint16_t(next.metrics.members), wanted, retained, nullptr, nullptr,
-                    file_io::path_text(next.path) + ": staging next group member ", stop_generation));
+                    next.label() + ": staging member ", stop_generation));
         if (members.empty()) { reason = fill_wait_reason(producer.fill_stop); break; }
         next.metrics.queued_peak_bytes = std::max(next.metrics.queued_peak_bytes, resident(members));
         group_grow::AppendResult result;
@@ -6923,7 +6952,7 @@ uint32_t stage_successor(GroupSuccessor& next, Arguments const& args, Backend& b
                 require(prefetched.capacity() <= next.batch_cap, "successor member container exceeds admitted capacity");
                 next.metrics.generated_members = sum(next.metrics.generated_members,
                     producer.fill(prefetched, uint16_t(first), count, sum(retained, resident(members)), nullptr, nullptr,
-                        file_io::path_text(next.path) + ": staging next group member ", [&]
+                        next.label() + ": staging member ", [&]
                         { return stop_generation() || pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }));
                 next.metrics.queued_peak_bytes = std::max(next.metrics.queued_peak_bytes,
                     sum(resident(members), resident(prefetched)));
@@ -7775,7 +7804,8 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         if (metrics.final_bytes > before)
             observed_member_bytes = std::max(uint64_t(1), (metrics.final_bytes - before) / added);
         ++metrics.batches;
-        if (args.command.empty() || args.verbose) std::cerr << (engine.is_staging() ? "staged " : "committed ") << metrics.members << " members, "
+        if (args.command.empty() || args.verbose) std::cerr << (engine.is_staging() ? "staged " : "committed ")
+                  << metrics.members << (metrics.members == 1 ? " member, " : " members, ")
                   << metrics.final_bytes << (engine.is_staging() ? " byte canonical bound\n" : " bytes\n");
         progress.assembled(metrics.members);
         print_progress(args, metrics.members);
@@ -7921,16 +7951,37 @@ void print_durable_summary(Arguments const& args)
     std::cerr << '[' << args.command << "] ";
     if (p.fresh)
     {
-        std::cerr << p.fresh << " new durable members in " << group_grow::dashboard_number(p.last_seconds)
+        std::cerr << p.fresh << (p.fresh == 1 ? " new durable member in " : " new durable members in ")
+                  << group_grow::dashboard_number(p.last_seconds)
                   << " s (" << group_grow::dashboard_number(p.last_seconds / p.fresh) << " s/member to publication)";
-        if (p.inherited) std::cerr << ", " << p.inherited << " inherited members";
+        if (p.inherited) std::cerr << ", ";
     }
-    else std::cerr << p.inherited << " inherited members, no new publication";
+    if (p.inherited) std::cerr << p.inherited << (p.inherited == 1 ? " inherited member" : " inherited members");
+    if (!p.fresh) std::cerr << ", no new publication";
     std::cerr << '\n';
     if (auto plan = args.dashboard_job->completed_plan())
         std::cerr << '[' << args.command << "] " << plan->description("Previous fills predicted") << '\n';
     if (auto schedule = args.dashboard_job->completed_schedule())
         std::cerr << '[' << args.command << "] " << schedule->description("Scheduler predicted") << '\n';
+}
+
+std::string_view completion_message(std::string_view reason)
+{
+    if (reason == "total-member-limit" || reason == "member-limit") return "Member limit reached.";
+    if (reason == "group-limit") return "Group limit reached.";
+    if (reason == "format-limit") return "Plot group is full.";
+    if (reason == "fixed-assignment") return "All assigned groups published.";
+    if (reason == "capacity") return "Capacity reached.";
+    if (reason == "metadata-capacity") return "Metadata limit reached.";
+    if (reason == "farming-limit") return "Farming grant used.";
+    if (reason == "pending-replicas") return "Some drives are unavailable. Reconnect them and resume the saved job.";
+    if (reason == "misplaced-outputs") return "A plot is on another drive. Run status DIR --inspect to locate it.";
+    if (reason == "preserved-scratch") return "Scratch files retained. Keep them in place for recovery.";
+    if (reason == "destinations-paused") return "No destinations are active. Check their controls with status DIR.";
+    if (reason == "paused") return "Job paused.";
+    if (reason == "drained") return "Job drained.";
+    if (reason == "retired") return "Job retired.";
+    return reason;
 }
 
 void print_metrics(Arguments const& args, Metrics const& metrics, Backend const& backend,
@@ -7955,16 +8006,17 @@ void print_metrics(Arguments const& args, Metrics const& metrics, Backend const&
                                  "then repeat fill DIR --repair-only.\n";
             }
             else
-                std::cerr << '[' << args.command << "] " << metrics.members << " members, "
-                          << metrics.final_bytes << " bytes; " << metrics.stop_reason << '\n';
+                std::cerr << '[' << args.command << "] " << metrics.members << (metrics.members == 1 ? " member, " : " members, ")
+                          << metrics.final_bytes << " bytes. " << completion_message(metrics.stop_reason) << '\n';
             if (args.verbose)
             {
                 std::cerr << "Backend: " << mode;
                 if (!backend.tier.empty()) std::cerr << "; tier " << backend.tier;
+                if (backend.gpu_pipeline != backend.tier) std::cerr << "; pipeline " << backend.gpu_pipeline;
                 if (!backend.fallback.empty()) std::cerr << "; fallback " << backend.fallback;
                 std::cerr << "; construction " << metrics.construction_selected
-                    << "\nGeneration: " << metrics.generated_members << " members; " << metrics.batches
-                    << " batches; recovered " << (metrics.recovered ? "yes" : "no")
+                    << "\nGeneration: " << metrics.generated_members << (metrics.generated_members == 1 ? " member in " : " members in ")
+                    << metrics.batches << (metrics.batches == 1 ? " batch" : " batches") << ", recovered " << (metrics.recovered ? "yes" : "no")
                     << "\nBuffers: " << peak
                     << " bytes peak modeled; " << metrics.engine_reserved_bytes << " bytes engine reservation"
                     << "\nScratch: " << metrics.scratch_peak_bytes << " bytes peak; released "
@@ -8007,6 +8059,7 @@ void print_metrics(Arguments const& args, Metrics const& metrics, Backend const&
               << ",\"backend_requested\":\"" << args.backend
               << "\",\"backend_fallback\":\"" << backend.fallback
               << "\",\"gpu_tier\":\"" << backend.tier
+              << "\",\"gpu_pipeline\":\"" << backend.gpu_pipeline
               << "\",\"member_storage\":\"" << args.member_storage
               << "\",\"cache_release\":" << (args.cache_release ? "true" : "false")
               << ",\"construction_requested\":\"" << args.construction << '"'
@@ -8796,7 +8849,7 @@ int rollover(Arguments const& args, Keys const& keys)
         if (ordinal + 1 < outputs.size())
         {
             successor = std::make_unique<GroupSuccessor>(group_output_path(args.target, outputs[ordinal + 1]),
-                keys.derive(ordinal + 1), uint16_t(args.group_members), 0);
+                keys.derive(ordinal + 1), uint16_t(args.group_members), 0, ordinal + 1);
             successor->guard = outputs[ordinal + 1];
             successor->recovery = group_grow::ExternalEngine::inspect(file_io::path_text(successor->path), args.max_ram - metadata);
             prefetch_next = {};
@@ -8810,7 +8863,7 @@ int rollover(Arguments const& args, Keys const& keys)
                 require(!other->find(expected) && !other->find_pending(expected, ordinal + 1),
                     "an existing plot matches the next rollover assignment. Preserve it and resume with its original finite --max-groups N");
             }
-            successor = std::make_unique<GroupSuccessor>(member_group_path(args.target, ordinal + 1, next), next, next_maximum, active_capacity);
+            successor = std::make_unique<GroupSuccessor>(member_group_path(args.target, ordinal + 1, next), next, next_maximum, active_capacity, ordinal + 1);
         }
         extent.save(sum(ordinal, successor ? 2 : 1), extent.published, args.headroom);
         auto const part = run_group(current_args, path, nullptr, requested, maximum,
@@ -15601,6 +15654,7 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
         // Keep the reviewed and live migration on the same workspace.
         // The review budgets the destination and engine separately below.
         options.host_workspace_budget = 0;
+        if (effective.member_storage == "compact") options.replay_output_bytes = 0;
         options.max_vram_bytes = native.max_gpu_bytes; options.host_threads = unsigned(effective.workers ? effective.workers : native.max_cpu_threads);
         options.member_overlap = effective.generation_overlap && effective.member_storage == "compact";
         options.preserve_match_scratch = effective.generation_overlap_auto; options.compact_transfer = effective.member_storage == "compact";
@@ -15612,9 +15666,10 @@ group_grow::farm::NativeRequest replot_request(Arguments const& args, ReplotInpu
         }();
         require(!preflight.physical_identity.empty(), "selected GPU has no supported authoritative physical identity");
         gpu_identity = "host:" + group_grow::profile_detail::host_name() + '/' + preflight.physical_identity; gpu_bytes = preflight.device_bytes;
-        // Match Backend::generation_peak. The destination is added once
-        // below, whether it receives compact tiles or copies a raw lease.
-        gpu_host_bytes = effective.member_storage == "compact" ? preflight.tiled_host_bytes : preflight.borrowed_host_bytes;
+        // The destination is added once below. Replay transfers the raw
+        // member into the group without keeping a separate producer copy.
+        gpu_host_bytes = effective.member_storage == "compact" || preflight.replay ?
+            preflight.tiled_host_bytes : preflight.borrowed_host_bytes;
 #else
         throw std::runtime_error("GPU migration construction is unavailable in this build");
 #endif
@@ -17508,12 +17563,7 @@ StatusDiagnosis farming_status_diagnosis(std::string const& state, std::string c
     }
     else if (state == "complete" && owner.checked && (owner.status == "stopped" || owner.status == "not-recorded"))
     {
-        if (reason == "total-member-limit") result.condition = "Member limit reached.";
-        else if (reason == "group-limit") result.condition = "Group limit reached.";
-        else if (reason == "capacity") result.condition = "Capacity reached.";
-        else if (reason == "metadata-capacity") result.condition = "Metadata limit reached.";
-        else if (reason == "farming-limit") result.condition = "Farming grant used.";
-        else result.condition = "All assigned groups published.";
+        result.condition = completion_message(reason);
         result.next = "No action needed for this destination.";
     }
     else if (owner.checked)
@@ -20469,7 +20519,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto const& lane = farm->lanes[i];
         if (lane.ordinal + 1 >= lane.group_count() || !lane.outputs[size_t(lane.ordinal + 1)].pending) continue;
         auto next = std::make_unique<GroupSuccessor>(group_output_path(paths[i].parent_path(), lane.outputs[lane.ordinal + 1]),
-            farm->identity(*keys, i, lane.ordinal + 1), farm->file_maximum(i, lane.ordinal + 1), 0);
+            farm->identity(*keys, i, lane.ordinal + 1), farm->file_maximum(i, lane.ordinal + 1), 0, lane.ordinal + 1);
         next->owner = paths.size() + i; next->guard = lane.outputs[lane.ordinal + 1];
         next->recovery = group_grow::ExternalEngine::inspect(file_io::path_text(next->path), args.max_ram - metadata, path_bindings);
         next->metadata_bytes = sum(external_metadata(*next->recovery), sum(sizeof(GroupSuccessor),
@@ -21458,9 +21508,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         return delivery.measured_slots && !delivery.dated_prior && delivery.member_ns > 0 ? bytes / delivery.member_ns : 0.L;
     };
 #endif
-    auto assignment = [&](Destination const& d) -> ConstructionTarget
+    auto assignment = [&](Destination const& d, bool rollover = false) -> ConstructionTarget
     {
-        if (farm) return {farm->directory_path(d.owner), farm->lanes[d.owner].ordinal};
+        if (farm) return {farm->directory_path(d.owner), farm->lanes[d.owner].ordinal + rollover};
         return {d.path, {}};
     };
     auto admit_destination = [&](Destination& d)
@@ -23377,7 +23427,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             scratch_pool->cancel(owner); future.output_reserved = false;
             update_pool_memory();
         }
-        auto next = std::make_unique<GroupSuccessor>(path, *identity, maximum, room);
+        auto next = std::make_unique<GroupSuccessor>(path, *identity, maximum, room, assignment(d, true).ordinal);
         bool const admitted = prepare_successor(*next, args, *backend, *scratch_pool, owner, fixed, retained(),
             d.engine->staging_workers(available), target_gates[d.writer], nullptr, &histories,
             d.engine->demand_history, d.packing_released_bytes, cpu_scheduler, receive_task_bytes, path_bindings, receive_rate,
@@ -23968,7 +24018,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             uint64_t const reserved = sum(producer.fixed, hash_bytes);
             auto const receive_cap = std::min(cap, funded_members);
             auto const target = ram_rollover ? farm->path(d.owner, farm->lanes[d.owner].ordinal + 1, identity) : d.path;
-            std::string const progress = file_io::path_text(d.path) + ": prefetching pool member ";
+            std::string const progress = assignment(d, rollover).label() + ": prefetching pool member ";
             if (ram_rollover && controller_profile())
                 std::osyncstream(std::cerr) << "[grow-controller-timing] phase=ram_successor_grant owner=" << d.owner
                     << " group_id=" << group_tools::hex(identity.params.get_plot_group_id().span()) << " members=" << receive_cap
@@ -24007,7 +24057,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         uint16_t const first_batch = args.construction == "auto" || args.construction == "external" ?
             group_grow::construction_initial_batch(maximum, wanted) : 0;
         auto const generated = prefetch_group(prefetched, producer, identity, d.owner, cap, held,
-            file_io::path_text(d.path) + ": prefetching " + backend->mode + " member ", done, first_batch);
+            assignment(d, rollover).label() + ": prefetching " + backend->mode + " member ", done, first_batch);
         if (!generated)
         {
             if (farm)
@@ -24370,7 +24420,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         prefetched.capacity = d.batch_cap; prefetched.metadata_bytes = metadata;
         fixed = sum(fixed, extra);
         auto const generated = producer.fill(prefetched.members, first, wanted, held,
-            prefetched.hash.get(), nullptr, file_io::path_text(d.path) + ": prefetching " + backend->mode + " member ", done);
+            prefetched.hash.get(), nullptr, assignment(d).label() + ": prefetching " + backend->mode + " member ", done);
         if (prefetched.members.empty()) { fixed -= prefetched.metadata_bytes; prefetched.clear(); }
         d.metrics.generated_members = sum(d.metrics.generated_members, generated);
         d.prefetch_wait_reason = fill_wait_reason(producer.fill_stop);
@@ -24958,7 +25008,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 {
                     if (d.metrics.stop_reason.empty()) d.metrics.stop_reason = d.maximum == 65535 ? "format-limit" : "member-limit";
                     release(d);
-                    if (detailed_output(args)) std::cerr << d.path << ": finished " << d.metrics.members << " members, " << d.metrics.final_bytes << " bytes\n";
+                    if (detailed_output(args)) std::cerr << assignment(d).label() << ": finished " << d.metrics.members
+                        << (d.metrics.members == 1 ? " member, " : " members, ") << d.metrics.final_bytes << " bytes\n";
                     report_output(args, d.path, uint16_t(d.metrics.members), d.metrics.final_bytes);
                     stream_cohort.complete(d.owner, uint16_t(d.metrics.members), d.metrics.final_bytes,
                         execution_now(), active, d.metrics.stream_input_batches != 0);
@@ -25742,7 +25793,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     record_pool_receive(count);
                     auto* const pending = &task;
                     uint64_t const reserved = fixed;
-                    task.generating = group_grow::NotifiedFuture<Task::Generated>::launch(wake, [&, pending, first, other_held, bytes, reserved, generation_destinations, other_work, new_worker_trial]
+                    task.generating = group_grow::NotifiedFuture<Task::Generated>::launch(wake,
+                        [&, pending, first, other_held, bytes, reserved, generation_destinations, other_work, new_worker_trial,
+                         label = assignment(d).label()]
                     {
                         Producer producer{d.requested, nullptr, *backend, args, args.max_ram, reserved, reserved};
                         producer.defer_pool_history = true;
@@ -25754,7 +25807,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                                 producer.fill_pool_input(*pending->prepared_input, first, other_held, bytes, &pending->cancel_generation, acquire_io,
                                     other_work) :
                                 producer.fill_contributions(*pending->contribution_input, first,
-                                other_held, bytes, file_io::path_text(d.path) + ": generating compressed pool member ",
+                                other_held, bytes, label + ": generating compressed pool member ",
                                 &pending->cancel_generation, acquire_io, generation_destinations, other_work, new_worker_trial);
                             return Task::Generated{generated, producer.peak, producer.generation_peak,
                                 producer.pool_elapsed_ns, producer.fill_stop};
@@ -25804,7 +25857,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 auto* const pending = &task;
                 auto terminal_private = std::move(task.other_work.private_singleton);
                 task.generating = group_grow::NotifiedFuture<Task::Generated>::launch(wake,
-                    [&, pending, first, wanted, receive_held, reserved, generation_destinations, terminal_private = std::move(terminal_private)]() mutable
+                    [&, pending, first, wanted, receive_held, reserved, generation_destinations, label = assignment(d).label(),
+                     terminal_private = std::move(terminal_private)]() mutable
                 {
                     auto generation = pending->other_work;
                     generation.private_singleton = std::move(terminal_private);
@@ -25814,7 +25868,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     return retain_generation(pending->other_work.receipt, pending->tracked_members, [&]
                     {
                         auto const generated = producer.fill_pool(pending->members, first, wanted, receive_held,
-                            file_io::path_text(d.path) + ": generating pool member ", {}, &pending->cancel_generation,
+                            label + ": generating pool member ", {}, &pending->cancel_generation,
                             pending->hash.get(), generation_destinations, std::move(generation));
                         require(!pending->members.empty() && (!d.needs_resume || pending->members.size() == wanted),
                             "saved destination batch exceeds pool generation admission");
@@ -25847,7 +25901,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 if (task.prepared_input)
                 {
                     auto const generated = producer.fill_input(*task.prepared_input, first, other_held,
-                        file_io::path_text(d.path) + ": preparing bounded " + backend->mode + " member ", [&]
+                        assignment(d).label() + ": preparing bounded " + backend->mode + " member ", [&]
                         {
                             return std::any_of(destinations.begin(), destinations.end(), [](auto const& other)
                             { return other->ready.valid() && other->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready; });
@@ -25884,7 +25938,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
             task.members.reserve(wanted);
             require(task.members.capacity() <= d.batch_cap, "destination batch exceeds admitted metadata capacity");
             d.metrics.generated_members += producer.fill(task.members, first, wanted, other_held, task.hash.get(), &task.lease,
-                file_io::path_text(d.path) + ": generating " + backend->mode + " member ", [&]
+                assignment(d).label() + ": generating " + backend->mode + " member ", [&]
                 {
                     // A completed drive can release buffers and start its next
                     // phase between members. Recovery keeps the complete saved

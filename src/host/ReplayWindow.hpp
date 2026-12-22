@@ -471,7 +471,7 @@ public:
                             for (unsigned r = 0; r < cached; r += 2) third(edge, counts, r, std::min(cached, 2u));
                         });
                     gpu.end();
-                    total += drain(edge == 3 && source + cached == 4 && i + probes == 4, receive);
+                    total += drain(edge == 3 && source + cached == 4 && i + probes == 4, total, receive);
                 }
             }
         }
@@ -484,7 +484,7 @@ private:
     // Only the first table is retired. Keep the second for further
     // probes. The first holds both the merged band and rare wide deltas.
     // The last merge goes straight to the ordinary plot encoder.
-    uint64_t drain(bool last, pos2gpu::replay::Receive const& receive)
+    uint64_t drain(bool last, uint64_t previous, pos2gpu::replay::Receive const& receive)
     {
         gpu.begin("replay window sort");
         uint32_t counts[16];
@@ -517,7 +517,7 @@ private:
                 // The rows now live in the retired table. Release the
                 // delta buffer before starting the encoder's threads.
                 run = {};
-                receive(0, bin, rows);
+                receive(0, bin, rows, previous + total);
                 emitted += count;
             } else {
                 if (!run.words) run.words = std::make_shared_for_overwrite<uint32_t[]>(saved_rows);
