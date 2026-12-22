@@ -1442,6 +1442,17 @@ int main(int argc, char** argv)
         assert(capture(incompatible, &error).first == 2 && error.find("--tier auto") != std::string::npos);
         assert(capture({"batch", single_job.string(), "--config", config.string(), "--tier", "pool"}, &error).first == 2 &&
                error.find("--tier auto") != std::string::npos);
+        auto const calls = batch_calls;
+        assert(capture({"batch", single_job.string(), "--config", config.string(), "-j", "4", "--compute", "off",
+                        "--construction", "auto", "--offer-ram", "4G", "--offer-ram", "0G"}, &error).first == 2);
+        assert(error.find("Remove --construction, -j") != error.npos && error.find("--offer-ram") == error.npos);
+        assert(error.find("queued") == error.npos && batch_calls == calls);
+        auto wrong_workers = ordinary;
+        wrong_workers.insert(wrong_workers.end(), {"--workers", "3"});
+        assert(capture(wrong_workers, &error).first == 2 && error.find("Remove --workers") != error.npos);
+        assert(batch_calls == calls);
+        assert(capture({"batch", single_job.string(), "--config", config.string(), "--resume", "--no-quiet"}, &error).first == 0);
+        assert(error.find("1 plot queued") != error.npos);
         auto overridden = single;
         overridden.insert(overridden.end(), {"--group-members", "2", "--tier", "pool", "--tier", "auto", "--group-members", "1"});
         assert(capture(overridden).first == 0 && !last_entries.front().grouped);

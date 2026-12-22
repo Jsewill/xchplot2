@@ -1550,10 +1550,11 @@ bool group_value_option(std::string_view option)
 }
 
 // Automatic offers and explicit defaults must preserve single-member manifest semantics.
-bool requests_group_executor(std::vector<std::string> const& options)
+std::string group_executor_options(std::vector<std::string> const& options)
 {
     std::map<std::string_view, std::string_view> effective;
     for (size_t i = 0; i < options.size(); i += 2) effective[options[i]] = options[i + 1];
+    std::string names;
     for (auto const& [key, value] : effective) {
         if (key == "--compute" || key == "--compute-directory" || key == "--temp-dir" || key == "-t" ||
             (key == "--compute-local" && value == "on") || (key == "--offer-backend" && value == "auto")) continue;
@@ -1561,17 +1562,19 @@ bool requests_group_executor(std::vector<std::string> const& options)
         if ((key == "--offer-ram" || key == "--offer-vram") &&
             pos2gpu::parse_byte_size(std::string(value), bytes, false) && !bytes) continue;
         if ((key == "--offer-cpus" || key == "--offer-slots") && !value.empty() && value.find_first_not_of('0') == value.npos) continue;
-        return true;
+        if (!names.empty()) names += ", ";
+        names += key;
     }
-    return false;
+    return names;
 }
 
 void check_ordinary_job_options(std::string_view tier, std::vector<std::string> const& options)
 {
     if (tier == "pool")
         throw std::invalid_argument("--tier pool requires a grouped manifest. Use --tier auto for this single-member job");
-    if (requests_group_executor(options))
-        throw std::invalid_argument("group construction options require a grouped manifest. Omit those options to resume this job");
+    if (auto names = group_executor_options(options); !names.empty())
+        throw std::invalid_argument("This manifest contains single-member plots. Remove " + names +
+            " and the associated values. These options require a grouped manifest");
 }
 
 std::vector<std::string> group_arguments(std::vector<std::string> const& input)
@@ -2585,11 +2588,17 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 std::cerr << pos2gpu::og_plot_notice;
             if (std::any_of(entries.begin(), entries.end(), [](auto const& e) { return e.memo.size() == 32 + 48 + 32; }))
                 std::cerr << pos2gpu::plot_nft_notice;
-            if (!opts.quiet) {
-                std::cerr << "[batch] " << entries.size() << " plots queued\n";
-            }
 
             bool const grouped = std::any_of(entries.begin(), entries.end(), [](auto const& e) { return e.grouped; });
+            auto prepare_batch = [&] {
+                recovery.manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                if (grouped) recovery.track_groups(entries);
+                pos2gpu::locate_saved_plot_outputs(entries, opts);
+#endif
+                if (!opts.quiet)
+                    std::cerr << "[batch] " << entries.size() << (entries.size() == 1 ? " plot" : " plots") << " queued\n";
+            };
             pos2gpu::BatchResult res;
             if (grouped) {
                 if (!single_member_tuning.empty()) throw std::invalid_argument(single_member_tuning + " requires a single-member batch");
@@ -2598,19 +2607,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 auto grouped_options = pos2gpu::group_batch_options(opts, group_arguments(group_options));
                 grouped_options.command = "batch";
                 grouped_options.command_started = command_started;
-                recovery.manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
-                recovery.track_groups(entries);
-                pos2gpu::locate_saved_plot_outputs(entries, opts);
+                prepare_batch();
                 res = pos2gpu::run_group_batch(entries, opts, std::move(grouped_options));
 #endif
             } else {
                 if (compute_mode != "auto" && compute_mode != "off")
                     throw std::invalid_argument("--compute requires auto or off");
                 check_ordinary_job_options(opts.streaming_tier, group_options);
-                recovery.manifest = group_grow::file_io::absolute_path(group_grow::file_io::native_path(manifest));
-#ifdef XCHPLOT2_GROUP_COMMANDS
-                pos2gpu::locate_saved_plot_outputs(entries, opts);
-#endif
+                prepare_batch();
                 res = pos2gpu::run_batch(entries, opts);
             }
             if (!opts.quiet) print_run_summary("[batch]", res, opts.verbose, grouped, recovery.single_collection());
@@ -3402,7 +3406,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 if (!group_requested) check_ordinary_job_options(plot_streaming_tier, group_options);
             } else {
                 // The member count describes the output. Only new jobs choose an executor.
-                group_requested = group_members > 1 || plot_streaming_tier == "pool" || requests_group_executor(group_options);
+                group_requested = group_members > 1 || plot_streaming_tier == "pool" || !group_executor_options(group_options).empty();
 #ifdef XCHPLOT2_GROUP_COMMANDS
                 if (!group_requested && compute != "off") group_requested = enrolled();
 #endif
