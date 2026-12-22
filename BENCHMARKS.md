@@ -21,8 +21,8 @@ RTX 3070 that was also farming published a two-member group at
 
 **4 GiB of RAM and 640 MiB of plotting VRAM.** At these limits, the
 new planner cut the RTX 4090 average from **43.73 to 10.35 s/plot**
-over ten plots. Two passes let the GPU read each table in larger
-pieces. [Compare the two layouts](guides/measurements/gpus.md#when-two-passes-are-faster-than-one).
+over ten plots. With a smaller index the same GPU averaged **10.20 s/plot**
+at 544 MiB. [Compare the layouts and memory use](guides/measurements/gpus.md#when-two-passes-are-faster-than-one).
 
 **Sharing a GPU?** At a 384 MiB plotting VRAM limit and 8 GiB of host
 RAM, a shared RTX 4090 averaged **13.60 seconds per plot** over ten
@@ -32,9 +32,10 @@ needs additional memory. Compare the results with
 [8 GiB of RAM](guides/measurements/gpus.md#with-8-gib-of-host-ram)
 or [2.5 to 3 GiB of RAM](guides/measurements/gpus.md#with-less-than-4-gib-of-host-ram).
 
-**Only 1 GiB of RAM available for plotting?** With 3.25 GiB of
-plotting VRAM, the RTX 4090 averaged **5.73 s/plot** over ten plots
-using native CUDA. At 1 GiB of plotting VRAM, a single plot took
+**Only 1 GiB of RAM available for plotting?** On native CUDA, the
+RTX 4090 averaged **9.53 s/plot** with 3 GiB of plotting VRAM and
+**4.64 s/plot** with 3.25 GiB. Each average covers ten plots.
+At 1 GiB of plotting VRAM, a single plot took
 **7m 08s**. Leave room for the driver and the finished file.
 [Compare the low-memory runs](guides/measurements/gpus.md#december-22-plotting-with-1-gib-of-ram).
 

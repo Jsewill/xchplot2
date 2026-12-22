@@ -843,7 +843,7 @@ template<class Visit>
 uint64_t read_replay(replay::Generate const& generate, unsigned runs, unsigned width,
                      std::function<void()> const& check, Visit visit)
 {
-    if (!runs || runs > replay::sections || !width || replay::bands % width)
+    if (!runs || runs > replay::sections || !width || width > replay::bands)
         throw std::logic_error("invalid GPU replay traversal");
     unsigned next = 0;
     uint64_t total = 0;
@@ -853,8 +853,11 @@ uint64_t read_replay(replay::Generate const& generate, unsigned runs, unsigned w
         check_gpu_output();
         // A traversal emits one range of bands from every run. Each
         // run must have the same total when its next range is rebuilt.
-        auto const range = next / (width * runs);
-        if (run != next / width % runs || band != range * width + next % width || band >= replay::bands)
+        if (next >= runs * replay::bands) throw std::runtime_error("out-of-order GPU replay band");
+        auto const start = next / (width * runs) * width;
+        auto const size = replay::range_width(start, width);
+        auto const offset = next - start * runs;
+        if (run != offset / size || band != start + offset % size)
             throw std::runtime_error("out-of-order GPU replay band");
         ++next;
         if (!band) expected[run] = count;
@@ -928,8 +931,8 @@ uint64_t visit_replay(replay::Generate const& generate, replay::Plan const& plan
 {
     if (plan.ordered()) return visit_ordered(generate, check, consume);
     auto const runs = plan.runs_per_range();
-    if (!runs || !plan.width || replay::bands % plan.width) throw std::logic_error("invalid GPU replay traversal");
-    auto const allowance = replay::sections * replay::quarter_bytes / runs / plan.ranges();
+    if (!runs || !plan.width || plan.width > replay::bands) throw std::logic_error("invalid GPU replay traversal");
+    auto const allowance = replay::sections * replay::quarter_bytes * plan.width / runs / replay::bands;
     auto layout = cpu::Layout::low_memory(threads);
     auto const shift = 2 * layout.k - layout.bucket_bits;
     auto const bins_per_band = layout.buckets / replay::bands;

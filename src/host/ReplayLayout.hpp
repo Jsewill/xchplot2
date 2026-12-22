@@ -25,6 +25,9 @@ constexpr unsigned rows_per_run = page / 16;
 constexpr unsigned column = band / 2;
 constexpr size_t arena = 8 * size_t(column) * sizeof(uint32_t);
 constexpr std::array packings{Packing::whole, Packing::halves, Packing::fourths, Packing::eighths, Packing::sixteenths};
+// Narrowest width for each distinct number of ranges over 16 bands.
+// A short final range still rebuilds the same input tables.
+constexpr std::array range_widths{16u, 8u, 6u, 4u, 3u, 2u, 1u};
 constexpr size_t slot_bytes = 7 * rows_per_run;
 // Round each X band separately so its last probe can release it
 // without touching a peer. Never split a band between memory types.
@@ -224,22 +227,21 @@ static_assert(layout(4, 1, false, false).ram == pos2gpu::replay::window_host_byt
 static_assert(layout(1, 1, true, false).ram == pos2gpu::replay::window_host_bytes);
 }
 
-// Sliced probes prepare a prefix index for each sorted right input.
-// Whole bands and windowed passes use the full target directory.
-constexpr size_t replay_index_bytes(int strength, Packing packing)
+// The directory and radix scratch share the same allocation. Full bands
+// need twice the sort space of halves, even with a prefix directory.
+constexpr size_t replay_index_bytes(int strength, pos2gpu::replay::Plan const& plan)
 {
+    if (!plan.prefix_only) return index_bytes(strength, 0);
     // The fine directory grows by powers of two. Its end offsets and
     // coarse table rule out a full 8 MiB of entries in an 8 MiB budget.
     // Small sorts can use the same prefix depth with less radix scratch.
-    if (packing > Packing::whole)
-        return resident_index_prefix(strength) + (packing >= Packing::fourths ? match_index_budget / 2 : match_index_budget);
-    return index_bytes(strength, 0);
+    return resident_index_prefix(strength) + 2 * match_index_budget / std::min(4u, unsigned(plan.packing));
 }
 
 constexpr size_t peak(int strength, pos2gpu::replay::Plan plan)
 {
     Shape const shape(plan);
-    return shape.work_size + shape.counts_size + replay_index_bytes(strength, plan.packing) + sizeof(uint64_t)
+    return shape.work_size + shape.counts_size + replay_index_bytes(strength, plan) + sizeof(uint64_t)
         + plan.device_slots * shape.slot_size + (plan.windowed() ? (plan.stage_inputs ? window::plane : window::membership) : 0);
 }
 
@@ -311,16 +313,17 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
     auto consider = [&](auto const& plan) {
         if (!selected || input_bytes_per_row(plan) < input_bytes_per_row(selected)) selected = plan;
     };
-    auto fit = [&](Method method, unsigned ranges) {
+    auto fit = [&](Method method, unsigned width) {
         // The destination remains live through later traversals.
-        auto const available = ranges > 1 ? host : matching;
+        auto const available = width < pos2gpu::replay::bands ? host : matching;
         if (available < pos2gpu::replay::window_host_bytes) return;
-        for (auto packing : packings) {
+        auto attempt = [&](Packing packing, bool prefix_only) {
             pos2gpu::replay::Plan plan{0, stage_host, method, 0, packing};
-            plan.width = pos2gpu::replay::bands / ranges;
+            plan.prefix_only = prefix_only;
+            plan.width = width;
             Shape const shape(plan);
             auto const workspace = peak(strength, plan);
-            if (!vram_fits(free, workspace, margin)) continue;
+            if (!vram_fits(free, workspace, margin)) return false;
             auto const limit = shape.total_slots - (plan.sliced() ? 2 : 1) * shape.range_slots;
             auto const reserve = std::max(margin, cache_margin);
             auto const spare = vram_scratch_budget(free, workspace, reserve);
@@ -332,14 +335,14 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
             if (initial > available) {
                 count += unsigned((initial - available + shape.slot_size - 1) / shape.slot_size);
                 if (count < 16 * shape.x_slots) count = (count + shape.x_slots - 1) / shape.x_slots * shape.x_slots;
-                if (count > limit || !vram_fits(free, workspace + count * shape.slot_size, margin)) continue;
+                if (count > limit || !vram_fits(free, workspace + count * shape.slot_size, margin)) return false;
             }
             plan.device_slots = count;
             plan.ram = shape.host(count);
-            if (plan.ram > available) continue;
+            if (plan.ram > available) return false;
             if (plan.ram > host) {
                 plan.released_before_output = shape.releasable(plan);
-                if (plan.ram - host > plan.released_before_output) continue;
+                if (plan.ram - host > plan.released_before_output) return false;
             }
             // With three more columns we can double the T2/T3 right
             // input and halve the number of visits to the left side.
@@ -350,8 +353,13 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
                 if (!vram_fits(free, peak(strength, plan), margin)) plan.wide_probes = false;
             }
             consider(plan);
-            break;
-        }
+            return true;
+        };
+        // Keep the exact index when possible. Shrinking the directory
+        // first avoids an extra T1 scan and a second readback buffer.
+        if (attempt(Packing::whole, false)) return;
+        for (auto packing : packings)
+            if (attempt(packing, true)) return;
     };
     for (auto method : {Method::packed, Method::halves, Method::quarters}) {
         if (method == Method::quarters && host >= pos2gpu::replay::host_bytes && vram_fits(free, peak(strength), margin)) {
@@ -364,7 +372,7 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
             consider(plan);
             break;
         }
-        fit(method, 1);
+        fit(method, pos2gpu::replay::bands);
     }
     // Rebuilding tables can take minutes. Include it only if the
     // caller requested diskless replay and the writer can coexist
@@ -372,12 +380,14 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
     if (!allow_window || host < pos2gpu::replay::window_host_bytes) return selected;
     // Smaller output ranges save memory but repeat the early tables.
     // Compare their scans with rebuilding individual input sections.
-    for (auto ranges = 2u; ranges <= pos2gpu::replay::bands; ranges *= 2) fit(Method::quarters, ranges);
+    for (auto width : range_widths) {
+        if (width == pos2gpu::replay::bands) continue;
+        fit(Method::halves, width);
+        fit(Method::quarters, width);
+    }
     for (auto stage_inputs : {false, true}) {
         pos2gpu::replay::Plan best;
-        // Narrowest widths for each distinct number of passes over 16
-        // bands. A final partial window still rebuilds all its sources.
-        for (auto width : {16u, 8u, 6u, 4u, 3u, 2u, 1u}) {
+        for (auto width : range_widths) {
             for (auto cached : {4u, 2u, 1u}) {
                 auto plan = window::layout(width, cached, stage_inputs, stage_host);
                 if (!vram_fits(free, peak(strength, plan), margin)) continue;

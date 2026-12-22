@@ -188,15 +188,20 @@ It stores each band of X values on one side of that boundary. A band
 stays live until the last slice that needs it has finished. As each
 input retires, its storage becomes available for the next table.
 
-Smaller GPU workspaces sort a right band in two, four, eight or sixteen
-pieces. Each piece sees every corresponding left input, so a repeated
-key can cross a slice boundary without losing any matches. Splitting a
-band saves VRAM at the cost of reading the same left rows more often.
+The planner first tries to sort a whole right band with a full index.
+If the index is too large, it tries a smaller prefix index. The worker
+then checks the full keys within each prefix. This saves about 48 MiB
+of VRAM while keeping the same number of scans.
 
-Both builds use a smaller prefix index for these pieces. Once the
-planner has reserved space for the tables, it checks whether three more
-columns fit in the remaining VRAM. If they do, T2 and T3 can process
-twice as many right rows together and read the left rows half as often.
+If the whole band still won't fit, the worker sorts it in two, four,
+eight or sixteen pieces. Each piece uses a prefix index and sees every
+corresponding left input. A repeated key can cross a slice boundary
+without losing any matches. Splitting a band saves VRAM at the cost of
+reading the same left rows more often.
+
+Once the planner has reserved space for the tables, it checks whether
+three more columns fit in the remaining VRAM. If they do, T2 and T3 can
+process twice as many right rows together and read the left rows half as often.
 The final merge uses the CPU threads available to the worker and two
 ranges of RAM freed by the input tables. The writer can then compress
 each sorted band.
@@ -234,13 +239,16 @@ most 16 MiB for the merged rows. The writer can begin encoding without
 storing another complete run.
 
 If the tables fit but the saved rows would exceed the RAM limit, the
-worker can process eight, four, two or one of the 16 bands at a time.
-It repeats the four passes for each range. Eight bands at a time take
-eight passes per member. One band at a time takes 64. The worker checks
-the totals across all bands on each pass but copies only the fragments
-in the current range. It checks band order and the final row count
-before publication. The destination stays allocated across ranges, so
-the next pass must fit alongside it.
+worker can divide the 16 bands into ranges. It makes two or four passes
+per range. For example, when six bands fit, the worker takes six, six
+and four bands. With four passes per range that takes 12 passes per
+member. Limiting each range to four bands would take 16.
+
+The planner reserves RAM for the widest range. The worker checks totals
+across all bands on each pass but copies only the fragments in the current
+range. The writer checks band order, the length of the final range and the
+total row count before publication. The destination stays allocated across
+ranges, so the next pass must fit alongside it.
 
 The planner also counts the scans needed to reconstruct individual inputs
 in smaller windows. This lets it compare the two approaches without

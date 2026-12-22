@@ -225,8 +225,9 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
     auto const whole = (dir / entry.out_name).string();
     pos2gpu::write_plot_file_parallel(whole, rows, entry, 2);
     for (auto [method, width] : {std::pair{Method::packed, 16u}, {Method::halves, 16u},
-                                 {Method::quarters, 16u}, {Method::quarters, 8u},
-                                 {Method::quarters, 4u}, {Method::quarters, 2u},
+                                 {Method::halves, 8u}, {Method::halves, 6u}, {Method::halves, 3u},
+                                 {Method::quarters, 16u}, {Method::quarters, 8u}, {Method::quarters, 6u},
+                                 {Method::quarters, 4u}, {Method::quarters, 3u}, {Method::quarters, 2u},
                                  {Method::quarters, 1u}, {Method::windows, 16u}}) {
         pos2gpu::replay::Plan plan{0, false, method};
         plan.width = width;
@@ -236,7 +237,7 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
         auto traverse = [&](auto send) {
             for (unsigned start = 0; start < pos2gpu::replay::bands; start += width)
                 for (unsigned run = 0; run < runs; ++run)
-                    for (unsigned i = start; i < start + width; ++i) send(run, i);
+                    for (unsigned i = start; i < start + width && i < pos2gpu::replay::bands; ++i) send(run, i);
         };
         auto generate = [&](auto receive) {
             traverse([&](unsigned run, unsigned i) {
@@ -282,21 +283,27 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
         if (!a || !b || stages.generation <= 0 || (plan.ordered() ? stages.sort != 0 : stages.sort <= 0) ||
             !std::equal(It(a), It{}, It(b), It{})) return false;
 
-        // Range one has already been encoded. A changed count, a skipped
-        // run or cancellation in the next range must still abort publication.
-        if (width == 4) {
+        // Interrupt an interior range and a short final range. No
+        // malformed or interrupted stream may leave output behind.
+        if (width == 4 || width == 6) {
+            auto const target = width == 4 ? width : (plan.ranges() - 1) * width;
             auto const before = filenames(dir);
             entry.out_name = "interrupted.plot2";
-            for (std::string_view reason : {"inconsistent", "out-of-order", "interrupted"}) {
+            for (std::string_view reason : {"inconsistent", "out-of-order", "interrupted", "incomplete"}) {
                 auto interrupt = [&](auto receive) {
                     generate([&](unsigned run, unsigned band, auto values, uint64_t count) {
-                        if (!run && band == width) {
+                        if (reason == "incomplete" && run + 1 == runs && band + 1 == pos2gpu::replay::bands)
+                            return;
+                        if (!run && band == target) {
                             if (reason == "interrupted") throw pos2gpu::PlotInterrupted{};
                             if (reason == "inconsistent") ++count;
-                            else ++run;
+                            if (reason == "out-of-order" && width == 6) ++run;
                         }
                         receive(run, band, values, count);
                     });
+                    // At an exact boundary a stray band must be rejected
+                    // before computing an offset in an empty range.
+                    if (reason == "out-of-order" && width == 4) receive(0, 0, {}, 1);
                 };
                 try {
                     pos2gpu::write_replayed_plot_file((dir / entry.out_name).string(), entry,

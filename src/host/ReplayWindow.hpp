@@ -478,7 +478,7 @@ public:
     uint64_t match(unsigned start, Validate validate, pos2gpu::replay::Receive const& receive)
     {
         window_start = start;
-        window_width = std::min(buf.plan.width, max_width - start);
+        window_width = pos2gpu::replay::range_width(start, buf.plan.width);
         uint64_t total = 0;
         for (unsigned edge = 0; edge < 4; ++edge) {
             auto const cached = buf.plan.cached;

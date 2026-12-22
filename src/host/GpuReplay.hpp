@@ -2,6 +2,7 @@
 // Return sorted bands in ranges, visiting each contributing run in turn.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -18,6 +19,13 @@ constexpr uint64_t window_host_bytes = uint64_t{1} << 30;
 constexpr uint64_t quarter_bytes = uint64_t{274} << 20;
 constexpr unsigned sections = 4;
 constexpr unsigned bands = 16;
+
+// A traversal may end in a shorter range, e.g. six, six and four bands.
+constexpr unsigned range_width(unsigned start, unsigned width)
+{
+    return std::min(width, bands - start);
+}
+
 // A range visits each run in turn. The final argument is the size of
 // that run across all bands. Ordered plans emit one continuous run.
 using Receive = std::function<void(unsigned, unsigned, std::span<uint64_t const>, uint64_t)>;
@@ -42,6 +50,9 @@ struct Plan {
     // Only a consumer that waits for the first tile before allocating
     // its result can reuse this much of the matching grant.
     uint64_t released_before_output = 0;
+    // A whole band can still fit with a smaller directory before the
+    // sort itself needs splitting. Sliced sorts always use prefixes.
+    bool prefix_only = packing != Packing::whole;
 
     constexpr uint64_t extra_output_bytes(uint64_t bytes) const
     {
@@ -87,7 +98,8 @@ struct Plan {
                    (device_slices ? "-gpu-slices" + std::to_string(device_slices) : "");
         return (packed() ? "tiny-replay-packed-" : halves() ? "tiny-replay-halves-" : "tiny-replay-quarters-") +
                std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots) +
-               (wide_probes ? "-wide" : "") + (ranges() > 1 ? "-ranges" + std::to_string(ranges()) : "");
+               (prefix_only && !sliced() ? "-prefix" : "") + (wide_probes ? "-wide" : "") +
+               (ranges() > 1 ? "-ranges" + std::to_string(ranges()) : "");
     }
     constexpr uint64_t host_budget() const { return ram; }
     constexpr explicit operator bool() const { return method != Method::none; }

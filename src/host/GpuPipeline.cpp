@@ -684,7 +684,7 @@ struct ResidentDevice {
     }
     uint32_t* targets() const { return prefix_only ? nullptr : sort_storage(); }
 
-    // A sliced replay can reuse the radix workspace for the prefix
+    // A replay can reuse the radix workspace for the prefix
     // directory. The probes must use the same depth as preparation.
     template<class Params>
     size_t configure_index(Params& params) const
@@ -4904,7 +4904,7 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
     auto& q = ordered ? *ordered : worker;
     PipelinePhases phases{q, cfg.profile || plot_runtime_options().phase_timing};
     ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
-    gpu.prefix_only = plan.sliced();
+    gpu.prefix_only = plan.prefix_only;
     // Keep the same host-access boundary as ordinary Tiny. Replay kernels
     // only use device pointers, so staging requires no extra device run.
     if (plan.stage_host) {

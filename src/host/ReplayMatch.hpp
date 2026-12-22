@@ -46,7 +46,7 @@ struct Buffers {
 
     template<class Allocate>
     Buffers(int strength, pos2gpu::replay::Plan layout, Allocate allocate)
-        : index_size(replay_index_bytes(strength, layout.packing)), plan(layout)
+        : index_size(replay_index_bytes(strength, layout)), plan(layout)
     {
         Shape const shape(plan);
         allocate(counter, sizeof(uint64_t), "d_counter");
@@ -133,7 +133,8 @@ struct Slots : SlotMap {
         auto const first = plan.device_slots;
         auto const count = ranges * shape.range_slots;
         std::fill_n(used.begin() + first, count, true);
-        for (auto& bin : std::span(result.at).subspan(start, shape.width)) {
+        auto const width = pos2gpu::replay::range_width(start, shape.width);
+        for (auto& bin : std::span(result.at).subspan(start, width)) {
             for (unsigned i = 0; i < shape.fragment_runs; ++i) {
                 auto& slot = bin[i].first;
                 bool const in_readback = slot >= first && slot < first + count;
@@ -426,7 +427,7 @@ class Pass {
             // A prefix directory describes the sorted right input. Build it
             // once per piece, before set_offsets supplies each left range.
             // Exact directories are built by the first probe itself.
-            if (nr && buf.plan.sliced()) {
+            if (nr && buf.plan.prefix_only) {
                 if (stage == 1) gpu.prepare_first(right_meta, nr);
                 else gpu.prepare(sorted, nr);
             }
@@ -556,7 +557,8 @@ public:
         // A later range recomputes the same tables. Only sort and
         // transfer the bands the writer can keep from this traversal.
         auto const run = pass % buf.plan.runs_per_range();
-        for (unsigned bin = first_band; bin < first_band + shape.width; ++bin) {
+        auto const size = pos2gpu::replay::range_width(first_band, shape.width);
+        for (unsigned bin = first_band; bin < first_band + size; ++bin) {
             check();
             uint32_t n = 0;
             uint64_t ends[1 + unsigned(packings.back())]{};
@@ -595,7 +597,7 @@ void generate(Device& gpu, Buffers const& buffers, pos2gpu::replay::Receive cons
     Tables first{};
     uint64_t total = 0;
     auto const runs = buffers.plan.runs_per_range();
-    if (!runs || !buffers.plan.width || pos2gpu::replay::bands % buffers.plan.width)
+    if (!runs || !buffers.plan.width || buffers.plan.width > pos2gpu::replay::bands)
         throw std::logic_error("invalid GPU replay traversal");
     for (unsigned pass = 0; pass < buffers.plan.pass_count(); ++pass) {
         storage.start_pass();

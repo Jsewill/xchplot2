@@ -149,11 +149,15 @@ Check each worker's `pipeline` to see what actually ran. An empty field
 means the worker did not record a pipeline. For [Tiny replay](development/gpu-memory.md#tiny-replay),
 `tiny-replay-packed` builds the tables once. Each output range needs
 two passes with `tiny-replay-halves` or four with `tiny-replay-quarters`.
-For example, `tiny-replay-quarters` with the suffix `-ranges2` takes
-eight passes for one plot. `tiny-replay-window` rebuilds smaller parts
-of the tables. A suffix such as `-gpu-slices14` means the GPU held
-14 slices of the input cache to save host RAM. Use `-v` to
-see the pass count. Compare seconds per plot at the same settings.
+For example, the suffix `-ranges2` means four passes for one plot
+with `tiny-replay-halves` and eight with `tiny-replay-quarters`.
+A `-prefix` label means the GPU saved VRAM by using a smaller index
+so it could still sort each band in one piece.
+
+`tiny-replay-window` rebuilds smaller parts of the tables. A suffix
+such as `-gpu-slices14` means the GPU held 14 slices of the input
+cache to save host RAM. Use `-v` to see the pass count.
+Compare seconds per plot at the same settings.
 Two wide passes can finish sooner than a single pass that has to
 process the input in many small pieces.
 

@@ -142,7 +142,7 @@ int main()
                        "a faster writer cannot speed up a generation-bound GPU") && all_ok;
         for (auto pipeline : {"tiny-replay", "tiny-replay-window-4x1", "tiny-replay-packed-1-148",
                               "tiny-replay-halves-2-0-wide", "tiny-replay-quarters-4-0",
-                              "tiny-replay-quarters-1-1052-ranges2"}) {
+                              "tiny-replay-quarters-1-1052-ranges2", "tiny-replay-quarters-1-990-prefix-ranges3"}) {
             single.pipeline = pipeline;
             auto const serial = pos2gpu::compute_bench_stats({single}, 1);
             all_ok = check(serial.workers[0].service_floor == 3 && serial.model.baseline == 3 &&

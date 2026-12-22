@@ -33,6 +33,22 @@ byte and passed full proof checks. These short runs show where a change
 of layout helps. For sustained throughput on your drives, compare
 [time to publish a plot group](#time-to-publish-a-plot-group).
 
+### Two-member groups on the RTX 4090
+
+With a 6.5 GiB host limit, both builds could generate each member in
+one pass. These are the times `fill` reported through publication of
+one k28 strength-2 group, including assembly.
+
+| Build | Plotting VRAM limit | Time to publish | Seconds per member | Peak process RAM |
+|---|---:|---:|---:|---:|
+| Native CUDA | 544 MiB | 17.69 s | 8.84 | 4,324 MiB |
+| SYCL on NVIDIA | 416 MiB | 19.44 s | 9.72 | 4,402 MiB |
+
+Both jobs used Tiny, four CPU threads and a RAM drive. Sampled GPU
+memory reached 668 MiB including the runtime. Both files matched the
+CPU reference and passed full proof checks. A larger group or a slower
+destination can change the rate.
+
 ## December 22 plotting with limited VRAM
 
 ### When two passes are faster than one
@@ -63,6 +79,25 @@ layout and updated writer. Peak process RAM fell from 4,023 to
 limits, with four logical CPUs available. Both files matched the CPU
 reference and passed full proof checks over 32 trials.
 
+### When a smaller index avoids splitting a band
+
+At a 4 GiB RAM limit, the planner could keep a whole input band on the
+GPU by [indexing key prefixes](../development/gpu-memory.md#one-pass-with-extra-host-ram).
+This avoided a second scan of the left input. Both layouts took two
+passes per plot.
+
+| RTX 4090 build | Plotting VRAM limit | Split bands | Whole bands with prefix index |
+|---|---:|---:|---:|
+| Native CUDA | 544 MiB | 11.71 s/plot | 10.20 s/plot |
+| SYCL on NVIDIA | 416 MiB | 12.17 s/plot | 11.35 s/plot |
+
+Each cell averages ten k28 strength-2 plots written to RAM after one
+warmup. Compare within a row. The builds reserve different VRAM buffers.
+In both cases the whole-band sort used more of the available budget.
+Sampled process VRAM rose from 628 to 668 MiB including runtime overhead.
+Separate plots from each updated build matched the CPU reference and
+passed full proof checks.
+
 ### With less than 4 GiB of host RAM
 
 If the plotter reports dozens of passes, try raising one limit at a
@@ -72,15 +107,38 @@ the time. At 384 MiB, another 512 MiB of **host RAM** helped even more.
 | GPU | RAM limit | Plotting VRAM limit | Passes | Seconds for one plot | Peak process RAM |
 |---|---:|---:|---:|---:|---:|
 | RTX 4090 | 2.5 GiB | 384 MiB | 64 | 447.33 | 2,490 MiB |
-| RTX 4090 | 2.5 GiB | 512 MiB | 32 | 182.63 | 2,459 MiB |
+| RTX 4090 | 2.5 GiB | 512 MiB | 24 | 175.27 | 2,456 MiB |
+| RTX 4090 | 2.75 GiB | 384 MiB | 12 | 90.84 | 2,737 MiB |
 | RTX 4090 | 3 GiB | 384 MiB | 8 | 62.13 | 2,838 MiB |
 | RTX 3070 | 3 GiB | 384 MiB | 8 | 142.18 | 2,835 MiB |
 
 These native CUDA development builds wrote one k28 strength-2 plot
-to RAM without warmup or group assembly. All four files matched the
+to RAM without warmup or group assembly. All five files matched the
 CPU reference and passed full proof checks. The 3070 was also farming.
 On the 4090 the 384 and 512 MiB plotting limits corresponded to 512
 and 646 MiB of sampled process VRAM, including the runtime.
+
+At 2.75 GiB of RAM the earlier build split the output into four equal
+ranges and took 121.06 seconds. Allowing a shorter final range saved
+four passes and about 30 seconds at the same limits.
+
+### With 1.5 GiB each of RAM and plotting VRAM
+
+The two builds took similar times on the same RTX 4090 even though
+the pass counts differed. CUDA cached some input rows on the GPU and
+rebuilt individual sections inside one pass. SYCL used six output
+ranges with four passes each.
+
+| Build | Passes | Seconds for one plot | Peak process RAM | Sampled process VRAM |
+|---|---:|---:|---:|---:|
+| Native CUDA | 1 | 79.02 | 1,367 MiB | 1,488 MiB |
+| SYCL on NVIDIA | 24 | 82.12 | 1,497 MiB | 1,786 MiB |
+
+Each build wrote one k28 strength-2 plot to RAM without warmup. Both
+files matched the CPU reference and passed full proof checks. In a
+separate native CUDA comparison, splitting the input cache between RAM
+and VRAM took 89.66 seconds, caching whole buffers took 123.93 seconds
+and rebuilding the tables by range took 152.06 seconds.
 
 ### With 8 GiB of host RAM
 
@@ -123,19 +181,31 @@ It cannot cap memory the driver and runtime allocate separately.
 
 ## December 22 plotting with 1 GiB of RAM
 
-If RAM is your limit, leave VRAM available for plotting. With a 1 GiB
-host limit and 3.25 GiB of plotting VRAM, both development builds
-could finish a k28 strength-2 plot in two passes on a shared RTX 4090.
+If you have 1 GiB of RAM for plotting, a little more VRAM can help.
+On a shared RTX 4090, raising the plotting limit from 3 GiB to 3.25 GiB
+halved the pass count. Both builds took about half as long per plot.
 
-| Build | Seconds per plot | Peak process RAM | Sampled process VRAM |
-|---|---:|---:|---:|
-| Native CUDA | 5.73 | 935 MiB | 3,462 MiB |
-| SYCL on NVIDIA | 6.93 | 985 MiB | 3,526 MiB |
+| Build | Plotting VRAM limit | Passes | Seconds per plot | Peak process RAM | Sampled process VRAM |
+|---|---:|---:|---:|---:|---:|
+| Native CUDA | 3 GiB | 4 | 9.53 | 959 MiB | 3,182 MiB |
+| Native CUDA | 3.25 GiB | 2 | 4.64 | 941 MiB | 3,456 MiB |
+| SYCL on NVIDIA | 3 GiB | 4 | 11.61 | 1,009 MiB | 3,246 MiB |
+| SYCL on NVIDIA | 3.25 GiB | 2 | 5.98 | 993 MiB | 3,520 MiB |
 
-Each run wrote ten measured files to RAM on Linux after one warmup.
-The times include writing each file. Group assembly is separate.
-The GPU readings include the runtime, which needs memory outside
-the plotting limit.
+Each run on Linux wrote ten measured k28 strength-2 plots
+to RAM after one warmup. The times include writing each file and exclude
+group assembly. The RAM drive needs room for the file in addition to
+the host limit. The GPU readings include driver and runtime memory.
+
+At 3 GiB, an earlier development build averaged 15.34 s/plot with
+eight passes on CUDA and 15.79 s/plot with two passes on SYCL. The
+updated planner picked four passes on both. It saved work by matching
+half a plot at a time and sorting each input band in one piece.
+
+At 3.25 GiB, earlier ten-plot runs already used two passes and averaged
+5.73 s/plot on CUDA and 6.93 s/plot on SYCL. Other work on the host
+varied between runs. To compare the limits on your GPU, run this
+command again with `--max-vram 3072MiB`.
 
 ```bash
 xchplot2 bench -d gpu0 -k 28 -s 2 -n 10 --warmup 1 --tier tiny --max-host-ram 1GiB --max-vram 3328MiB --no-auto-spill -o . -v
@@ -170,14 +240,14 @@ With 1 GiB of RAM, increasing the VRAM allowance from 1 GiB to
 | 1 GiB | 3 | 428.15 | 989 MiB | 1,008 MiB |
 | 1.25 GiB | 3 | 273.33 | 989 MiB | 1,236 MiB |
 | 1.5 GiB | 2 | 174.23 | 874 MiB | 1,480 MiB |
-| 2 GiB | 16 | 66.66 | 969 MiB | 2,186 MiB |
-| 2.25 GiB | 16 | 34.69 | 959 MiB | 2,380 MiB |
+| 2 GiB | 16 | 69.74 | 966 MiB | 2,186 MiB |
+| 2.25 GiB | 12 | 31.02 | 962 MiB | 2,428 MiB |
 | 2.5 GiB | 8 | 15.47 | 952 MiB | 2,586 MiB |
 
 These Linux development runs used native CUDA on a shared RTX 4090.
 Each row times one k28 strength-2 `batch` plot through publication,
-without warmup or group assembly. The 768 MiB and 2 GiB rows used
-experimental builds. The other rows used integrated builds. Each file matched
+without warmup or group assembly. The 768 MiB row used an experimental
+build. The other rows used integrated builds. Each file matched
 the same CPU reference byte for byte and passed `verify --full --trials 100`.
 The RAM drive needed an additional 0.934 GiB for the final file.
 The runs used no scratch files or swap. Other builds ran concurrently.
@@ -190,15 +260,10 @@ also includes other applications.
 **Fewer passes can take longer.** At the 2 GiB plotting limit, an
 earlier layout used two passes but rebuilt individual inputs many times.
 It took 107.20 seconds and used 1,934 MiB of sampled GPU memory. The
-16-pass layout used 252 MiB more GPU memory and finished 40.54 seconds
-sooner. With the limits reversed, 2 GiB of RAM and 1 GiB of plotting
+16-pass layout used 252 MiB more GPU memory and took 66.66 seconds in
+the paired test and 69.74 seconds in the integrated build.
+With the limits reversed, 2 GiB of RAM and 1 GiB of plotting
 VRAM, caching inputs was faster at 87.15 seconds versus 155.31.
-
-At **1.5 GiB each of RAM and plotting VRAM**, splitting the input
-cache between RAM and the GPU let the plotter finish in one pass.
-It took 89.66 seconds versus 123.93 seconds with whole input buffers
-and 152.06 seconds rebuilding the tables by range. These comparison
-runs also matched the CPU file and passed full proof checks.
 
 A separate strength-3 plot took **23.66 seconds** at 2.5 GiB of
 plotting VRAM. It matched its CPU reference and passed the same full

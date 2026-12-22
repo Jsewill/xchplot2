@@ -386,13 +386,17 @@ void check_gpu_replay()
     auto const few = windowed(budget, 3328ULL << 20);
     assert(few.halves() && few.pass_count() == 2 && !few.rebuilds());
     assert(few.host_budget() == budget && layout::Shape(few).saved_bytes() == 2 * pos2gpu::replay::quarter_bytes);
-    for (auto [vram, ranges] : {std::pair{2560u, 2u}, {2304u, 4u}}) {
+    auto const split_pair = windowed(budget, 3072ULL << 20);
+    assert(split_pair.halves() && split_pair.width == 8 && split_pair.pass_count() == 4);
+    assert(layout::Shape(split_pair).saved_bytes() == pos2gpu::replay::quarter_bytes);
+    for (auto [vram, ranges] : {std::pair{2560u, 2u}, {2304u, direct_cuda ? 3u : 4u}}) {
         auto const bytes = uint64_t(vram) << 20;
         auto const part = windowed(budget, bytes);
         assert(part.method == layout::Method::quarters && part.ranges() == ranges && part.rebuilds());
         assert(part.pass_count() == 4 * ranges && part.runs_per_range() == 4);
         assert(part.host_budget() == budget && layout::peak(2, part) + margin <= bytes);
-        assert(layout::Shape(part).saved_bytes() * ranges == 3 * pos2gpu::replay::quarter_bytes);
+        assert(layout::Shape(part).saved_bytes() * pos2gpu::replay::bands ==
+               3 * pos2gpu::replay::quarter_bytes * part.width);
         assert(part.pipeline().ends_with("-ranges" + std::to_string(ranges)));
         assert(!layout::prefer(28, 2, {}, budget, bytes, margin, 1, no));
         assert(!part.released_before_output);
@@ -424,9 +428,9 @@ void check_gpu_replay()
         return layout::prefer(28, 2, {}, host, free, buffer, 0, no, true);
     };
     // One byte short of the standard layout, either keep fewer rows
-    // on the GPU or narrow the sort to preserve the runtime allowance.
+    // on the GPU or shrink the index to preserve the runtime allowance.
     auto const smaller = staged(room - 1, margin);
-    assert(smaller && (smaller.device_slots < layout::min_device_slots || smaller.sliced()));
+    assert(smaller && (smaller.device_slots < layout::min_device_slots || smaller.prefix_only));
     assert(layout::peak(2, smaller) + margin < room && smaller.host_budget() <= host);
     assert(staged(room - 1, margin / 2).device_slots == layout::min_device_slots);
     assert(staged(room + layout::slot_bytes - 1, margin).device_slots == layout::min_device_slots);
@@ -472,6 +476,22 @@ void check_gpu_replay()
     assert(least.packed() && least.device_slots == 0);
     assert(floor <= (284ULL << 20) && !windowed(8 * budget, floor - 1));
     assert(windowed(8 * budget, 384ULL << 20).packing == Packing::fourths);
+    // Just below the exact directory threshold, keep a whole sort and
+    // shrink only its index. Split the sort only when that no longer fits.
+    pos2gpu::replay::Plan whole{0, false, layout::Method::packed};
+    auto const exact_limit = layout::peak(2, whole) + margin;
+    whole.prefix_only = true;
+    auto const prefix_limit = layout::peak(2, whole) + margin;
+    auto const exact = windowed(8 * budget, exact_limit);
+    auto const prefix = windowed(8 * budget, prefix_limit);
+    auto const divided = windowed(8 * budget, prefix_limit - 1);
+    assert(!exact.sliced() && !exact.prefix_only && layout::peak(2, exact) + margin == exact_limit);
+    assert(!prefix.sliced() && prefix.prefix_only && layout::peak(2, prefix) + margin == prefix_limit);
+    assert(windowed(8 * budget, exact_limit - 1) == prefix);
+    assert(divided.sliced() && divided.prefix_only && layout::peak(2, divided) + margin < prefix_limit);
+    assert(prefix.pipeline() != exact.pipeline() && prefix.pipeline() != divided.pipeline());
+    assert(layout::input_bytes_per_row(prefix) < layout::input_bytes_per_row(divided));
+    assert(!tiny.prefix_only);
     for (auto packing : layout::packings) {
         if (packing == Packing::whole) continue;
         pos2gpu::replay::Plan wide{0, false, layout::Method::packed, 0, packing};
@@ -485,7 +505,8 @@ void check_gpu_replay()
         for (int strength = 2; strength <= 9; ++strength) {
             auto const buckets = 4u << strength;
             auto const bits = pos2gpu::match_index_bits(buckets, 28, pos2gpu::match_index_budget);
-            assert(pos2gpu::match_index_bytes(buckets, bits) <= layout::replay_index_bytes(strength, packing));
+            assert(pos2gpu::match_index_bytes(buckets, bits) <= layout::replay_index_bytes(strength, fit));
+            assert(pos2gpu::match_index_bytes(buckets, bits) <= layout::replay_index_bytes(strength, prefix));
         }
     }
     auto const paired = windowed(least.host_budget() - 1, floor);
@@ -496,17 +517,20 @@ void check_gpu_replay()
     // sort still works if we save fewer bands per run. Normal jobs
     // must not pick up these expensive rebuilds by accident.
     assert(!layout::prefer(28, 2, {}, quarter.host_budget() - 1, floor, margin, 0, no));
-    for (auto ranges : {2u, 4u, 8u, 16u}) {
-        auto const ram = quarter.host_budget() - layout::Shape(quarter).saved_bytes() * (ranges - 1) / ranges;
+    for (auto width : {8u, 6u, 4u, 3u, 2u, 1u}) {
+        auto const bands = pos2gpu::replay::bands;
+        auto const ranges = (bands + width - 1) / width;
+        auto const ram = quarter.host_budget() - layout::Shape(quarter).saved_bytes() * (bands - width) / bands;
         auto const reduced = windowed(ram, floor);
         assert(reduced.method == layout::Method::quarters && reduced.packing == quarter.packing);
+        assert(reduced.width == width);
         assert(reduced.ranges() == ranges && reduced.host_budget() == ram);
         assert(reduced.pass_count() == 4 * ranges && !reduced.released_before_output);
         assert(layout::peak(2, reduced) + margin == floor);
         assert(reduced.rebuild_notice().find(std::to_string(4 * ranges) + " passes") != std::string::npos);
         auto const below = windowed(ram - 1, floor);
-        if (ranges == 16) assert(!below);
-        else assert(below.ranges() == ranges * 2);
+        if (width == 1) assert(!below);
+        else assert(below && below.ranges() > ranges);
     }
     // At this boundary a single pass would repeatedly scan each
     // input in many narrow pieces. Two wide passes read less.
