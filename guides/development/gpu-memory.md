@@ -169,8 +169,9 @@ rebuilds T1 and T2. Narrow slices can make the GPU scan the same
 input many times, so two wide passes can beat a single narrow one.
 The planner estimates bytes read per input row from the number of
 scans and the stored row widths. It prefers fewer passes on a tie.
-Only an explicit `--tier tiny` request allows the much slower
-windowed rebuilds for groups.
+The slower layouts rebuild the tables for each output range. To allow
+those layouts, use `--tier tiny` for grouped jobs or a numeric
+`--max-host-ram` with `--no-auto-spill` for `batch` and `bench`.
 
 Grouped jobs budget the producer and the destination separately.
 If the consumer waits for its first tile before allocating the result,
@@ -224,14 +225,25 @@ context. Finishing and releasing that queue lets the runtime reclaim
 submission memory between plots. The worker checks for asynchronous
 errors before handing the result to the writer.
 
-Each pass returns 16 sorted ranges. The host stores their differences
-in the [CPU replay format](cpu-memory.md). On the last pass the worker
-moves any live fragments out of the space needed for readback, then
-releases the unused end of the table before encoding the last run.
-The host merges the runs in bounded windows.
-The writer checks the order and range of incoming data before publication.
-The device allocation and the host-table lifetime are defined in
-[`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp).
+The GPU produces sorted rows in 16 bands. The host saves the earlier
+runs as differences in the [CPU replay format](cpu-memory.md). As the
+last run arrives, the CPU merges it directly with those saved rows,
+one tile at a time. Each tile contains complete chunks and needs at
+most 16 MiB for the merged rows. The writer can begin encoding without
+storing another complete run.
+
+If the tables fit but the saved rows would exceed the RAM limit, the
+worker can process eight or four bands at a time. It repeats the four
+passes for each range and transfers only the bands it needs. For
+example, two ranges take eight passes. The worker checks the order of
+the bands, the totals reported on each pass and the final row count
+before publication. The destination stays allocated across ranges, so
+the next pass must fit alongside it.
+
+With narrower probes, repeated scans can cost more than rebuilding
+individual inputs. The planner then uses smaller windows.
+[`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp) defines which
+tables must fit in memory at the same time.
 
 #### How smaller windows reduce both memory budgets
 

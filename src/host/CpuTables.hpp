@@ -1283,6 +1283,21 @@ auto with_hash_width(F&& produce)
 
 using SortedRun = std::vector<SortedBin>;
 
+// Each earlier run has reserved a prefix in the sorted tail. Merge
+// in place, then release the bin before the consumer receives a tile.
+inline void merge_saved(std::vector<SortedRun>& saved, unsigned bin, unsigned bits,
+                        std::span<uint64_t> values, size_t first, Work& work)
+{
+    for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+        auto& prior = (*it)[bin];
+        if (!prior.count) continue;
+        work.poll();
+        first -= prior.count;
+        prior.merge(uint64_t(bin) << bits, values.subspan(first));
+        prior = {};
+    }
+}
+
 } // namespace detail
 
 // Owns the final table until collect or visit consumes it. A visited window
@@ -1397,14 +1412,7 @@ private:
         size_t first = 0;
         for (auto const& run : saved_) first += run[bin].count;
         detail::sort_fragments(*rows_, bin, values.subspan(first), temp, bits, work);
-        for (auto it = saved_.rbegin(); it != saved_.rend(); ++it) {
-            auto& prior = (*it)[bin];
-            if (!prior.count) continue;
-            work.poll();
-            first -= prior.count;
-            prior.merge(uint64_t(bin) << bits, values.subspan(first));
-            prior = {};
-        }
+        detail::merge_saved(saved_, bin, bits, values, first, work);
     }
 
     size_t largest_window(unsigned bins) const

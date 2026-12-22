@@ -387,6 +387,11 @@ or **Tiny replay** and the number of passes. Each pass contributes to
 the same member. Group assembly can still need scratch space even when
 GPU generation uses none.
 
+Leave the tier on automatic for normal jobs. If a grouped job cannot
+fit a GPU worker, `--tier tiny` also lets that worker rebuild the
+tables for smaller parts of each member. This can take minutes per
+member. Try one group before committing to a full drive.
+
 **Short on VRAM but have more system RAM?** Give the plotting worker
 as much RAM as you can spare. With a 1 GiB VRAM allowance, try a
 4 GiB RAM limit first. A single pass can be much faster than
@@ -412,10 +417,13 @@ On a RAM drive, the output needs about 0.94 GiB of additional system RAM.
 xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 1GiB --max-vram 1GiB --no-auto-spill -o . -v
 ```
 
-Keep `--no-auto-spill` with the numeric host limit to opt in. Check for
+For `batch` and `bench`, keep `--no-auto-spill` with the numeric host
+limit to allow the slowest in-memory layouts. Check for
 `k28 Tiny replay` and `no spill` before starting a longer job. The plotter
-reports progress as it compresses each range. If you can spare 2 GiB
-of each, use the faster example above.
+reports progress as it compresses each range. All ranges contribute to
+one plot. If you can spare more VRAM, remove `--max-vram 1GiB` first.
+That can [cut repeated work](measurements/gpus.md#december-22-plotting-with-1-gib-of-ram)
+even when the host RAM limit stays at 1 GiB.
 
 **Packed k28 layouts.** At the lowest VRAM settings above, a single
 strength-2 worker with one output slot completed k28 plots with a **4 GiB

@@ -5,6 +5,7 @@
 #include "host/ReplayBand.hpp"
 #include "host/ResidentSizing.hpp"
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <stdexcept>
@@ -28,8 +29,6 @@ constexpr size_t slot_bytes = 7 * rows_per_run;
 // Round each X band separately so its last probe can release it
 // without touching a peer. Never split a band between memory types.
 constexpr unsigned xs_slots = (band * sizeof(uint32_t) + slot_bytes - 1) / slot_bytes;
-constexpr unsigned min_device_slots = 736;
-static_assert(16 * xs_slots <= min_device_slots);
 
 // The first right section is still needed for the last left probe.
 // Each of its 16 pages adds four pairs of right runs and four left
@@ -45,12 +44,12 @@ constexpr unsigned readback_slots = (band * sizeof(uint64_t) + slot_bytes - 1) /
 constexpr size_t replay_reserve = size_t{256} << 20;
 constexpr size_t full_overhead = replay_reserve + run_window_bytes;
 constexpr uint64_t cache_margin = uint64_t{416} << 20;
-// Packed replay starts the writer with its entire table still live.
-// Allow for the additional resident memory of SYCL-compiled kernels.
+// Compiled SYCL kernels remain resident across passes and plots.
+// Charge the same overhead during matching and output.
 #ifdef XCHPLOT2_NATIVE_CUDA
-constexpr size_t packed_overhead = full_overhead;
+constexpr size_t table_overhead = full_overhead;
 #else
-constexpr size_t packed_overhead = full_overhead + (size_t{64} << 20);
+constexpr size_t table_overhead = full_overhead + (size_t{64} << 20);
 #endif
 static_assert(table_slots + 4 * xs_slots <= slots);
 constexpr size_t counts_bytes = producers * 16 * sizeof(uint32_t);
@@ -58,10 +57,15 @@ constexpr size_t output_bytes = band / 4 * sizeof(uint64_t);
 constexpr unsigned quarter_range = (output_bytes + slot_bytes - 1) / slot_bytes;
 // Keep a complete readback range in RAM, even with the rest on the GPU.
 constexpr unsigned max_device_slots = slots - quarter_range;
+// The standard four-pass layout keeps at most half of T1 on the
+// host. Three saved runs and the runtime share that same grant.
+constexpr auto quarter_room = pos2gpu::replay::host_bytes - 3 * pos2gpu::replay::quarter_bytes - table_overhead;
+constexpr unsigned min_device_slots = slots - std::min(table_slots / 2, unsigned(quarter_room / slot_bytes));
+static_assert(16 * xs_slots <= min_device_slots);
 constexpr size_t host_table(unsigned device_slots) { return (slots - device_slots) * slot_bytes; }
 static_assert(host_table(max_device_slots) >= output_bytes);
-static_assert(host_table(min_device_slots) + 3 * pos2gpu::replay::quarter_bytes + full_overhead <= pos2gpu::replay::host_bytes);
-static_assert(output_bytes + 4 * pos2gpu::replay::quarter_bytes + full_overhead <= pos2gpu::replay::host_bytes);
+static_assert(host_table(min_device_slots) + 3 * pos2gpu::replay::quarter_bytes + table_overhead <= pos2gpu::replay::host_bytes);
+static_assert(output_bytes + 3 * pos2gpu::replay::quarter_bytes + table_overhead <= pos2gpu::replay::host_bytes);
 static_assert(slot_bytes % sizeof(uint64_t) == 0);
 
 // A smaller producer reduces both the radix buffers and the result
@@ -71,6 +75,8 @@ struct Shape {
     static constexpr unsigned max_runs = producers * (unsigned(packings.back()) / 2);
     unsigned runs, rows, page_rows, stride, x_slots, fragment_runs, range_slots, total_slots;
     size_t slot_size, counts_size, work_size;
+    bool sliced;
+    unsigned width = pos2gpu::replay::bands;
 
     explicit constexpr Shape(Packing packing = Packing::whole, bool wide_probes = false, Method method = Method::packed)
         : runs(producers * std::max(1u, unsigned(packing) / 2)),
@@ -86,36 +92,41 @@ struct Shape {
           total_slots(method == Method::halves ? 26 * runs :
                       method == Method::quarters ? slots * (runs / producers) : 36 * runs),
           slot_size(7 * rows), counts_size(runs * 16 * sizeof(uint32_t)),
-          work_size((packing == Packing::whole ? 8 : wide_probes ? 14 : 11) * stride * sizeof(uint32_t)) {}
+          work_size((packing == Packing::whole ? 8 : wide_probes ? 14 : 11) * stride * sizeof(uint32_t)),
+          sliced(packing > Packing::whole) {}
 
-    explicit constexpr Shape(pos2gpu::replay::Plan const& plan) : Shape(plan.packing, plan.wide_probes, plan.method) {}
-
-    constexpr uint64_t host(unsigned device_slots) const
+    explicit constexpr Shape(pos2gpu::replay::Plan const& plan) : Shape(plan.packing, plan.wide_probes, plan.method)
     {
-        if (fragment_runs < runs) {
-            // Only previous runs coexist with a full table. Release
-            // the tail before the writer stores the final run.
-            auto const previous = pos2gpu::replay::sections * (runs - fragment_runs) / runs;
-            return std::max<uint64_t>(pos2gpu::replay::host_bytes, (total_slots - device_slots) * slot_size +
-                                      previous * pos2gpu::replay::quarter_bytes + full_overhead);
-        }
-        return std::max<uint64_t>(pos2gpu::replay::window_host_bytes, (total_slots - device_slots) * slot_size + packed_overhead);
+        width = plan.width;
     }
 
     // Each T3 run has one slot per band. Keep space for all of those
     // fragments plus the contiguous readback ranges in host RAM.
-    constexpr unsigned readback_end(unsigned device_slots, bool sliced) const
+    constexpr unsigned readback_end(unsigned device_slots) const
     {
         return std::max(16 * x_slots, std::max(device_slots, 16 * fragment_runs) + (sliced ? 2 : 1) * range_slots);
     }
+
+    constexpr uint64_t saved_bytes() const
+    {
+        auto const previous = pos2gpu::replay::sections * (runs - fragment_runs) / runs;
+        return previous * pos2gpu::replay::quarter_bytes * width / pos2gpu::replay::bands;
+    }
+
+    constexpr uint64_t delivery(unsigned device_slots) const
+    {
+        return (readback_end(device_slots) - device_slots) * slot_size + saved_bytes() + table_overhead;
+    }
+
+    constexpr uint64_t host(unsigned device_slots) const
+    {
+        return std::max<uint64_t>(pos2gpu::replay::window_host_bytes,
+            (total_slots - device_slots) * slot_size + saved_bytes() + table_overhead);
+    }
+
     constexpr uint64_t releasable(pos2gpu::replay::Plan const& plan) const
     {
-        // With two or four runs, the producer returns its entire table
-        // before replay_buckets starts the merge. Reserve the same fixed
-        // merge grant even for a single-threaded consumer.
-        if (fragment_runs < runs) return plan.host_budget() - std::min(plan.host_budget(), pos2gpu::replay::host_bytes);
-        auto const keep = readback_end(plan.device_slots, plan.sliced());
-        return keep < total_slots ? (total_slots - keep) * slot_size : 0;
+        return plan.host_budget() - delivery(plan.device_slots);
     }
 };
 static_assert(Shape{}.work_size == arena && Shape{}.x_slots == xs_slots && Shape{}.range_slots == readback_slots);
@@ -244,15 +255,15 @@ struct ProbeLayout {
     }
 };
 
-// Compare the table input per row. Each right-hand row is read once.
+// Compare table input per row. Each right-hand row is read once per match.
 // Each step scans all rows of its left section, even when only a slice
 // of the right band fits. T1 and T2 repeat in every pass, while each
-// T3 section is matched just once over the entire member.
+// T3 section is matched once per output range.
 constexpr unsigned input_bytes_per_row(pos2gpu::replay::Plan const& plan)
 {
     auto const xs = 1 + ProbeLayout(1, plan.packing).steps();
     auto const pairs = 1 + ProbeLayout(2, plan.packing, plan.wide_probes).steps();
-    return plan.pass_count() * (4 * xs + 7 * pairs) + 14 * pairs;
+    return plan.pass_count() * (4 * xs + 7 * pairs) + plan.ranges() * 14 * pairs;
 }
 
 // A numeric host cap can permit disk spill. Prefer a single-pass
@@ -263,8 +274,8 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
                             uint64_t free, uint64_t margin, unsigned drain_slots, Fits ordinary,
                             bool stage_host = false, bool allow_window = false, uint64_t deferred = 0)
 {
-    // A lazy destination only coexists with readback or the merge.
-    // Its share is available while matching, never during delivery.
+    // A lazy destination can lend its share before the first readback.
+    // Later ranges must fit alongside the destination.
     auto const matching = host + std::min(deferred, UINT64_MAX - host);
     if (k != 28 || matching < pos2gpu::replay::window_host_bytes || host == UINT64_MAX || drain_slots > 1 ||
         (requested && *requested != StreamingTier::Tiny))
@@ -279,20 +290,16 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
     auto consider = [&](auto const& plan) {
         if (!selected || input_bytes_per_row(plan) < input_bytes_per_row(selected)) selected = plan;
     };
-    for (auto method : {Method::packed, Method::halves, Method::quarters}) {
-        if (method != Method::packed && host < pos2gpu::replay::host_bytes) break;
-        if (method == Method::quarters && vram_fits(free, peak(strength), margin)) {
-            pos2gpu::replay::Plan plan{min_device_slots, stage_host, Method::quarters};
-            if (stage_host) {
-                auto const reserve = std::max(margin, uint64_t{256} << 20);
-                auto const spare = vram_scratch_budget(free, peak(strength), reserve);
-                plan.device_slots += unsigned(std::min<uint64_t>(spare / slot_bytes, max_device_slots - min_device_slots));
-            }
-            consider(plan);
-            break;
-        }
+    auto fit = [&](Method method, unsigned ranges) {
+        // The destination remains live through later traversals.
+        auto const available = ranges > 1 ? host : matching;
+        if (available < pos2gpu::replay::window_host_bytes) return;
         for (auto packing : packings) {
+            // Rebuilding all of T1 and T2 per range loses to the
+            // source cache when each probe also needs many slices.
+            if (ranges > 1 && packing > Packing::halves) break;
             pos2gpu::replay::Plan plan{0, stage_host, method, 0, packing};
+            plan.width = pos2gpu::replay::bands / ranges;
             Shape const shape(plan);
             auto const workspace = peak(strength, plan);
             if (!vram_fits(free, workspace, margin)) continue;
@@ -304,14 +311,14 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
             // If host RAM is tighter, move only the extra bands we
             // need. Never spend the caller's requested VRAM margin.
             auto const initial = shape.host(count);
-            if (initial > matching) {
-                count += unsigned((initial - matching + shape.slot_size - 1) / shape.slot_size);
+            if (initial > available) {
+                count += unsigned((initial - available + shape.slot_size - 1) / shape.slot_size);
                 if (count < 16 * shape.x_slots) count = (count + shape.x_slots - 1) / shape.x_slots * shape.x_slots;
                 if (count > limit || !vram_fits(free, workspace + count * shape.slot_size, margin)) continue;
             }
             plan.device_slots = count;
             plan.ram = shape.host(count);
-            if (plan.ram > matching) continue;
+            if (plan.ram > available) continue;
             if (plan.ram > host) {
                 plan.released_before_output = shape.releasable(plan);
                 if (plan.ram - host > plan.released_before_output) continue;
@@ -327,12 +334,30 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
             consider(plan);
             break;
         }
+    };
+    for (auto method : {Method::packed, Method::halves, Method::quarters}) {
+        if (method == Method::quarters && host >= pos2gpu::replay::host_bytes && vram_fits(free, peak(strength), margin)) {
+            pos2gpu::replay::Plan plan{min_device_slots, stage_host, Method::quarters};
+            if (stage_host) {
+                auto const reserve = std::max(margin, uint64_t{256} << 20);
+                auto const spare = vram_scratch_budget(free, peak(strength), reserve);
+                plan.device_slots += unsigned(std::min<uint64_t>(spare / slot_bytes, max_device_slots - min_device_slots));
+            }
+            consider(plan);
+            break;
+        }
+        fit(method, 1);
     }
     if (selected) return selected;
 
     // This last resort can take minutes per member. Keep normal
     // spill and multi-worker choices unless diskless replay was requested.
     if (!allow_window) return {};
+    // Keep fewer final bands when all T1 and the selected T2 rows
+    // fit, but all three previous runs do not. Rebuild the tables
+    // for the remaining ranges before falling back to smaller windows.
+    for (auto ranges : {2u, 4u}) fit(Method::quarters, ranges);
+    if (selected) return selected;
     for (auto stage_inputs : {false, true}) {
         pos2gpu::replay::Plan best;
         // Narrowest widths for each distinct number of passes over 16

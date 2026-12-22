@@ -147,12 +147,13 @@ windows, worker labels, counts and interval spread.
 
 Check each worker's `pipeline` to see what actually ran. An empty field
 means the worker did not record a pipeline. For [Tiny replay](development/gpu-memory.md#tiny-replay),
-`tiny-replay-packed` builds the tables once. `tiny-replay-halves` and
-`tiny-replay-quarters` take two and four passes respectively.
-`tiny-replay-window` works on smaller output ranges. The numbers after
-each name distinguish memory layouts. Compare seconds per plot at the
-same settings. Two wide passes can finish sooner than a single pass
-that has to process the input in many small pieces.
+`tiny-replay-packed` builds the tables once. `tiny-replay-halves` takes
+two passes. `tiny-replay-quarters` takes four passes per output range,
+so a suffix of `-ranges2` means eight passes for one plot.
+`tiny-replay-window` rebuilds smaller parts of the tables. Use `-v` to
+see the pass count. Compare seconds per plot at the same settings.
+Two wide passes can finish sooner than a single pass that has to
+process the input in many small pieces.
 
 `workers_unmeasured` retains the human report's lower-bound warning.
 The second pass is labeled `tmpfs` on Linux,

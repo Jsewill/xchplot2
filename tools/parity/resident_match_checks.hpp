@@ -134,16 +134,17 @@ void check_group_replay()
     auto const owned = profiles(gib);
     assert(owned.size() == 1 && owned.front().replay == borrowed.front().replay);
 
-    // The first tile of a two-run member arrives only after both
-    // tables have gone. A worker and a direct builder must both leave
-    // the full merge allowance beside their retained result.
+    // A two-run member retires its table tail before the first tile.
+    // The worker and direct builder must still budget for the readback,
+    // saved run and runtime alongside the result.
     options = {};
     options.host_workspace_budget = runtime + 4 * gib;
     options.replay_output_bytes = gib;
     auto const pair = profiles(gib / 2);
     assert(pair.size() == 1 && pair.front().replay.halves());
     auto const& selected = pair.front().replay;
-    assert(selected.released_before_output == selected.host_budget() - pos2gpu::replay::host_bytes);
+    auto const delivery = pos2gpu::resident::replay::Shape(selected).delivery(selected.device_slots);
+    assert(selected.released_before_output == selected.host_budget() - delivery);
     assert(pair.front().tiled_host_bytes + selected.extra_output_bytes(gib) <= options.host_workspace_budget);
     options.host_workspace_budget -= gib;
     options.replay_output_bytes = 0;
@@ -152,6 +153,27 @@ void check_group_replay()
     options.reserved_output_bytes = 0;
     auto const simultaneous = profiles(gib / 2);
     assert(simultaneous.empty() || !simultaneous.front().replay.halves());
+
+    // In contrast, a second range rebuilds the tables alongside the
+    // first range's output. Never lend that space to the match again.
+    for (auto transfer : {ReplayTransfer::direct, ReplayTransfer::staged}) {
+        options = {};
+        options.replay_output_bytes = 0;
+        options.host_workspace_budget = runtime + gib;
+        auto const room = 5 * gib / 2;
+        assert(profiles(room, true, transfer).empty());
+        options.tier = "tiny";
+        auto const offers = profiles(room, true, transfer);
+        assert(offers.size() == 1);
+        auto const& plan = offers.front().replay;
+        assert(plan.ranges() == 2 && plan.pass_count() == 8 && !plan.released_before_output);
+        options.replay = plan;
+        options.reserved_output_bytes = gib;
+        assert(profiles(room, true, transfer).front().replay == plan);
+        --options.host_workspace_budget;
+        try { (void)profiles(room, true, transfer); assert(false); }
+        catch (pos2gpu::InsufficientVramError const&) {}
+    }
 }
 
 void check_vram_samples()
@@ -268,12 +290,13 @@ void check_gpu_replay()
     assert(!layout::prefer(28, 2, {}, host, room, margin, 0, minimal));
     assert(layout::prefer(28, 2, StreamingTier::Tiny, host, room, margin, 1, minimal));
     assert(!layout::prefer(28, 2, StreamingTier::Compact, host, room, margin, 0, no));
-    // Below the 2 GiB grant, a smaller worker produces complete
-    // output bands. Both boundaries include the same driver reserve.
+    // Both memory boundaries include the same driver reserve.
     constexpr auto budget = pos2gpu::replay::window_host_bytes;
     assert(!layout::prefer(28, 2, {}, budget, budget, margin, 0, no));
     assert(layout::prefer(28, 2, {}, host, room - 1, margin, 0, no));
-    assert(!layout::prefer(28, 2, {}, host - 1, room, margin, 0, no));
+    auto const slim = layout::prefer(28, 2, {}, host - 1, room, margin, 0, no);
+    assert(slim.method == layout::Method::quarters && slim.host_budget() < host);
+    assert(layout::peak(2, slim) + margin <= room);
     auto windowed = [&](uint64_t ram, uint64_t vram) {
         return layout::prefer(28, 2, {}, ram, vram, margin, 0, no, false, true);
     };
@@ -293,6 +316,8 @@ void check_gpu_replay()
     assert(windowed(budget, lower).stage_inputs);
     assert(!windowed(budget, lower - 1));
     auto const cached = windowed(host, budget);
+    // A fourth-sized sort could fit the same grant by rebuilding the
+    // whole table sixteen times. Keep the single cached traversal.
     assert(cached.windowed() && cached.cached == 2 && cached.width == 16);
     assert(layout::window::source_visits(cached) == 12);
     // The compressed bands make the same single-pass layout fit with
@@ -326,8 +351,25 @@ void check_gpu_replay()
     }
     assert(!windowed(budget - 1, room));
     assert(!windowed(host, room - 1).windowed());
-    assert(windowed(host - 1, room).windowed());
+    assert(windowed(host - 1, room) == slim);
+    assert(windowed(budget, room).windowed());
     assert(!windowed(host, room).windowed());
+    // Hold only earlier runs. The final run can merge directly into
+    // a tile even when all four runs would exceed the entire grant.
+    auto const few = windowed(budget, 3328ULL << 20);
+    assert(few.halves() && few.pass_count() == 2 && !few.rebuilds());
+    assert(few.host_budget() == budget && layout::Shape(few).saved_bytes() == 2 * pos2gpu::replay::quarter_bytes);
+    for (auto [vram, ranges] : {std::pair{2560u, 2u}, {2304u, 4u}}) {
+        auto const bytes = uint64_t(vram) << 20;
+        auto const part = windowed(budget, bytes);
+        assert(part.method == layout::Method::quarters && part.ranges() == ranges && part.rebuilds());
+        assert(part.pass_count() == 4 * ranges && part.runs_per_range() == 4);
+        assert(part.host_budget() == budget && layout::peak(2, part) + margin <= bytes);
+        assert(layout::Shape(part).saved_bytes() * ranges == 3 * pos2gpu::replay::quarter_bytes);
+        assert(part.pipeline().ends_with("-ranges" + std::to_string(ranges)));
+        assert(!layout::prefer(28, 2, {}, budget, bytes, margin, 1, no));
+        assert(!part.released_before_output);
+    }
     assert(!layout::prefer(28, 2, {}, budget, budget, margin, 0, minimal, false, true));
     assert(!layout::prefer(28, 2, StreamingTier::Plain, budget, budget, margin, 0, no, false, true));
     assert(!layout::prefer(28, 2, {}, budget, budget, margin, 2, no, false, true));
@@ -354,7 +396,11 @@ void check_gpu_replay()
     auto staged = [&](uint64_t free, uint64_t buffer) {
         return layout::prefer(28, 2, {}, host, free, buffer, 0, no, true);
     };
-    assert(staged(room - 1, margin).device_slots < layout::min_device_slots);
+    // One byte short of the standard layout, either keep fewer rows
+    // on the GPU or narrow the sort to preserve the runtime allowance.
+    auto const smaller = staged(room - 1, margin);
+    assert(smaller && (smaller.device_slots < layout::min_device_slots || smaller.sliced()));
+    assert(layout::peak(2, smaller) + margin < room && smaller.host_budget() <= host);
     assert(staged(room - 1, margin / 2).device_slots == layout::min_device_slots);
     assert(staged(room + layout::slot_bytes - 1, margin).device_slots == layout::min_device_slots);
     auto const extra = staged(room + layout::slot_bytes, margin);
@@ -446,13 +492,14 @@ void check_gpu_replay()
             assert(storage.fragment_runs * shape.rows * sizeof(uint64_t) <= storage.range_slots * storage.slot_size);
             auto const ranges = storage.range_slots * (sliced ? 2 : 1);
             for (unsigned n = 0; n + ranges <= storage.total_slots; ++n) {
-                auto const keep = storage.readback_end(n, sliced);
+                auto const keep = storage.readback_end(n);
                 assert(keep >= 16 * storage.x_slots && keep <= storage.total_slots);
                 assert(keep >= n + ranges && keep >= 16 * storage.fragment_runs + ranges);
-                if (!p.ordered()) {
-                    auto const saved = pos2gpu::replay::sections * pos2gpu::replay::quarter_bytes;
-                    assert((keep - n) * storage.slot_size + saved + layout::full_overhead <= storage.host(n));
-                }
+                // A second member may start with all the compiled
+                // kernels still resident while its tables are full.
+                auto const saved = storage.saved_bytes();
+                assert((storage.total_slots - n) * storage.slot_size + saved + layout::table_overhead <= storage.host(n));
+                assert(storage.delivery(n) <= storage.host(n));
             }
         }
         unsigned visits[4][layout::Shape::max_runs][4]{};

@@ -522,6 +522,7 @@ struct FragmentWindows {
     std::function<void(ConsumeWindow const&)> visit;
     uint64_t maximum;
     bool generating = false;
+    std::chrono::steady_clock::duration const* merge = nullptr;
 };
 
 static size_t write_plot_file(
@@ -643,8 +644,11 @@ static size_t write_plot_file(
         });
         if (first_chunk != num_chunks) throw std::runtime_error("incomplete plot fragment range");
         if (timing) {
-            auto& source = windows.generating ? generation : export_sort;
-            source = Clock::now() - before_windows - drains;
+            auto const source = Clock::now() - before_windows - drains;
+            if (windows.generating) {
+                if (windows.merge) export_sort = *windows.merge;
+                generation = source - export_sort;
+            } else export_sort = source;
         }
     }
     uint8_t const strength = uint8_t(entry.strength);
@@ -832,106 +836,152 @@ size_t write_cpu_plot_file(
 }
 
 namespace {
+constexpr unsigned replay_tiles = 256;
+constexpr size_t replay_tile_rows = 2 * (1 << 20);
+
 template<class Visit>
-uint64_t read_replay(replay::Generate const& generate, unsigned passes,
+uint64_t read_replay(replay::Generate const& generate, unsigned runs, unsigned width,
                      std::function<void()> const& check, Visit visit)
 {
+    if (!runs || runs > replay::sections || !width || replay::bands % width)
+        throw std::logic_error("invalid GPU replay traversal");
     unsigned next = 0;
-    uint64_t expected = 0, seen = 0, total = 0;
-    generate([&](unsigned pass, unsigned band, std::span<uint64_t const> values, uint64_t count) {
+    uint64_t total = 0;
+    std::array<uint64_t, replay::sections> expected{}, seen{};
+    generate([&](unsigned run, unsigned band, std::span<uint64_t const> values, uint64_t count) {
         if (check) check();
         check_gpu_output();
-        if (pass >= passes || band >= replay::bands || pass * replay::bands + band != next)
+        // A traversal emits one range of bands from every run. Each
+        // run must have the same total when its next range is rebuilt.
+        auto const range = next / (width * runs);
+        if (run != next / width % runs || band != range * width + next % width || band >= replay::bands)
             throw std::runtime_error("out-of-order GPU replay band");
         ++next;
-        if (!band) {
-            expected = count;
-            seen = 0;
-        }
-        if (!expected || expected != count || values.size() > expected - seen)
+        if (!band) expected[run] = count;
+        if (!count || expected[run] != count || values.size() > count - seen[run])
             throw std::runtime_error("inconsistent GPU replay fragment count");
-        seen += values.size();
-        if (band + 1 == replay::bands && seen != expected)
+        seen[run] += values.size();
+        if (band + 1 == replay::bands && seen[run] != count)
             throw std::runtime_error("incomplete GPU replay pass");
-        if (values.empty() ? passes == 1 : (values.front() >> 52) != band || (values.back() >> 52) != band ||
+        if (values.empty() ? runs == 1 : (values.front() >> 52) != band || (values.back() >> 52) != band ||
             !std::is_sorted(values.begin(), values.end()))
             throw std::runtime_error("invalid sorted GPU replay band");
         total += values.size();
-        visit(pass, band, values, count);
+        visit(run, band, values, count);
     });
     check_gpu_output();
-    if (next != passes * replay::bands) throw std::runtime_error("incomplete GPU replay output");
+    if (next != runs * replay::bands) throw std::runtime_error("incomplete GPU replay output");
     return total;
 }
 
 uint64_t visit_ordered(replay::Generate const& generate, std::function<void()> const& check,
                        replay::Consume const& consume)
 {
-    return read_replay(generate, 1, check, [&](unsigned, unsigned band, auto values, uint64_t total) {
+    return read_replay(generate, 1, replay::bands, check, [&](unsigned, unsigned band, auto values, uint64_t total) {
         // Each slice covers complete raw and group chunks. Bound the
         // encoder's live output while the matching tables are resident.
-        constexpr uint64_t step = uint64_t{1} << 48;
+        constexpr uint64_t step = (uint64_t{1} << 56) / replay_tiles;
         for (uint64_t end = (uint64_t(band) << 52) + step; !values.empty(); end += step) {
             auto const n = std::lower_bound(values.begin(), values.end(), end) - values.begin();
-            if (n > 2 * (1 << 20)) throw std::length_error("GPU replay exceeds the writer window");
+            if (size_t(n) > replay_tile_rows) throw std::length_error("GPU replay exceeds the writer window");
             if (n) consume(values.first(n), total);
             values = values.subspan(n);
         }
     });
 }
 
-cpu::FragmentBuckets replay_buckets(replay::Generate const& generate, unsigned passes, unsigned threads,
-                                    std::function<void()> const& check)
+void save_replay_band(cpu::Layout& layout, unsigned band, std::span<uint64_t const> values,
+                      cpu::detail::SortedRun& bins, uint64_t& retained, uint64_t allowance)
 {
-    if (passes != 2 && passes != replay::sections) throw std::logic_error("invalid GPU replay pass count");
-    constexpr auto saved_bytes = replay::sections * replay::quarter_bytes;
-    auto const run_bytes = saved_bytes / passes;
-    auto layout = cpu::Layout::low_memory(threads);
+    if (values.empty()) return;
     auto const shift = 2 * layout.k - layout.bucket_bits;
     auto const width = layout.buckets / replay::bands;
-    std::vector<cpu::detail::SortedRun> saved(passes, cpu::detail::SortedRun(layout.buckets));
-    uint64_t retained = 0;
-    read_replay(generate, passes, check, [&](unsigned pass, unsigned band, auto values, uint64_t) {
-        if (!band) retained = layout.buckets * sizeof(SortedBin);
-        if (values.empty()) return;
-        // Each band contains whole writer bins. Keep one allocation alive
-        // until the last of its bins has been consumed, as on CPU replay.
-        auto const align = layout.slab_bytes / sizeof(uint32_t);
-        auto const words = (values.size() + align - 1) / align * align;
-        retained += words * sizeof(uint32_t);
-        if (retained > run_bytes) throw std::length_error("GPU replay run exceeds its RAM allowance");
-        std::shared_ptr<uint32_t[]> region = cpu::table_rows<uint32_t>(words, layout.pages);
-        std::vector<uint64_t> escapes;
-        auto const* row = values.data();
-        for (unsigned i = band * width; i < (band + 1) * width; ++i) {
-            auto const* end = std::lower_bound(row, values.data() + values.size(), uint64_t(i + 1) << shift);
-            if (row == end) continue;
-            auto& bin = saved[pass][i];
-            bin.count = uint32_t(end - row);
-            bin.words = {region, region.get() + (row - values.data())};
-            if (escapes.size() < bin.count) escapes.resize(bin.count);
-            auto const n = bin.encode(uint64_t(i) << shift, {row, end}, escapes.data());
-            retained += n * sizeof(uint64_t);
-            if (retained > run_bytes) throw std::length_error("GPU replay deltas exceed their RAM allowance");
-            bin.wide.assign(escapes.begin(), escapes.begin() + n);
-            row = end;
+    // Each band contains whole writer bins. Keep one allocation alive
+    // until the last of its bins has been consumed, as on CPU replay.
+    auto const align = layout.slab_bytes / sizeof(uint32_t);
+    auto const words = (values.size() + align - 1) / align * align;
+    retained += words * sizeof(uint32_t);
+    if (retained > allowance) throw std::length_error("GPU replay run exceeds its RAM allowance");
+    std::shared_ptr<uint32_t[]> region = cpu::table_rows<uint32_t>(words, layout.pages);
+    std::vector<uint64_t> escapes;
+    auto const* row = values.data();
+    for (unsigned i = band * width; i < (band + 1) * width; ++i) {
+        auto const* end = std::lower_bound(row, values.data() + values.size(), uint64_t(i + 1) << shift);
+        if (row == end) continue;
+        auto& bin = bins[i];
+        bin.count = uint32_t(end - row);
+        bin.words = {region, region.get() + (row - values.data())};
+        if (escapes.size() < bin.count) escapes.resize(bin.count);
+        auto const n = bin.encode(uint64_t(i) << shift, {row, end}, escapes.data());
+        retained += n * sizeof(uint64_t);
+        if (retained > allowance) throw std::length_error("GPU replay deltas exceed their RAM allowance");
+        bin.wide.assign(escapes.begin(), escapes.begin() + n);
+        row = end;
+    }
+}
+
+using ReplayClock = std::chrono::steady_clock;
+
+uint64_t visit_replay(replay::Generate const& generate, replay::Plan const& plan, unsigned threads,
+                      std::function<void()> const& check, replay::Consume const& consume,
+                      ReplayClock::duration* sorting = nullptr)
+{
+    if (plan.ordered()) return visit_ordered(generate, check, consume);
+    auto const runs = plan.runs_per_range();
+    if (!runs || !plan.width || replay::bands % plan.width) throw std::logic_error("invalid GPU replay traversal");
+    auto const allowance = replay::sections * replay::quarter_bytes / runs / plan.ranges();
+    auto layout = cpu::Layout::low_memory(threads);
+    auto const shift = 2 * layout.k - layout.bucket_bits;
+    auto const bins_per_band = layout.buckets / replay::bands;
+    auto const bins = layout.buckets / replay_tiles;
+    std::vector<cpu::detail::SortedRun> saved(runs - 1, cpu::detail::SortedRun(layout.buckets));
+    cpu::detail::Work work(layout.lanes, check);
+    uint64_t retained = 0, previous = 0;
+    std::vector<size_t> ends(bins + 1), offsets(bins + 1);
+    std::unique_ptr<uint64_t[]> merged;
+    return read_replay(generate, runs, plan.width, check, [&](unsigned run, unsigned band, auto values, uint64_t count) {
+        if (!band && count > layout.bound - previous)
+            throw std::length_error("GPU replay exceeds the fragment limit");
+        if (run + 1 != runs) {
+            if (!band) previous += count;
+            if (band % plan.width == 0) retained = layout.buckets * sizeof(SortedBin);
+            save_replay_band(layout, band, values, saved[run], retained, allowance);
+            return;
+        }
+        // The last run supplies a sorted tail and the exact member
+        // size. Merge one complete chunk range at a time, including
+        // bins for which only the earlier runs supplied any rows.
+        if (!merged) merged = std::make_unique_for_overwrite<uint64_t[]>(replay_tile_rows);
+        for (unsigned base = band * bins_per_band; base < (band + 1) * bins_per_band; base += bins) {
+            auto const start = sorting ? ReplayClock::now() : ReplayClock::time_point{};
+            for (unsigned i = 0; i < bins; ++i) {
+                auto const end = uint64_t(base + i + 1) << shift;
+                ends[i + 1] = std::lower_bound(values.begin() + ends[i], values.end(), end) - values.begin();
+                offsets[i + 1] = offsets[i] + ends[i + 1] - ends[i];
+                for (auto const& prior : saved) offsets[i + 1] += prior[base + i].count;
+            }
+            if (offsets.back() > replay_tile_rows) throw std::length_error("GPU replay exceeds the writer window");
+            work.parallel(bins, [&](unsigned, size_t i) {
+                auto const n = ends[i + 1] - ends[i];
+                auto rows = std::span(merged.get() + offsets[i], offsets[i + 1] - offsets[i]);
+                auto const first = rows.size() - n;
+                if (n) std::copy_n(values.data() + ends[i], n, rows.data() + first);
+                cpu::detail::merge_saved(saved, unsigned(base + i), shift, rows, first, work);
+            });
+            if (sorting) *sorting += ReplayClock::now() - start;
+            if (offsets.back()) consume({merged.get(), offsets.back()}, previous + count);
+            values = values.subspan(ends.back());
         }
     });
-    constexpr auto budget = replay::host_bytes - saved_bytes - cpu::worker_overhead;
-    return cpu::FragmentBuckets(layout, std::make_unique<cpu::detail::Fragments>(layout), budget, std::move(saved));
 }
 
 } // namespace
 
 uint64_t replay::visit(Generate const& generate, Plan const& plan, std::function<void()> const& check, Consume const& consume)
 {
-    if (plan.ordered()) return visit_ordered(generate, check, consume);
     // The consumer owns the group codec team. Merge on the producing
     // thread so a waiting tile cannot be blocked by its own CPU lease.
-    auto buckets = replay_buckets(generate, plan.pass_count(), 1, check);
-    auto const total = buckets.size();
-    buckets.visit(buckets.window_bins(), check, [&](auto tile) { consume(tile, total); });
-    return total;
+    return visit_replay(generate, plan, 1, check, consume);
 }
 
 size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry, replay::Plan const& plan,
@@ -940,18 +990,14 @@ size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& e
 {
     validate_batch_entry(entry);
     if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
-    if (plan.ordered()) {
-        constexpr uint64_t maximum = (uint64_t{1} << 56) - 1;
-        auto visit = [&](ConsumeWindow const& consume) {
-            visit_ordered(generate, check, [&](auto tile, uint64_t) { consume(tile); });
-        };
-        return write_plot_file(filename, {}, {visit, maximum, true}, entry, threads, check, on_visible, stages);
-    }
-    using Clock = std::chrono::steady_clock;
-    auto const start = stages ? Clock::now() : Clock::time_point{};
-    auto buckets = replay_buckets(generate, plan.pass_count(), threads, check);
-    if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
-    return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
+    constexpr uint64_t maximum = (uint64_t{1} << 56) - 1;
+    ReplayClock::duration sorting{};
+    auto const measure = stages || plot_runtime_options().phase_timing;
+    auto visit = [&](ConsumeWindow const& consume) {
+        visit_replay(generate, plan, threads, check, [&](auto tile, uint64_t) { consume(tile); },
+                     measure ? &sorting : nullptr);
+    };
+    return write_plot_file(filename, {}, {visit, maximum, true, &sorting}, entry, threads, check, on_visible, stages);
 }
 
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full, VerifyDevices const& devices)

@@ -27,12 +27,13 @@ inline size_t plot(std::string const& filename, BatchEntry const& entry, BatchOp
     cfg.host_threads = lanes;
     cfg.profile = plot_runtime_options().phase_timing;
     return write_replayed_plot_file(filename, entry, plan, [&](Receive const& receive) {
-        if (!plan.windowed() || !opts.verbose || opts.quiet)
+        if (!plan.rebuilds() || !opts.verbose || opts.quiet)
             return generate(cfg, plan, receive, check_plot_cancelled);
-        generate(cfg, plan, [&](unsigned pass, unsigned band, auto rows, uint64_t total) {
-            receive(pass, band, rows, total);
-            if ((band + 1) % plan.width == 0 || band + 1 == bands)
-                std::fprintf(stderr, "[batch] k28 Tiny replay: compressed %u of %u output ranges\n", band + 1, bands);
+        generate(cfg, plan, [&](unsigned run, unsigned band, auto rows, uint64_t total) {
+            receive(run, band, rows, total);
+            if (run + 1 == plan.runs_per_range() && ((band + 1) % plan.width == 0 || band + 1 == bands))
+                std::fprintf(stderr, "[batch] k28 Tiny replay: compressed %u of %u output ranges\n",
+                             band / plan.width + 1, plan.ranges());
         }, check_plot_cancelled);
     }, lanes, check_plot_cancelled, opts.on_plot_visible, stages);
 }
@@ -46,7 +47,7 @@ BatchResult run(Watchdog& vram, Run&& produce, Plan plan, int strength, std::str
     if (verbose) std::fprintf(stderr, "%s k28 Tiny %s: %s, %llu MiB host RAM, %llu MiB VRAM including buffer, no spill\n",
         label.c_str(), plan.packed() ? "packed" : "replay", plan.pass_description().c_str(),
         (unsigned long long)((plan.host_budget() + 1048575) >> 20), (unsigned long long)((declared + 1048575) >> 20));
-    if (plan.windowed() && !opts.quiet)
+    if (plan.rebuilds() && !opts.quiet)
         std::fprintf(stderr, "%s Low-memory plotting rebuilds match tables for each output range. "
             "Allow extra time or increase the RAM or VRAM allowance to reduce repeated work.\n", label.c_str());
     auto result = produce(plan);

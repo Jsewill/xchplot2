@@ -31,11 +31,10 @@ single plot. Both used native CUDA development builds. The GPU runtime
 needs additional memory.
 [Compare the low-VRAM layouts](guides/measurements/gpus.md#december-22-plotting-with-limited-vram).
 
-**Only 1 GiB of RAM available for plotting?** Leave as much VRAM
-available as you can. A shared RTX 4090 took **2m 54s** with 1.5 GiB
-of plotting VRAM, **7m 20s** with 1 GiB and **24m 06s** with 768 MiB.
-These were individual native CUDA plots on development builds. The
-driver and the finished file need additional space.
+**Only 1 GiB of RAM available for plotting?** With 3.25 GiB of
+plotting VRAM, the RTX 4090 averaged **5.73 s/plot** over ten plots
+using native CUDA. At 1 GiB of plotting VRAM, a single plot took
+**7m 20s**. Leave room for the driver and the finished file.
 [Compare the low-memory runs](guides/measurements/gpus.md#december-22-plotting-with-1-gib-of-ram).
 
 ### December 21, 2026

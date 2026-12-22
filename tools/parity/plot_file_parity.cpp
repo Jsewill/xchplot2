@@ -35,6 +35,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -204,6 +205,13 @@ bool replay_merge()
     return rows == expected;
 }
 
+std::set<std::filesystem::path> filenames(std::filesystem::path const& dir)
+{
+    std::set<std::filesystem::path> names;
+    for (auto const& file : std::filesystem::directory_iterator(dir)) names.insert(file.path());
+    return names;
+}
+
 bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
 {
     // Small, encodable rows in each raw chunk exercise every boundary
@@ -216,27 +224,52 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
     entry.out_name = "whole.plot2";
     auto const whole = (dir / entry.out_name).string();
     pos2gpu::write_plot_file_parallel(whole, rows, entry, 2);
-    for (auto method : {Method::packed, Method::halves, Method::quarters, Method::windows}) {
-        pos2gpu::replay::Plan const plan{0, false, method};
-        auto const passes = plan.ordered() ? 1u : plan.pass_count();
+    for (auto [method, width] : {std::pair{Method::packed, 16u}, {Method::halves, 16u},
+                                 {Method::quarters, 16u}, {Method::quarters, 8u},
+                                 {Method::quarters, 4u}, {Method::windows, 16u}}) {
+        pos2gpu::replay::Plan plan{0, false, method};
+        plan.width = width;
+        auto const runs = plan.runs_per_range();
+        auto const rows_per_band = rows.size() / pos2gpu::replay::bands;
         std::vector<uint64_t> collected;
+        auto traverse = [&](auto send) {
+            for (unsigned start = 0; start < pos2gpu::replay::bands; start += width)
+                for (unsigned run = 0; run < runs; ++run)
+                    for (unsigned i = start; i < start + width; ++i) send(run, i);
+        };
         auto generate = [&](auto receive) {
-            auto const width = rows.size() / pos2gpu::replay::bands;
-            for (unsigned pass = 0; pass < passes; ++pass) {
-                for (unsigned i = 0; i < pos2gpu::replay::bands; ++i) {
-                    std::vector<uint64_t> band;
-                    for (auto j = i * width + pass; j < (i + 1) * width; j += passes) band.push_back(rows[j]);
-                    receive(pass, i, band, rows.size() / passes);
-                }
-            }
+            traverse([&](unsigned run, unsigned i) {
+                std::vector<uint64_t> band;
+                for (auto j = i * rows_per_band + run; j < (i + 1) * rows_per_band; j += runs)
+                    band.push_back(rows[j]);
+                receive(run, i, band, rows.size() / runs);
+            });
         };
         auto const total = pos2gpu::replay::visit(generate, plan, {}, [&](auto tile, uint64_t count) {
             if (count != rows.size()) throw std::runtime_error("wrong GPU replay member size");
             collected.insert(collected.end(), tile.begin(), tile.end());
         });
         if (total != rows.size() || collected != rows) {
-            std::cerr << "GPU replay tile mismatch at " << passes << " passes\n";
+            std::cerr << "GPU replay tile mismatch in " << plan.pipeline() << '\n';
             return false;
+        }
+
+        if (runs > 1) {
+            // The first tile needs the exact total, even when the
+            // last run contributes nothing to the first few bands.
+            auto sparse = [&](auto receive) {
+                traverse([&](unsigned run, unsigned band) {
+                    auto const count = run + 1 == runs ? rows.size() - rows_per_band * run : rows_per_band;
+                    auto const n = std::min(band, runs - 1) == run ? rows_per_band : 0;
+                    receive(run, band, std::span(rows).subspan(band * rows_per_band, n), count);
+                });
+            };
+            collected.clear();
+            pos2gpu::replay::visit(sparse, plan, {}, [&](auto tile, uint64_t count) {
+                if (count != rows.size()) throw std::runtime_error("wrong sparse GPU replay member size");
+                collected.insert(collected.end(), tile.begin(), tile.end());
+            });
+            if (collected != rows) return false;
         }
 
         entry.out_name = plan.pipeline() + ".plot2";
@@ -245,8 +278,35 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
         pos2gpu::write_replayed_plot_file(path, entry, plan, generate, 2, {}, {}, &stages);
         std::ifstream a(whole, std::ios::binary), b(path, std::ios::binary);
         using It = std::istreambuf_iterator<char>;
-        if (!a || !b || stages.generation <= 0 || (plan.ordered() && stages.sort != 0) ||
+        if (!a || !b || stages.generation <= 0 || (plan.ordered() ? stages.sort != 0 : stages.sort <= 0) ||
             !std::equal(It(a), It{}, It(b), It{})) return false;
+
+        // Range one has already been encoded. A changed count, a skipped
+        // run or cancellation in the next range must still abort publication.
+        if (width == 4) {
+            auto const before = filenames(dir);
+            entry.out_name = "interrupted.plot2";
+            for (std::string_view reason : {"inconsistent", "out-of-order", "interrupted"}) {
+                auto interrupt = [&](auto receive) {
+                    generate([&](unsigned run, unsigned band, auto values, uint64_t count) {
+                        if (!run && band == width) {
+                            if (reason == "interrupted") throw pos2gpu::PlotInterrupted{};
+                            if (reason == "inconsistent") ++count;
+                            else ++run;
+                        }
+                        receive(run, band, values, count);
+                    });
+                };
+                try {
+                    pos2gpu::write_replayed_plot_file((dir / entry.out_name).string(), entry,
+                                                      plan, interrupt, 2, {}, {}, nullptr);
+                    return false;
+                } catch (std::runtime_error const& e) {
+                    if (std::string_view(e.what()).find(reason) == std::string_view::npos || filenames(dir) != before)
+                        return false;
+                }
+            }
+        }
     }
     return true;
 }
@@ -406,12 +466,7 @@ bool file_safety(bool raw)
     namespace io = group_grow::file_io;
     io::Stat original{}, kept{};
     if (io::inspect_link(path, &original, io::FileUse::ordinary)) return false;
-    auto filenames = [&] {
-        std::set<std::filesystem::path> names;
-        for (auto const& file : std::filesystem::directory_iterator(dir)) names.insert(file.path());
-        return names;
-    };
-    auto const before = filenames();
+    auto const before = filenames(dir);
     auto cancel_replacement = [&] {
         for (auto const& file : std::filesystem::directory_iterator(dir))
             if (!before.contains(file.path()) && std::filesystem::is_regular_file(file.symlink_status()) &&
@@ -427,7 +482,7 @@ bool file_safety(bool raw)
             return false;
         } catch (pos2gpu::PlotInterrupted const&) {}
         if (io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
-        if (filenames() != before) return false;
+        if (filenames(dir) != before) return false;
     }
     std::ifstream in(victim);
     std::string sentinel; std::getline(in, sentinel);

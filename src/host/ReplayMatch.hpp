@@ -91,7 +91,7 @@ struct Slots : SlotMap {
     explicit Slots(Buffers const& buffers)
         : SlotMap(Shape(buffers.plan)), plan(buffers.plan),
           prefix_end(plan.packed() && !plan.released_before_output ? shape.total_slots :
-                     shape.readback_end(plan.device_slots, plan.sliced())),
+                     shape.readback_end(plan.device_slots)),
           host(allocate((prefix_end - plan.device_slots) * shape.slot_size, plan.stage_host)),
           tail(allocate((shape.total_slots - prefix_end) * shape.slot_size, plan.stage_host)),
           device(buffers.rows)
@@ -547,7 +547,11 @@ public:
         auto const parts = unsigned(buf.plan.packing);
         auto const chunk = runs / parts;
         auto* raw = reinterpret_cast<uint64_t*>(buf.work) + chunk * shape.rows;
-        for (unsigned bin = 0; bin < 16; ++bin) {
+        // A later range recomputes the same tables. Only sort and
+        // transfer the bands the writer can keep from this traversal.
+        auto const run = pass % buf.plan.runs_per_range();
+        auto const start = pass / buf.plan.runs_per_range() * buf.plan.width;
+        for (unsigned bin = start; bin < start + buf.plan.width; ++bin) {
             check();
             uint32_t n = 0;
             uint64_t ends[1 + unsigned(packings.back())]{};
@@ -571,7 +575,7 @@ public:
                 sorted = pos2gpu::detail::merge_fragment_tiles(output, other, {ends, parts + 1},
                                                                uint64_t(bin) << 52, 52, lanes);
             }
-            receive(pass, bin, {sorted, n}, t3);
+            receive(run, bin, {sorted, n}, t3);
         }
         gpu.end();
         return {t1, t2, t3};
@@ -585,17 +589,19 @@ void generate(Device& gpu, Buffers const& buffers, pos2gpu::replay::Receive cons
     Slots storage(buffers);
     Tables first{};
     uint64_t total = 0;
-    auto const passes = buffers.plan.pass_count();
-    for (unsigned pass = 0; pass < passes; ++pass) {
+    auto const runs = buffers.plan.runs_per_range();
+    if (!runs || !buffers.plan.width || pos2gpu::replay::bands % buffers.plan.width)
+        throw std::logic_error("invalid GPU replay traversal");
+    for (unsigned pass = 0; pass < buffers.plan.pass_count(); ++pass) {
         storage.start_pass();
-        auto const edge = pass * (pos2gpu::replay::sections / passes);
+        auto const edge = (pass % runs) * (pos2gpu::replay::sections / runs);
         auto const rows = Pass<Device>(gpu, buffers, storage, edge, check).run(pass, receive);
         if (!pass) {
             first = rows;
             validate(rows.first);
         } else if (first.first != rows.first || first.second != rows.second)
             throw std::runtime_error("inconsistent k28 replay table sizes");
-        total += rows.third;
+        if (pass < runs) total += rows.third;
     }
     if (total > capacity) throw Overflow("k28 replay exceeds the fragment limit");
 }
