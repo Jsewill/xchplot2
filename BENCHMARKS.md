@@ -34,7 +34,7 @@ needs additional memory.
 **Only 1 GiB of RAM available for plotting?** With 3.25 GiB of
 plotting VRAM, the RTX 4090 averaged **5.73 s/plot** over ten plots
 using native CUDA. At 1 GiB of plotting VRAM, a single plot took
-**7m 20s**. Leave room for the driver and the finished file.
+**7m 08s**. Leave room for the driver and the finished file.
 [Compare the low-memory runs](guides/measurements/gpus.md#december-22-plotting-with-1-gib-of-ram).
 
 ### December 21, 2026

@@ -143,14 +143,15 @@ passed `verify --full --trials 100`.
 ### With less plotting VRAM
 
 With 1 GiB of RAM, increasing the VRAM allowance from 1 GiB to
-1.5 GiB cut the time for one plot from **7m 20s to 2m 54s**.
+1.5 GiB cut the time for one plot from **7m 08s to 2m 54s**.
 
 | Plotting VRAM limit | Passes | Seconds per plot | Peak process RAM | Sampled process VRAM |
 |---:|---:|---:|---:|---:|
 | 768 MiB | 8 | 1,445.59 | 974 MiB | 766 MiB |
-| 1 GiB | 3 | 439.69 | 988 MiB | 1,008 MiB |
+| 1 GiB | 3 | 428.15 | 989 MiB | 1,008 MiB |
 | 1.25 GiB | 3 | 273.33 | 989 MiB | 1,236 MiB |
 | 1.5 GiB | 2 | 174.23 | 874 MiB | 1,480 MiB |
+| 2 GiB | 2 | 107.20 | 876 MiB | 1,934 MiB |
 | 2.25 GiB | 16 | 34.69 | 959 MiB | 2,380 MiB |
 | 2.5 GiB | 8 | 15.47 | 952 MiB | 2,586 MiB |
 
@@ -161,6 +162,11 @@ build. The other rows used integrated builds. Each file matched
 the same CPU reference byte for byte and passed `verify --full --trials 100`.
 The RAM drive needed an additional 0.934 GiB for the final file.
 The runs used no scratch files or swap. Other builds ran concurrently.
+The 1 GiB VRAM run had phase tracing off. In a paired test with the
+same limits, reusing rows between adjacent sections reduced the time
+from 454.06 to 428.15 seconds. Both processes peaked at 1,008 MiB of
+sampled GPU memory. The change in free memory across the entire GPU
+also includes other applications.
 
 Pass counts only compare similar layouts. With 2.25 GiB or more in
 this test, the GPU kept enough rows to avoid repeatedly rebuilding
@@ -179,7 +185,8 @@ reference and passed the same full proof check.
 Compared with the [previous day's tests](#trading-ram-for-vram),
 [compressing unfinished ranges](../development/gpu-memory.md#how-smaller-windows-reduce-both-memory-budgets)
 halved the number of passes at 768 MiB. The time fell from 46m 53s
-to 24m 06s. At 1 GiB of VRAM it fell from 8m 29s to 7m 20s.
+to 24m 06s. At 1 GiB of VRAM, compression and row reuse together
+reduced the time from 8m 29s to 7m 08s.
 
 ## December 21 Tiny replay
 

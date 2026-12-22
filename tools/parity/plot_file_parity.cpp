@@ -226,7 +226,8 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
     pos2gpu::write_plot_file_parallel(whole, rows, entry, 2);
     for (auto [method, width] : {std::pair{Method::packed, 16u}, {Method::halves, 16u},
                                  {Method::quarters, 16u}, {Method::quarters, 8u},
-                                 {Method::quarters, 4u}, {Method::windows, 16u}}) {
+                                 {Method::quarters, 4u}, {Method::quarters, 2u},
+                                 {Method::quarters, 1u}, {Method::windows, 16u}}) {
         pos2gpu::replay::Plan plan{0, false, method};
         plan.width = width;
         auto const runs = plan.runs_per_range();

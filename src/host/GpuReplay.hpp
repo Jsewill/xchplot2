@@ -71,6 +71,12 @@ struct Plan {
         else if (ranges() > 1) text += " across " + std::to_string(ranges()) + " ranges";
         return text;
     }
+    std::string rebuild_notice() const
+    {
+        auto text = std::string("Tiny replay rebuilds tables to fit the memory limits");
+        if (pass_count() > 1) text += " (" + std::to_string(pass_count()) + " passes per member)";
+        return text + ". This can take several minutes. Allow more RAM or VRAM to reduce repeated work.";
+    }
     std::string pipeline() const
     {
         // A repeated bench pass can be admitted with different available

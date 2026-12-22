@@ -2413,8 +2413,7 @@ struct Backend
         gpu_label += replay.packed() ? " (Tiny packed, " : " (Tiny replay, ";
         gpu_label += replay.pass_description() + ")";
         if (replay.rebuilds() && !args.quiet)
-            construction_notice(args, "Tiny replay rebuilds tables for each output range. "
-                "Allow extra time or raise the RAM or VRAM limit to reduce repeated work.");
+            construction_notice(args, replay.rebuild_notice());
     }
 #endif
 

@@ -171,11 +171,12 @@ constexpr size_t direct_overhead = replay_reserve;
 #endif
 constexpr unsigned max_width = pos2gpu::replay::bands;
 
-// A drain combines exactly four source pairs. Start with the most
-// recently built right source to reuse its retained half on the left.
-constexpr unsigned left_source(unsigned first, unsigned cached, unsigned visit)
+// Build the right sources in reverse order, then revisit the last
+// one first on the left. Walking backwards also lets each subsequent
+// source use the preceding left section as its right input.
+constexpr unsigned left_source(unsigned first, unsigned visit)
 {
-    return (first + cached - 1 + visit) % 4;
+    return (first + 4 - visit) % 4;
 }
 
 constexpr size_t table_bytes(pos2gpu::replay::Plan plan)
@@ -290,14 +291,12 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
     auto consider = [&](auto const& plan) {
         if (!selected || input_bytes_per_row(plan) < input_bytes_per_row(selected)) selected = plan;
     };
-    auto fit = [&](Method method, unsigned ranges) {
+    auto fit = [&](Method method, unsigned ranges, Packing narrowest = packings.back()) {
         // The destination remains live through later traversals.
         auto const available = ranges > 1 ? host : matching;
         if (available < pos2gpu::replay::window_host_bytes) return;
         for (auto packing : packings) {
-            // Rebuilding all of T1 and T2 per range loses to the
-            // source cache when each probe also needs many slices.
-            if (ranges > 1 && packing > Packing::halves) break;
+            if (packing > narrowest) break;
             pos2gpu::replay::Plan plan{0, stage_host, method, 0, packing};
             plan.width = pos2gpu::replay::bands / ranges;
             Shape const shape(plan);
@@ -356,7 +355,9 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
     // Keep fewer final bands when all T1 and the selected T2 rows
     // fit, but all three previous runs do not. Rebuild the tables
     // for the remaining ranges before falling back to smaller windows.
-    for (auto ranges : {2u, 4u}) fit(Method::quarters, ranges);
+    // On narrower probes the repeated scans cost more than caching
+    // individual sources. Prefer the cache if it fits.
+    for (auto ranges : {2u, 4u}) fit(Method::quarters, ranges, Packing::halves);
     if (selected) return selected;
     for (auto stage_inputs : {false, true}) {
         pos2gpu::replay::Plan best;
@@ -382,7 +383,11 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
         }
         if (best) return best;
     }
-    return {};
+    // Even a single cached source needs a full sort on the GPU.
+    // With less VRAM, trade more passes for smaller sorts and keep
+    // as little as one output band in RAM at a time.
+    for (auto ranges = 2u; ranges <= pos2gpu::replay::bands; ranges *= 2) fit(Method::quarters, ranges);
+    return selected;
 }
 
 struct Runs {

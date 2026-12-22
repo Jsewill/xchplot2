@@ -241,7 +241,10 @@ before publication. The destination stays allocated across ranges, so
 the next pass must fit alongside it.
 
 With narrower probes, repeated scans can cost more than rebuilding
-individual inputs. The planner then uses smaller windows.
+individual inputs. The planner then tries smaller windows. If the
+GPU cannot sort even one cached source, it tries smaller sorts and
+keeps as few as one of the 16 bands at a time. This last option takes
+64 passes per member. It has the same opt-in rules as smaller windows.
 [`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp) defines which
 tables must fit in memory at the same time.
 
@@ -263,6 +266,10 @@ the GPU. A wider window needs fewer passes. Caching more inputs reduces
 how often each pass rebuilds the left side. The planner compares source
 visits for the layouts that fit, including a transfer window on devices
 that require one.
+
+The worker visits neighboring sources in reverse order. The last part
+of one left input is then the first part of the next right input. It
+can reuse those rows without rebuilding them or keeping a larger cache.
 
 With less VRAM, three of the four bit planes and the left input can move
 to host RAM. The worker then copies just the planes needed by each probe

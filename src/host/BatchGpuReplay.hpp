@@ -48,8 +48,7 @@ BatchResult run(Watchdog& vram, Run&& produce, Plan plan, int strength, std::str
         label.c_str(), plan.packed() ? "packed" : "replay", plan.pass_description().c_str(),
         (unsigned long long)((plan.host_budget() + 1048575) >> 20), (unsigned long long)((declared + 1048575) >> 20));
     if (plan.rebuilds() && !opts.quiet)
-        std::fprintf(stderr, "%s Low-memory plotting rebuilds match tables for each output range. "
-            "Allow extra time or increase the RAM or VRAM allowance to reduce repeated work.\n", label.c_str());
+        std::fprintf(stderr, "%s %s\n", label.c_str(), plan.rebuild_notice().c_str());
     auto result = produce(plan);
     if (!result.plots_failed && !cancel_requested())
         vram.report(label, "Tiny replay", bytes, 0, vram_safety_margin(), verbose);

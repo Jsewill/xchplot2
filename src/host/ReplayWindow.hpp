@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 
 namespace pos2gpu::resident::replay::window {
 
@@ -172,6 +173,8 @@ class Matcher {
     unsigned window_start = 0;
     unsigned window_width = 0;
     unsigned left_edge = 0;
+    unsigned previous_source = 4;
+    unsigned previous_half = 0;
 
     // Device sources follow the optional first-table input and precede
     // the output tail. The first host table remains free for the merge.
@@ -390,6 +393,20 @@ class Matcher {
         }
     }
 
+    // The last left edge survives even when the writer reuses the
+    // right table. Move it with the same four-run transfers as first().
+    void retain_edge()
+    {
+        auto const begin = (left_edge % 2) * first_slots;
+        for (unsigned i = 0; i < first_slots; i += 4) {
+            auto* dst = first_right + (begin + i) * rows_per_run;
+            auto const* src = first_left + i * rows_per_run;
+            if (buf.plan.stage_inputs) std::memcpy(dst, src, 4 * slot_bytes);
+            else gpu.copy(dst, src, 4 * slot_bytes);
+            std::copy_n(left_sizes + i, 4, first_sizes[(begin + i) / 4]);
+        }
+    }
+
     // Generate a complete T2 source, retaining only the four bands
     // needed by this T3 section. One pair of X edges supplies each
     // right half. All four left edges must probe both halves.
@@ -397,14 +414,20 @@ class Matcher {
     void visit_source(unsigned source, unsigned section, bool reuse_last, Visit visit)
     {
         uint64_t rows = 0;
+        // An immediate repeat has a whole half ready. The preceding
+        // source in the cycle can reuse just one of its two edges.
+        auto const adjacent = previous_source == (source + 1) % 4;
+        auto const start = reuse_last ? previous_half : adjacent ? left_edge / 2 : 0;
         for (unsigned step = 0; step < 2; ++step) {
-            // The build leaves its last right half and one left input
-            // available for the first probe. Visit that half first.
-            auto const half = reuse_last ? 1 - step : step;
-            if (!reuse_last || step) {
+            auto const half = start ^ step;
+            if (!step && adjacent) {
+                retain_edge();
+                first(left_edge ^ 1u, cycle[source], cycle[source + 1], true, true);
+            } else if (!reuse_last || step) {
                 first(2 * half, cycle[source], cycle[source + 1], false, true);
                 first(2 * half + 1, cycle[source], cycle[source + 1], true, true);
             }
+            previous_half = half;
             auto const retained = left_edge;
             for (unsigned i = 0; i < 4; ++i) {
                 if (i) first((retained + i) % 4, cycle[source], cycle[source + 1], true, false);
@@ -416,6 +439,7 @@ class Matcher {
         if (!rows || (second_counts[source] && second_counts[source] != rows))
             throw std::runtime_error("inconsistent k28 replay T2 count");
         second_counts[source] = rows;
+        previous_source = source;
     }
 
 public:
@@ -457,7 +481,8 @@ public:
             auto const cached = buf.plan.cached;
             for (unsigned source = 0; source < 4; source += cached) {
                 gpu.begin("replay right section");
-                for (unsigned r = 0; r < cached; ++r) {
+                for (unsigned i = 0; i < cached; ++i) {
+                    auto const r = cached - 1 - i;
                     visit_source(source + r, cycle[edge + 1], false, [&](unsigned index, auto const& counts) {
                         std::copy_n(counts, 4, second_sizes[r][index]);
                         gpu.copy(right_source(r) + 2 * index * slice_rows, second_left, second_slots * slot_bytes);
@@ -480,7 +505,7 @@ public:
                     gpu.zero(fragment_counts(), 16 * sizeof(uint32_t));
                     gpu.begin("replay left sections");
                     for (unsigned j = i; j < i + probes; ++j)
-                        visit_source(left_source(source, cached, j), cycle[edge], !j, [&](unsigned, auto const& counts) {
+                        visit_source(left_source(source, j), cycle[edge], !j, [&](unsigned, auto const& counts) {
                             for (unsigned r = 0; r < cached; r += 2) third(edge, counts, r, std::min(cached, 2u));
                         });
                     gpu.end();

@@ -408,6 +408,11 @@ seconds per plot before adjusting the limits. The reported VRAM
 budget covers plotting allocations and a safety margin. The driver,
 desktop and other applications can require more memory.
 
+If the plotter reports many passes per member, it is rebuilding
+tables to stay within your limits. Even 64 passes produce just one
+member. This can take several minutes. Before you start a long job,
+try the same benchmark with more host RAM or VRAM if you have it.
+
 **If you only have 1 GiB of each for plotting**, try the experimental
 k28 path in a development build after 0.17.0. It can take several minutes
 per member. Use a writable directory with room for the finished plot.

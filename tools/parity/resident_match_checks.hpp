@@ -341,10 +341,14 @@ void check_gpu_replay()
     for (unsigned depth : {1u, 2u, 4u}) {
         unsigned pairs[4][4]{};
         for (unsigned first = 0; first < 4; first += depth) {
-            assert(layout::window::left_source(first, depth, 0) == first + depth - 1);
-            for (unsigned i = 0; i < 4; ++i)
+            unsigned previous = first;
+            for (unsigned i = 0; i < 4; ++i) {
+                auto const source = layout::window::left_source(first, i);
+                assert(i ? previous == (source + 1) % 4 : source == first);
                 for (unsigned j = first; j < first + depth; ++j)
-                    ++pairs[layout::window::left_source(first, depth, i)][j];
+                    ++pairs[source][j];
+                previous = source;
+            }
         }
         for (auto const& left : pairs)
             for (auto count : left) assert(count == 1);
@@ -462,7 +466,22 @@ void check_gpu_replay()
     assert(paired.halves() && paired.device_slots == 0);
     auto const quarter = windowed(paired.host_budget() - 1, floor);
     assert(quarter.method == layout::Method::quarters && !quarter.device_slots);
-    assert(!windowed(quarter.host_budget() - 1, floor));
+    // Below the VRAM needed for even one cached source, the smallest
+    // sort still works if we save fewer bands per run. Normal jobs
+    // must not pick up these expensive rebuilds by accident.
+    assert(!layout::prefer(28, 2, {}, quarter.host_budget() - 1, floor, margin, 0, no));
+    for (auto ranges : {2u, 4u, 8u, 16u}) {
+        auto const ram = quarter.host_budget() - layout::Shape(quarter).saved_bytes() * (ranges - 1) / ranges;
+        auto const reduced = windowed(ram, floor);
+        assert(reduced.method == layout::Method::quarters && reduced.packing == quarter.packing);
+        assert(reduced.ranges() == ranges && reduced.host_budget() == ram);
+        assert(reduced.pass_count() == 4 * ranges && !reduced.released_before_output);
+        assert(layout::peak(2, reduced) + margin == floor);
+        assert(reduced.rebuild_notice().find(std::to_string(4 * ranges) + " passes") != std::string::npos);
+        auto const below = windowed(ram - 1, floor);
+        if (ranges == 16) assert(!below);
+        else assert(below.ranges() == ranges * 2);
+    }
     // At this boundary a single pass would repeatedly scan each
     // input in many narrow pieces. Two wide passes read less.
     auto const wider = windowed(4 * budget, 640ULL << 20);
