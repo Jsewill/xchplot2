@@ -17,6 +17,15 @@ RTX 3070 that was also farming published a two-member group at
 
 ## Single-GPU plotting
 
+### December 22, 2026
+
+**Only 1 GiB of RAM available for plotting?** Leave as much VRAM
+available as you can. A shared RTX 4090 took **2m 54s** with 1.5 GiB
+of plotting VRAM, **7m 20s** with 1 GiB and **24m 06s** with 768 MiB.
+These were individual native CUDA plots on development builds. The
+driver and the finished file need additional space.
+[Compare the low-memory runs](guides/measurements/gpus.md#december-22-plotting-with-1-gib-of-ram).
+
 ### December 21, 2026
 
 With **4 GiB of host RAM and 1 GiB of VRAM** for plotting, a shared
@@ -30,11 +39,9 @@ Tiny replay averaged **11.50 s/plot on native CUDA** and **13.20 s/plot
 on SYCL** on a shared RTX 4090. Each Linux development build wrote ten
 plots without disk scratch. [Compare all four GPUs and the cost of replay](guides/measurements/gpus.md#december-21-tiny-replay).
 
-**If only 1 GiB of host RAM is available for plotting**, leave as much
-VRAM available as you can. In separate single-plot checks on the RTX 4090,
-native CUDA took **5.41 seconds** with a 4 GiB VRAM allowance, **8m 29s**
-with 1 GiB and **46m 53s** with 768 MiB. The driver can use additional
-memory. [Compare measured RAM, VRAM and time per plot](guides/measurements/gpus.md#trading-ram-for-vram).
+With **1 GiB of host RAM and 4 GiB of VRAM**, native CUDA completed a
+single plot in **5.41 seconds** on the RTX 4090.
+[Compare measured RAM, VRAM and time per plot](guides/measurements/gpus.md#trading-ram-for-vram).
 
 ### December 20, 2026
 

@@ -4,6 +4,7 @@
 #include "host/ReplayLayout.hpp"
 #include "host/GroupGpuReplay.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <vector>
@@ -132,6 +133,35 @@ void check_group_replay()
     assert(owned.size() == 1 && owned.front().replay == borrowed.front().replay);
 }
 
+void check_saved_band()
+{
+    using pos2gpu::resident::replay::window::SavedBand;
+    constexpr auto base = uint64_t{13} << 52;
+    constexpr auto last = base + (uint64_t{1} << 52) - 1;
+    SavedBand<16> saved;
+    std::vector<uint64_t> input{base, base, base + 1, base + (uint64_t{61} << 28),
+                                base + (uint64_t{61} << 28), last - 1, last, last};
+    for (unsigned count = 0; count <= input.size(); ++count) {
+        // Reuse both arrays, including on a shorter, empty or duplicate run.
+        saved.save(base, std::span(input).first(count));
+        assert(saved.count == count);
+        std::vector<uint64_t> rows(count);
+        rows.insert(rows.end(), {base, last - 1, last});
+        auto expected = rows;
+        std::copy_n(input.begin(), count, expected.begin());
+        std::sort(expected.begin(), expected.end());
+        saved.merge(base, rows);
+        assert(rows == expected);
+    }
+    saved.save(base, {});
+    assert(!saved.count);
+    try {
+        uint64_t outside = last + 1;
+        saved.save(base, {&outside, 1});
+        assert(false);
+    } catch (std::runtime_error const&) {}
+}
+
 void check_gpu_replay()
 {
     using pos2gpu::StreamingTier;
@@ -157,23 +187,39 @@ void check_gpu_replay()
     };
     auto const tiled = windowed(budget, budget);
     assert(tiled && tiled.windowed() && tiled.host_budget() == budget);
+    constexpr auto direct_cuda = layout::window::direct_overhead < layout::replay_reserve;
+    assert(tiled.pass_count() == (direct_cuda ? 3u : 4u));
+    assert(tiled.width * (tiled.pass_count() - 1) < pos2gpu::replay::bands);
+    assert(tiled.width * tiled.pass_count() >= pos2gpu::replay::bands);
     auto const minimum = layout::peak(2, tiled) + margin;
     assert(minimum <= budget);
     assert(windowed(budget, minimum).windowed());
     assert(windowed(budget, minimum - 1).width < tiled.width);
     auto const small = windowed(budget, 768ULL << 20);
-    assert(small.windowed() && small.stage_inputs && small.width == 1);
-    auto const lower = layout::peak(2, small) + margin;
+    assert(small.windowed() && small.stage_inputs && small.width == (direct_cuda ? 2u : 1u));
+    auto const lower = layout::peak(2, layout::window::layout(1, 1, true, false)) + margin;
     assert(windowed(budget, lower).stage_inputs);
     assert(!windowed(budget, lower - 1));
     auto const cached = windowed(host, budget);
     assert(cached.windowed() && cached.cached == 2 && cached.width == 16);
     assert(layout::window::source_visits(cached) == 12);
-    // A staged transfer window doesn't quite fit with all 16 bands.
-    // Caching four sources beats rebuilding every left side four times.
+    // The compressed bands make the same single-pass layout fit with
+    // a transfer window. More VRAM can also substitute for a host table.
     auto const staged_window = layout::prefer(28, 2, {}, host, budget, margin, 0, no, true, true);
-    assert(staged_window.windowed() && staged_window.cached == 4 && staged_window.width == 8);
-    assert(layout::window::source_visits(staged_window) < layout::window::source_visits(layout::window::layout(16, 1, false, true)));
+    assert(staged_window.windowed() && staged_window.cached == 2 && staged_window.width == 16);
+    for (unsigned n : {2u, 4u}) {
+        auto const vram = budget + n * margin;
+        auto const device = windowed(budget, vram);
+        assert(device.windowed() && device.device_sources == n && device.cached == n);
+        assert(device.width == 8 && device.pass_count() == 2 && device.host_budget() == budget);
+        assert(layout::peak(2, device) + margin <= vram);
+        assert(layout::window::table_bytes(device) == layout::window::right_bytes);
+        auto const cpu = layout::window::layout(8, n, false, false);
+        assert(cpu.pipeline() != device.pipeline());
+        assert(layout::window::table_bytes(cpu) - layout::window::table_bytes(device) ==
+               layout::peak(2, device) - layout::peak(2, cpu));
+        assert(layout::window::source_visits(device) == (n == 4 ? 16u : 24u));
+    }
     assert(cached.pipeline() != tiled.pipeline() && small.pipeline() != tiled.pipeline());
     for (unsigned depth : {1u, 2u, 4u}) {
         unsigned pairs[4][4]{};
@@ -337,6 +383,7 @@ void check_gpu_replay()
 
 void check_resident_match()
 {
+    check_saved_band();
     check_gpu_replay();
     check_group_replay();
     using namespace pos2gpu;

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "host/GpuReplay.hpp"
+#include "host/ReplayBand.hpp"
 #include "host/ResidentSizing.hpp"
 
 #include <optional>
@@ -50,6 +51,7 @@ constexpr unsigned full_slots = 2 * table_slots + table_slots / 4;
 constexpr unsigned readback_slots = (band * sizeof(uint64_t) + slot_bytes - 1) / slot_bytes;
 constexpr size_t replay_reserve = size_t{256} << 20;
 constexpr size_t full_overhead = replay_reserve + run_window_bytes;
+constexpr uint64_t cache_margin = uint64_t{416} << 20;
 // Packed replay starts the writer with its entire table still live.
 // Allow for the additional resident memory of SYCL-compiled kernels.
 #ifdef XCHPLOT2_NATIVE_CUDA
@@ -122,22 +124,29 @@ constexpr size_t peak(int strength, unsigned device_slots = min_device_slots)
 }
 
 // A pass covers complete final bands. Keep the newest output on the
-// GPU and earlier contributions as deltas on the host. Larger grants
+// GPU and earlier contributions compressed on the host. Larger grants
 // retain more T2 sources for each visit to the left input.
 namespace window {
 constexpr size_t membership = size_t{1} << 27;
 constexpr unsigned first_slots = producers;
 constexpr unsigned second_slots = 4 * 2 * 2;
-constexpr size_t right_bytes = 2 * producers * slot_bytes;
+constexpr unsigned source_slots = 2 * producers;
+constexpr unsigned source_rows = source_slots * rows_per_run;
+constexpr size_t right_bytes = source_slots * slot_bytes;
 // One T3 edge and one T2 source edge contribute 1/16 of each band.
-// Only the newest contribution needs full-width rows. Store the rest
-// as 32-bit deltas, with at most 2^52 / UINT32_MAX escapes per band.
+// Only the newest contribution needs full-width rows.
 constexpr unsigned sources = 16;
 constexpr unsigned contribution = band / sources;
 constexpr unsigned saved_rows = band - contribution;
-constexpr unsigned escapes = ((uint64_t{1} << 52) - 1) / UINT32_MAX;
 constexpr size_t plane = membership / 4;
-constexpr size_t saved_band = saved_rows * sizeof(uint32_t) + escapes * sizeof(uint64_t);
+constexpr size_t saved_band = SavedBand<saved_rows>::bytes();
+// Direct reads need no transfer window. Native CUDA also avoids the
+// SYCL kernel cache, leaving room for a wider band at the 1 GiB floor.
+#ifdef XCHPLOT2_NATIVE_CUDA
+constexpr size_t direct_overhead = size_t{224} << 20;
+#else
+constexpr size_t direct_overhead = replay_reserve;
+#endif
 constexpr unsigned max_width = pos2gpu::replay::bands;
 
 // A drain combines exactly four source pairs. Start with the most
@@ -149,22 +158,25 @@ constexpr unsigned left_source(unsigned first, unsigned cached, unsigned visit)
 
 constexpr size_t table_bytes(pos2gpu::replay::Plan plan)
 {
-    return (1 + plan.cached) * right_bytes + (plan.stage_inputs ? first_slots * slot_bytes + 3 * plane : 0);
+    return (1 + plan.cached - plan.device_sources) * right_bytes +
+           (plan.stage_inputs ? first_slots * slot_bytes + 3 * plane : 0);
 }
 
 // Preserve a complete group of T2 sources while probing all its left
 // inputs. Under the smallest grant only one bit plane and the output
 // tail stay on the device between matches.
-constexpr pos2gpu::replay::Plan layout(unsigned width, unsigned cached, bool stage_inputs, bool stage_host)
+constexpr pos2gpu::replay::Plan layout(unsigned width, unsigned cached, bool stage_inputs, bool stage_host,
+                                      unsigned device_sources = 0)
 {
     pos2gpu::replay::Plan plan{0, stage_host, Method::windows};
     plan.width = width;
     plan.cached = cached;
     plan.stage_inputs = stage_inputs;
+    plan.device_sources = device_sources;
     auto const tail_bytes = width * contribution * sizeof(uint64_t);
-    plan.device_slots = (stage_inputs ? 0 : first_slots) + (tail_bytes + slot_bytes - 1) / slot_bytes;
-    // The direct path never allocates a host transfer window.
-    auto const reserve = stage_host ? full_overhead : replay_reserve;
+    plan.device_slots = (stage_inputs ? 0 : first_slots) + source_slots * device_sources +
+                        (tail_bytes + slot_bytes - 1) / slot_bytes;
+    auto const reserve = stage_host ? full_overhead : direct_overhead;
     plan.ram = std::max<uint64_t>(pos2gpu::replay::window_host_bytes,
         table_bytes(plan) + width * saved_band + reserve);
     return plan;
@@ -174,11 +186,12 @@ constexpr pos2gpu::replay::Plan layout(unsigned width, unsigned cached, bool sta
 // visits all four left sources once per group of cached right sources.
 constexpr unsigned source_visits(pos2gpu::replay::Plan plan)
 {
-    return pos2gpu::replay::bands / plan.width * (4 + 16 / plan.cached);
+    return plan.pass_count() * (4 + 16 / plan.cached);
 }
 static_assert(second_slots * slot_bytes <= column * sizeof(uint32_t));
 static_assert(right_bytes == 8 * second_slots * slot_bytes);
-static_assert(right_bytes >= (band + escapes) * sizeof(uint64_t));
+static_assert(right_bytes >= band * sizeof(uint64_t));
+static_assert(saved_band < (58u << 20));
 static_assert(layout(4, 1, false, false).ram == pos2gpu::replay::window_host_bytes);
 static_assert(layout(1, 1, true, false).ram == pos2gpu::replay::window_host_bytes);
 }
@@ -244,7 +257,7 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
             if (!vram_fits(free, workspace, margin)) continue;
             auto const limit = plan.packed() ? shape.total_slots - (plan.sliced() ? 2 : 1) * shape.range_slots
                                              : min_device_slots;
-            auto const reserve = std::max(margin, uint64_t{416} << 20);
+            auto const reserve = std::max(margin, cache_margin);
             auto const spare = vram_scratch_budget(free, workspace, reserve);
             auto count = unsigned(std::min<uint64_t>(spare / shape.slot_size, limit));
             if (count < 16 * shape.x_slots) count -= count % shape.x_slots;
@@ -268,10 +281,22 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
     if (!allow_window) return {};
     for (auto stage_inputs : {false, true}) {
         pos2gpu::replay::Plan best;
-        for (auto width = window::max_width; width; width /= 2) {
+        // Narrowest widths for each distinct number of passes over 16
+        // bands. A final partial window still rebuilds all its sources.
+        for (auto width : {16u, 8u, 6u, 4u, 3u, 2u, 1u}) {
             for (auto cached : {4u, 2u, 1u}) {
-                auto const plan = window::layout(width, cached, stage_inputs, stage_host);
-                if (plan.host_budget() > host || !vram_fits(free, peak(strength, plan), margin)) continue;
+                auto plan = window::layout(width, cached, stage_inputs, stage_host);
+                if (!vram_fits(free, peak(strength, plan), margin)) continue;
+                if (plan.host_budget() > host) {
+                    // Move only complete sources. Keep one host table
+                    // for the merge and a margin for device allocations.
+                    auto const bytes = plan.host_budget() - host;
+                    auto const n = (bytes + window::right_bytes - 1) / window::right_bytes;
+                    if (n > cached) continue;
+                    plan = window::layout(width, cached, stage_inputs, stage_host, unsigned(n));
+                    auto const reserve = std::max(margin, cache_margin);
+                    if (plan.host_budget() > host || !vram_fits(free, peak(strength, plan), reserve)) continue;
+                }
                 if (!best || window::source_visits(plan) < window::source_visits(best)) best = plan;
                 break;
             }

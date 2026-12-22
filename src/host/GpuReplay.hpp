@@ -39,6 +39,7 @@ struct Plan {
     unsigned width = window_bands;
     unsigned cached = 1;
     bool stage_inputs = false;
+    unsigned device_sources = 0; // Complete T2 right sources held on the device.
     // Only a consumer that waits for the first tile before allocating
     // its result can reuse this much of the packed table.
     uint64_t released_before_output = 0;
@@ -53,13 +54,20 @@ struct Plan {
     constexpr bool windowed() const { return method == Method::windows; }
     constexpr bool sliced() const { return packing > Packing::whole; }
     constexpr bool ordered() const { return windowed() || packed(); }
+    constexpr unsigned pass_count() const
+    {
+        if (windowed()) return (bands + width - 1) / width;
+        if (packed()) return 1;
+        return method == Method::quarters ? passes : 0;
+    }
     std::string pipeline() const
     {
         // A repeated bench pass can be admitted with different available
         // memory. Distinguish the resulting work and transfer counts.
         if (windowed())
             return "tiny-replay-window-" + std::to_string(width) + "x" + std::to_string(cached) +
-                   (stage_inputs ? "-staged" : "");
+                   (stage_inputs ? "-staged" : "") +
+                   (device_sources ? "-gpu" + std::to_string(device_sources) : "");
         if (packed())
             return "tiny-replay-packed-" + std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots);
         return "tiny-replay-quarters-" + std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots);

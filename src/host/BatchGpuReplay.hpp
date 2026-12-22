@@ -32,7 +32,7 @@ inline size_t plot(std::string const& filename, BatchEntry const& entry, BatchOp
             return generate(cfg, plan, receive, check_plot_cancelled);
         generate(cfg, plan, [&](unsigned pass, unsigned band, auto rows, uint64_t total) {
             receive(pass, band, rows, total);
-            if ((band + 1) % plan.width == 0)
+            if ((band + 1) % plan.width == 0 || band + 1 == bands)
                 std::fprintf(stderr, "[batch] k28 Tiny replay: compressed %u of %u output ranges\n", band + 1, bands);
         }, check_plot_cancelled);
     }, lanes, check_plot_cancelled, opts.on_plot_visible, stages);
@@ -44,7 +44,7 @@ BatchResult run(Watchdog& vram, Run&& produce, Plan plan, int strength, std::str
     auto const verbose = opts.verbose;
     auto const bytes = resident::replay::peak(strength, plan);
     auto const declared = vram_peak_with_margin(bytes, vram_safety_margin());
-    auto const count = plan.packed() ? 1u : plan.windowed() ? bands / plan.width : passes;
+    auto const count = plan.pass_count();
     if (verbose) std::fprintf(stderr, "%s k28 Tiny %s: %u %s, %llu MiB host RAM, %llu MiB VRAM including buffer, no spill\n",
         label.c_str(), plan.packed() ? "packed" : "replay", count, count == 1 ? "pass" : "passes",
         (unsigned long long)((plan.host_budget() + 1048575) >> 20), (unsigned long long)((declared + 1048575) >> 20));

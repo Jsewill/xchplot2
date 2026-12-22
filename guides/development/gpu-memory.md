@@ -232,13 +232,17 @@ the device. The GPU keeps just four bits per X to identify its band.
 It reconstructs the X values and their keys when reading that band.
 This index occupies 128 MiB.
 
-At those limits each pass builds a quarter of the final plot in output
-order. Extra RAM lets the worker accumulate up to all 16 output bands
-and cache up to four right sources. A wider window needs fewer passes.
-Caching more sources reduces how often each pass rebuilds the left input.
-The planner chooses the combination that needs the fewest source visits
-within the memory limits, including a transfer window on devices that
-require one.
+The worker builds the 16 output bands in order. At those limits, native
+CUDA can handle six bands at once. Three passes produce six, six and
+four bands. The SYCL runtime needs more host space, so it works in
+four passes of four bands.
+
+Extra RAM lets the worker accumulate all 16 bands or cache up to four
+right inputs. If host RAM is scarce, complete right inputs can stay on
+the GPU. A wider window needs fewer passes. Caching more inputs reduces
+how often each pass rebuilds the left side. The planner compares source
+visits for the layouts that fit, including a transfer window on devices
+that require one.
 
 With less VRAM, three of the four bit planes and the left input can move
 to host RAM. The worker then copies just the planes needed by each probe
@@ -250,9 +254,12 @@ when equal keys fall in different slices or the GPU returns rows in a
 different order between passes.
 
 The host merges one sorted contribution at a time. It reuses the
-retired first table for the merge and for unusually large differences
-while the cached second table remains available to the next probe. It
-retains unfinished ranges in the CPU plotter’s lossless delta format.
+retired first table for the merge while keeping the second table
+available for the next probe. Each row in a band has 52 variable bits.
+The [saved band](../../src/host/ReplayBand.hpp) stores the low 28 bits
+directly and encodes the upper 24 in a bitmap using Elias–Fano coding.
+This bounds the memory used by unfinished ranges even for repeated rows
+or large gaps.
 Once a range is complete, the writer compresses whole chunks straight
 into the pending output file and builds the group index incrementally.
 A failed pass or an incomplete range prevents publication. Only the

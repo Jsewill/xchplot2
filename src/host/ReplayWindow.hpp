@@ -4,8 +4,8 @@
 #pragma once
 
 #include "host/ReplayMatch.hpp"
-#include "host/SortedBin.hpp"
 
+#include <algorithm>
 #include <bit>
 
 namespace pos2gpu::resident::replay::window {
@@ -101,6 +101,7 @@ struct SelectFirst {
 constexpr unsigned bin_rows = 2 * rows_per_run;
 constexpr unsigned slice_rows = 4 * bin_rows;
 static_assert(2 * slice_rows * sizeof(Word) == second_slots * slot_bytes);
+static_assert(16 * slice_rows == source_rows);
 struct SelectSecond {
     uint32_t* counts;
     uint64_t const* meta;
@@ -163,13 +164,23 @@ class Matcher {
     // T1 uses the first 16 counter sets and the X gather uses the next.
     // Keep the final set live across all probes of the current T3 input.
     uint32_t* fragment_counts() const { return buf.counts + (producers - 1) * 16; }
-    SortedBin accumulated[max_width];
+    SavedBand<saved_rows> accumulated[max_width];
     uint32_t xs_sizes[2][16]{};
     uint64_t first_counts[4]{};
     uint64_t second_counts[4]{};
     uint64_t emitted = 0;
     unsigned window_start = 0;
+    unsigned window_width = 0;
     unsigned left_edge = 0;
+
+    // Device sources follow the optional first-table input and precede
+    // the output tail. The first host table remains free for the merge.
+    Word* right_source(unsigned source) const
+    {
+        if (source < buf.plan.device_sources)
+            return buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run) + source * source_rows;
+        return second_right + (source - buf.plan.device_sources) * source_rows;
+    }
 
     // Each tile stores 32 strided rows per word. The planes
     // survive every pass. Rebuild full keys only for a sorted right band.
@@ -353,7 +364,7 @@ class Matcher {
                 uint32_t loaded = 0;
                 for (unsigned i = 0; i < 8; ++i) {
                     auto const n = second_sizes[source][i][part];
-                    auto* src = second_right + 2 * (source * 8 + i) * slice_rows + part * bin_rows;
+                    auto* src = right_source(source) + 2 * i * slice_rows + part * bin_rows;
                     gpu.copy(input + loaded, src, n * sizeof(Word));
                     gpu.copy(input + rows + loaded, src + slice_rows, n * sizeof(Word));
                     loaded += n;
@@ -375,7 +386,7 @@ class Matcher {
             gpu.third(meta, xs, nr, right, sorted + column, sorted, 0, out, page, begin, begin + keys / 4, nl);
             auto const made = gpu.match_count();
             if (made > page) throw Overflow("k28 replay T3 exceeded its result page");
-            gpu.scatter(uint32_t(made), SelectFragments{fragment_counts(), out, output, window_start, buf.plan.width});
+            gpu.scatter(uint32_t(made), SelectFragments{fragment_counts(), out, output, window_start, window_width});
         }
     }
 
@@ -410,10 +421,11 @@ class Matcher {
 public:
     Matcher(Device& device, Buffers const& buffers, std::function<void()> const& poll)
         : gpu(device), buf(buffers), check(poll), host(Slots::allocate(table_bytes(buf.plan), buf.plan.stage_host)),
-          first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + 2 * producers * rows_per_run),
-          first_left(buf.plan.stage_inputs ? second_right + buf.plan.cached * 2 * producers * rows_per_run : buf.rows),
+          first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + source_rows),
+          first_left(buf.plan.stage_inputs ? second_right + (buf.plan.cached - buf.plan.device_sources) * source_rows : buf.rows),
           saved_planes(buf.plan.stage_inputs ? reinterpret_cast<uint32_t*>(first_left + first_slots * rows_per_run) : nullptr),
-          output(reinterpret_cast<uint64_t*>(buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run))),
+          output(reinterpret_cast<uint64_t*>(buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run) +
+                                              buf.plan.device_sources * source_rows)),
           second_left(reinterpret_cast<Word*>(buf.work + 6 * column)),
           offsets(static_cast<uint64_t*>(buf.index)), keys(1u << gpu.cfg.strength), hashes(make_keys(gpu.cfg.plot_id.data())) {}
 
@@ -439,6 +451,7 @@ public:
     uint64_t match(unsigned start, Validate validate, pos2gpu::replay::Receive const& receive)
     {
         window_start = start;
+        window_width = std::min(buf.plan.width, max_width - start);
         uint64_t total = 0;
         for (unsigned edge = 0; edge < 4; ++edge) {
             auto const cached = buf.plan.cached;
@@ -447,7 +460,7 @@ public:
                 for (unsigned r = 0; r < cached; ++r) {
                     visit_source(source + r, cycle[edge + 1], false, [&](unsigned index, auto const& counts) {
                         std::copy_n(counts, 4, second_sizes[r][index]);
-                        gpu.copy(second_right + 2 * (8 * r + index) * slice_rows, second_left, second_slots * slot_bytes);
+                        gpu.copy(right_source(r) + 2 * index * slice_rows, second_left, second_slots * slot_bytes);
                     });
                 }
                 if (!edge && !source && !start) {
@@ -481,8 +494,7 @@ public:
     uint64_t written() const { return emitted; }
 
 private:
-    // Only the first table is retired. Keep the second for further
-    // probes. The first holds both the merged band and rare wide deltas.
+    // Only the first table is retired. Borrow it for the merged band.
     // The last merge goes straight to the ordinary plot encoder.
     uint64_t drain(bool last, uint64_t previous, pos2gpu::replay::Receive const& receive)
     {
@@ -496,8 +508,7 @@ private:
         }
         auto* alternate = reinterpret_cast<uint64_t*>(buf.work);
         auto* values = host.get();
-        auto* wide = values + band;
-        for (unsigned i = 0; i < buf.plan.width; ++i) {
+        for (unsigned i = 0; i < window_width; ++i) {
             check();
             auto& run = accumulated[i];
             auto const n = counts[window_start + i];
@@ -515,20 +526,11 @@ private:
             run.merge(base, rows);
             if (last) {
                 // The rows now live in the retired table. Release the
-                // delta buffer before starting the encoder's threads.
+                // saved band before starting the encoder's threads.
                 run = {};
                 receive(0, bin, rows, previous + total);
                 emitted += count;
-            } else {
-                if (!run.words) run.words = std::make_shared_for_overwrite<uint32_t[]>(saved_rows);
-                run.count = count;
-                auto const extra = run.encode(base, rows, wide);
-                if (extra > escapes) throw Overflow("excess k28 replay deltas");
-                run.wide.assign(wide, wide + extra);
-                // Sparse first contributions have the widest gaps. Return
-                // that space as the sorted range fills up.
-                if (extra < run.wide.capacity() / 4) run.wide.shrink_to_fit();
-            }
+            } else run.save(base, rows);
         }
         gpu.end();
         return total;

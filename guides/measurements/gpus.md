@@ -33,6 +33,33 @@ byte and passed full proof checks. These short runs show where a change
 of layout helps. For sustained throughput on your drives, compare
 [time to publish a plot group](#time-to-publish-a-plot-group).
 
+## December 22 plotting with 1 GiB of RAM
+
+If RAM is your limit, leave VRAM available for plotting. Extra VRAM
+lets the GPU keep more of the work it would otherwise repeat.
+With 1 GiB of RAM, increasing the VRAM allowance from 1 GiB to 1.5 GiB
+cut the time for one plot from **7m 20s to 2m 54s**.
+
+| Plotting VRAM limit | Passes | Seconds per plot | Peak process RAM | Sampled process VRAM |
+|---:|---:|---:|---:|---:|
+| 768 MiB | 8 | 1,445.59 | 974 MiB | 766 MiB |
+| 1 GiB | 3 | 439.69 | 988 MiB | 1,008 MiB |
+| 1.25 GiB | 3 | 273.33 | 989 MiB | 1,236 MiB |
+| 1.5 GiB | 2 | 174.23 | 874 MiB | 1,480 MiB |
+
+These Linux development runs used native CUDA on a shared RTX 4090.
+Each row times one k28 strength-2 `batch` plot through publication,
+without warmup or group assembly. The 768 MiB row used the experimental
+build. The other three used the integrated build. Each file matched
+the same CPU reference byte for byte and passed `verify --full --trials 100`.
+The RAM drive needed an additional 0.934 GiB for the final file.
+The runs used no scratch files or swap. Other builds ran concurrently.
+
+Compared with the [previous day's tests](#trading-ram-for-vram),
+[compressing unfinished ranges](../development/gpu-memory.md#how-smaller-windows-reduce-both-memory-budgets)
+halved the number of passes at 768 MiB. The time fell from 46m 53s
+to 24m 06s. At 1 GiB of VRAM it fell from 8m 29s to 7m 20s.
+
 ## December 21 Tiny replay
 
 Use [Tiny replay](../development/gpu-memory.md#tiny-replay) when the
