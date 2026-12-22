@@ -33,6 +33,36 @@ byte and passed full proof checks. These short runs show where a change
 of layout helps. For sustained throughput on your drives, compare
 [time to publish a plot group](#time-to-publish-a-plot-group).
 
+## December 22 plotting with limited VRAM
+
+If the GPU is shared, a small increase in the plotting allowance can
+save repeated transfers. In these development builds after 0.17.0, the
+planner uses spare VRAM to process [larger pieces of each table](../development/gpu-memory.md#one-pass-with-extra-host-ram).
+
+| GPU and build | Plotting VRAM limit | Before | With larger pieces |
+|---|---:|---:|---:|
+| RTX 4090, CUDA | 384 MiB | 22.85 s | 11.62 s |
+| RTX 4090, CUDA | 320 MiB | 47.12 s | 25.13 s |
+| RTX 3070, CUDA | 384 MiB | 47.45 s | 29.33 s |
+| RTX 3070, CUDA | 320 MiB | 92.58 s | 49.18 s |
+| RTX 4090, SYCL | 256 MiB | 54.89 s | 17.42 s |
+
+Each cell times one k28 strength-2 `batch` plot through publication
+to RAM on Linux. Both GPUs were shared. The tests used an 8 GiB host
+limit and `--tier tiny --no-auto-spill`. The experimental builds also
+merged sorted pieces in parallel. All files matched a CPU reference and
+passed full proof checks. These short tests exclude group assembly.
+
+**Leave room for the GPU runtime.** With a 284 MiB plotting limit on the
+4090, a native CUDA test took 104.52 seconds and sampled process VRAM
+reached 420 MiB. At 292 MiB, the time fell to 56.23 seconds and sampled
+usage reached 426 MiB. Both used about 4.3 GiB of process RAM.
+
+The SYCL build used a smaller default buffer on the same GPU. At a
+164 MiB limit, it took 76.85 seconds and still reached 426 MiB of
+sampled process VRAM. The plotting limit includes the plotter's buffer.
+It cannot cap memory the driver and runtime allocate separately.
+
 ## December 22 plotting with 1 GiB of RAM
 
 If RAM is your limit, leave VRAM available for plotting. Extra VRAM
@@ -54,6 +84,11 @@ build. The other three used the integrated build. Each file matched
 the same CPU reference byte for byte and passed `verify --full --trials 100`.
 The RAM drive needed an additional 0.934 GiB for the final file.
 The runs used no scratch files or swap. Other builds ran concurrently.
+
+With 1 GiB of RAM and 1.5 GiB of plotting VRAM, the SYCL build took
+**191.26 seconds** for the same plot. Peak process RAM was 990 MiB and
+sampled process VRAM reached 1,480 MiB. The file matched the CPU
+reference and passed the same full proof check.
 
 Compared with the [previous day's tests](#trading-ram-for-vram),
 [compressing unfinished ranges](../development/gpu-memory.md#how-smaller-windows-reduce-both-memory-budgets)

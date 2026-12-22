@@ -27,7 +27,7 @@ using Consume = std::function<void(std::span<uint64_t const>, uint64_t)>;
 
 // How many independent right sorts make up one T1 band. All packed
 // layouts emit their final ranges in order, without retaining other runs.
-enum class Packing : unsigned { whole = 1, halves = 2, fourths = 4, eighths = 8 };
+enum class Packing : unsigned { whole = 1, halves = 2, fourths = 4, eighths = 8, sixteenths = 16 };
 enum class Method { none, quarters, packed, windows };
 
 struct Plan {
@@ -39,6 +39,7 @@ struct Plan {
     unsigned width = window_bands;
     unsigned cached = 1;
     bool stage_inputs = false;
+    bool wide_probes = false; // Join adjacent right inputs for T2 and T3 in a sliced layout.
     unsigned device_sources = 0; // Complete T2 right sources held on the device.
     // Only a consumer that waits for the first tile before allocating
     // its result can reuse this much of the packed table.
@@ -68,9 +69,9 @@ struct Plan {
             return "tiny-replay-window-" + std::to_string(width) + "x" + std::to_string(cached) +
                    (stage_inputs ? "-staged" : "") +
                    (device_sources ? "-gpu" + std::to_string(device_sources) : "");
-        if (packed())
-            return "tiny-replay-packed-" + std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots);
-        return "tiny-replay-quarters-" + std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots);
+        return (packed() ? "tiny-replay-packed-" : "tiny-replay-quarters-") +
+               std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots) +
+               (wide_probes ? "-wide" : "");
     }
     constexpr uint64_t host_budget() const { return ram; }
     constexpr explicit operator bool() const { return method != Method::none; }

@@ -2,6 +2,7 @@
 
 #include "host/BandedMatch.hpp"
 #include "host/BatchVram.hpp"
+#include "host/FragmentMerge.hpp"
 #include "host/ReplayLayout.hpp"
 #include "host/GroupGpuReplay.hpp"
 
@@ -202,6 +203,38 @@ void check_saved_band()
     } catch (std::runtime_error const&) {}
 }
 
+void check_fragment_merge()
+{
+    using pos2gpu::detail::merge_fragment_tiles;
+    constexpr auto base = uint64_t{9} << 52;
+    constexpr auto half = base + (uint64_t{1} << 51);
+    for (auto runs : {1u, 2u, 4u, 8u, 16u}) {
+        std::vector<uint64_t> ends{0}, input;
+        for (unsigned i = 0; i < runs; ++i) {
+            // Include empty runs and duplicates exactly at a lane boundary.
+            if (i % 3 != 1)
+                input.insert(input.end(), {base + i, half, half, half + i, base + (uint64_t{1} << 52) - 1});
+            ends.push_back(input.size());
+        }
+        auto expected = input;
+        std::sort(expected.begin(), expected.end());
+        for (auto lanes : {1u, 2u, 3u, 4u}) {
+            auto rows = input;
+            std::vector<uint64_t> other(rows.size());
+            auto const* merged = merge_fragment_tiles(rows.data(), other.data(), ends, base, 52, lanes);
+            assert(std::equal(expected.begin(), expected.end(), merged));
+            if (runs == 4) assert(merged == rows.data());
+        }
+    }
+    uint64_t data[]{1, 2}, scratch[2]{};
+    for (auto ends : {std::vector<uint64_t>{0, 1, 1, 2}, std::vector<uint64_t>{0, 2, 1}}) {
+        try {
+            merge_fragment_tiles(data, scratch, ends, 0, 56, 2);
+            assert(false);
+        } catch (std::logic_error const&) {}
+    }
+}
+
 void check_gpu_replay()
 {
     using pos2gpu::StreamingTier;
@@ -330,9 +363,9 @@ void check_gpu_replay()
     assert(narrow && narrow.sliced() && narrow.packed() && !narrow.device_slots);
     assert(layout::peak(2, narrow) + margin == smallest && smallest <= (uint64_t{512} << 20));
     // The next smaller sort can trade the freed space for entire X bands.
-    for (auto fallback : {windowed(layout::Shape{}.host(0), smallest - 1),
-                          windowed(layout::Shape{}.host(0) - 1, smallest)})
-        assert(fallback.packing == layout::Packing::fourths && fallback.device_slots > 0);
+    assert(windowed(layout::Shape{}.host(0), smallest - 1).packing == layout::Packing::fourths);
+    auto const fallback = windowed(layout::Shape{}.host(0) - 1, smallest);
+    assert(fallback.packing == layout::Packing::fourths && fallback.device_slots > 0);
     assert(!layout::prefer(28, 2, {}, 4 * budget, budget, margin, 0, minimal));
     assert(!layout::prefer(28, 2, StreamingTier::Compact, 4 * budget, budget, margin, 0, no));
     assert(!layout::prefer(28, 2, {}, 4 * budget, budget, margin, 2, no));
@@ -340,25 +373,38 @@ void check_gpu_replay()
     // A split right band must see every left bin exactly once per
     // producer, including equal keys on either side of the split.
     using layout::Packing;
-    auto const floor = layout::peak(2, {0, false, layout::Method::packed, 0, Packing::eighths}) + margin;
+    auto const floor = layout::peak(2, {0, false, layout::Method::packed, 0, Packing::sixteenths}) + margin;
     auto const least = windowed(8 * budget, floor);
-    assert(least.packing == Packing::eighths && least.host_budget() <= 8 * budget);
+    assert(least.packing == Packing::sixteenths && least.host_budget() <= 8 * budget);
     assert(least.packed() && least.device_slots == 0);
-    assert(floor <= (384ULL << 20) && !windowed(8 * budget, floor - 1));
-#ifdef XCHPLOT2_NATIVE_CUDA
-    assert(floor <= (320ULL << 20));
+    assert(floor <= (284ULL << 20) && !windowed(8 * budget, floor - 1));
     assert(windowed(8 * budget, 384ULL << 20).packing == Packing::fourths);
-#endif
+    for (auto packing : layout::packings) {
+        if (packing == Packing::whole) continue;
+        pos2gpu::replay::Plan wide{0, false, layout::Method::packed, 0, packing};
+        wide.wide_probes = true;
+        auto const threshold = layout::peak(2, wide) + margin;
+        auto const fit = windowed(8 * budget, threshold);
+        auto const less = windowed(8 * budget, threshold - 1);
+        assert(fit.packing == packing && fit.wide_probes && layout::peak(2, fit) + margin == threshold);
+        assert(less.packing == packing && !less.wide_probes && layout::peak(2, less) + margin < threshold);
+        assert(less.pipeline() != fit.pipeline());
+        for (int strength = 2; strength <= 9; ++strength) {
+            auto const buckets = 4u << strength;
+            auto const bits = pos2gpu::match_index_bits(buckets, 28, pos2gpu::match_index_budget);
+            assert(pos2gpu::match_index_bytes(buckets, bits) <= layout::replay_index_bytes(strength, packing));
+        }
+    }
     assert(!windowed(least.host_budget() - 1, floor));
-    for (auto packing : {Packing::whole, Packing::halves, Packing::fourths, Packing::eighths}) for (unsigned stage : {1, 2, 3}) {
-        layout::ProbeLayout plan(stage, packing);
-        layout::Shape shape(packing);
+    auto check_probe = [](Packing packing, bool wide, unsigned stage) {
+        layout::ProbeLayout plan(stage, packing, wide);
+        layout::Shape shape(packing, wide);
         assert(shape.runs % plan.pieces == 0);
         assert(plan.runs() * shape.rows == (stage == 1 ? 2 : 1) * plan.stride);
         auto const columns = plan.widened ? 7u : packing == Packing::whole ? 8u : 11u;
         assert(columns * plan.stride * sizeof(uint32_t) <= shape.work_size);
         if (plan.widened) {
-            assert(stage > 1 && packing == Packing::halves && plan.stride == 2 * shape.page_rows);
+            assert(stage > 1 && packing >= Packing::halves && plan.stride == 2 * shape.page_rows);
             assert(2 * shape.page_rows * 7 <= 2 * plan.stride * sizeof(uint32_t));
         }
         assert(shape.slot_size % sizeof(uint64_t) == 0);
@@ -386,6 +432,12 @@ void check_gpu_replay()
         for (auto const& band : visits)
             for (unsigned i = 0; i < shape.runs; ++i)
                 for (auto total : band[i]) assert(total == 1);
+    };
+    for (auto packing : layout::packings) {
+        for (unsigned stage : {1u, 2u, 3u}) {
+            check_probe(packing, false, stage);
+            if (packing != Packing::whole) check_probe(packing, true, stage);
+        }
     }
 
     // At peak all T1 rows and the first section of T2 coexist. One
@@ -423,6 +475,7 @@ void check_gpu_replay()
 
 void check_resident_match()
 {
+    check_fragment_merge();
     check_vram_samples();
     check_saved_band();
     check_gpu_replay();

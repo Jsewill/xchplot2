@@ -4,6 +4,7 @@
 
 #include "gpu/AesHashGpu.cuh"
 #include "host/BandedMatch.hpp"
+#include "host/FragmentMerge.hpp"
 #include "host/GpuCleanup.hpp"
 #include "host/GpuPipeline.hpp"
 #include "host/ReplayLayout.hpp"
@@ -46,7 +47,7 @@ struct Buffers {
     Buffers(int strength, pos2gpu::replay::Plan layout, Allocate allocate)
         : index_size(replay_index_bytes(strength, layout.packing)), plan(layout)
     {
-        Shape const shape(plan.packing);
+        Shape const shape(plan.packing, plan.wide_probes);
         allocate(counter, sizeof(uint64_t), "d_counter");
         allocate(counts, shape.counts_size, "d_replay_counts");
         allocate(index, index_size, "d_replay_index");
@@ -310,7 +311,7 @@ class Pass {
                uint64_t const* meta, uint32_t const* keys, uint32_t const* xs)
     {
         // When Xs span RAM and VRAM, scatter to a device page first.
-        auto const stride = ProbeLayout(stage, buf.plan.packing).stride;
+        auto const stride = ProbeLayout(stage, buf.plan.packing, buf.plan.wide_probes).stride;
         bool const full = buf.plan.packed() || (!stage && buf.plan.device_slots < 16 * shape.x_slots);
         auto* page_out = stage || full ? reinterpret_cast<Word*>(buf.work + 4 * stride) : storage.device;
         auto* counts = buf.counts + pass * 16;
@@ -430,7 +431,7 @@ class Pass {
     {
         auto* offsets = static_cast<uint64_t*>(buf.index);
         auto const keys = stage == 1 ? 4u : 1u << gpu.cfg.strength;
-        ProbeLayout const layout(stage, buf.plan.packing);
+        ProbeLayout const layout(stage, buf.plan.packing, buf.plan.wide_probes);
         auto const stride = layout.stride;
         auto const slice_runs = stride / (4 * shape.rows);
         bool const narrow = stride == shape.page_rows;
@@ -447,7 +448,7 @@ class Pass {
             // A prefix directory describes the sorted right input. Build it
             // once per piece, before set_offsets supplies each left range.
             // Exact directories are built by the first probe itself.
-            if (nr && buf.index_size < index_bytes(gpu.cfg.strength, 0)) {
+            if (nr && buf.plan.sliced()) {
                 if (stage == 1) gpu.prepare_first(right_meta, nr);
                 else gpu.prepare(sorted, nr);
             }
@@ -518,7 +519,11 @@ public:
 
     Tables run(unsigned pass, pos2gpu::replay::Receive const& receive)
     {
-        Runs xs, first, second, fragments;
+        // A pass needs only two directories. Each stage consumes all
+        // live entries of its input before the next one can reuse it.
+        // Keep the largest sliced layout off the worker thread's stack.
+        auto tables = std::make_unique<std::array<Runs, 2>>();
+        auto& [xs, first] = *tables;
         gpu.begin("replay Xs");
         gpu.zero(buf.counts, shape.counts_size);
         auto const width = (1u << 28) / shape.runs;
@@ -543,8 +548,10 @@ public:
         gpu.begin("replay T1");
         auto const t1 = build(xs, first, 1);
         gpu.begin("replay T2");
+        auto& second = xs;
         auto const t2 = build(first, second, 2);
         gpu.begin("replay T3");
+        auto& fragments = first;
         uint32_t t3;
         if (buf.plan.packed()) t3 = build(second, fragments, 3);
         else {
@@ -564,7 +571,7 @@ public:
         for (unsigned bin = 0; bin < 16; ++bin) {
             check();
             uint32_t n = 0;
-            uint32_t ends[1 + unsigned(Packing::eighths)]{};
+            uint64_t ends[1 + unsigned(packings.back())]{};
             for (unsigned i = 0; i < runs; i += chunk) {
                 auto const count = gather(fragments, bin, input, static_cast<Word*>(nullptr), i, chunk);
                 ends[1 + i / chunk] = n + count;
@@ -575,18 +582,15 @@ public:
                 else gpu.read(output + n, sorted, count * sizeof(uint64_t));
                 n += count;
             }
-            // Alternate between two retired host ranges. Each merge
-            // preserves duplicates, including at an empty slice boundary.
             auto* sorted = output;
-            if (parts > 1) {
+            if (parts > 1 && n) {
+                // Both ranges belong to the retired table. Release the
+                // CPU grant before the receiver starts its writer.
                 auto* other = output + shape.rows * runs;
-                for (unsigned width = 1; width < parts; width *= 2) {
-                    for (unsigned i = 0; i < parts; i += 2 * width) {
-                        auto* mid = sorted + ends[i + width];
-                        std::merge(sorted + ends[i], mid, mid, sorted + ends[i + 2 * width], other + ends[i]);
-                    }
-                    std::swap(sorted, other);
-                }
+                auto lanes = pos2gpu::detail::host_sort_lanes(gpu.cfg, n);
+                auto permit = gpu.cfg.reserve_host_threads ? gpu.cfg.reserve_host_threads(lanes) : nullptr;
+                sorted = pos2gpu::detail::merge_fragment_tiles(output, other, {ends, parts + 1},
+                                                               uint64_t(bin) << 52, 52, lanes);
             }
             receive(pass, bin, {sorted, n}, t3);
         }

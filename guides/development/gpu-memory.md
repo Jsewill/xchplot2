@@ -180,17 +180,18 @@ It stores each band of X values on one side of that boundary. A band
 stays live until the last slice that needs it has finished. As each
 input retires, its storage becomes available for the next table.
 
-Smaller GPU workspaces sort a right band in two, four or eight pieces.
-Each piece sees every corresponding left input, so a repeated key can
-cross a slice boundary without losing any matches. The final sorted
-slices merge in two retired host ranges before the writer compresses
-them. This costs extra transfers but avoids generating the tables again.
+Smaller GPU workspaces sort a right band in two, four, eight or sixteen
+pieces. Each piece sees every corresponding left input, so a repeated
+key can cross a slice boundary without losing any matches. Splitting a
+band saves VRAM at the cost of reading the same left rows more often.
 
-Native CUDA can use a smaller prefix index and search within each
-matching range. When the X sort needs two pieces, this frees enough
-space for full-width T2 and T3 probes. The probes reuse the column
-that held X values during the sort. SYCL keeps the full target index
-and uses smaller probes throughout.
+Both builds use a smaller prefix index for these pieces. Once the
+planner has reserved space for the tables, it checks whether three more
+columns fit in the remaining VRAM. If they do, T2 and T3 can process
+twice as many right rows together and read the left rows half as often.
+The final merge uses the CPU threads available to the worker and two
+ranges of RAM freed by the input tables. The writer can then compress
+each sorted band.
 
 #### Four passes with less host RAM
 

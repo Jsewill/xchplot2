@@ -5,6 +5,7 @@
 #include "host/ReplayBand.hpp"
 #include "host/ResidentSizing.hpp"
 
+#include <array>
 #include <optional>
 #include <stdexcept>
 
@@ -22,15 +23,7 @@ constexpr unsigned page = capacity / producers;
 constexpr unsigned rows_per_run = page / 16;
 constexpr unsigned column = band / 2;
 constexpr size_t arena = 8 * size_t(column) * sizeof(uint32_t);
-// Splitting the X sort saves half its space. With CUDA's smaller
-// prefix index, the later tables can use full-width right inputs in
-// seven columns. SYCL uses eleven half columns throughout.
-#ifdef XCHPLOT2_NATIVE_CUDA
-constexpr bool use_prefix_index = true;
-#else
-constexpr bool use_prefix_index = false;
-#endif
-constexpr size_t narrow_arena = (use_prefix_index ? 7 * size_t(column) : 11 * size_t(column / 2)) * sizeof(uint32_t);
+constexpr std::array packings{Packing::whole, Packing::halves, Packing::fourths, Packing::eighths, Packing::sixteenths};
 constexpr size_t slot_bytes = 7 * rows_per_run;
 // Round each X band separately so its last probe can release it
 // without touching a peer. Never split a band between memory types.
@@ -82,19 +75,19 @@ static_assert(slot_bytes % sizeof(uint64_t) == 0);
 // page. Keep at least eight standard deviations of room per bin when
 // splitting runs. All scatter counts are checked before reading them.
 struct Shape {
-    static constexpr unsigned max_runs = 4 * producers;
+    static constexpr unsigned max_runs = producers * (unsigned(packings.back()) / 2);
     unsigned runs, rows, page_rows, stride, x_slots, range_slots, total_slots;
     size_t slot_size, counts_size, work_size;
 
-    explicit constexpr Shape(Packing packing = Packing::whole)
+    explicit constexpr Shape(Packing packing = Packing::whole, bool wide_probes = false)
         : runs(producers * std::max(1u, unsigned(packing) / 2)),
-          rows(packing == Packing::eighths ? (1u << 16) + 2048 :
+          rows(packing == Packing::sixteenths ? (1u << 15) + 1536 :
+               packing == Packing::eighths ? (1u << 16) + 2048 :
                packing == Packing::fourths ? (1u << 17) + 3072 : rows_per_run),
           page_rows(16 * rows), stride(packing > Packing::whole ? page_rows : 2 * page_rows),
           x_slots((runs * 4 + 6) / 7), range_slots((runs * 8 + 6) / 7), total_slots(36 * runs),
           slot_size(7 * rows), counts_size(runs * 16 * sizeof(uint32_t)),
-          work_size(packing == Packing::halves ? narrow_arena :
-                    (packing > Packing::whole ? 11 : 8) * stride * sizeof(uint32_t)) {}
+          work_size((packing == Packing::whole ? 8 : wide_probes ? 14 : 11) * stride * sizeof(uint32_t)) {}
 
     constexpr uint64_t host(unsigned device_slots) const
     {
@@ -114,9 +107,15 @@ struct Shape {
     }
 };
 static_assert(Shape{}.work_size == arena && Shape{}.x_slots == xs_slots && Shape{}.range_slots == readback_slots);
-static_assert(Shape{}.total_slots == full_slots && Shape{Packing::halves}.work_size == narrow_arena);
+static_assert(Shape{}.total_slots == full_slots);
+static_assert(Shape{Packing::halves}.work_size == 11 * size_t(column / 2) * sizeof(uint32_t));
+static_assert(Shape{Packing::halves, true}.work_size == 7 * size_t(column) * sizeof(uint32_t));
 static_assert(Shape{Packing::fourths}.work_size < (size_t{91} << 20));
 static_assert(Shape{Packing::eighths}.work_size < (size_t{46} << 20));
+static_assert(Shape{Packing::fourths, true}.work_size < (size_t{116} << 20));
+static_assert(Shape{Packing::eighths, true}.work_size < (size_t{58} << 20));
+static_assert(Shape{Packing::sixteenths}.work_size < (size_t{24} << 20));
+static_assert(Shape{Packing::sixteenths, true}.work_size < (size_t{30} << 20));
 
 constexpr size_t peak(int strength, unsigned device_slots = min_device_slots)
 {
@@ -196,17 +195,21 @@ static_assert(layout(4, 1, false, false).ram == pos2gpu::replay::window_host_byt
 static_assert(layout(1, 1, true, false).ram == pos2gpu::replay::window_host_bytes);
 }
 
-// CUDA can search the remaining candidates within each prefix. The
-// SYCL resident matcher needs the full target directory for every band.
+// Sliced probes prepare a prefix index for each sorted right input.
+// Whole bands and windowed passes use the full target directory.
 constexpr size_t replay_index_bytes(int strength, Packing packing)
 {
-    if (use_prefix_index && packing > Packing::whole) return resident_index_prefix(strength) + match_index_budget;
+    // The fine directory grows by powers of two. Its end offsets and
+    // coarse table rule out a full 8 MiB of entries in an 8 MiB budget.
+    // Small sorts can use the same prefix depth with less radix scratch.
+    if (packing > Packing::whole)
+        return resident_index_prefix(strength) + (packing >= Packing::fourths ? match_index_budget / 2 : match_index_budget);
     return index_bytes(strength, 0);
 }
 
 constexpr size_t peak(int strength, pos2gpu::replay::Plan plan)
 {
-    Shape const shape(plan.packing);
+    Shape const shape(plan.packing, plan.wide_probes);
     return shape.work_size + shape.counts_size + replay_index_bytes(strength, plan.packing) + sizeof(uint64_t)
         + plan.device_slots * shape.slot_size + (plan.windowed() ? (plan.stage_inputs ? window::plane : window::membership) : 0);
 }
@@ -249,7 +252,7 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
                 return plan;
             }
         }
-        for (auto packing : {Packing::whole, Packing::halves, Packing::fourths, Packing::eighths}) {
+        for (auto packing : packings) {
             if (method == Method::quarters && packing > Packing::halves) break;
             Shape const shape(packing);
             pos2gpu::replay::Plan plan{0, stage_host, method, 0, packing};
@@ -272,7 +275,16 @@ pos2gpu::replay::Plan prefer(int k, int strength, std::optional<StreamingTier> r
             }
             plan.device_slots = count;
             plan.ram = host_bytes(count);
-            if (plan.ram <= host) return plan;
+            if (plan.ram > host) continue;
+            // With three more columns we can double the T2/T3 right
+            // input and halve the number of visits to the left side.
+            // Price it after the host grant so narrow probes still fit
+            // at the old minimum and keep their required device slots.
+            if (plan.sliced()) {
+                plan.wide_probes = true;
+                if (!vram_fits(free, peak(strength, plan), margin)) plan.wide_probes = false;
+            }
+            return plan;
         }
     }
 
@@ -353,10 +365,10 @@ struct SlotMap {
 struct ProbeLayout {
     bool widened;
     unsigned pieces, pages, stride;
-    explicit constexpr ProbeLayout(unsigned stage, Packing packing)
-        : widened(use_prefix_index && stage > 1 && packing == Packing::halves),
-          pieces((stage == 1 ? 1 : 2) * (widened ? 1 : unsigned(packing))),
-          pages(Shape(packing).runs / 16), stride(widened ? column : Shape(packing).stride) {}
+    explicit constexpr ProbeLayout(unsigned stage, Packing packing, bool wide_probes = false)
+        : widened(stage > 1 && packing > Packing::whole && wide_probes),
+          pieces((stage == 1 ? 1 : 2) * (widened ? unsigned(packing) / 2 : unsigned(packing))),
+          pages(Shape(packing).runs / 16), stride(widened ? 2 * Shape(packing).page_rows : Shape(packing).stride) {}
     constexpr unsigned steps() const { return 4 * pieces; }
     constexpr unsigned slices() const { return pages / pieces; }
     constexpr unsigned left_bins() const { return 4 / slices(); }

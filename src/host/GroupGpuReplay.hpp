@@ -49,7 +49,7 @@ inline void group_replay_profiles(std::vector<GpuProducerPreflight>& profiles,
     // A zero grant asks for sizing before the owner has divided up RAM.
     // Use the largest packed host layout for sizing and bound additions
     // even for a caller without a finite RAM limit.
-    constexpr auto maximum = layout::Shape(layout::Packing::eighths).host(0);
+    constexpr auto maximum = layout::Shape(layout::packings.back()).host(0);
     auto const budget = host ? std::min(maximum, host - std::min(base, host)) : maximum;
     auto const deferred = std::max(charge, reserved);
     auto const staged = transfer == ReplayTransfer::staged;

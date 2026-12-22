@@ -670,6 +670,7 @@ struct ResidentDevice {
     resident::SharedWriter writer{};
     bool bounded_host = false;
     resident::BandTransfer transfer{};
+    bool prefix_only = false;
 
     void end() { phases.end(phase); phase = -1; }
     void begin(char const* name)
@@ -677,9 +678,21 @@ struct ResidentDevice {
         if (phase >= 0) end();
         phase = phases.begin(name);
     }
-    uint32_t* targets() const
+    uint32_t* sort_storage() const
     {
         return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(scratch) + prefix);
+    }
+    uint32_t* targets() const { return prefix_only ? nullptr : sort_storage(); }
+
+    // A sliced replay can reuse the radix workspace for the prefix
+    // directory. The probes must use the same depth as preparation.
+    template<class Params>
+    size_t configure_index(Params& params) const
+    {
+        auto const buckets = uint64_t{1} << (params.num_section_bits + params.num_match_key_bits);
+        params.fine_bits = prefix_only ? match_index_bits(buckets, params.num_match_target_bits,
+                                                          std::min<uint64_t>(bytes, match_index_budget)) : 0;
+        return prefix_only ? bytes : prefix;
     }
     uint32_t target_bits() const { return 26 - cfg.strength; }
     void finish(sycl::event event, char const* operation)
@@ -820,14 +833,13 @@ struct ResidentDevice {
     uint64_t* sort_words(uint64_t* in, uint64_t* out, uint32_t n, int bits)
     {
         size_t space = bytes - prefix;
-        launch_sort_fragment_buffers(targets(), space, in, out, n, bits, q);
+        launch_sort_fragment_buffers(sort_storage(), space, in, out, n, bits, q);
         return out;
     }
     void prepare_first(uint64_t* src, uint32_t count)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
-        p.fine_bits = 0;
-        size_t space = prefix;
+        size_t space = configure_index(p);
         launch_t1_match_prepare(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), count,
                                 counter, scratch, &space, q);
     }
@@ -837,7 +849,7 @@ struct ResidentDevice {
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
         p.left_rows = uint32_t(left_xs.size());
-        p.fine_bits = 0;
+        configure_index(p);
         zero(counter, sizeof(*counter));
         launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), n,
                               meta, mi, counter, cap, scratch, bucket, bucket + width, q, targets(), left_xs.data(), reuse_targets);
@@ -853,8 +865,7 @@ struct ResidentDevice {
     uint64_t first(uint64_t* b, uint64_t* a, uint32_t* k, uint32_t cap)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
-        p.fine_bits = 0;
-        size_t space = prefix;
+        size_t space = configure_index(p);
         launch_t1_match(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(b), 1u << cfg.k,
                         a, k, counter, cap, scratch, &space, q, targets());
         auto const count = read_match_count(q, counter, "T1 match count");
@@ -869,8 +880,7 @@ struct ResidentDevice {
     void prepare(uint32_t* k, uint64_t n)
     {
         auto p = make_t2_params(cfg.k, cfg.strength);
-        p.fine_bits = 0;
-        size_t space = prefix;
+        size_t space = configure_index(p);
         launch_t2_match_prepare(cfg.plot_id.data(), p, k, n, counter, scratch, &space, q);
     }
     void begin_matches() { zero(counter, sizeof(*counter)); }
@@ -881,14 +891,14 @@ struct ResidentDevice {
     {
         auto p = make_t2_params(cfg.k, cfg.strength);
         p.left_rows = left_rows;
-        p.fine_bits = 0;
+        configure_index(p);
         launch_t2_match_section_pair_split_range(cfg.plot_id.data(), p, l, lo, r, keys, ro,
             meta, mi, x, counter, cap, scratch, first, last, q, targets(), reuse_targets);
     }
     uint32_t* sort(uint32_t* in, uint32_t* out, uint32_t stride, uint32_t n)
     {
         size_t space = bytes - prefix;
-        launch_sort_pairs_u32_u32(targets(), space, in, out, in + stride, out + stride, n, 0, 24, q);
+        launch_sort_pairs_u32_u32(sort_storage(), space, in, out, in + stride, out + stride, n, 0, 24, q);
         return out;
     }
     void third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
@@ -897,7 +907,7 @@ struct ResidentDevice {
     {
         auto p = make_t3_params(cfg.k, cfg.strength);
         p.left_rows = left_rows;
-        p.fine_bits = 0;
+        configure_index(p);
         launch_t3_match_section_pair_split_range(cfg.plot_id.data(), p, l, lx, lo, r, rx, keys, ro,
             reinterpret_cast<T3PairingGpu*>(out), counter, cap, scratch, first, last, q, targets(), reuse_targets);
     }
@@ -4894,6 +4904,7 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
     auto& q = ordered ? *ordered : worker;
     PipelinePhases phases{q, cfg.profile || plot_runtime_options().phase_timing};
     ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+    gpu.prefix_only = plan.sliced();
     // Keep the same host-access boundary as ordinary Tiny. Replay kernels
     // only use device pointers, so staging requires no extra device run.
     if (plan.stage_host) {

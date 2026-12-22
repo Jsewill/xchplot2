@@ -2,34 +2,16 @@
 #pragma once
 
 #include "gpu/XsCandidateGpu.hpp"
+#include "host/FragmentMerge.hpp"
 #include "host/GpuPipeline.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <future>
 #include <span>
 #include <vector>
 
 namespace pos2gpu::detail {
-
-// The caller occupies one lane. Futures join the other lanes on success and
-// on exceptions before a phase returns its CPU grant or a spill window.
-template<class Work>
-void run_host_sort_lanes(unsigned lanes, Work const& work)
-{
-    std::vector<std::future<void>> workers;
-    for (unsigned lane = 1; lane < lanes; ++lane)
-        workers.emplace_back(std::async(std::launch::async, work, lane));
-    work(0);
-    for (auto& worker : workers) worker.get();
-}
-
-inline unsigned host_sort_lanes(GpuPipelineConfig const& cfg, uint64_t work)
-{
-    unsigned const limit = cfg.host_threads ? std::min(cfg.host_threads, cfg.k == 28 ? 16u : 8u) : 4u;
-    return unsigned(std::min<uint64_t>(work, limit));
-}
 
 // Give each GPU run a disjoint range of fragment keys. Count first:
 // if a range exceeds its tile, the unmodified input can still use the
@@ -110,31 +92,14 @@ inline void merge_fragment_runs(GpuPipelineConfig const& cfg, uint64_t* output, 
         return;
     }
 
-    // Split each pair at the same key boundaries. All granted lanes can
-    // work on both passes, and equal fragments stay in the same lane.
-    auto merge_pair = [&](uint64_t const* src, uint64_t* dst, uint64_t first, uint64_t mid,
-                          uint64_t last, unsigned lane) {
-        auto cut = [&](uint64_t begin, uint64_t end, unsigned boundary) {
-            if (!boundary) return begin;
-            if (boundary == lanes) return end;
-            auto const key = (uint64_t{1} << (2 * cfg.k)) * boundary / lanes;
-            return uint64_t(std::lower_bound(src + begin, src + end, key) - src);
-        };
-        auto const a = cut(first, mid, lane), b = cut(mid, last, lane);
-        std::merge(src + a, src + cut(first, mid, lane + 1), src + b, src + cut(mid, last, lane + 1),
-                   dst + a + (b - mid));
-    };
-    if (ends.size() == 5) {
-        run_host_sort_lanes(lanes, [&](unsigned lane) {
-            merge_pair(output, metadata, 0, ends[1], middle, lane);
-            merge_pair(output, metadata, middle, ends[3], count, lane);
-        });
-    } else {
+    // Two runs need one merge. Start in the spare buffer so both the
+    // one-pass and two-pass results land in the writer's output.
+    if (ends.size() == 3) {
         std::copy_n(output, count, metadata);
+        merge_fragment_tiles(metadata, output, ends, 0, 2 * cfg.k, lanes);
+    } else {
+        merge_fragment_tiles(output, metadata, ends, 0, 2 * cfg.k, lanes);
     }
-    run_host_sort_lanes(lanes, [&](unsigned lane) {
-        merge_pair(metadata, output, 0, middle, count, lane);
-    });
 }
 
 // Each T1 section has a disjoint interval in every sorted Xs tile. Their

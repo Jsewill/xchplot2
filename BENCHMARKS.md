@@ -19,6 +19,12 @@ RTX 3070 that was also farming published a two-member group at
 
 ### December 22, 2026
 
+**Sharing a GPU?** At a 384 MiB plotting VRAM limit and 8 GiB of host
+RAM, a k28 plot took **11.62 seconds on the RTX 4090** and **29.33
+seconds on the RTX 3070**. These were single native CUDA runs on
+experimental builds. The GPU runtime needs additional memory.
+[Compare the low-VRAM layouts](guides/measurements/gpus.md#december-22-plotting-with-limited-vram).
+
 **Only 1 GiB of RAM available for plotting?** Leave as much VRAM
 available as you can. A shared RTX 4090 took **2m 54s** with 1.5 GiB
 of plotting VRAM, **7m 20s** with 1 GiB and **24m 06s** with 768 MiB.

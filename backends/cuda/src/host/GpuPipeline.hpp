@@ -17,6 +17,7 @@
 #pragma once
 
 #include "gpu/AsyncErrorLog.hpp"
+#include "host/FragmentMerge.hpp"
 #include "host/ResidentSizing.hpp"
 
 #include <algorithm>
@@ -51,11 +52,7 @@ template<class Run>
 void run_merge_jobs(unsigned jobs, unsigned lanes, Run const& run)
 {
     for (unsigned first = 0; first < jobs; first += lanes) {
-        std::vector<std::future<void>> workers;
-        for (unsigned i = first + 1; i < std::min(first + lanes, jobs); ++i)
-            workers.emplace_back(std::async(std::launch::async, run, i));
-        run(first);
-        for (auto& worker : workers) worker.get();
+        run_host_sort_lanes(std::min(lanes, jobs - first), [&](unsigned lane) { run(first + lane); });
     }
 }
 
@@ -169,12 +166,6 @@ inline void merge_pair_tiles(GpuPipelineConfig const& cfg, std::vector<uint64_t>
         keys[pos] = key;
         values[pos] = value;
     });
-}
-
-inline unsigned host_sort_lanes(GpuPipelineConfig const& cfg, uint64_t work)
-{
-    unsigned const limit = cfg.host_threads ? std::min(cfg.host_threads, cfg.k == 28 ? 16u : 8u) : 4u;
-    return unsigned(std::min<uint64_t>(work, limit));
 }
 
 // The host columns have already been produced in match order. Each
@@ -341,31 +332,9 @@ inline void merge_fragment_runs(GpuPipelineConfig const& cfg, uint64_t* host_fra
 {
     auto const tiles = int(ends.size() - 1);
     if (tiles == 4 && workspace && ends.back()) {
-        auto const count = ends.back();
-        auto const middle = ends[2];
-        auto lanes = host_sort_lanes(cfg, count);
+        auto lanes = host_sort_lanes(cfg, ends.back());
         auto permit = cfg.reserve_host_threads ? cfg.reserve_host_threads(lanes) : nullptr;
-        // Split each pair at the same key boundaries. All granted lanes can
-        // work on both passes, and equal fragments stay in the same lane.
-        auto merge_pair = [&](uint64_t const* src, uint64_t* dst, uint64_t first, uint64_t mid,
-                              uint64_t last, unsigned lane) {
-            auto cut = [&](uint64_t begin, uint64_t end, unsigned boundary) {
-                if (!boundary) return begin;
-                if (boundary == lanes) return end;
-                auto const key = (uint64_t{1} << (2 * cfg.k)) * boundary / lanes;
-                return uint64_t(std::lower_bound(src + begin, src + end, key) - src);
-            };
-            auto const a = cut(first, mid, lane), b = cut(mid, last, lane);
-            std::merge(src + a, src + cut(first, mid, lane + 1), src + b, src + cut(mid, last, lane + 1),
-                       dst + a + (b - mid));
-        };
-        run_merge_jobs(lanes, lanes, [&](unsigned lane) {
-            merge_pair(host_fragments, workspace, 0, ends[1], middle, lane);
-            merge_pair(host_fragments, workspace, middle, ends[3], count, lane);
-        });
-        run_merge_jobs(lanes, lanes, [&](unsigned lane) {
-            merge_pair(workspace, host_fragments, 0, middle, count, lane);
-        });
+        merge_fragment_tiles(host_fragments, workspace, ends, 0, 2 * cfg.k, lanes);
         return;
     }
     auto merge = [&](uint64_t left, uint64_t mid, uint64_t right) {
