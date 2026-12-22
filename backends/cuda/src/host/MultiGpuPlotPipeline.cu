@@ -12,7 +12,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/PoolSizing.hpp"
 
-#include <cub/device/device_radix_sort.cuh>
+#include "gpu/RadixSort.cuh"
 #include <algorithm>
 #include <future>
 #include <memory>
@@ -146,9 +146,9 @@ void sort_local(Rows<K,V>& rows, int bits)
     cub::DoubleBuffer<V> vals(rows.values.get(), alternate.values.get());
     auto sort = [&](void* scratch, size_t& bytes) {
         if constexpr (std::is_same_v<V, NoValue>)
-            return cub::DeviceRadixSort::SortKeys(scratch, bytes, keys, rows.count, 0, bits, stream);
+            return radix_sort_keys(scratch, bytes, keys, rows.count, 0, bits, stream);
         else
-            return cub::DeviceRadixSort::SortPairs(scratch, bytes, keys, vals, rows.count, 0, bits, stream);
+            return radix_sort_pairs(scratch, bytes, keys, vals, rows.count, 0, bits, stream);
     };
     size_t bytes = 0;
     check_cuda(sort(nullptr, bytes), "size shard radix sort");

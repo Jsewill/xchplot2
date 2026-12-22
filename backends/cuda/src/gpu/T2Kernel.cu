@@ -20,6 +20,9 @@
 
 namespace pos2gpu {
 
+template __global__ void compute_match_offsets(uint32_t const*, uint64_t, int, uint32_t, uint64_t*);
+template __global__ void index_targets(uint32_t const*, uint64_t, uint64_t const*, uint32_t, uint32_t, int, uint32_t*);
+
 T2MatchParams make_t2_params(int k, int strength)
 {
     T2MatchParams p{};

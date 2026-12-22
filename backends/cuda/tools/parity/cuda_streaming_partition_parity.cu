@@ -1,5 +1,6 @@
 // Check complete matching rows and stable order across lanes and GPU blocks.
 #include "gpu/CudaError.hpp"
+#include "gpu/RadixSort.cuh"
 #include "gpu/StreamingPartition.cuh"
 #include "host/GpuPipeline.hpp"
 
@@ -13,6 +14,20 @@
 namespace {
 
 #define CHECK(call) pos2gpu::check_cuda((call), #call)
+
+bool sort_bounds()
+{
+    // A scratch query must reject a count that would silently wrap to zero.
+    constexpr auto too_many = uint64_t{1} << 32;
+    cub::DoubleBuffer<uint32_t> keys(nullptr, nullptr);
+    cub::DoubleBuffer<uint64_t> values(nullptr, nullptr);
+    uint32_t* rows = nullptr;
+    size_t bytes = 0;
+    return pos2gpu::radix_sort_keys(nullptr, bytes, values, too_many, 0, 56, nullptr) == cudaErrorInvalidValue &&
+           pos2gpu::radix_sort_pairs(nullptr, bytes, keys, values, too_many, 0, 28) == cudaErrorInvalidValue &&
+           pos2gpu::radix_sort_pairs(nullptr, bytes, rows, rows, nullptr, nullptr, too_many, 0, 28, nullptr) ==
+               cudaErrorInvalidValue;
+}
 
 bool host_buckets(unsigned lanes, unsigned bits, uint32_t count, bool skewed, bool triples)
 {
@@ -115,6 +130,10 @@ bool indexed(uint32_t count, bool skewed, bool park_keys, bool mapped = false)
 
 int main()
 {
+    if (!sort_bounds()) {
+        std::fprintf(stderr, "radix sort accepted a truncated row count\n");
+        return 1;
+    }
     for (auto lanes : {1u, 3u, 5u, 8u}) {
         for (bool triples : {false, true}) {
             if (!host_buckets(lanes, 4, 0, false, triples) || !host_buckets(lanes, 6, 1, true, triples) ||

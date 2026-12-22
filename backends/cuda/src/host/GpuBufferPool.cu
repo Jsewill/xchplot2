@@ -12,7 +12,7 @@
 
 #include "host/PlotParameters.hpp"
 
-#include <cub/cub.cuh>
+#include "gpu/RadixSort.cuh"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -117,15 +117,15 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
     {
         cub::DoubleBuffer<uint32_t> dk(nullptr, nullptr);
         cub::DoubleBuffer<uint32_t> dv(nullptr, nullptr);
-        POOL_CHECK(cub::DeviceRadixSort::SortPairs(
+        POOL_CHECK(radix_sort_pairs(
             nullptr, s_xs, dk, dv, result.total_xs, 0, k, nullptr));
-        POOL_CHECK(cub::DeviceRadixSort::SortPairs(
+        POOL_CHECK(radix_sort_pairs(
             nullptr, s_pairs, dk, dv, result.cap, 0, k, nullptr));
     }
     size_t s_keys = 0;
     {
         cub::DoubleBuffer<uint64_t> dk64(nullptr, nullptr);
-        POOL_CHECK(cub::DeviceRadixSort::SortKeys(
+        POOL_CHECK(radix_sort_keys(
             nullptr, s_keys, dk64, result.cap, 0, 2 * k, nullptr));
     }
     result.sort_scratch_bytes = std::max({s_xs, s_pairs, s_keys});

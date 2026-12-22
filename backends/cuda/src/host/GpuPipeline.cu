@@ -29,7 +29,7 @@
 #include "gpu/T3Kernel.cuh"
 
 #include "gpu/StreamingPartition.cuh"
-#include <cub/cub.cuh>
+#include "gpu/RadixSort.cuh"
 #include <cuda_runtime.h>
 #include "host/GpuCleanup.hpp"
 
@@ -486,7 +486,7 @@ bool direct_streaming_t1(StreamingStats& stats, uint64_t peak, int k, uint64_t c
     size_t bytes = 0;
     cub::DoubleBuffer<uint32_t> dk(keys, nullptr);
     cub::DoubleBuffer<uint64_t> dv(meta, nullptr);
-    CHECK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, dk, dv, count, 0, k, stream));
+    CHECK(radix_sort_pairs(nullptr, bytes, dk, dv, count, 0, k, stream));
     if (!vram_fits(peak, stats.live, bytes + count * (sizeof(uint32_t) + sizeof(uint64_t)))) return false;
 
     void* scratch = nullptr;
@@ -495,7 +495,7 @@ bool direct_streaming_t1(StreamingStats& stats, uint64_t peak, int k, uint64_t c
     s_malloc(stats, scratch, bytes, "T1 sort scratch");
     dk = cub::DoubleBuffer<uint32_t>(keys, sorted_keys);
     dv = cub::DoubleBuffer<uint64_t>(meta, sorted_meta);
-    CHECK(cub::DeviceRadixSort::SortPairs(scratch, bytes, dk, dv, count, 0, k, stream));
+    CHECK(radix_sort_pairs(scratch, bytes, dk, dv, count, 0, k, stream));
     if (dk.Current() == keys) std::swap(keys, sorted_keys);
     if (dv.Current() == meta) std::swap(meta, sorted_meta);
     s_free(stats, scratch);
@@ -617,7 +617,7 @@ void sort_streaming_match_info(StreamingStats& stats, uint64_t tier_peak, int k,
     auto scratch_bytes = [&](uint64_t rows) {
         cub::DoubleBuffer<uint32_t> keys(nullptr, nullptr), values(nullptr, nullptr);
         size_t bytes = 0;
-        CHECK(cub::DeviceRadixSort::SortPairs(nullptr, bytes, keys, values, rows, 0, k, stream));
+        CHECK(radix_sort_pairs(nullptr, bytes, keys, values, rows, 0, k, stream));
         return bytes;
     };
     if (!count) return;
@@ -645,7 +645,7 @@ void sort_streaming_match_info(StreamingStats& stats, uint64_t tier_peak, int k,
         cub::DoubleBuffer<uint32_t> keys(match_info + start, other_keys + start);
         cub::DoubleBuffer<uint32_t> values(indices + start, other_indices + start);
         size_t available = bytes;
-        CHECK(cub::DeviceRadixSort::SortPairs(scratch, available, keys, values, n, 0, k, stream));
+        CHECK(radix_sort_pairs(scratch, available, keys, values, n, 0, k, stream));
         if (rows == count) {
             if (keys.Current() != match_info) std::swap(match_info, other_keys);
             if (values.Current() != indices) std::swap(indices, other_indices);
@@ -821,7 +821,7 @@ struct ResidentDevice {
     {
         size_t space = bytes - prefix;
         cub::DoubleBuffer<uint64_t> keys(in, out);
-        CHECK(cub::DeviceRadixSort::SortKeys(static_cast<uint8_t*>(scratch) + prefix, space, keys,
+        CHECK(radix_sort_keys(static_cast<uint8_t*>(scratch) + prefix, space, keys,
                                              n, 0, bits, stream));
         return keys.Current();
     }
@@ -853,7 +853,7 @@ struct ResidentDevice {
         CHECK(launch_xs_gen(cfg.plot_id.data(), cfg.k, false, in, in + cap, stream));
         cub::DoubleBuffer<uint32_t> keys(in, out), values(in + cap, out + cap);
         size_t space = bytes;
-        CHECK(cub::DeviceRadixSort::SortPairs(scratch, space, keys, values, n, 0, cfg.k, stream));
+        CHECK(radix_sort_pairs(scratch, space, keys, values, n, 0, cfg.k, stream));
         CHECK(launch_xs_pack(keys.Current(), values.Current(), reinterpret_cast<XsCandidateGpu*>(keys.Alternate()), n, stream));
         if (keys.Alternate() != in) copy(b, a, n * sizeof(uint64_t));
     }
@@ -898,7 +898,7 @@ struct ResidentDevice {
     {
         size_t space = bytes - prefix;
         cub::DoubleBuffer<uint32_t> keys(in, out), values(in + stride, out + stride);
-        CHECK(cub::DeviceRadixSort::SortPairs(static_cast<uint8_t*>(scratch) + prefix, space, keys,
+        CHECK(radix_sort_pairs(static_cast<uint8_t*>(scratch) + prefix, space, keys,
                                               values, n, 0, 24, stream));
         return keys.Current();
     }
@@ -1023,7 +1023,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
             cub::DoubleBuffer<uint32_t> keys(pair_a, pair_b);
             cub::DoubleBuffer<uint32_t> values(pair_a + cap, pair_b + cap);
             size_t sort_bytes = pool.sort_scratch_bytes;
-            CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, keys, values,
+            CHECK(radix_sort_pairs(d_sort_scratch, sort_bytes, keys, values,
                                                   total_xs, 0, cfg.k, stream));
             end_phase(p_xs_sort);
             int const p_pack = begin_phase("Xs pack");
@@ -1066,10 +1066,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         cub::DoubleBuffer<uint64_t> t1_values(d_meta, d_t1_meta_sorted);
         size_t t1_bytes = 0;
         if (cfg.k == 28)
-            CHECK(cub::DeviceRadixSort::SortPairs(nullptr, t1_bytes, t1_keys, t1_values,
+            CHECK(radix_sort_pairs(nullptr, t1_bytes, t1_keys, t1_values,
                                                   t1_count, 0, cfg.k, stream));
         if (t1_bytes && t1_bytes <= cap * sizeof(uint32_t)) {
-            CHECK(cub::DeviceRadixSort::SortPairs(storage + cap, t1_bytes, t1_keys, t1_values,
+            CHECK(radix_sort_pairs(storage + cap, t1_bytes, t1_keys, t1_values,
                                                   t1_count, 0, cfg.k, stream));
             d_t1_mi_sorted = t1_keys.Current();
             d_t2_xbits = t1_keys.Alternate();
@@ -1082,7 +1082,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
             cub::DoubleBuffer<uint32_t> dk(d_t1_mi, pair_b);
             cub::DoubleBuffer<uint32_t> dv(storage, storage + cap);
             size_t sort_bytes = pool.sort_scratch_bytes;
-            CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, dk, dv,
+            CHECK(radix_sort_pairs(d_sort_scratch, sort_bytes, dk, dv,
                                                   t1_count, 0, cfg.k, stream));
 
             // B will receive metadata. Preserve the sorted keys first if CUB
@@ -1120,7 +1120,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         cub::DoubleBuffer<uint64_t> t2_values(d_meta, reinterpret_cast<uint64_t*>(storage));
         size_t t2_bytes = 0;
         if (cfg.k == 28 && dedicated)
-            CHECK(cub::DeviceRadixSort::SortPairs(nullptr, t2_bytes, t2_keys, t2_values,
+            CHECK(radix_sort_pairs(nullptr, t2_bytes, t2_keys, t2_values,
                                                   t2_count, 32, 32 + cfg.k, stream));
         packed = t2_bytes && t2_bytes <= cap * sizeof(uint32_t);
         if (packed) {
@@ -1128,7 +1128,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
                 d_t2_mi, d_t2_xbits, t2_keys.Current(), t2_count);
             CHECK(cudaGetLastError());
             CHECK(cudaStreamWaitEvent(stream, static_cast<cudaEvent_t>(pool.e_d2h_done), 0));
-            CHECK(cub::DeviceRadixSort::SortPairs(storage + 2 * cap, t2_bytes, t2_keys, t2_values,
+            CHECK(radix_sort_pairs(storage + 2 * cap, t2_bytes, t2_keys, t2_values,
                                                   t2_count, 32, 32 + cfg.k, stream));
             d_t2_xbits_sorted = reinterpret_cast<uint32_t*>(t2_keys.Alternate());
             d_t2_mi_sorted = d_t2_xbits_sorted + cap;
@@ -1151,7 +1151,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
             cub::DoubleBuffer<uint32_t> dk(d_t2_mi, pair_b);
             cub::DoubleBuffer<uint32_t> dv(indices_in, indices_out);
             size_t sort_bytes = pool.sort_scratch_bytes;
-            CHECK(cub::DeviceRadixSort::SortPairs(d_sort_scratch, sort_bytes, dk, dv,
+            CHECK(radix_sort_pairs(d_sort_scratch, sort_bytes, dk, dv,
                                                   t2_count, 0, cfg.k, stream));
 
             // Keep keys and indices side by side in the selected radix buffer.
@@ -1208,7 +1208,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     {
         cub::DoubleBuffer<uint64_t> dfrag(d_frags_in, d_frags_out);
         size_t sort_bytes = pool.sort_scratch_bytes;
-        CHECK(cub::DeviceRadixSort::SortKeys(
+        CHECK(radix_sort_keys(
             d_sort_scratch, sort_bytes,
             dfrag,
             t3_count, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, stream));
@@ -1923,7 +1923,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         {
             cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
             cub::DoubleBuffer<uint32_t> probe_vals(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 nullptr, xs_cub_bytes,
                 probe_keys, probe_vals,
                 tile_cap_xs, /*begin_bit=*/0, /*end_bit=*/cfg.k));
@@ -1970,7 +1970,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
 
             cub::DoubleBuffer<uint32_t> dk(keys_src, d_xs_keys_alt);
             cub::DoubleBuffer<uint32_t> dv(vals_src, d_xs_vals_alt);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 d_xs_cub_scratch, xs_cub_bytes,
                 dk, dv,
                 tile_n, /*begin_bit=*/0, /*end_bit=*/cfg.k));
@@ -2029,7 +2029,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         {
             cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
             cub::DoubleBuffer<uint32_t> probe_vals(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 nullptr, xs_cub_bytes,
                 probe_keys, probe_vals,
                 total_xs, /*begin_bit=*/0, /*end_bit=*/cfg.k));
@@ -2040,7 +2040,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         {
             cub::DoubleBuffer<uint32_t> dk(d_xs_keys_a, d_xs_keys_b);
             cub::DoubleBuffer<uint32_t> dv(d_xs_vals_a, d_xs_vals_b);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 d_xs_cub_scratch, xs_cub_bytes,
                 dk, dv,
                 total_xs, /*begin_bit=*/0, /*end_bit=*/cfg.k));
@@ -2396,7 +2396,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         s_malloc(stats, d_bv_out, max_bucket * sizeof(uint64_t), "d_t1_bv_out");
 
         size_t bucket_sort_bytes = 0;
-        CHECK(cub::DeviceRadixSort::SortPairs(
+        CHECK(radix_sort_pairs(
             nullptr, bucket_sort_bytes,
             d_bk_in, d_bk_out, d_bv_in, d_bv_out,
             max_bucket, /*begin_bit=*/0, /*end_bit=*/top_bit_offset, stream));
@@ -2421,7 +2421,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
 
             if (copy) CHECK(cudaStreamSynchronize(copy));
             size_t bsb = bucket_sort_bytes;
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 d_bucket_sort_scratch, bsb,
                 d_bk_in, d_bk_out, d_bv_in, d_bv_out,
                 bsz, /*begin_bit=*/0, /*end_bit=*/top_bit_offset, stream));
@@ -2469,7 +2469,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         {
             cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
             cub::DoubleBuffer<uint32_t> probe_vals(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 nullptr, t1_sort_bytes,
                 probe_keys, probe_vals,
                 tile_cap_t1_sort, 0, cfg.k, stream));
@@ -2500,7 +2500,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
 
             cub::DoubleBuffer<uint32_t> dk(d_t1_mi + tile_start, d_keys_tile);
             cub::DoubleBuffer<uint32_t> dv(d_vals_in_tile, d_vals_out_tile);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 d_sort_scratch, t1_sort_bytes,
                 dk, dv,
                 tile_n, /*begin_bit=*/0, /*end_bit=*/cfg.k, stream));
@@ -2980,7 +2980,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         s_malloc(stats, meta, largest * sizeof(uint64_t), "T2 bucket metadata");
         s_malloc(stats, sorted, largest * sizeof(uint64_t), "T2 sorted metadata");
         size_t temp_bytes = 0;
-        CHECK(cub::DeviceRadixSort::SortPairs(nullptr, temp_bytes,
+        CHECK(radix_sort_pairs(nullptr, temp_bytes,
             packed, alternate, meta, sorted, largest, 32, 32 + shift, stream));
         void* temp = nullptr;
         s_malloc(stats, temp, temp_bytes, "T2 bucket sort");
@@ -3002,7 +3002,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
             pack_match_keys<<<blocks(count), kThreads, 0, stream>>>(keys, xbits, packed, count);
             CHECK(cudaGetLastError());
             size_t bytes_available = temp_bytes;
-            CHECK(cub::DeviceRadixSort::SortPairs(temp, bytes_available,
+            CHECK(radix_sort_pairs(temp, bytes_available,
                 packed, alternate, meta, sorted, count, 32, 32 + shift, stream));
             keys = reinterpret_cast<uint32_t*>(packed);
             xbits = keys + count;
@@ -3052,7 +3052,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         {
             cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
             cub::DoubleBuffer<uint32_t> probe_vals(nullptr, nullptr);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 nullptr, t2_sort_bytes,
                 probe_keys, probe_vals,
                 tile_cap_t2_sort, 0, cfg.k, stream));
@@ -3090,7 +3090,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
 
             cub::DoubleBuffer<uint32_t> dk(d_t2_mi + tile_start, d_keys_tile);
             cub::DoubleBuffer<uint32_t> dv(d_vals_in_tile, d_vals_out_tile);
-            CHECK(cub::DeviceRadixSort::SortPairs(
+            CHECK(radix_sort_pairs(
                 d_sort_scratch, t2_sort_bytes,
                 dk, dv,
                 tile_n, /*begin_bit=*/0, /*end_bit=*/cfg.k, stream));
@@ -3768,7 +3768,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
         void* sort_scratch = nullptr;
         size_t bytes = 0;
         cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
-        CHECK(cub::DeviceRadixSort::SortKeys(nullptr, bytes, probe, rows, 0, bits, stream));
+        CHECK(radix_sort_keys(nullptr, bytes, probe, rows, 0, bits, stream));
         if (host_t3_input)
             s_malloc(stats, input_tile, rows * sizeof(uint64_t), "T3 input tile");
         s_malloc(stats, alternate, rows * sizeof(uint64_t), "T3 alternate tile");
@@ -3789,7 +3789,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
             else input = d_frags_in + start;
             if (copy) CHECK(cudaStreamSynchronize(copy));
             cub::DoubleBuffer<uint64_t> keys(input, alternate);
-            CHECK(cub::DeviceRadixSort::SortKeys(sort_scratch, bytes, keys, end - start, 0, bits, stream));
+            CHECK(radix_sort_keys(sort_scratch, bytes, keys, end - start, 0, bits, stream));
             if (copy) CHECK(cudaStreamSynchronize(stream));
             CHECK(cudaMemcpyAsync(host_fragments + start, keys.Current(), (end - start) * sizeof(uint64_t),
                                   cudaMemcpyDeviceToHost, copy ? copy : stream));
@@ -3810,12 +3810,12 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     } else if (t3_count) {
         size_t bytes = 0;
         cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
-        CHECK(cub::DeviceRadixSort::SortKeys(nullptr, bytes, probe, t3_count, 0, 2 * cfg.k, stream));
+        CHECK(radix_sort_keys(nullptr, bytes, probe, t3_count, 0, 2 * cfg.k, stream));
         void* sort_scratch = nullptr;
         s_malloc(stats, sort_alternate, t3_count * sizeof(uint64_t), "T3 alternate output");
         s_malloc(stats, sort_scratch, bytes, "T3 radix scratch");
         cub::DoubleBuffer<uint64_t> keys(d_frags_in, sort_alternate);
-        CHECK(cub::DeviceRadixSort::SortKeys(sort_scratch, bytes, keys, t3_count, 0, 2 * cfg.k, stream));
+        CHECK(radix_sort_keys(sort_scratch, bytes, keys, t3_count, 0, 2 * cfg.k, stream));
         if (keys.Current() != d_frags_in) std::swap(d_frags_in, sort_alternate);
         if (!sink || !sink->consume_device) s_free(stats, sort_alternate);
         s_free(stats, sort_scratch);
@@ -4000,7 +4000,7 @@ void release_native_pinned(void* ptr, std::uint64_t bytes) noexcept
 
 void streaming_free_pinned_uint64(uint64_t* ptr)
 {
-    if (ptr) cudaFreeHost(ptr);
+    if (ptr) CHECK(cudaFreeHost(ptr));
 }
 
 void bind_current_device(int device_id)

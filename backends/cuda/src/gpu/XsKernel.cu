@@ -2,8 +2,8 @@
 //
 // Pipeline:
 //   1. Phase 1 kernel writes XsCandidateGpu[x] = { g(x), x } for x in [0, 2^k).
-//   2. Pack into (key=match_info, value=x) and call cub::DeviceRadixSort::
-//      SortPairs over the bottom k bits. CUB's radix sort is stable
+//   2. Pack into (key=match_info, value=x) and call radix_sort_pairs
+//      over the bottom k bits. CUB's radix sort is stable
 //      (preserves relative order for equal keys), matching pos2-chip's
 //      RadixSort which is multi-pass LSD radix.
 //   3. Repack sorted (key, value) back into XsCandidateGpu in d_out.
@@ -17,7 +17,7 @@
 #include "gpu/AesHashGpu.cuh"
 #include "gpu/XsKernel.cuh"
 
-#include <cub/cub.cuh>
+#include "gpu/RadixSort.cuh"
 #include <cuda_runtime.h>
 #include <cstdint>
 
@@ -245,7 +245,7 @@ cudaError_t launch_construct_xs_profiled(
     cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
     cub::DoubleBuffer<uint32_t> probe_vals(nullptr, nullptr);
     size_t cub_bytes = 0;
-    cudaError_t err = cub::DeviceRadixSort::SortPairs(
+    cudaError_t err = radix_sort_pairs(
         nullptr, cub_bytes,
         probe_keys, probe_vals,
         total, /*begin_bit=*/0, /*end_bit=*/k, stream);
@@ -284,7 +284,7 @@ cudaError_t launch_construct_xs_profiled(
     // Phase 2: stable radix sort by (key low k bits)
     cub::DoubleBuffer<uint32_t> keys_buf(keys_a, keys_b);
     cub::DoubleBuffer<uint32_t> vals_buf(vals_a, vals_b);
-    err = cub::DeviceRadixSort::SortPairs(
+    err = radix_sort_pairs(
         cub_scratch, cub_bytes,
         keys_buf, vals_buf,
         total, /*begin_bit=*/0, /*end_bit=*/k, stream);

@@ -1,10 +1,49 @@
 #include "gpu/StreamingPartition.cuh"
+#include "gpu/RadixSort.cuh"
 
 #include <cub/cub.cuh>
 #include <algorithm>
 #include <array>
 
 namespace pos2gpu {
+
+// Keep device-wide CUB kernels in one CUDA translation unit. Otherwise
+// CUDA can register the same kernel once per producer. Even the largest
+// k28 table fits a 32-bit row count, including the overflow allowance.
+template<class Key, class Value>
+cudaError_t radix_sort_pairs(void* scratch, size_t& bytes, cub::DoubleBuffer<Key>& keys,
+                             cub::DoubleBuffer<Value>& values, uint64_t count,
+                             int begin, int end, cudaStream_t stream)
+{
+    if (count > UINT32_MAX) return cudaErrorInvalidValue;
+    return cub::DeviceRadixSort::SortPairs(scratch, bytes, keys, values, uint32_t(count), begin, end, stream);
+}
+
+template<class Key>
+cudaError_t radix_sort_pairs(void* scratch, size_t& bytes, Key* keys, Key* sorted_keys,
+                             uint64_t* values, uint64_t* sorted_values, uint64_t count,
+                             int begin, int end, cudaStream_t stream)
+{
+    if (count > UINT32_MAX) return cudaErrorInvalidValue;
+    return cub::DeviceRadixSort::SortPairs(scratch, bytes, keys, sorted_keys, values, sorted_values,
+                                           uint32_t(count), begin, end, stream);
+}
+
+cudaError_t radix_sort_keys(void* scratch, size_t& bytes, cub::DoubleBuffer<uint64_t>& keys,
+                            uint64_t count, int begin, int end, cudaStream_t stream)
+{
+    if (count > UINT32_MAX) return cudaErrorInvalidValue;
+    return cub::DeviceRadixSort::SortKeys(scratch, bytes, keys, uint32_t(count), begin, end, stream);
+}
+
+using Keys32 = cub::DoubleBuffer<uint32_t>;
+using Keys64 = cub::DoubleBuffer<uint64_t>;
+template cudaError_t radix_sort_pairs(void*, size_t&, Keys32&, Keys32&, uint64_t, int, int, cudaStream_t);
+template cudaError_t radix_sort_pairs(void*, size_t&, Keys32&, Keys64&, uint64_t, int, int, cudaStream_t);
+template cudaError_t radix_sort_pairs(void*, size_t&, Keys64&, Keys64&, uint64_t, int, int, cudaStream_t);
+template cudaError_t radix_sort_pairs(void*, size_t&, uint32_t*, uint32_t*, uint64_t*, uint64_t*, uint64_t, int, int, cudaStream_t);
+template cudaError_t radix_sort_pairs(void*, size_t&, uint64_t*, uint64_t*, uint64_t*, uint64_t*, uint64_t, int, int, cudaStream_t);
+
 namespace {
 
 constexpr unsigned radix_bins = 16;
@@ -86,7 +125,7 @@ cudaError_t launch_indexed_k28_sort(void* scratch, size_t& bytes, uint32_t* keys
     auto err = cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, offsets, offsets, n, stream);
     if (err != cudaSuccess) return err;
     cub::DoubleBuffer<uint64_t> probe(nullptr, nullptr);
-    err = cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, probe, count / 2, 0, radix_shift, stream);
+    err = radix_sort_keys(nullptr, sort_bytes, probe, count / 2, 0, radix_shift, stream);
     if (err != cudaSuccess) return err;
     auto const temp_bytes = (std::max(scan_bytes, sort_bytes) + 255) & ~size_t{255};
     auto const required = temp_bytes + n * sizeof(uint32_t);
@@ -121,7 +160,7 @@ cudaError_t launch_indexed_k28_sort(void* scratch, size_t& bytes, uint32_t* keys
         auto* dest = rows + starts[i];
         cub::DoubleBuffer<uint64_t> bucket(dest, alternate.data());
         size_t available = temp_bytes;
-        err = cub::DeviceRadixSort::SortKeys(scratch, available, bucket, len, 0, radix_shift, stream);
+        err = radix_sort_keys(scratch, available, bucket, len, 0, radix_shift, stream);
         if (err != cudaSuccess) return err;
         if (bucket.Current() != dest) {
             err = cudaMemcpyAsync(dest, bucket.Current(), len * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream);
