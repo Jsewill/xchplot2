@@ -120,6 +120,20 @@ Read the diagnosis and next action. Check which drive is actually mounted
 at the reported path before restoring anything. Keep private manifests and
 `.xchplot2` records in place.
 
+### Permission denied
+
+Check the path in the error as the account that runs `fill`. On Linux,
+`namei -l /mnt/farm/disk1/plots` shows the owner and permissions of each
+directory. Substitute your actual path. The account needs search (`x`)
+permission on each parent and read, write and search access to the destination.
+Keep existing `.xchplot2` records private to their owner. Resume a saved
+job under that account.
+
+An ordinary `fill DIR -f FARMER_KEY -c POOL_ADDRESS` works without a local
+Chia installation. If you requested `--discover-farm`, check that the
+account can read the harvester configuration or specify the destinations
+directly. [Replotting](replot.md) also checks the harvester before retiring plots.
+
 ### A drive is offline
 
 - **Temporarily disconnected.** Reconnect the original drive. To use the

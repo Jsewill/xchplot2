@@ -292,7 +292,7 @@ inline FarmingOwnerHealth observe_farming_owner(FarmingMetadataDirectory const& 
     require(owner.job == state.job_id && owner.fingerprint == state.fingerprint &&
         (owner.directory == identity || relocated) && identity == metadata.directory_identity(),
         "farming owner belongs to a different job or native destination");
-    farm::inventory_detail::Handle handle(file_io::open_file(path, file_io::read_only | file_io::close_on_exec | file_io::no_follow));
+    farm::inventory_detail::Handle handle(file_io::open_file(path, file_io::read_only | file_io::close_on_exec | file_io::no_follow), path);
     auto const pinned = farm::inventory_detail::stat(handle);
     require(uint64_t(pinned.st_dev) == saved.stamp.device && uint64_t(pinned.st_ino) == saved.stamp.inode && pinned.st_nlink == 1,
         "farming owner changed before its lock observation");
@@ -430,7 +430,7 @@ public:
         auto const preflight = checked(text(owner_)); admit(preflight);
         auto const path = metadata_.path / filename;
         std::string temporary = file_io::path_text(path) + ".partial.XXXXXX";
-        farm::inventory_detail::Handle handle(file_io::temp_file(temporary.data()));
+        farm::inventory_detail::Handle handle(file_io::temp_file(temporary.data()), path);
         try
         {
 #ifndef _WIN32

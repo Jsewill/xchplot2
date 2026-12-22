@@ -471,10 +471,21 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
     }
     catch (std::filesystem::filesystem_error const& error)
     {
-        std::cerr << '[' << command << "] FAILED: " << error.what();
         auto const code = error.code().default_error_condition();
-        if (code == std::errc::permission_denied)
-            std::cerr << ". Check that the account running xchplot2 has access to the named path";
+        bool const denied = code == std::errc::permission_denied || code == std::errc::operation_not_permitted;
+        std::cerr << '[' << command << "] FAILED: ";
+        if (denied && !error.path1().empty() && error.path2().empty())
+            std::cerr << error.code().message() << " at " << group_grow::file_io::path_text(error.path1());
+        else std::cerr << error.what();
+        if (denied)
+            std::cerr << "\nCheck that this account can enter each parent directory and read the named path."
+                         " Plotting also needs write access to the destination and job directory.";
+        else if (code == std::errc::no_such_file_or_directory)
+            std::cerr << ". Check the path and make sure the original drive is mounted before retrying";
+        else if (code == std::errc::too_many_symbolic_link_levels)
+            std::cerr << ". Use the original directory or file directly. Job records and plot sources cannot be symbolic links";
+        else if (code == std::errc::not_a_directory)
+            std::cerr << ". Check the path. A file is in the place of an expected directory";
         else if (code == std::errc::read_only_file_system)
             std::cerr << ". Restore write access to the original filesystem before resuming this job";
         else if (code == std::errc::no_space_on_device)

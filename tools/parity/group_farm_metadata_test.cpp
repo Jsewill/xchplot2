@@ -706,6 +706,43 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) try
     }
 #endif
     Directory fixture;
+#ifndef _WIN32
+    {
+        using namespace farm::inventory_detail;
+        auto const parent = fixture.path / "restricted", destination = parent / "plots";
+        fs::create_directories(destination);
+        RootHandle root(fixture.path);
+        auto refused = [&](auto open, fs::path const& path, std::errc code) {
+            try { open(); }
+            catch (fs::filesystem_error const& e) {
+                check(e.path1() == path && e.code() == code, "wrong failure reason or farm path");
+                return;
+            }
+            throw std::runtime_error("unsafe or missing farm path accepted");
+        };
+        refused([&] { SourceHandle missing(root, "restricted/plots/missing.plot"); },
+            destination / "missing.plot", std::errc::no_such_file_or_directory);
+        fs::create_directory_symlink(destination, parent / "link");
+        refused([&] { RootHandle link(parent / "link" / "child"); }, parent / "link", std::errc::too_many_symbolic_link_levels);
+        record(destination / "test.plot");
+        fs::create_symlink(destination / "test.plot", destination / "alias.plot");
+        refused([&] { SourceHandle link(root, "restricted/plots/alias.plot"); },
+            destination / "alias.plot", std::errc::too_many_symbolic_link_levels);
+#if defined(O_PATH) || defined(O_SEARCH)
+        fs::permissions(parent, fs::perms::owner_exec);
+        try {
+            RootHandle plots(destination);
+            SourceHandle plot(root, "restricted/plots/test.plot");
+            check(file_io::is_regular(stat(plot.handle).st_mode), "cannot traverse a search-only ancestor");
+            if (::access(parent.c_str(), R_OK) != 0)
+                refused([&] { RootHandle unreadable(parent); }, parent, std::errc::permission_denied);
+        }
+        catch (...) { fs::permissions(parent, fs::perms::owner_all); throw; }
+        fs::permissions(parent, fs::perms::owner_all);
+#endif
+        fs::remove_all(parent);
+    }
+#endif
 #ifdef _WIN32
     for (fs::path const root : {LR"(\\server\share\)", LR"(\\?\UNC\server\share\)", LR"(\\.\unc\server\share\)",
             LR"(C:\)", LR"(\\?\C:\)", LR"(\\.\C:\)", LR"(\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\)"}) {

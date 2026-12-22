@@ -45,7 +45,8 @@ inline void private_directory(farm::inventory_detail::RootHandle const& parent,
     pos2gpu::validate_private_file_handle(file_io::handle(directory.handle.fd), true);
 #else
     require(value.st_uid == ::geteuid() && (value.st_mode & 0777) == 0700,
-        "farming metadata directory must be owned by this user with owner-only permissions: " + file_io::path_text(directory.path));
+        "Private job directory " + file_io::path_text(directory.path) +
+        " must belong to this account with owner-only permissions (0700). Resume as the account that created the job");
 #endif
 }
 // A fallback record stays in the current account's state directory. Keep the
@@ -67,7 +68,11 @@ inline fs::path account_state_directory(fs::path const& relative, bool create)
     auto root = account_state_base();
     if (root.empty()) {
         if (!create) return {};
-        throw std::runtime_error("private plotting state requires an absolute per-user state directory");
+#ifdef _WIN32
+        throw std::runtime_error("Cannot locate private job records. Run under an account with a local profile and LOCALAPPDATA set");
+#else
+        throw std::runtime_error("Cannot locate private job records. Set HOME or XDG_STATE_HOME to an absolute directory owned by this account");
+#endif
     }
     if (!present(root, file_io::FileUse::ordinary)) {
         if (!create) return {};
@@ -106,7 +111,7 @@ inline fs::path account_state_directory(fs::path const& relative, bool create)
         farm::inventory_detail::RootHandle pin(root);
         auto const held = farm::inventory_detail::stat(pin.handle);
         require(held.st_uid == ::geteuid() && (held.st_mode & 0777) == 0700,
-            "private account state must be owned by this user with owner-only permissions");
+            "Private job records at " + file_io::path_text(root) + " need an owner-only directory (0700) belonging to this account");
 #endif
     }
     return root;
@@ -125,10 +130,17 @@ inline bool create_directory(farm::inventory_detail::RootHandle const& root, std
 #ifdef _WIN32
     try { pos2gpu::create_private_directory(root.path / file_io::native_path(name)); created = true; }
     catch (std::system_error const& error)
-    { require(error.code().value() == ERROR_ALREADY_EXISTS, "cannot create private farming metadata directory"); created = false; }
+    {
+        if (error.code().value() != ERROR_ALREADY_EXISTS)
+            throw fs::filesystem_error("cannot create the private job directory", root.path / file_io::native_path(name), error.code());
+        created = false;
+    }
 #else
     created = !::mkdirat(root.handle.fd, name.c_str(), 0700);
-    require(created || errno == EEXIST, "cannot create private farming metadata directory");
+    if (!created && errno != EEXIST) {
+        int const error = errno;
+        throw fs::filesystem_error("cannot create the private job directory", root.path / name, {error, std::generic_category()});
+    }
 #endif
     require(!file_io::flush(root.handle.fd), "cannot sync private farming metadata directory");
     return created;
@@ -447,7 +459,7 @@ inline std::string read_location_record(fs::path const& path, size_t limit, file
 #ifndef _WIN32
     flags |= O_NONBLOCK;
 #endif
-    farm::inventory_detail::Handle file(file_io::open_file(path, flags, 0600, use));
+    farm::inventory_detail::Handle file(file_io::open_file(path, flags, 0600, use), path);
     return read_held_record(file.fd, path, limit, locator);
 }
 inline bool publish_new_record(pos2gpu::PlotOutputTemp& temporary, fs::path const& path, std::string const& content)
@@ -478,7 +490,8 @@ inline std::string native_directory_identity(std::filesystem::path const& path)
     std::ostringstream value;
 #ifdef __linux__
     struct statfs filesystem{};
-    require(!::statfs(path.c_str(), &filesystem), "cannot identify farming destination filesystem");
+    if (::statfs(path.c_str(), &filesystem))
+        throw fs::filesystem_error("cannot identify the destination filesystem", path, {errno, std::generic_category()});
     value << std::hex << uint64_t(filesystem.f_type) << ':';
     bool native_subvolume = false;
     if (uint32_t(filesystem.f_type) == BTRFS_SUPER_MAGIC)
@@ -486,7 +499,7 @@ inline std::string native_directory_identity(std::filesystem::path const& path)
         // Btrfs statfs IDs can include the current device number. Its UUID and
         // subvolume ID retain the directory identity across mount cycles.
         int const fd = file_io::open_file(path.c_str(), file_io::read_only | file_io::directory | file_io::close_on_exec);
-        require(fd >= 0, "cannot open farming destination directory");
+        if (fd < 0) throw fs::filesystem_error("cannot open the destination directory", path, {errno, std::generic_category()});
         struct Close { int fd; ~Close() { file_io::close_file(fd); } } close{fd};
         struct btrfs_ioctl_fs_info_args btrfs{};
         struct btrfs_ioctl_get_subvol_info_args subvolume{};
@@ -515,7 +528,7 @@ inline std::string native_directory_identity(std::filesystem::path const& path)
         if (prefix.empty() || pos2gpu::windows_share_root_length(prefix) != prefix.size()) {
             // A mapped drive returns its letter (and no volume GUID). Bind
             // it to the same share and native IDs as its direct UNC spelling.
-            farm::inventory_detail::Handle held(file_io::open_file(path, file_io::read_only | file_io::directory | file_io::no_follow));
+            farm::inventory_detail::Handle held(file_io::open_file(path, file_io::read_only | file_io::directory | file_io::no_follow), path);
             file_io::Stat pinned{};
             require(held.fd >= 0 && !file_io::inspect_fd(held.fd, &pinned) && file_io::same_file(pinned, info),
                 "farming destination changed while identifying its network share");
@@ -765,7 +778,7 @@ inline std::string location_key(fs::path const& locator, bool finish = false)
     farm::inventory_detail::RootHandle root(locator.parent_path());
     (void)read_bound_identity(root, locator, account / "destination");
     farm::inventory_detail::Handle guard(file_io::open_file(receipt, (finish ? file_io::read_write : file_io::read_only) |
-        file_io::no_follow | file_io::close_on_exec));
+        file_io::no_follow | file_io::close_on_exec), receipt);
     require(!file_io::lock_file(guard.fd, finish ? file_io::lock_exclusive : file_io::lock_shared),
         "cannot lock the private farming locator receipt");
     auto const saved = read_location_record(receipt, 256);
@@ -776,7 +789,7 @@ inline std::string location_key(fs::path const& locator, bool finish = false)
     auto const split = saved.find('\n');
     auto const name = saved.substr(0, split);
     constexpr std::string_view prefix = "plot.partial.";
-    farm::inventory_detail::Handle marker(::openat(root.handle.fd, locator.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    farm::inventory_detail::Handle marker(::openat(root.handle.fd, locator.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK), locator);
     file_io::Stat held{};
     require(marker.fd >= 0 && !file_io::inspect_publication_fd(marker.fd, &held) && file_io::same_file(held, current),
         "farming locator changed before opening its publication receipt");
@@ -920,7 +933,8 @@ struct FarmingMetadataDirectory
                 if (present(binding)) on_volume_identity = bind(binding, binding, relocation_source);
 #endif
             }
-        } else require(errno == ENOENT, "cannot inspect farming metadata directory");
+        } else if (errno != ENOENT)
+            throw fs::filesystem_error("cannot inspect the job directory", path, {errno, std::generic_category()});
         bool const old = records(root), current = private_pin && records(path);
         require(!old || !current, "destination contains both legacy and private farming metadata; preserve both and resolve the conflict");
         recorded = old || current; legacy = selected.value_or(old);
@@ -978,7 +992,7 @@ struct FarmingMetadataDirectory
     farm::inventory_detail::Handle lock_relocation() const
     {
         farm::inventory_detail::Handle guard(file_io::open_file(relocation->binding, file_io::read_write |
-            file_io::no_follow | file_io::close_on_exec));
+            file_io::no_follow | file_io::close_on_exec), relocation->binding);
         farm_metadata_detail::require(file_io::same_file(farm::inventory_detail::stat(guard), relocation->binding_file),
             "farming relocation binding changed before its lock was acquired");
         farm_metadata_detail::require(!file_io::lock_file(guard.fd, file_io::lock_exclusive | file_io::lock_nonblocking),

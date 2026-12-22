@@ -6,6 +6,11 @@
 
 Use `fill` to put new plots on one directory, a tree of mounted drives, or a list of destinations. It keeps existing plots and stops at the job’s available capacity and farming limits.
 
+With an explicit destination and your two public plotting values, you can
+plot on a machine without Chia installed or `CHIA_ROOT` set. Run as the
+account that will own the job. It needs to be able to enter the parent
+directories and read and write the destination. [Check directory access](troubleshooting.md#permission-denied).
+
 | What you want to fill | What to pass to `fill` or the optional `plan` |
 |---|---|
 | Eligible drives mounted beneath a parent | `/mnt/farm` on a new job. If the parent contains no mounts, the parent itself is the destination. |

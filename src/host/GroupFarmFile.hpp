@@ -3,6 +3,7 @@
 #pragma once
 #include "host/GroupNativeIdentity.hpp"
 #include <array>
+#include <iterator>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -52,9 +53,14 @@ struct Handle
 {
     int fd = -1;
     Handle() = default;
-    explicit Handle(int value) : fd(value)
+    explicit Handle(int value, fs::path const& path = {}) : fd(value)
     {
-        if (fd < 0) { check_open_file_limit(errno); throw std::runtime_error("cannot open farm inventory source without following links"); }
+        if (fd < 0) {
+            auto const error = errno;
+            check_open_file_limit(error);
+            if (path.empty()) throw std::system_error(error, std::generic_category(), "cannot open farm file");
+            throw fs::filesystem_error("cannot open farm file", path, {error, std::generic_category()});
+        }
     }
     Handle(Handle const&) = delete; Handle& operator=(Handle const&) = delete;
     Handle(Handle&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
@@ -81,9 +87,11 @@ inline Handle windows_open(fs::path const& path, bool directory, bool retirement
     {
         auto const error = ::GetLastError();
         if (error == ERROR_TOO_MANY_OPEN_FILES) check_open_file_limit(EMFILE);
-        throw std::runtime_error(retirement && !directory && error == ERROR_SHARING_VIOLATION ?
-            "source is open without retirement sharing; unload the source root, keep its reader RPC available, and resume the saved migration" :
-            "cannot pin farm inventory source (Windows error " + std::to_string(error) + ')');
+        if (retirement && !directory && error == ERROR_SHARING_VIOLATION)
+            throw std::runtime_error("source is open without retirement sharing at " + file_io::path_text(path) +
+                ". Unload the source root, keep its reader RPC available, and resume the saved migration");
+        throw fs::filesystem_error(directory ? "cannot open directory" : "cannot open farm file",
+            path, {int(error), std::system_category()});
     }
     int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(native), _O_RDONLY | _O_BINARY);
     if (fd < 0) { auto const error = errno; ::CloseHandle(native); check_open_file_limit(error); throw std::runtime_error("cannot retain farm inventory handle"); }
@@ -91,9 +99,35 @@ inline Handle windows_open(fs::path const& path, bool directory, bool retirement
     file_io::Stat s{}; bool wide_refs_id = false;
     int const inspected = file_io::inspect_handle(native, &s, use, &wide_refs_id);
     file_io::require_group_id_width(wide_refs_id, path);
-    require(!inspected, "cannot inspect farm inventory handle");
-    require(directory ? file_io::is_directory(s.st_mode) : file_io::is_regular(s.st_mode), "unsupported farm inventory file type");
+    require(!inspected, "cannot inspect " + file_io::path_text(path));
+    require(directory ? file_io::is_directory(s.st_mode) : file_io::is_regular(s.st_mode),
+        "expected a regular file or directory without a link or junction at " + file_io::path_text(path));
     return result;
+}
+#else
+// Ancestors only need search permission. Keep a readable descriptor for
+// the final directory because its callers may enumerate or sync it.
+inline Handle open_directory_at(int parent, fs::path const& name, fs::path const& path, bool ancestor)
+{
+    int access = O_RDONLY;
+#ifdef O_PATH
+    if (ancestor) access = O_PATH;
+#elif defined(O_SEARCH)
+    if (ancestor) access = O_SEARCH;
+#else
+    (void)ancestor;
+#endif
+    int const fd = ::openat(parent, name.c_str(), access | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        int error = errno;
+        check_open_file_limit(error);
+        // Linux reports ENOTDIR for O_DIRECTORY on a symbolic link.
+        struct stat info{};
+        if (error == ENOTDIR && !::fstatat(parent, name.c_str(), &info, AT_SYMLINK_NOFOLLOW) && S_ISLNK(info.st_mode))
+            error = ELOOP;
+        throw fs::filesystem_error("cannot open directory", path, {error, std::generic_category()});
+    }
+    return Handle(fd);
 }
 #endif
 struct RootHandle
@@ -156,9 +190,11 @@ struct RootHandle
         path = native(current);
         handle = windows_open(path, true, false, false, use);
 #else
-        handle = Handle(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-        for (auto const& component : path.relative_path())
-            handle = Handle(::openat(handle.fd, component.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+        fs::path current;
+        for (auto part = path.begin(); part != path.end(); ++part) {
+            current /= *part;
+            handle = open_directory_at(handle.fd < 0 ? AT_FDCWD : handle.fd, *part, current, std::next(part) != path.end());
+        }
         path = path.lexically_normal();
         if (path != path.root_path() && path.filename().empty()) path = path.parent_path();
 #endif
@@ -184,11 +220,17 @@ struct SourceHandle
         parent = windows_open(current, true, false, false, use);
         handle = windows_open(root.path / value, false, retirement, share_delete, use);
 #else
-        parent = Handle(::fcntl(root.handle.fd, F_DUPFD_CLOEXEC, 3));
-        for (auto const& part : value.parent_path())
-            parent = Handle(::openat(parent.fd, part.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-        handle = Handle(::openat(parent.fd, value.filename().c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
-        require(file_io::is_regular(stat(handle, use).st_mode), "inventory source is not a regular file");
+        parent = Handle(::fcntl(root.handle.fd, F_DUPFD_CLOEXEC, 3), root.path);
+        auto current = root.path;
+        auto const dirs = value.parent_path();
+        for (auto part = dirs.begin(); part != dirs.end(); ++part) {
+            current /= *part;
+            parent = open_directory_at(parent.fd, *part, current, std::next(part) != dirs.end());
+        }
+        current /= value.filename();
+        handle = Handle(::openat(parent.fd, value.filename().c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW), current);
+        if (!file_io::is_regular(stat(handle, use).st_mode))
+            throw std::runtime_error("expected a regular file at " + file_io::path_text(current));
 #endif
     }
 };

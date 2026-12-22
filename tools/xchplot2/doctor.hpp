@@ -544,11 +544,15 @@ int run(std::span<std::string const> tokens, Help help)
 #ifndef _WIN32
         if (found && ::access(executable.c_str(), X_OK)) found = false;
 #endif
-        auto const missing = replot || live ? "error" : "info";
-        report.add("Chia config", config ? "ok" : !options.root.empty() ? "error" : missing,
-            config ? file_io::path_text(root) : "No readable config/config.yaml. Set --chia-root DIR for a local Chia farm.");
-        report.add("Chia CLI", found ? "ok" : !options.executable.empty() ? "error" : missing,
-            found ? file_io::path_text(executable) : profile_detail::chia_executable_not_found);
+        bool const needs_config = replot || live || !options.root.empty();
+        bool const needs_cli = replot || live || !options.executable.empty();
+        report.add("Chia config", config ? "ok" : needs_config ? "error" : "info",
+            config ? file_io::path_text(root) : needs_config ?
+            "No readable config/config.yaml. Set --chia-root DIR for the local Chia farm." :
+            "No local configuration found. You can still plot with fill DIR -f FARMER_KEY -c POOL_ADDRESS.");
+        report.add("Chia CLI", found ? "ok" : needs_cli ? "error" : "info",
+            found ? file_io::path_text(executable) : needs_cli ? profile_detail::chia_executable_not_found :
+            "No Chia CLI found. It's optional for a new plot destination. Replotting and live checks use the harvester.");
         if (live && config && found)
         {
             options.executable = executable;

@@ -2946,7 +2946,36 @@ def check_fill_pace(run, command, verify, root):
         verify(next(drive.glob("*.gplot")))
 
 
+def check_fill_permissions(run, verify, root):
+    if sys.platform != "linux":
+        return
+    parent = root / "limited user"
+    destination = parent / "pos2-plots"
+    destination.mkdir(parents=True)
+    settings = {"HOME": str(root), "CHIA_ROOT": ""}
+    args = ["fill", str(destination) + "/", "--compute", "off", "-d", "cpu", "-M", "512M", "-j", 2,
+            "-k", 18, "--group-members", 1, "--max-groups", 1, "--leave-free", 0,
+            "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
+    try:
+        parent.chmod(0o600)
+        if not os.access(parent, os.X_OK):
+            denied = run(*args, code=2, environment=settings)
+            assert str(destination) in denied.stderr and "parent directory" in denied.stderr, denied.stderr
+        # The account can reach a known destination without being able
+        # to enumerate unrelated directories owned by another user.
+        parent.chmod(0o100)
+        checks = json.loads(run("doctor", destination, "--json", environment=settings).stdout)["checks"]
+        config, = (row for row in checks if row["name"] == "Chia config")
+        assert config["status"] == "info" and "fill DIR" in config["detail"], config
+        run(*args, environment=settings)
+        plot, = destination.glob("*.gplot")
+        verify(plot)
+    finally:
+        parent.chmod(0o700)
+
+
 def check_farm(run, command, verify, root):
+    check_fill_permissions(run, verify, root)
     check_fill_pace(run, command, verify, root)
     check_collection_sequence(run, root)
     check_configured_destinations(run, root)
@@ -5376,7 +5405,7 @@ def check_replot_changed_source(run, review, source, destination):
                 assert str(source) in refused.stderr and "file identity and timestamps" in refused.stderr, refused.stderr
                 assert "separate review of the remaining sources" in refused.stderr, refused.stderr
             else:
-                assert "cannot open farm inventory source" in refused.stderr
+                assert "cannot open farm file" in refused.stderr and str(source) in refused.stderr, refused.stderr
             assert digest(parked) == original and {path: digest(path) for path in destination.glob("*.gplot")} == published
             assert source.exists() == substituted
             if substituted:
