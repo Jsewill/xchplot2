@@ -6,15 +6,119 @@ These experiments measure current-format generation and publication. Each sectio
 
 ## December 21 Tiny replay
 
-Use [Tiny replay](../development/gpu-memory.md#tiny-replay) when both
-host RAM and VRAM are scarce. If you have RAM to spare, ordinary Tiny
-is faster. Both layouts can run without disk scratch.
+Use [Tiny replay](../development/gpu-memory.md#tiny-replay) when the
+ordinary GPU layouts won't fit and you want to avoid disk scratch.
+For speed, leave extra RAM available to the plotter. The biggest jump
+comes when it can keep the packed tables and build them just once.
+
+### With 4 GiB of RAM and 1 GiB of VRAM
+
+On a shared RTX 4090, both Linux development builds chose the packed
+layout automatically. Each run measured ten k28 strength-2 plots after
+one warmup. Times include writing individual files to a RAM drive.
+Group assembly takes additional time.
+
+| Build | Average seconds per plot | Fastest–slowest interval | Peak process RAM | Sampled process VRAM |
+|---|---:|---:|---:|---:|
+| Native CUDA | 6.78 | 5.64–7.96 s | 4,034 MiB | 980 MiB |
+| SYCL | 7.68 | 5.76–8.57 s | 4,081 MiB | 1,046 MiB |
+
+The worker finished writing each plot before starting the next.
+Generation averaged 6.26 seconds on CUDA and 7.16 seconds on SYCL.
+The writer averaged 0.49 seconds on both builds. These runs
+used no swap or disk scratch. The VRAM samples include the runtime,
+which can push total usage above the plotting allowance.
+
+To repeat the test, run this in a directory with room for a temporary
+plot. Check `pipeline` in the JSON report for `tiny-replay-packed`.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 10 --warmup 1 --max-host-ram 4GiB --max-vram 1GiB --no-auto-spill -o . -v --json
+```
+
+### Trading RAM for VRAM
+
+These Linux development runs after 0.17.0 used one shared RTX 4090
+with native CUDA. Each row times a single k28 strength-2 `batch` plot
+through file publication, without warmup or group assembly. Each file
+matched the same CPU reference byte for byte and passed
+`verify --full --trials 100`.
+
+| Host limit | VRAM limit | Seconds per plot | Peak process RAM | Sampled process VRAM |
+|---:|---:|---:|---:|---:|
+| 1 GiB | 768 MiB | 2,813.44 | 926 MiB | 758 MiB |
+| 1 GiB | 1 GiB | 508.95 | 897 MiB | 992 MiB |
+| 1 GiB | 4 GiB | 5.41 | 942 MiB | 4,072 MiB |
+| 2 GiB | 1 GiB | 81.76 | 1,835 MiB | 1,090 MiB |
+| 2 GiB | 2 GiB | 9.97 | 1,887 MiB | 2,026 MiB |
+| 3 GiB | 1 GiB | 15.07 | 2,932 MiB | 980 MiB |
+| 4 GiB | 512 MiB | 17.75 | 3,195 MiB | 628 MiB |
+| 4 GiB | 768 MiB | 8.32 | 4,034 MiB | 892 MiB |
+| 4 GiB | 1 GiB | 6.12 | 4,029 MiB | 980 MiB |
+| 4.5 GiB | 512 MiB | 9.73 | 4,291 MiB | 628 MiB |
+| 8 GiB | 320 MiB | 43.64 | 4,356 MiB | 446 MiB |
+| 8 GiB | 384 MiB | 22.02 | 4,329 MiB | 492 MiB |
+| 8 GiB | 512 MiB | 8.46 | 4,293 MiB | 628 MiB |
+
+The limits are the arguments to [`--max-host-ram` and `--max-vram`](../hardware.md#use-host-ram-and-disk-spill).
+These runs used `--no-auto-spill` and no swap. With the limits shown,
+automatic tier selection chose Tiny for the 1 GiB / 4 GiB, 4 GiB / 1 GiB
+and 4.5 GiB / 512 MiB rows. The other runs requested `--tier tiny`.
+The RAM drive needed another 0.934 GiB for the finished file.
+Process RAM is the resident high-water mark rounded up.
+The `nvidia-smi` samples include CUDA
+context memory, which can exceed the plotter's safety margin. For
+example, the 320 MiB setting used 446 MiB in the process. A physical
+card also needs room for the display and other applications.
+
+**When RAM is scarce**, try leaving the VRAM limit off. With only
+1 GiB of RAM for plotting, raising the VRAM allowance from 1 GiB
+to 4 GiB let the GPU build the tables once. The 1 GiB and 2 GiB RAM
+tests with a 1 GiB VRAM limit overlapped local builds.
+
+**When VRAM is scarce**, check whether extra RAM can save repeated
+work. At a 512 MiB VRAM limit, 4 GiB of RAM required four passes.
+With `--max-host-ram 4608M`, automatic selection switched to a single
+pass and cut the time from 17.75 to 9.73 seconds. The 8 GiB run used
+the same layout and almost the same amount of RAM.
+
+At 1 GiB of RAM and 768 MiB of VRAM the plot took almost 47 minutes.
+The GPU monitor saw free memory change by 868 MiB across all processes.
+
+### SYCL with a small VRAM allowance
+
+With the same 384 MiB limit and 8 GiB of RAM, SYCL finished in
+14.54 seconds and native CUDA in 22.02. SYCL used 144 MiB more
+process VRAM. If you're choosing between builds, check both the time
+and the memory your card actually has available.
+
+| Host limit | VRAM limit | Seconds per plot | Peak process RAM | Sampled process VRAM |
+|---:|---:|---:|---:|---:|
+| 4 GiB | 1 GiB | 8.59 | 4,080 MiB | 1,046 MiB |
+| 8 GiB | 288 MiB | 24.69 | 4,400 MiB | 548 MiB |
+| 8 GiB | 384 MiB | 14.54 | 4,396 MiB | 636 MiB |
+
+These single plots matched the same strength-2 CPU file and passed full
+proof verification. All of these tests used a 24 GiB card. They don't
+establish a minimum card size.
+
+### Higher strengths on native CUDA
+
+These single-plot checks used the same method. Each file matched
+the CPU reference for its strength and passed full proof verification.
+
+| Strength | Host limit | VRAM limit | Seconds per plot |
+|---:|---:|---:|---:|
+| 3 | 4 GiB | 1 GiB | 7.79 |
+| 3 | 8 GiB | 384 MiB | 27.74 |
+| 3 | 8 GiB | 512 MiB | 10.73 |
+| 6 | 8 GiB | 512 MiB | 39.33 |
 
 ### With 1 GiB each for RAM and VRAM
 
-Use this experimental setting only if the faster layouts will not fit.
-On native CUDA, halving both budgets made the same plot take **44 times
-as long**. Almost all that time went into rebuilding and matching rows.
+In this earlier comparison, halving both budgets made the same plot
+take **44 times as long** on native CUDA. Almost all that time went
+into rebuilding and matching rows.
 
 Each row is a separate Linux development run on an RTX 4090. `batch`
 timed one k28 strength-2 member through publication, with no warmup,

@@ -1145,6 +1145,12 @@ std::vector<int> bench_worker_devices(pos2gpu::BenchStats const& stats)
     return ids;
 }
 
+#ifdef XCHPLOT2_NATIVE_CUDA
+constexpr char bench_gpu_build[] = "cuda";
+#else
+constexpr char bench_gpu_build[] = "sycl";
+#endif
+
 void write_bench_json_pass(std::ostream& out, BenchMeasurement const& m,
                            std::string const& label)
 {
@@ -1223,6 +1229,9 @@ void print_bench_measurement(char const* label,
     auto const labels = pos2gpu::worker_labels(bench_worker_devices(m.stats));
     for (std::size_t i = 0; i < m.stats.workers.size(); ++i) {
         auto const& w = m.stats.workers[i];
+        auto const& pipeline = m.result.workers[i].pipeline;
+        if (!pipeline.empty())
+            std::fprintf(stderr, "[bench]   %s pipeline: %s\n", labels[i].c_str(), pipeline.c_str());
         if (!w.service_floor) continue;
         auto const& t = w.stages;
         const bool sequential = m.result.workers[i].synchronous();
@@ -2232,6 +2241,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 
         try {
             if (!opts.quiet) {
+                if (opts.verbose)
+                    std::fprintf(stderr, "[bench] %s build, k%d strength %d. Times include writing individual plots, "
+                                         "without group assembly.\n", bench_gpu_build, k, strength);
                 if (worker_count == 1) {
                     std::fprintf(stderr,
                         "[bench] warmup: %d plot/worker (excluded). measured: %d plots/worker.\n",
@@ -2275,7 +2287,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                     e2e.stats.workers_unmeasured);
             }
             std::fprintf(stderr,
-                "[bench] steady-state: %.2f s/plot, %.3f GiB/plot (k=%d, %zu worker%s)%s\n",
+                "[bench] steady-state: %.3f s/plot, %.3f GiB/plot (k=%d, %zu worker%s)%s\n",
                 e2e.s_per_plot, e2e.gib_per_plot, k, ran,
                 ran == 1 ? "" : "s", bound);
             if (k != 28) std::fprintf(stderr, "[bench] k=%d is test-only; use k=28 for farming measurements\n", k);
@@ -2393,6 +2405,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #else
                 write_json_text(report, "unknown");
 #endif
+                report << ",\"gpu_build\":";
+                write_json_text(report, bench_gpu_build);
                 report << ",\"k\":" << k << ",\"strength\":" << strength
                        << ",\"testnet\":" << (testnet ? "true" : "false")
                        << ",\"warmup_per_worker\":" << warmup
@@ -2403,6 +2417,9 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 write_json_text(report, opts.streaming_tier.empty() ? "auto" : opts.streaming_tier);
                 report << ",\"max_host_ram_bytes\":";
                 if (opts.has_max_host_ram) report << opts.max_host_ram;
+                else report << "null";
+                report << ",\"max_vram_bytes\":";
+                if (auto const limit = pos2gpu::plot_runtime_options().max_vram) report << limit;
                 else report << "null";
                 report << ",\"auto_host_ram_spill\":" << (opts.auto_host_ram_spill ? "true" : "false")
                        << ",\"passes\":[";

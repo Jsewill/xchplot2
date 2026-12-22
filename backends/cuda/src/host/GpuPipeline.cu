@@ -825,12 +825,12 @@ struct ResidentDevice {
                                              n, 0, bits, stream));
         return keys.Current();
     }
-    void prepare_first(uint64_t* src)
+    void prepare_first(uint64_t* src, uint32_t count)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
         select_match_index(p, bytes);
         size_t space = bytes;
-        CHECK(launch_t1_match_prepare(p, reinterpret_cast<XsCandidateGpu*>(src), 1u << cfg.k,
+        CHECK(launch_t1_match_prepare(p, reinterpret_cast<XsCandidateGpu*>(src), count,
                                       counter, scratch, &space, stream));
     }
     uint64_t first_range(uint64_t* src, uint64_t n, uint64_t* meta, uint32_t* mi, uint32_t cap,
@@ -1338,7 +1338,7 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
     ResidentDevice<decltype(start), decltype(finish)> gpu{cfg, stream, start, finish, buffers.counter,
         buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
     auto const validate = [&](uint64_t n) { validate_t1_count(n, cfg.k); };
-    if (plan.windowed) resident::replay::window::generate(gpu, buffers, receive, check, validate);
+    if (plan.windowed()) resident::replay::window::generate(gpu, buffers, receive, check, validate);
     else resident::replay::generate(gpu, buffers, receive, check, validate);
     CHECK(cudaStreamSynchronize(stream));
 }

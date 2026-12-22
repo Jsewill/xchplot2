@@ -26,13 +26,13 @@ inline size_t plot(std::string const& filename, BatchEntry const& entry, BatchOp
     cfg.testnet = entry.testnet;
     cfg.host_threads = lanes;
     cfg.profile = plot_runtime_options().phase_timing;
-    auto writer = plan.windowed ? write_windowed_plot_file : write_replayed_plot_file;
+    auto writer = plan.ordered() ? write_windowed_plot_file : write_replayed_plot_file;
     return writer(filename, entry, [&](Receive const& receive) {
-        if (!plan.windowed || !opts.verbose || opts.quiet)
+        if (!plan.windowed() || !opts.verbose || opts.quiet)
             return generate(cfg, plan, receive, check_plot_cancelled);
         generate(cfg, plan, [&](unsigned pass, unsigned band, auto rows) {
             receive(pass, band, rows);
-            if ((band + 1) % window_bands == 0)
+            if ((band + 1) % plan.width == 0)
                 std::fprintf(stderr, "[batch] k28 Tiny replay: compressed %u of %u output ranges\n", band + 1, bands);
         }, check_plot_cancelled);
     }, lanes, check_plot_cancelled, opts.on_plot_visible, stages);
@@ -44,12 +44,13 @@ BatchResult run(Watchdog& vram, Run&& produce, Plan plan, int strength, std::str
     auto const verbose = opts.verbose;
     auto const bytes = resident::replay::peak(strength, plan);
     auto const declared = vram_peak_with_margin(bytes, vram_safety_margin());
-    if (verbose) std::fprintf(stderr, "%s k28 Tiny replay: %u passes, %llu MiB host RAM, %llu MiB VRAM including buffer, no spill\n",
-        label.c_str(), plan.windowed ? bands / window_bands : passes, (unsigned long long)(plan.host_budget() >> 20),
-        (unsigned long long)(declared >> 20));
-    if (plan.windowed && !opts.quiet)
+    auto const count = plan.packed() ? 1u : plan.windowed() ? bands / plan.width : passes;
+    if (verbose) std::fprintf(stderr, "%s k28 Tiny %s: %u %s, %llu MiB host RAM, %llu MiB VRAM including buffer, no spill\n",
+        label.c_str(), plan.packed() ? "packed" : "replay", count, count == 1 ? "pass" : "passes",
+        (unsigned long long)((plan.host_budget() + 1048575) >> 20), (unsigned long long)((declared + 1048575) >> 20));
+    if (plan.windowed() && !opts.quiet)
         std::fprintf(stderr, "%s Low-memory plotting rebuilds match tables for each output range. "
-            "Allow extra time or raise both memory limits for faster plotting.\n", label.c_str());
+            "Allow extra time or increase the RAM or VRAM allowance to reduce repeated work.\n", label.c_str());
     auto result = produce(plan);
     vram.stop();
     if (vram.available() && !result.plots_failed && !cancel_requested()) {

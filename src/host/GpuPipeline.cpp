@@ -823,12 +823,12 @@ struct ResidentDevice {
         launch_sort_fragment_buffers(targets(), space, in, out, n, bits, q);
         return out;
     }
-    void prepare_first(uint64_t* src)
+    void prepare_first(uint64_t* src, uint32_t count)
     {
         auto p = make_t1_params(cfg.k, cfg.strength);
         p.fine_bits = 0;
         size_t space = prefix;
-        launch_t1_match_prepare(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), 1u << cfg.k,
+        launch_t1_match_prepare(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(src), count,
                                 counter, scratch, &space, q);
     }
     uint64_t first_range(uint64_t* src, uint64_t n, uint64_t* meta, uint32_t* mi, uint32_t cap,
@@ -4901,7 +4901,7 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
         gpu.transfer = {window, &stats.sizes, nullptr};
     }
     auto const validate = [&](uint64_t n) { validate_t1_count(n, cfg.k, q); };
-    if (plan.windowed) resident::replay::window::generate(gpu, buffers, receive, check, validate);
+    if (plan.windowed()) resident::replay::window::generate(gpu, buffers, receive, check, validate);
     else resident::replay::generate(gpu, buffers, receive, check, validate);
     sycl_backend::finish_queue(q);
     ordered.reset(); // Queue destruction can deliver asynchronous errors.

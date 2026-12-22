@@ -38,30 +38,67 @@ void check_gpu_replay()
     // output bands. Both boundaries include the same driver reserve.
     constexpr auto budget = pos2gpu::replay::window_host_bytes;
     assert(!layout::prefer(28, 2, {}, budget, budget, margin, 0, no));
-    assert(!layout::prefer(28, 2, {}, host, room - 1, margin, 0, no));
+    assert(layout::prefer(28, 2, {}, host, room - 1, margin, 0, no));
     assert(!layout::prefer(28, 2, {}, host - 1, room, margin, 0, no));
     auto windowed = [&](uint64_t ram, uint64_t vram) {
         return layout::prefer(28, 2, {}, ram, vram, margin, 0, no, false, true);
     };
     auto const tiled = windowed(budget, budget);
-    assert(tiled && tiled.windowed && tiled.host_budget() == budget);
+    assert(tiled && tiled.windowed() && tiled.host_budget() == budget);
     auto const minimum = layout::peak(2, tiled) + margin;
     assert(minimum <= budget);
-    assert(windowed(budget, minimum).windowed);
-    assert(!windowed(budget, minimum - 1));
+    assert(windowed(budget, minimum).windowed());
+    assert(windowed(budget, minimum - 1).width < tiled.width);
+    auto const small = windowed(budget, 768ULL << 20);
+    assert(small.windowed() && small.stage_inputs && small.width == 1);
+    auto const lower = layout::peak(2, small) + margin;
+    assert(windowed(budget, lower).stage_inputs);
+    assert(!windowed(budget, lower - 1));
+    auto const cached = windowed(host, budget);
+    assert(cached.windowed() && cached.cached == 2 && cached.width == 16);
+    assert(layout::window::source_visits(cached) == 12);
+    // A staged transfer window doesn't quite fit with all 16 bands.
+    // Caching four sources beats rebuilding every left side four times.
+    auto const staged_window = layout::prefer(28, 2, {}, host, budget, margin, 0, no, true, true);
+    assert(staged_window.windowed() && staged_window.cached == 4 && staged_window.width == 8);
+    assert(layout::window::source_visits(staged_window) < layout::window::source_visits(layout::window::layout(16, 1, false, true)));
+    assert(cached.pipeline() != tiled.pipeline() && small.pipeline() != tiled.pipeline());
+    for (unsigned depth : {1u, 2u, 4u}) {
+        unsigned pairs[4][4]{};
+        for (unsigned first = 0; first < 4; first += depth) {
+            assert(layout::window::left_source(first, depth, 0) == first + depth - 1);
+            for (unsigned i = 0; i < 4; ++i)
+                for (unsigned j = first; j < first + depth; ++j)
+                    ++pairs[layout::window::left_source(first, depth, i)][j];
+        }
+        for (auto const& left : pairs)
+            for (auto count : left) assert(count == 1);
+    }
     assert(!windowed(budget - 1, room));
-    assert(windowed(host, room - 1).windowed);
-    assert(windowed(host - 1, room).windowed);
-    assert(!windowed(host, room).windowed);
+    assert(!windowed(host, room - 1).windowed());
+    assert(windowed(host - 1, room).windowed());
+    assert(!windowed(host, room).windowed());
     assert(!layout::prefer(28, 2, {}, budget, budget, margin, 0, minimal, false, true));
     assert(!layout::prefer(28, 2, StreamingTier::Plain, budget, budget, margin, 0, no, false, true));
     assert(!layout::prefer(28, 2, {}, budget, budget, margin, 2, no, false, true));
     auto const tiny = layout::prefer(28, 2, StreamingTier::Tiny, budget, budget, margin, 1, no, true, true);
-    assert(tiny.windowed && tiny.stage_host);
+    assert(tiny.windowed() && tiny.stage_host);
     assert(!layout::prefer(28, 2, {}, 0, room, margin, 0, no));
     assert(!layout::prefer(28, 2, {}, host, room, margin, 2, no));
     assert(!layout::prefer(22, 2, {}, host, room, margin, 0, no));
 
+    for (auto [ram, vram] : {std::pair{3 * budget, budget}, std::pair{4 * budget, budget / 2}}) {
+        auto const middle = windowed(ram, vram);
+        assert(middle && !middle.ordered() && middle.sliced() == (vram == budget / 2));
+        assert(middle.host_budget() == layout::quarter_host(middle.device_slots) && middle.host_budget() <= ram);
+        assert(layout::peak(2, middle) + margin <= vram);
+        assert(middle.device_slots % layout::xs_slots == 0);
+        assert(middle.device_slots < layout::table_slots / 4);
+    }
+    // Compaction has room even if every live fragment occupies a tail
+    // slot. The first two ranges are reserved for the CPU merge.
+    assert(layout::quarter_keep >= layout::table_slots / 4 + 2 * layout::quarter_range);
+    assert(layout::quarter_keep % layout::xs_slots == 0);
     // Only whole staged runs may move to the device. Leave the transfer
     // window on the host, including when VRAM greatly exceeds the cap.
     auto const direct = layout::prefer(28, 2, {}, host, host, margin, 0, no);
@@ -69,7 +106,7 @@ void check_gpu_replay()
     auto staged = [&](uint64_t free, uint64_t buffer) {
         return layout::prefer(28, 2, {}, host, free, buffer, 0, no, true);
     };
-    assert(!staged(room - 1, margin));
+    assert(staged(room - 1, margin).device_slots < layout::min_device_slots);
     assert(staged(room - 1, margin / 2).device_slots == layout::min_device_slots);
     assert(staged(room + layout::slot_bytes - 1, margin).device_slots == layout::min_device_slots);
     auto const extra = staged(room + layout::slot_bytes, margin);
@@ -79,27 +116,71 @@ void check_gpu_replay()
     assert(layout::peak(2, split.device_slots + 1) + margin > host);
     assert(layout::host_table(split.device_slots) + layout::peak(2, split.device_slots) ==
            layout::host_table(direct.device_slots) + layout::peak(2));
-    assert(staged(UINT64_MAX, margin).device_slots == layout::max_device_slots);
+    auto const packed = staged(UINT64_MAX, margin);
+    assert(packed.packed() && packed.stage_host && packed.device_slots + layout::readback_slots == layout::full_slots);
+    // A full table can run wholly on the host or straddle GPU and RAM.
+    // Neither its X bands nor its output window may straddle allocations.
+    auto const split_full = windowed(4 * budget, budget);
+    assert(split_full.packed() && split_full.ordered() && !split_full.windowed());
+    assert(split_full.device_slots && split_full.device_slots % layout::xs_slots == 0);
+    assert(split_full.host_budget() <= 4 * budget && layout::peak(2, split_full) + margin <= budget);
+    auto const workspace = layout::peak(2, 0) + margin;
+    auto const host_only = windowed(layout::Shape{}.host(0), workspace);
+    assert(host_only && host_only.packed() && !host_only.device_slots);
+    auto const smallest = layout::peak(2, {0, false, layout::Method::packed, 0, layout::Packing::halves}) + margin;
+    auto const narrow = windowed(layout::Shape{}.host(0), smallest);
+    assert(narrow && narrow.sliced() && narrow.packed() && !narrow.device_slots);
+    assert(layout::peak(2, narrow) + margin == smallest && smallest <= (uint64_t{512} << 20));
+    // The next smaller sort can trade the freed space for entire X bands.
+    for (auto fallback : {windowed(layout::Shape{}.host(0), smallest - 1),
+                          windowed(layout::Shape{}.host(0) - 1, smallest)})
+        assert(fallback.packing == layout::Packing::fourths && fallback.device_slots > 0);
+    assert(!layout::prefer(28, 2, {}, 4 * budget, budget, margin, 0, minimal));
+    assert(!layout::prefer(28, 2, StreamingTier::Compact, 4 * budget, budget, margin, 0, no));
+    assert(!layout::prefer(28, 2, {}, 4 * budget, budget, margin, 2, no));
 
     // A split right band must see every left bin exactly once per
     // producer, including equal keys on either side of the split.
-    for (unsigned stage : {1, 2, 3}) {
-        layout::ProbeLayout plan(stage);
-        unsigned visits[4][layout::producers][4]{};
-        unsigned pages[16]{};
+    using layout::Packing;
+    auto const floor = layout::peak(2, {0, false, layout::Method::packed, 0, Packing::eighths}) + margin;
+    auto const least = windowed(8 * budget, floor);
+    assert(least.packing == Packing::eighths && least.host_budget() <= 8 * budget);
+    assert(least.packed() && least.device_slots == 0);
+    assert(floor <= (384ULL << 20) && !windowed(8 * budget, floor - 1));
+#ifdef XCHPLOT2_NATIVE_CUDA
+    assert(floor <= (320ULL << 20));
+    assert(windowed(8 * budget, 384ULL << 20).packing == Packing::fourths);
+#endif
+    assert(!windowed(least.host_budget() - 1, floor));
+    for (auto packing : {Packing::whole, Packing::halves, Packing::fourths, Packing::eighths}) for (unsigned stage : {1, 2, 3}) {
+        layout::ProbeLayout plan(stage, packing);
+        layout::Shape shape(packing);
+        assert(shape.runs % plan.pieces == 0);
+        assert(plan.runs() * shape.rows == (stage == 1 ? 2 : 1) * plan.stride);
+        auto const columns = plan.widened ? 7u : packing == Packing::whole ? 8u : 11u;
+        assert(columns * plan.stride * sizeof(uint32_t) <= shape.work_size);
+        if (plan.widened) {
+            assert(stage > 1 && packing == Packing::halves && plan.stride == 2 * shape.page_rows);
+            assert(2 * shape.page_rows * 7 <= 2 * plan.stride * sizeof(uint32_t));
+        }
+        assert(shape.slot_size % sizeof(uint64_t) == 0);
+        assert(shape.runs * shape.rows * sizeof(uint32_t) <= shape.x_slots * shape.slot_size);
+        assert(shape.runs * shape.rows * sizeof(uint64_t) <= shape.range_slots * shape.slot_size);
+        unsigned visits[4][layout::Shape::max_runs][4]{};
+        unsigned pages[layout::Shape::max_runs / 4]{};
         for (unsigned step = 0; step < plan.steps(); ++step) {
             auto const bin = step / plan.pieces;
             for (unsigned i = 0; i < plan.slices(); ++i) {
                 auto const page = plan.page_index(bin, step, i);
-                assert(page < 16 && ++pages[page] == 1);
+                assert(page < shape.runs / 4 && ++pages[page] == 1);
                 for (unsigned r = plan.start(step); r < plan.start(step) + plan.runs(); ++r)
-                    for (unsigned j = 0; j < plan.pieces; ++j)
-                        ++visits[bin][r][i * plan.pieces + j];
+                    for (unsigned j = 0; j < plan.left_bins(); ++j)
+                        ++visits[bin][r][i * plan.left_bins() + j];
             }
         }
         for (auto const& band : visits)
-            for (auto const& run : band)
-                for (auto total : run) assert(total == 1);
+            for (unsigned i = 0; i < shape.runs; ++i)
+                for (auto total : band[i]) assert(total == 1);
     }
 
     // At peak all T1 rows and the first section of T2 coexist. One
@@ -107,9 +188,14 @@ void check_gpu_replay()
     layout::SlotMap slots;
     slots.start_pass();
     layout::Runs rows{};
+    slots.retire(rows, 0, 1, 0, layout::producers / 2);
+    assert(slots.take() == 16 * layout::xs_slots);
+    slots.retire(rows, 0, 1, layout::producers / 2, layout::producers / 2);
+    assert(slots.take() == 0);
+    slots.start_pass();
     for (unsigned bin = 0; bin < 16; ++bin) slots.retire(rows, bin, 1);
     for (auto& bin : rows.at)
-        for (auto& run : bin) run.first = slots.take();
+        for (unsigned i = 0; i < layout::producers; ++i) bin[i].first = slots.take();
     for (unsigned i = layout::table_slots; i < layout::slots; ++i) slots.take();
     try { slots.take(); assert(false); }
     catch (std::logic_error const&) {}
@@ -119,6 +205,15 @@ void check_gpu_replay()
     slots.start_pass();
     slots.retire(rows, 0, 1);
     assert(slots.take() == 0);
+    slots.start_pass(true);
+    for (unsigned bin = 0; bin < 16; ++bin) slots.retire(rows, bin, 1);
+    for (auto& bin : rows.at)
+        for (unsigned i = 0; i < layout::producers; ++i) { bin[i].first = slots.take(); bin[i].second = slots.take(); }
+    for (unsigned i = 0; i < layout::table_slots / 4; ++i) slots.take();
+    try { slots.take(); assert(false); }
+    catch (std::logic_error const&) {}
+    slots.retire(rows, 3, 3);
+    assert(std::count(slots.used.begin(), slots.used.end(), false) == 2 * layout::producers);
 }
 
 void check_resident_match()

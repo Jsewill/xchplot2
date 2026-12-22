@@ -39,6 +39,7 @@ template<bool Left>
 struct SelectXs {
     uint32_t* counts;
     uint32_t const* planes;
+    uint32_t const* top;
     uint32_t* xs;
     unsigned target;
 
@@ -47,7 +48,7 @@ struct SelectXs {
     {
         uint32_t m = UINT32_MAX;
         for (unsigned j = Left ? 2 : 0; j < 4; ++j) {
-            auto const plane = planes[j * words + i];
+            auto const plane = j == 3 ? top[i] : planes[(j - (Left ? 2 : 0)) * words + i];
             m &= (target >> j) & 1 ? plane : ~plane;
         }
         return m;
@@ -132,11 +133,11 @@ struct SelectFragments {
     uint32_t* counts;
     uint64_t const* fragments;
     uint64_t* dst;
-    unsigned first;
+    unsigned first, width;
     POS2_DEVICE_INLINE unsigned bin(uint32_t i) const { return unsigned(fragments[i] >> 52) & 15; }
     POS2_DEVICE_INLINE void store(uint32_t i, unsigned b, unsigned j) const
     {
-        if (b - first < pos2gpu::replay::window_bands && j < contribution)
+        if (b - first < width && j < contribution)
             dst[(b - first) * contribution + j] = fragments[i];
     }
 };
@@ -149,6 +150,8 @@ class Matcher {
     Slots::Transfer host;
     Word* first_right;
     Word* second_right;
+    Word* first_left;
+    uint32_t* saved_planes;
     uint64_t* output;
     Word* second_left;
     uint64_t* offsets;
@@ -156,11 +159,11 @@ class Matcher {
     AesHashKeys hashes;
     uint32_t first_sizes[producers / 2][4]{};
     uint32_t left_sizes[first_slots]{};
-    uint32_t second_sizes[8][4]{};
+    uint32_t second_sizes[4][8][4]{};
     // T1 uses the first 16 counter sets and the X gather uses the next.
     // Keep the final set live across all probes of the current T3 input.
     uint32_t* fragment_counts() const { return buf.counts + (producers - 1) * 16; }
-    SortedBin accumulated[pos2gpu::replay::window_bands];
+    SortedBin accumulated[max_width];
     uint32_t xs_sizes[2][16]{};
     uint64_t first_counts[4]{};
     uint64_t second_counts[4]{};
@@ -176,7 +179,19 @@ class Matcher {
         auto* counts = buf.counts + 16 * 16;
         gpu.zero(counts, 16 * sizeof(uint32_t));
         auto const begin = Left ? (bin % 4) * (words / 4) : 0;
-        gpu.scatter(Left ? words / 4 : words, SelectXs<Left>{counts, buf.membership + begin, xs, bin});
+        auto const offset = (Left ? 2 * words : 0) + begin;
+        auto* planes = buf.membership;
+        auto* top = buf.membership + begin;
+        if (buf.plan.stage_inputs) {
+            // The raw sort input is vacant before gathering a right bin.
+            // At a left probe use the retired half above the gathered Xs.
+            planes = Left ? xs + 2 * column : buf.work;
+            gpu.copy(planes, saved_planes + offset, Left ? plane / 4 : 3 * plane);
+        } else {
+            planes += offset;
+            top += 3 * words;
+        }
+        gpu.scatter(Left ? words / 4 : words, SelectXs<Left>{counts, planes, top, xs, bin});
         uint32_t size;
         gpu.read(&size, counts, sizeof(size));
         if (!size || size > band) throw Overflow("k28 replay X band exceeded its row allowance");
@@ -215,9 +230,11 @@ class Matcher {
                 auto const n = gpu.first_range(sorted, nr, pairs, info, page, cycle[edge] * 4 + part, 1,
                                                {xs, nl}, slice != 0);
                 if (n > page) throw Overflow("k28 replay T1 exceeded its result page");
+                auto* dst = first_left + i * 4 * rows_per_run;
+                auto* left = buf.plan.stage_inputs ? packed + 4 * rows_per_run : dst;
                 gpu.scatter(uint32_t(n), SelectFirst{buf.counts + i * 16, pairs, info,
-                    keep_left ? buf.rows + i * 4 * rows_per_run : nullptr, keep_right ? packed : nullptr,
-                    section, neighbor});
+                    keep_left ? left : nullptr, keep_right ? packed : nullptr, section, neighbor});
+                if (keep_left && buf.plan.stage_inputs) gpu.copy(dst, left, 4 * slot_bytes);
                 if (keep_right)
                     gpu.copy(first_right + (16 * (edge % 2) + i) * 4 * rows_per_run, packed, 4 * slot_bytes);
             }
@@ -282,7 +299,7 @@ class Matcher {
                 auto* packed = reinterpret_cast<Word*>(cols + 5 * column);
                 for (unsigned r = i; r < i + 8; ++r) {
                     auto const n = left_sizes[r];
-                    gpu.copy(packed + nl, buf.rows + r * rows_per_run, n * sizeof(Word));
+                    gpu.copy(packed + nl, first_left + r * rows_per_run, n * sizeof(Word));
                     nl += n;
                 }
                 if (!nl) continue;
@@ -309,15 +326,17 @@ class Matcher {
     // One T2 input edge supplies the right side of all four bands.
     // Probe it with each left slice exactly once, including the slice
     // produced by that same edge. The matching section is still distinct.
-    void third(unsigned edge, uint32_t const (&left)[4])
+    void third(unsigned edge, uint32_t const (&left)[4], unsigned first_source, unsigned count)
     {
         auto* cols = buf.work;
         auto* input = reinterpret_cast<Word*>(cols + 2 * column);
         auto* meta = reinterpret_cast<uint64_t*>(cols + 4 * column);
-        // At most one page of right metadata fits in column 4.
-        // Use column 5 for X values so the T2 input in column 6 survives.
+        // Right metadata may occupy two columns. Its X values can
+        // borrow the output until the permutation, leaving the input
+        // slice in column 6 intact across both probes.
         auto* xs = cols + 5 * column;
         auto* out = reinterpret_cast<uint64_t*>(cols + 7 * column);
+        auto* right_xs = cols + 7 * column;
         uint32_t nl = 0;
         for (unsigned b = 0; b < 4; ++b) nl += left[b];
         if (!nl) return;
@@ -326,17 +345,26 @@ class Matcher {
             auto const bin = cycle[edge + 1] * 4 + part;
             auto const begin = cycle[edge] * keys + part * (keys / 4);
             uint32_t nr = 0;
-            for (unsigned i = 0; i < 8; ++i) {
-                auto const n = second_sizes[i][part];
-                auto* src = second_right + 2 * i * slice_rows + part * bin_rows;
-                gpu.copy(input + nr, src, n * sizeof(Word));
-                gpu.copy(input + page + nr, src + slice_rows, n * sizeof(Word));
-                nr += n;
+            for (unsigned source = first_source; source < first_source + count; ++source) {
+                // The two packed columns must stay below the unpacked
+                // metadata. Refill the same input slice for each source.
+                constexpr auto rows = 8 * bin_rows;
+                static_assert(2 * rows == column);
+                uint32_t loaded = 0;
+                for (unsigned i = 0; i < 8; ++i) {
+                    auto const n = second_sizes[source][i][part];
+                    auto* src = second_right + 2 * (source * 8 + i) * slice_rows + part * bin_rows;
+                    gpu.copy(input + loaded, src, n * sizeof(Word));
+                    gpu.copy(input + rows + loaded, src + slice_rows, n * sizeof(Word));
+                    loaded += n;
+                }
+                if (loaded) gpu.apply(loaded, Unpack{input, input + rows, meta + nr, right_xs + nr,
+                                                     cols + nr, cols + column + nr, bin, nr});
+                nr += loaded;
             }
             if (!nr) continue;
-            gpu.apply(nr, Unpack{input, input + page, meta, xs, cols, cols + column, bin, 0});
             uint32_t* sorted;
-            auto* right = sort_right(sorted, nr, xs);
+            auto* right = sort_right(sorted, nr, right_xs);
             uint32_t pos = 0;
             for (unsigned b = 0; b < 4; ++b) {
                 gpu.apply(left[b], ReadLeft{second_left + b * bin_rows, meta + pos, xs + pos});
@@ -347,7 +375,7 @@ class Matcher {
             gpu.third(meta, xs, nr, right, sorted + column, sorted, 0, out, page, begin, begin + keys / 4, nl);
             auto const made = gpu.match_count();
             if (made > page) throw Overflow("k28 replay T3 exceeded its result page");
-            gpu.scatter(uint32_t(made), SelectFragments{fragment_counts(), out, output, window_start});
+            gpu.scatter(uint32_t(made), SelectFragments{fragment_counts(), out, output, window_start, buf.plan.width});
         }
     }
 
@@ -381,9 +409,11 @@ class Matcher {
 
 public:
     Matcher(Device& device, Buffers const& buffers, std::function<void()> const& poll)
-        : gpu(device), buf(buffers), check(poll), host(Slots::allocate(table_bytes, buf.plan.stage_host)),
+        : gpu(device), buf(buffers), check(poll), host(Slots::allocate(table_bytes(buf.plan), buf.plan.stage_host)),
           first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + 2 * producers * rows_per_run),
-          output(reinterpret_cast<uint64_t*>(buf.rows + first_slots * rows_per_run)),
+          first_left(buf.plan.stage_inputs ? second_right + buf.plan.cached * 2 * producers * rows_per_run : buf.rows),
+          saved_planes(buf.plan.stage_inputs ? reinterpret_cast<uint32_t*>(first_left + first_slots * rows_per_run) : nullptr),
+          output(reinterpret_cast<uint64_t*>(buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run))),
           second_left(reinterpret_cast<Word*>(buf.work + 6 * column)),
           offsets(static_cast<uint64_t*>(buf.index)), keys(1u << gpu.cfg.strength), hashes(make_keys(gpu.cfg.plot_id.data())) {}
 
@@ -392,10 +422,15 @@ public:
         gpu.begin("replay membership");
         // Transpose each group of 32 Xs across the full index so that
         // consecutive lanes read consecutive keys in all 32 iterations.
+        auto* planes = buf.plan.stage_inputs ? buf.work + 4 * column : buf.membership;
         for (unsigned i = 0; i < xs_count; i += tile) {
             check();
             gpu.generate(buf.work, buf.work + tile, i, tile);
-            gpu.apply(stride, PackBands{buf.work, buf.membership + i / 32});
+            gpu.apply(stride, PackBands{buf.work, planes + i / 32});
+        }
+        if (buf.plan.stage_inputs) {
+            gpu.copy(saved_planes, planes, 3 * plane);
+            gpu.copy(buf.membership, planes + 3 * words, plane);
         }
         gpu.end();
     }
@@ -406,13 +441,15 @@ public:
         window_start = start;
         uint64_t total = 0;
         for (unsigned edge = 0; edge < 4; ++edge) {
-            for (unsigned source = 0; source < 4; ++source) {
-                gpu.zero(fragment_counts(), 16 * sizeof(uint32_t));
+            auto const cached = buf.plan.cached;
+            for (unsigned source = 0; source < 4; source += cached) {
                 gpu.begin("replay right section");
-                visit_source(source, cycle[edge + 1], false, [&](unsigned index, auto const& counts) {
-                    std::copy_n(counts, 4, second_sizes[index]);
-                    gpu.copy(second_right + 2 * index * slice_rows, second_left, second_slots * slot_bytes);
-                });
+                for (unsigned r = 0; r < cached; ++r) {
+                    visit_source(source + r, cycle[edge + 1], false, [&](unsigned index, auto const& counts) {
+                        std::copy_n(counts, 4, second_sizes[r][index]);
+                        gpu.copy(second_right + 2 * (8 * r + index) * slice_rows, second_left, second_slots * slot_bytes);
+                    });
+                }
                 if (!edge && !source && !start) {
                     uint64_t pairs = 0;
                     for (auto const& partition : xs_sizes) {
@@ -423,13 +460,19 @@ public:
                     for (auto n : first_counts) pairs += n;
                     validate(pairs);
                 }
-                gpu.begin("replay left sections");
-                for (unsigned i = 0; i < 4; ++i)
-                    visit_source((source + i) % 4, cycle[edge], !i, [&](unsigned, auto const& counts) {
-                        third(edge, counts);
-                    });
-                gpu.end();
-                total += drain(edge == 3 && source == 3, receive);
+                // Each drain still covers four source pairs. Hold more
+                // right sources to amortize each left rebuild across them.
+                auto const probes = 4 / cached;
+                for (unsigned i = 0; i < 4; i += probes) {
+                    gpu.zero(fragment_counts(), 16 * sizeof(uint32_t));
+                    gpu.begin("replay left sections");
+                    for (unsigned j = i; j < i + probes; ++j)
+                        visit_source(left_source(source, cached, j), cycle[edge], !j, [&](unsigned, auto const& counts) {
+                            for (unsigned r = 0; r < cached; r += 2) third(edge, counts, r, std::min(cached, 2u));
+                        });
+                    gpu.end();
+                    total += drain(edge == 3 && source + cached == 4 && i + probes == 4, receive);
+                }
             }
         }
         return total;
@@ -438,8 +481,8 @@ public:
     uint64_t written() const { return emitted; }
 
 private:
-    // Both right tables are now retired. Merge each new sorted tail
-    // inside the first table, using the second for rare wide deltas.
+    // Only the first table is retired. Keep the second for further
+    // probes. The first holds both the merged band and rare wide deltas.
     // The last merge goes straight to the ordinary plot encoder.
     uint64_t drain(bool last, pos2gpu::replay::Receive const& receive)
     {
@@ -453,8 +496,8 @@ private:
         }
         auto* alternate = reinterpret_cast<uint64_t*>(buf.work);
         auto* values = host.get();
-        auto* wide = values + right_bytes / sizeof(uint64_t);
-        for (unsigned i = 0; i < pos2gpu::replay::window_bands; ++i) {
+        auto* wide = values + band;
+        for (unsigned i = 0; i < buf.plan.width; ++i) {
             check();
             auto& run = accumulated[i];
             auto const n = counts[window_start + i];
@@ -499,7 +542,7 @@ void generate(Device& gpu, Buffers const& buffers, pos2gpu::replay::Receive cons
     Matcher<Device> matcher(gpu, buffers, check);
     matcher.prepare();
     uint64_t expected = 0;
-    for (unsigned start = 0; start < pos2gpu::replay::bands; start += pos2gpu::replay::window_bands) {
+    for (unsigned start = 0; start < pos2gpu::replay::bands; start += buffers.plan.width) {
         auto const n = matcher.match(start, validate, receive);
         if (!n || n > capacity || (start && expected != n))
             throw std::runtime_error("inconsistent k28 replay fragment count");

@@ -376,6 +376,20 @@ on automatic or choose `--tier tiny`. The group builder and distributed
 workers have separate memory requirements. A numeric RAM limit still
 allows spill on other layouts.
 
+**Short on VRAM but have more system RAM?** Give the plotting worker
+as much RAM as you can spare. With a 1 GiB VRAM allowance, try a
+4 GiB RAM limit first. A single pass can be much faster than
+rebuilding the same tables for each output range.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 4GiB --max-vram 1GiB --no-auto-spill -o . -v
+```
+
+Look for `k28 Tiny packed` and `1 pass` in a development build after
+0.17.0. A lower VRAM limit can require more host RAM. The reported
+VRAM budget covers plotting allocations and a safety margin. The
+driver, desktop and other applications can require more memory.
+
 **If you only have 1 GiB of each for plotting**, try the experimental
 k28 path in a development build after 0.17.0. It can take several minutes
 per member. Use a writable directory with room for the finished plot.

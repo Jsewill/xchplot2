@@ -253,7 +253,7 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
     if (cache) {
         // Compact's key column is on the host. Append a section in
         // device memory and transfer only the rows actually produced.
-        gpu.prepare_first(b);
+        gpu.prepare_first(b, 1u << 28);
         for (uint32_t bucket = 0; bucket < 16; bucket += 4) {
             auto const room = std::min<uint32_t>(cap - t1, section + 2 * stride);
             auto const n = gpu.first_range(b, 1u << 28, a + t1, cache, room, bucket, 4);

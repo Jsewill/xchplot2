@@ -140,7 +140,7 @@ int main()
         all_ok = check(busy.model.baseline == 2 && busy.model.generation == 1 &&
                        busy.model.publication == 2 && busy.model.compression == 2,
                        "a faster writer cannot speed up a generation-bound GPU") && all_ok;
-        for (auto pipeline : {"tiny-replay", "tiny-windowed"}) {
+        for (auto pipeline : {"tiny-replay", "tiny-replay-window-4x1", "tiny-replay-packed-1-148"}) {
             single.pipeline = pipeline;
             auto const serial = pos2gpu::compute_bench_stats({single}, 1);
             all_ok = check(serial.workers[0].service_floor == 3 && serial.model.baseline == 3 &&
@@ -180,7 +180,7 @@ int main()
         all_ok &= check(bench_repeat_tier({gpu}).empty(), "native CUDA pool has no streaming tier");
         auto replay = gpu;
         replay.pipeline = "tiny-replay";
-        gpu.pipeline = "tiny-windowed";
+        gpu.pipeline = "tiny-replay-window-4x1";
         all_ok &= check(bench_repeat_tier({cpu, replay, gpu}) == "tiny" &&
                         bench_repeat_tier({gpu, compact}).empty() && !matching_bench_pipelines({gpu}, {replay}),
                         "replay shares a tier but the measured layouts must still agree");

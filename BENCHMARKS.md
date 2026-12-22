@@ -14,14 +14,22 @@ and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting
 
 ### December 21, 2026
 
+With **4 GiB of host RAM and 1 GiB of VRAM** for plotting, a shared
+RTX 4090 averaged **6.78 s/plot on native CUDA** and **7.68 s/plot
+on SYCL**. Both development builds selected the single-pass layout
+automatically. Each wrote ten measured plots after one warmup.
+[Compare times and actual memory use](guides/measurements/gpus.md#with-4-gib-of-ram-and-1-gib-of-vram).
+
 With **2 GiB of host RAM and 2 GiB of VRAM** budgeted for plotting,
 Tiny replay averaged **11.50 s/plot on native CUDA** and **13.20 s/plot
 on SYCL** on a shared RTX 4090. Each Linux development build wrote ten
 plots without disk scratch. [Compare all four GPUs and the cost of replay](guides/measurements/gpus.md#december-21-tiny-replay).
 
-With **1 GiB of each**, the experimental layout took **9m 59s on native
-CUDA** and **11m 12s on SYCL** for one verified plot on the RTX 4090.
-Use the 2 GiB setting when possible. [See peak memory and the single-plot comparison](guides/measurements/gpus.md#with-1-gib-each-for-ram-and-vram).
+**If only 1 GiB of host RAM is available for plotting**, leave as much
+VRAM available as you can. In separate single-plot checks on the RTX 4090,
+native CUDA took **5.41 seconds** with a 4 GiB VRAM allowance, **8m 29s**
+with 1 GiB and **46m 53s** with 768 MiB. The driver can use additional
+memory. [Compare measured RAM, VRAM and time per plot](guides/measurements/gpus.md#trading-ram-for-vram).
 
 ### December 20, 2026
 

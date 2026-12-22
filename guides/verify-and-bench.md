@@ -31,6 +31,18 @@ more plots per hour. `end-to-end` reports throughput for the run in TiB/hour.
 On a busy machine, repeat with the same device load and destination before
 comparing settings.
 
+For a comparison you can share, use the same k, strength, warmup and
+storage type on each machine. Check the output directory name in the
+report for private information before sharing it.
+
+```bash
+xchplot2 bench -k 28 -s 2 -d gpu0 -n 10 --warmup 1 -o /mnt/plots -v --json > bench.json
+```
+
+Compare `s_per_plot` for steady-state time through publication of an
+individual plot. `wall_seconds` includes warmup. Use `fill` to measure
+group assembly and publication together.
+
 | Option | Meaning |
 |---|---|
 | `-k K`, `-s S` | Plot size and strength; defaults 28 and 2 |
@@ -39,6 +51,7 @@ comparing settings.
 | `-o DIR`, `--out DIR` | Directory for real output writes; default current directory |
 | `-d`/`--devices SPEC`, `--cpu`, `--cpu-workers N` | Select the [devices and CPU workers](hardware.md#identify-your-device) to measure |
 | `--tier T` | Force a [streaming tier](hardware.md#memory-requirements), even when the pool fits |
+| `--max-vram SIZE` | Limit the GPU plotting workspace. By default the plotter considers the available VRAM. Leave room for the driver and display. |
 | `-M`/`--max-host-ram SIZE` | Limit plotting RAM. With `-d cpu`, `min` selects [one worker at its lowest allowance](hardware.md#cpu-worker-count-and-numa) |
 | `-t`/`--temp-dir DIR`, `--no-auto-spill` | Control [disk spill for GPU plotting](hardware.md#use-host-ram-and-disk-spill) |
 | `--keep` | Retain synthetic output files on disk for inspection |
@@ -99,6 +112,12 @@ for planning.
 
 ### Compare two runs
 
+To check CPU scaling, compare `-d cpu --cpu-workers 1` with
+`-d cpu --cpu-workers auto`. The count applies to [each selected NUMA
+node](hardware.md#cpu-worker-count-and-numa). Compare the combined
+rate and check how many workers actually ran. Measure the GPU separately
+with `-d gpu0` before trying both together.
+
 When comparing two builds or settings, use the same output filesystem,
 GPU tier and warmup. Run each twice, reversing the order on the second
 pair. Record any other GPU work during the measured plots. A desktop,
@@ -121,14 +140,19 @@ If cleanup fails, it reports the affected path and exits with status 2. Results 
 time-to-fill estimates are printed to stderr. See [BENCHMARKS.md](../BENCHMARKS.md)
 for the project's recorded measurements and comparison methodology.
 
-Use `xchplot2 bench -k 28 -o /scratch --json > bench.json` to save the
-measurements. The report includes the build version, plot parameters, queue
-size and warmup, output directory, requested tier and host RAM policy, plus
-per-pass throughput, measurement windows, worker labels, actual recorded
-pipelines, and per-worker counts and interval spread. An empty pipeline means
-that the worker did not record one; the requested tier is not an assertion
-about the pipeline actually used. `workers_unmeasured` retains the human
-report's lower-bound warning. The second pass is labeled `tmpfs` on Linux,
+The JSON report includes the version, GPU build (`cuda` or `sycl`), plot
+parameters, queue size, warmup, output directory, requested tier, VRAM
+limit and host RAM policy. Each pass reports throughput, measurement
+windows, worker labels, counts and interval spread.
+
+Check each worker's `pipeline` to see what actually ran. An empty field
+means the worker did not record a pipeline. For [Tiny replay](development/gpu-memory.md#tiny-replay),
+`tiny-replay-packed` builds the tables once, `tiny-replay-quarters`
+rebuilds them for each quarter and `tiny-replay-window` works in smaller
+pieces. The numbers after each name distinguish memory layouts.
+
+`workers_unmeasured` retains the human report's lower-bound warning.
+The second pass is labeled `tmpfs` on Linux,
 `ramdisk` on Windows, or `compute+cache` when it used the output directory.
 Human output and progress go to stderr. The output directory follows the
 [JSON path encoding](fill.md#read-paths-in-json-output). Compare runs under

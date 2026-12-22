@@ -3641,12 +3641,16 @@ printf '%s\n' "${COMPREPLY[@]}"
     bench = ["bench", "-k", 18, "-n", 1, "--warmup", 0, "-d", available_cpu_node(devices), "--cpu-workers", 1,
              "-o", bench_dir, "--target-size", "0.01", "--json"]
     measured = run(*bench)
-    detailed = run(*bench, "-v", "--no-progress")
+    detailed = run(*bench, "-v", "--no-progress", "--max-vram", "1GiB")
     quiet = run(*bench, "-q", "--progress")
     reports = [json.loads(result.stdout) for result in (measured, detailed, quiet)]
+    assert [report["max_vram_bytes"] for report in reports] == [None, 1 << 30, None]
+    assert f"{reports[0]['gpu_build']} build, k18 strength 2" in detailed.stderr
+    assert "without group assembly" in detailed.stderr and "pipeline: cpu" in detailed.stderr
     assert all(report.keys() == reports[0].keys() for report in reports)
     assert all(report["passes"][0].keys() == reports[0]["passes"][0].keys() for report in reports)
     for report in reports:
+        assert report["gpu_build"] in ("cuda", "sycl")
         times = report["passes"][0]["workers"][0]["stage_seconds_per_plot"]
         assert times["generation"] > 0 and times["compression"] > 0 and times["output_slot_wait"] == 0, times
         assert times["transfer_wait"] == 0, times

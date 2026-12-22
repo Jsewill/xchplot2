@@ -21,14 +21,7 @@ constexpr unsigned bands = 16;
 using Receive = std::function<void(unsigned, unsigned, std::span<uint64_t const>)>;
 using Generate = std::function<void(Receive const&)>;
 
-struct Plan {
-    unsigned device_slots = 0;
-    bool stage_host = false;
-    bool windowed = false;
-    constexpr char const* pipeline() const { return windowed ? "tiny-windowed" : "tiny-replay"; }
-    constexpr uint64_t host_budget() const { return windowed ? window_host_bytes : host_bytes; }
-    constexpr explicit operator bool() const { return device_slots != 0; }
-};
+struct Plan;
 
 void generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& receive, std::function<void()> const& check);
 

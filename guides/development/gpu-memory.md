@@ -163,14 +163,35 @@ in-memory layout fits. Replay needs one output slot. An explicit choice
 of a different tier, multiple drain slots or the `min` spill policy
 preserves the requested behavior. [Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
 
-With 2 GiB available on each side, each of four passes produces one
-quarter of the final matching work.
-The GPU rebuilds the first two tables, retaining only the two sections
-needed by that pass. It stores 32-bit X values on the device and packs
-two 28-bit X values into the same 56-bit slot for left inputs to the
-final match. A right band can be searched in halves because each half
-receives every left input. This preserves matches even when equal
-keys fall on opposite sides of the split.
+#### One pass with extra host RAM
+
+When ordinary Tiny runs out of VRAM, the worker first tries to keep
+the entire second table in packed rows split between the GPU and RAM.
+It stores each band of X values on one side of that boundary. A band
+stays live until the last slice that needs it has finished. As each
+input retires, its storage becomes available for the next table.
+
+Smaller GPU workspaces sort a right band in two, four or eight pieces.
+Each piece sees every corresponding left input, so a repeated key can
+cross a slice boundary without losing any matches. The final sorted
+slices merge in two retired host ranges before the writer compresses
+them. This costs extra transfers but avoids generating the tables again.
+
+Native CUDA can use a smaller prefix index and search within each
+matching range. When the X sort needs two pieces, this frees enough
+space for full-width T2 and T3 probes. The probes reuse the column
+that held X values during the sort. SYCL keeps the full target index
+and uses smaller probes throughout.
+
+#### Four passes with less host RAM
+
+With 2 GiB available on each side, four passes divide the final
+matching work into quarters. The GPU rebuilds the first two tables,
+retaining only the two sections needed by that pass. It packs two
+28-bit X values into each 56-bit slot for left inputs to the final
+match. The initial 32-bit X bands stay on the GPU when they fit.
+With less VRAM, entire bands can move to system RAM and the worker
+can sort the right input in smaller pieces.
 
 Discrete Intel GPUs and Radeon devices that need bounded transfers use
 one registered host window. The CPU copies rows between this window and
@@ -185,27 +206,43 @@ submission memory between plots. The worker checks for asynchronous
 errors before handing the result to the writer.
 
 Each pass returns 16 sorted ranges. The host stores their differences
-in the [CPU replay format](cpu-memory.md), releases the matching table
-before retaining the last run, and merges the runs in bounded windows.
+in the [CPU replay format](cpu-memory.md). If the last quarter fits
+on the GPU, the host releases the matching table before retaining
+the last run. Otherwise the worker gathers the remaining fragments
+at the start of the table, leaving two ranges free for the merge.
+It can then release the rest of the table before encoding the last
+run. The host merges the runs in bounded windows.
 The writer checks the order and range of incoming data before publication.
 The device allocation and the host-table lifetime are defined in
 [`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp).
 
 #### How smaller windows reduce both memory budgets
 
-At 1 GiB of RAM and 1 GiB of VRAM, even the X values alone would fill
+With 1 GiB of RAM and 1 GiB of VRAM, even the X values alone would fill
 the device. The GPU keeps just four bits per X to identify its band.
 It reconstructs the X values and their keys when reading that band.
 This index occupies 128 MiB.
 
-Each pass builds a quarter of the final plot in output order. The GPU
-splits the right input by the section that produced it and probes each
+At those limits each pass builds a quarter of the final plot in output
+order. Extra RAM lets the worker accumulate up to all 16 output bands
+and cache up to four right sources. A wider window needs fewer passes.
+Caching more sources reduces how often each pass rebuilds the left input.
+The planner chooses the combination that needs the fewest source visits
+within the memory limits, including a transfer window on devices that
+require one.
+
+With less VRAM, three of the four bit planes and the left input can move
+to host RAM. The worker then copies just the planes needed by each probe
+and can produce as little as one output band per pass.
+
+The GPU splits the right input by the section that produced it and probes each
 part with every corresponding left input. This preserves matches even
 when equal keys fall in different slices or the GPU returns rows in a
 different order between passes.
 
-The host merges one sorted contribution at a time, reusing the two
-input buffers for the merge and for unusually large differences. It
+The host merges one sorted contribution at a time. It reuses the
+retired first table for the merge and for unusually large differences
+while the cached second table remains available to the next probe. It
 retains unfinished ranges in the CPU plotter’s lossless delta format.
 Once a range is complete, the writer compresses whole chunks straight
 into the pending output file and builds the group index incrementally.

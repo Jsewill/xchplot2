@@ -81,11 +81,14 @@ struct WorkerTimeline {
     std::string pipeline;
     std::vector<PlotStageTimes> stages = {};  // Same order as completion_seconds when requested.
 
-    bool replays() const { return pipeline == "tiny-replay" || pipeline == "tiny-windowed"; }
+    bool replays() const
+    {
+        return pipeline == "tiny-replay" || pipeline.starts_with("tiny-replay-");
+    }
     bool synchronous() const { return pipeline == "cpu" || replays(); }
 };
 
-// Repeat a uniform streaming tier for the RAM pass. Both replay layouts
+// Repeat a uniform streaming tier for the RAM pass. All replay layouts
 // select Tiny with the same memory limits. Compare the actual layouts
 // afterwards in case a device's available memory changed between passes.
 inline std::string bench_repeat_tier(std::vector<WorkerTimeline> const& workers)
