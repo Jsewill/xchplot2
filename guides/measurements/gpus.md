@@ -35,9 +35,41 @@ of layout helps. For sustained throughput on your drives, compare
 
 ## December 22 plotting with limited VRAM
 
-If the GPU is shared, a small increase in the plotting allowance can
-save repeated transfers. In these development builds after 0.17.0, the
-planner uses spare VRAM to process [larger pieces of each table](../development/gpu-memory.md#one-pass-with-extra-host-ram).
+### When two passes are faster than one
+
+At a 4 GiB host limit and a 640 MiB plotting VRAM limit, the first
+layout split each right band into eight pieces. Each piece required
+another scan of the left input. The new planner chose two passes with
+whole bands, cutting time per plot by **76%** at these limits.
+
+| Native CUDA layout | Seconds per plot | Peak process RAM | Sampled process VRAM |
+|---|---:|---:|---:|
+| One pass, eight pieces | 43.73 | 4,027 MiB | 774 MiB |
+| Two passes, whole bands | 10.35 | 3,683 MiB | 716 MiB |
+
+Each development build after 0.17.0 wrote one warmup and ten measured
+k28 strength-2 plots to RAM on the same shared RTX 4090 under Linux.
+The GPU runtime also uses VRAM. These times include writing each file.
+For a farm, [measure through group publication](#time-to-publish-a-plot-group).
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 10 --warmup 1 --tier tiny --max-host-ram 4GiB --max-vram 640MiB --no-auto-spill -o . -v
+```
+
+### With 8 GiB of host RAM
+
+A shared RTX 4090 averaged **13.60 s/plot** over ten k28 strength-2
+plots after one warmup. The native CUDA development build used an
+8 GiB host limit and a 384 MiB plotting VRAM limit. Peak process RAM
+was 4,327 MiB and sampled process VRAM reached 512 MiB. Output went
+to RAM on Linux. To repeat the test, use a writable output directory.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 10 --warmup 1 --tier tiny --max-host-ram 8GiB --max-vram 384MiB --no-auto-spill -o .
+```
+
+In the single-plot tests below, the planner used spare VRAM to process
+[larger pieces of each table](../development/gpu-memory.md#one-pass-with-extra-host-ram).
 
 | GPU and build | Plotting VRAM limit | Before | With larger pieces |
 |---|---:|---:|---:|

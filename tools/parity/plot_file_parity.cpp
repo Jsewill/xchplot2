@@ -212,9 +212,15 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
     for (uint64_t chunk = 0; chunk < 4096; ++chunk)
         for (unsigned i = 0; i < 64; ++i)
             rows.push_back((chunk << 44) + (uint64_t(i) << 27) + i);
-    for (unsigned passes : {1u, pos2gpu::replay::passes}) {
+    using pos2gpu::replay::Method;
+    entry.out_name = "whole.plot2";
+    auto const whole = (dir / entry.out_name).string();
+    pos2gpu::write_plot_file_parallel(whole, rows, entry, 2);
+    for (auto method : {Method::packed, Method::halves, Method::quarters, Method::windows}) {
+        pos2gpu::replay::Plan const plan{0, false, method};
+        auto const passes = plan.ordered() ? 1u : plan.pass_count();
         std::vector<uint64_t> collected;
-        auto const total = pos2gpu::replay::visit([&](auto receive) {
+        auto generate = [&](auto receive) {
             auto const width = rows.size() / pos2gpu::replay::bands;
             for (unsigned pass = 0; pass < passes; ++pass) {
                 for (unsigned i = 0; i < pos2gpu::replay::bands; ++i) {
@@ -223,7 +229,8 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
                     receive(pass, i, band, rows.size() / passes);
                 }
             }
-        }, passes == 1, {}, [&](auto tile, uint64_t count) {
+        };
+        auto const total = pos2gpu::replay::visit(generate, plan, {}, [&](auto tile, uint64_t count) {
             if (count != rows.size()) throw std::runtime_error("wrong GPU replay member size");
             collected.insert(collected.end(), tile.begin(), tile.end());
         });
@@ -231,21 +238,17 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
             std::cerr << "GPU replay tile mismatch at " << passes << " passes\n";
             return false;
         }
+
+        entry.out_name = plan.pipeline() + ".plot2";
+        auto const path = (dir / entry.out_name).string();
+        pos2gpu::PlotStageTimes stages;
+        pos2gpu::write_replayed_plot_file(path, entry, plan, generate, 2, {}, {}, &stages);
+        std::ifstream a(whole, std::ios::binary), b(path, std::ios::binary);
+        using It = std::istreambuf_iterator<char>;
+        if (!a || !b || stages.generation <= 0 || (plan.ordered() && stages.sort != 0) ||
+            !std::equal(It(a), It{}, It(b), It{})) return false;
     }
-    entry.out_name = "whole.plot2";
-    auto const whole = (dir / entry.out_name).string();
-    pos2gpu::write_plot_file_parallel(whole, rows, entry, 2);
-    entry.out_name = "windows.plot2";
-    auto const path = (dir / entry.out_name).string();
-    pos2gpu::PlotStageTimes stages;
-    pos2gpu::write_windowed_plot_file(path, entry, [&](auto receive) {
-        auto const width = rows.size() / pos2gpu::replay::bands;
-        for (unsigned i = 0; i < pos2gpu::replay::bands; ++i)
-            receive(0, i, std::span(rows).subspan(i * width, width), rows.size());
-    }, 2, {}, {}, &stages);
-    std::ifstream a(whole, std::ios::binary), b(path, std::ios::binary);
-    using It = std::istreambuf_iterator<char>;
-    return a && b && stages.generation > 0 && stages.sort == 0 && std::equal(It(a), It{}, It(b), It{});
+    return true;
 }
 
 bool file_safety(bool raw)
@@ -275,10 +278,10 @@ bool file_safety(bool raw)
     // reach the writer, even after accepting valid runs.
     auto replay = entry;
     replay.k = 28;
-    auto rejected = [&](pos2gpu::replay::Generate generate, std::string_view reason, bool windowed = false) {
+    using pos2gpu::replay::Method;
+    auto rejected = [&](pos2gpu::replay::Generate generate, std::string_view reason, Method method = Method::quarters) {
         try {
-            auto writer = windowed ? pos2gpu::write_windowed_plot_file : pos2gpu::write_replayed_plot_file;
-            writer(path.string(), replay, generate, 1, {}, {}, nullptr);
+            pos2gpu::write_replayed_plot_file(path.string(), replay, {0, false, method}, generate, 1, {}, {}, nullptr);
         } catch (std::runtime_error const& e) {
             if (std::string_view(e.what()).find(reason) != std::string_view::npos && !std::filesystem::exists(path))
                 return true;
@@ -290,46 +293,46 @@ bool file_safety(bool raw)
     if (!rejected([](auto receive) {
             receive(0, 0, std::array<uint64_t, 4>{0, 0, UINT32_MAX, uint64_t{1} << 40}, 4);
         }, "incomplete")) return false;
-    for (bool windowed : {false, true}) {
-        if (!rejected([](auto receive) { receive(0, 1, {}, 1); }, "out-of-order", windowed)) return false;
+    for (auto method : {Method::quarters, Method::halves, Method::windows}) {
+        if (!rejected([](auto receive) { receive(0, 1, {}, 1); }, "out-of-order", method)) return false;
         if (!rejected([](auto receive) {
                 receive(0, 0, std::array<uint64_t, 2>{2, 1}, 2);
-            }, "invalid sorted", windowed)) return false;
+            }, "invalid sorted", method)) return false;
         if (!rejected([](auto receive) {
                 receive(0, 0, std::array<uint64_t, 1>{uint64_t{1} << 52}, 1);
-            }, "invalid sorted", windowed)) return false;
+            }, "invalid sorted", method)) return false;
         std::array<uint64_t, 64> first{};
         for (size_t i = 0; i < first.size(); ++i) first[i] = i + 1;
         if (!rejected([&](auto receive) {
                 receive(0, 0, first, first.size() - 1);
-            }, "inconsistent", windowed)) return false;
+            }, "inconsistent", method)) return false;
         if (!rejected([&](auto receive) {
                 receive(0, 0, first, first.size() * 2);
                 receive(0, 1, first, first.size() * 3);
-            }, "inconsistent", windowed)) return false;
+            }, "inconsistent", method)) return false;
         try {
             pos2gpu::replay::visit([](auto receive) {
                 for (unsigned i = 0; i < pos2gpu::replay::bands; ++i)
                     receive(0, i, std::array<uint64_t, 1>{uint64_t(i) << 52}, pos2gpu::replay::bands + 1);
-            }, windowed, {}, [](auto, uint64_t) {});
+            }, {0, false, method}, {}, [](auto, uint64_t) {});
             return false;
         } catch (std::runtime_error const& e) {
             if (std::string_view(e.what()).find("incomplete GPU replay pass") == std::string_view::npos) return false;
         }
-        if (!rejected([&](auto receive) { receive(0, 0, first, first.size() * pos2gpu::replay::bands); }, "incomplete", windowed)) return false;
+        if (!rejected([&](auto receive) { receive(0, 0, first, first.size() * pos2gpu::replay::bands); }, "incomplete", method)) return false;
         if (!rejected([&](auto receive) {
                 receive(0, 0, first, first.size() * pos2gpu::replay::bands);
                 receive(0, 0, first, first.size() * pos2gpu::replay::bands);
-            }, "out-of-order", windowed)) return false;
+            }, "out-of-order", method)) return false;
         if (!rejected([&](auto receive) {
                 receive(0, 0, first, first.size() * pos2gpu::replay::bands);
                 throw std::runtime_error("cancelled replay");
-            }, "cancelled replay", windowed)) return false;
+            }, "cancelled replay", method)) return false;
         pos2gpu::ScopedAsyncErrors errors(std::make_shared<pos2gpu::AsyncErrorLog>());
         if (!rejected([&](auto receive) {
                 receive(0, 0, first, first.size() * pos2gpu::replay::bands);
                 pos2gpu::record_async_error("replay readback failed");
-            }, "replay readback failed", windowed)) return false;
+            }, "replay readback failed", method)) return false;
     }
     if (raw && !raw_windows(dir, replay)) return false;
     auto const fragments = real_fragments(entry.plot_id, entry.k, entry.strength);

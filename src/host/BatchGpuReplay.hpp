@@ -26,8 +26,7 @@ inline size_t plot(std::string const& filename, BatchEntry const& entry, BatchOp
     cfg.testnet = entry.testnet;
     cfg.host_threads = lanes;
     cfg.profile = plot_runtime_options().phase_timing;
-    auto writer = plan.ordered() ? write_windowed_plot_file : write_replayed_plot_file;
-    return writer(filename, entry, [&](Receive const& receive) {
+    return write_replayed_plot_file(filename, entry, plan, [&](Receive const& receive) {
         if (!plan.windowed() || !opts.verbose || opts.quiet)
             return generate(cfg, plan, receive, check_plot_cancelled);
         generate(cfg, plan, [&](unsigned pass, unsigned band, auto rows, uint64_t total) {
@@ -44,9 +43,8 @@ BatchResult run(Watchdog& vram, Run&& produce, Plan plan, int strength, std::str
     auto const verbose = opts.verbose;
     auto const bytes = resident::replay::peak(strength, plan);
     auto const declared = vram_peak_with_margin(bytes, vram_safety_margin());
-    auto const count = plan.pass_count();
-    if (verbose) std::fprintf(stderr, "%s k28 Tiny %s: %u %s, %llu MiB host RAM, %llu MiB VRAM including buffer, no spill\n",
-        label.c_str(), plan.packed() ? "packed" : "replay", count, count == 1 ? "pass" : "passes",
+    if (verbose) std::fprintf(stderr, "%s k28 Tiny %s: %s, %llu MiB host RAM, %llu MiB VRAM including buffer, no spill\n",
+        label.c_str(), plan.packed() ? "packed" : "replay", plan.pass_description().c_str(),
         (unsigned long long)((plan.host_budget() + 1048575) >> 20), (unsigned long long)((declared + 1048575) >> 20));
     if (plan.windowed() && !opts.quiet)
         std::fprintf(stderr, "%s Low-memory plotting rebuilds match tables for each output range. "

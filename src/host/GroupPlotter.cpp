@@ -2410,7 +2410,8 @@ struct Backend
         auto const replay = gpu->replay_plan();
         gpu_pipeline = replay ? replay.pipeline() : tier;
         if (!replay) return;
-        gpu_label += replay.packed() ? " (Tiny packed)" : " (Tiny replay)";
+        gpu_label += replay.packed() ? " (Tiny packed, " : " (Tiny replay, ";
+        gpu_label += replay.pass_description() + ")";
         if (replay.windowed() && !args.quiet)
             construction_notice(args, "Tiny replay rebuilds tables for each output range. "
                 "Allow extra time or raise the RAM or VRAM limit to reduce repeated work.");

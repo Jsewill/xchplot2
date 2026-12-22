@@ -1,4 +1,4 @@
-// Walk one T3 edge per pass or retain the entire packed T2 in one pass.
+// Walk one, two or all four T3 edges per pass.
 // Rebuild the input match keys when searching a right band.
 #pragma once
 
@@ -47,7 +47,7 @@ struct Buffers {
     Buffers(int strength, pos2gpu::replay::Plan layout, Allocate allocate)
         : index_size(replay_index_bytes(strength, layout.packing)), plan(layout)
     {
-        Shape const shape(plan.packing, plan.wide_probes);
+        Shape const shape(plan);
         allocate(counter, sizeof(uint64_t), "d_counter");
         allocate(counts, shape.counts_size, "d_replay_counts");
         allocate(index, index_size, "d_replay_index");
@@ -89,15 +89,14 @@ struct Slots : SlotMap {
     Word* device;
 
     explicit Slots(Buffers const& buffers)
-        : SlotMap(buffers.plan.packing), plan(buffers.plan),
-          prefix_end(plan.packed() ? (plan.released_before_output ?
-              shape.readback_end(plan.device_slots, plan.sliced()) : shape.total_slots) :
-              plan.device_slots < table_slots / 4 ? quarter_keep : slots),
+        : SlotMap(Shape(buffers.plan)), plan(buffers.plan),
+          prefix_end(plan.packed() && !plan.released_before_output ? shape.total_slots :
+                     shape.readback_end(plan.device_slots, plan.sliced())),
           host(allocate((prefix_end - plan.device_slots) * shape.slot_size, plan.stage_host)),
-          tail(allocate(((plan.packed() ? shape.total_slots : slots) - prefix_end) * shape.slot_size, plan.stage_host)),
+          tail(allocate((shape.total_slots - prefix_end) * shape.slot_size, plan.stage_host)),
           device(buffers.rows)
     {
-        if (plan.released_before_output && (!plan.packed() || plan.released_before_output != shape.releasable(plan)))
+        if (plan.released_before_output && plan.released_before_output != shape.releasable(plan))
             throw std::logic_error("invalid k28 replay output reservation");
     }
 
@@ -127,54 +126,35 @@ struct Slots : SlotMap {
     uint64_t* readback(Device& gpu, Runs& result, bool last)
     {
         unsigned const ranges = plan.sliced() ? 2 : 1;
-        if (plan.packed() || tail) {
-            // T3 has retired both input columns. Free the first contiguous
-            // host band for the writer, moving just the live fragments in
-            // its way. finish() has already waited for their last scatter.
-            auto const first = plan.device_slots;
-            auto const runs = plan.packed() ? shape.runs : producers / 4;
-            auto const count = ranges * ((runs * 8 + 6) / 7);
-            std::fill_n(used.begin() + first, count, true);
-            for (auto& bin : result.at) {
-                for (unsigned i = 0; i < runs; ++i) {
-                    auto& slot = bin[i].first;
-                    bool const in_readback = slot >= first && slot < first + count;
-                    if (!in_readback && !(last && slot >= prefix_end)) continue;
-                    auto const dst = take();
-                    if (last && dst >= prefix_end) throw std::logic_error("k28 replay exceeds retained slots");
-                    if (dst < first && last && !plan.stage_host) gpu.write(address(dst), address(slot), shape.slot_size);
-                    else if (dst < first) gpu.copy(address(dst), address(slot), shape.slot_size);
-                    else std::memcpy(address(dst), address(slot), shape.slot_size);
-                    slot = dst;
-                }
-            }
-            if (last)
-            {
-                // The next allocation depends on this release. Propagate
-                // any driver failure before inviting the consumer to grow.
-                if (auto const bytes = tail.get_deleter().bytes)
-                {
-                    auto* ptr = tail.release();
-                    checked_gpu_free(bytes, &GpuCleanupCharges::host, [&] { streaming_free_pinned_uint64(ptr); });
-                }
-                else tail.reset();
-            }
-            return host.get();
-        }
+        // T3 has retired both input columns. Free the first contiguous
+        // host band for the writer, moving just the live fragments in
+        // its way. finish() has already waited for their last scatter.
+        auto const first = plan.device_slots;
+        auto const count = ranges * shape.range_slots;
+        std::fill_n(used.begin() + first, count, true);
         for (auto& bin : result.at) {
-            for (unsigned i = 0; i < producers / 4; ++i) {
+            for (unsigned i = 0; i < shape.fragment_runs; ++i) {
                 auto& slot = bin[i].first;
-                if (slot < plan.device_slots) continue;
+                bool const in_readback = slot >= first && slot < first + count;
+                if (!in_readback && !(last && slot >= prefix_end)) continue;
                 auto const dst = take();
-                if (dst >= plan.device_slots) throw std::logic_error("k28 replay fragments exceed device slots");
-                if (plan.stage_host) gpu.copy(address(dst), address(slot), shape.slot_size);
-                else gpu.write(address(dst), address(slot), shape.slot_size);
+                if (last && dst >= prefix_end) throw std::logic_error("k28 replay exceeds retained slots");
+                if (dst < first && last && !plan.stage_host) gpu.write(address(dst), address(slot), shape.slot_size);
+                else if (dst < first) gpu.copy(address(dst), address(slot), shape.slot_size);
+                else std::memcpy(address(dst), address(slot), shape.slot_size);
                 slot = dst;
             }
         }
-        if (last) {
-            host.reset();
-            host = allocate(ranges * output_bytes, plan.stage_host);
+        if (last)
+        {
+            // The next allocation depends on this release. Propagate
+            // any driver failure before inviting the consumer to grow.
+            if (auto const bytes = tail.get_deleter().bytes)
+            {
+                auto* ptr = tail.release();
+                checked_gpu_free(bytes, &GpuCleanupCharges::host, [&] { streaming_free_pinned_uint64(ptr); });
+            }
+            else tail.reset();
         }
         return host.get();
     }
@@ -189,8 +169,7 @@ struct Partition {
     uint64_t const* meta;
     uint32_t const* keys;
     uint32_t const* xs;
-    unsigned left, right, pass, rows_per_run, page;
-    bool full;
+    unsigned keep, pass, rows_per_run, page, x_slots;
 
     POS2_DEVICE_INLINE unsigned bin(uint32_t i) const
     {
@@ -202,23 +181,15 @@ struct Partition {
         if (j >= rows_per_run) return;
         auto const offset = b * rows_per_run + j;
         if (!stage) {
-            if (full) reinterpret_cast<uint32_t*>(out)[offset] = xs[i];
+            if (!x_slots) reinterpret_cast<uint32_t*>(out)[offset] = xs[i];
             else {
-                auto* band_start = reinterpret_cast<uint32_t*>(out + b * xs_slots * rows_per_run);
+                auto* band_start = reinterpret_cast<uint32_t*>(out + b * x_slots * rows_per_run);
                 band_start[pass * rows_per_run + j] = xs[i];
             }
         } else if (stage == 2) {
-            if (full) {
-                out[offset].put(meta[i]);
-                out[offset + page].put((uint64_t(keys[i] & 0xffffffu) << 32) | xs[i]);
-                return;
-            }
-            if (b / 4 != left && b / 4 != right) return;
-            // Only eight bins survive. Store their two columns in the
-            // same space as sixteen single-column bins.
-            auto const row = ((b / 4 == left ? 0 : 4) + b % 4) * rows_per_run + j;
-            out[row].put(meta[i]);
-            out[row + page / 2].put((uint64_t(keys[i] & 0xffffffu) << 32) | xs[i]);
+            if (!(keep & (1u << (b / 4)))) return;
+            out[offset].put(meta[i]);
+            out[offset + page].put((uint64_t(keys[i] & 0xffffffu) << 32) | xs[i]);
         } else {
             out[offset].put(meta[i]);
         }
@@ -232,13 +203,14 @@ struct PackLeft {
     Word const* input;
     Word* output;
     uint32_t const* counts;
+    unsigned rows;
     POS2_DEVICE_INLINE void operator()(uint32_t i) const
     {
-        auto const bin = (i / rows_per_run) * 2;
-        auto const row = i % rows_per_run;
-        auto const* pair = input + bin * rows_per_run + row;
+        auto const bin = i < rows ? 0u : 2u;
+        auto const row = i < rows ? i : i - rows;
+        auto const* pair = input + bin * rows + row;
         auto const lo = row < counts[bin] ? pair->get() & 0xfffffff : 0;
-        auto const hi = row < counts[bin + 1] ? pair[rows_per_run].get() & 0xfffffff : 0;
+        auto const hi = row < counts[bin + 1] ? pair[rows].get() & 0xfffffff : 0;
         output[i].put(lo | (hi << 28));
     }
 };
@@ -303,7 +275,7 @@ class Pass {
     Device& gpu;
     Buffers const& buf;
     Slots& storage;
-    unsigned left, right;
+    unsigned left, right, last, keep;
     Shape const& shape;
     std::function<void()> const& check;
 
@@ -312,12 +284,13 @@ class Pass {
     {
         // When Xs span RAM and VRAM, scatter to a device page first.
         auto const stride = ProbeLayout(stage, buf.plan.packing, buf.plan.wide_probes).stride;
-        bool const full = buf.plan.packed() || (!stage && buf.plan.device_slots < 16 * shape.x_slots);
-        auto* page_out = stage || full ? reinterpret_cast<Word*>(buf.work + 4 * stride) : storage.device;
+        auto const direct = !stage && buf.plan.device_slots >= 16 * shape.x_slots;
+        auto* page_out = direct ? storage.device : reinterpret_cast<Word*>(buf.work + 4 * stride);
         auto* counts = buf.counts + pass * 16;
-        gpu.scatter(count, Partition{stage, counts, page_out, meta, keys, xs, left, right, pass, shape.rows, shape.page_rows, full});
+        gpu.scatter(count, Partition{stage, counts, page_out, meta, keys, xs, keep, pass, shape.rows,
+                                     shape.page_rows, direct ? shape.x_slots : 0});
         if (!stage) {
-            if (full) {
+            if (!direct) {
                 for (unsigned bin = 0; bin < 16; ++bin) {
                     auto* dst = reinterpret_cast<uint32_t*>(storage.address(bin * shape.x_slots));
                     gpu.copy(dst + pass * shape.rows, reinterpret_cast<uint32_t*>(page_out) + bin * shape.rows,
@@ -326,25 +299,25 @@ class Pass {
             }
             return;
         }
-        auto* packed = reinterpret_cast<Word*>(buf.work + 6 * stride);
-        if (stage == 2 && !full)
-            gpu.apply(2 * shape.rows, PackLeft{page_out + shape.page_rows / 2, packed, counts + 4 * left});
+        // The scatter occupies two pages, ending before column six
+        // (eight for narrow probes). Reuse the retired output there.
+        auto* packed = reinterpret_cast<Word*>(buf.work + (stride == shape.page_rows ? 8 : 6) * stride);
+        if (stage == 2 && !buf.plan.packed()) {
+            auto* src = page_out + shape.page_rows + 4 * left * shape.rows;
+            gpu.apply(2 * shape.rows, PackLeft{src, packed, counts + 4 * left, shape.rows});
+        }
         for (unsigned bin = 0; bin < 16; ++bin) {
+            if (stage == 2 && !(keep & (1u << (bin / 4)))) continue;
             auto& run = rows.at[bin][pass];
-            if (stage == 2 && !full) {
-                if (bin / 4 != left && bin / 4 != right) continue;
-                auto* src = page_out + ((bin / 4 == left ? 0 : 4) + bin % 4) * shape.rows;
-                storage.put(gpu, run.first, src);
-                if (bin / 4 == right)
-                    storage.put(gpu, run.second, src + shape.page_rows / 2);
-                else if (bin % 2)
-                    run.second = rows.at[bin - 1][pass].second;
-                else
-                    storage.put(gpu, run.second, packed + (bin % 4 / 2) * shape.rows);
-            } else {
-                storage.put(gpu, run.first, page_out + bin * shape.rows);
-                if (stage == 2) storage.put(gpu, run.second, page_out + shape.page_rows + bin * shape.rows);
-            }
+            auto* src = page_out + bin * shape.rows;
+            storage.put(gpu, run.first, src);
+            if (stage != 2) continue;
+            if (buf.plan.packed() || bin / 4 != left)
+                storage.put(gpu, run.second, src + shape.page_rows);
+            else if (bin % 2)
+                run.second = rows.at[bin - 1][pass].second;
+            else
+                storage.put(gpu, run.second, packed + (bin % 4 / 2) * shape.rows);
         }
     }
 
@@ -455,7 +428,9 @@ class Pass {
             if (retire) storage.retire(src, bin, stage, start, layout.runs());
             bool indexed = false;
             for (unsigned slice_id = 0; slice_id < layout.slices(); ++slice_id) {
-                auto const pass = layout.page_index(stage == 3 && !buf.plan.packed() ? part : bin, step, slice_id);
+                auto const output_bin = stage == 3 && !buf.plan.packed() ?
+                    (section == left ? part : 4 + part) : bin;
+                auto const pass = layout.page_index(output_bin, step, slice_id);
                 auto const first = section * 4 + slice_id * layout.left_bins();
                 // Column six holds Xs until the right sort completes.
                 // Wider T2/T3 probes reuse it for their output, then
@@ -493,7 +468,7 @@ class Pass {
                         auto const n = gather(src, first + i / shape.runs, input, second, i % shape.runs, slice_runs);
                         if (!n) continue;
                         gpu.apply(n, Unpack{input, second, left_meta, lx, nullptr, nullptr, first + i / shape.runs,
-                                            0, buf.plan.packed()});
+                                            0, buf.plan.packed() || section != left});
                         set_offsets(gpu, offsets, section, bin, n, nr, keys, sorted);
                         if (stage == 2)
                             gpu.second(left_meta, nr, right_meta, sorted, 0, out, info, bits, shape.page_rows,
@@ -514,7 +489,8 @@ class Pass {
 public:
     Pass(Device& device, Buffers const& buffers, Slots& store, unsigned pass, std::function<void()> const& poll)
         : gpu(device), buf(buffers), storage(store),
-          left(cycle[pass]), right(cycle[pass + 1]),
+          left(cycle[pass]), right(cycle[pass + 1]), last(buffers.plan.halves() ? cycle[pass + 2] : right),
+          keep(buffers.plan.packed() ? 15u : (1u << left) | (1u << right) | (1u << last)),
           shape(store.shape), check(poll) {}
 
     Tables run(unsigned pass, pos2gpu::replay::Receive const& receive)
@@ -556,15 +532,18 @@ public:
         if (buf.plan.packed()) t3 = build(second, fragments, 3);
         else {
             gpu.zero(buf.counts, shape.counts_size);
+            // Walk backwards. The shared section is read on the left
+            // before its final use on the right releases both columns.
+            if (buf.plan.halves()) match(second, fragments, 3, right, last, true);
             match(second, fragments, 3, left, right, true);
             for (unsigned i = 0; i < 4; ++i) storage.retire(second, left * 4 + i, 3);
             t3 = finish(fragments);
         }
-        auto* output = storage.readback(gpu, fragments, buf.plan.released_before_output || pass + 1 == pos2gpu::replay::passes);
+        auto* output = storage.readback(gpu, fragments, pass + 1 == buf.plan.pass_count());
 
         gpu.begin("replay sort");
         auto* input = reinterpret_cast<Word*>(buf.work);
-        auto const runs = buf.plan.packed() ? shape.runs : shape.runs / 4;
+        auto const runs = shape.fragment_runs;
         auto const parts = unsigned(buf.plan.packing);
         auto const chunk = runs / parts;
         auto* raw = reinterpret_cast<uint64_t*>(buf.work) + chunk * shape.rows;
@@ -606,9 +585,11 @@ void generate(Device& gpu, Buffers const& buffers, pos2gpu::replay::Receive cons
     Slots storage(buffers);
     Tables first{};
     uint64_t total = 0;
-    for (unsigned pass = 0; pass < (buffers.plan.packed() ? 1u : pos2gpu::replay::passes); ++pass) {
-        storage.start_pass(buffers.plan.packed());
-        auto const rows = Pass<Device>(gpu, buffers, storage, pass, check).run(pass, receive);
+    auto const passes = buffers.plan.pass_count();
+    for (unsigned pass = 0; pass < passes; ++pass) {
+        storage.start_pass();
+        auto const edge = pass * (pos2gpu::replay::sections / passes);
+        auto const rows = Pass<Device>(gpu, buffers, storage, edge, check).run(pass, receive);
         if (!pass) {
             first = rows;
             validate(rows.first);

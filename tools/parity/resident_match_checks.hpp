@@ -133,6 +133,25 @@ void check_group_replay()
     options.replay_output_bytes = UINT64_MAX;
     auto const owned = profiles(gib);
     assert(owned.size() == 1 && owned.front().replay == borrowed.front().replay);
+
+    // The first tile of a two-run member arrives only after both
+    // tables have gone. A worker and a direct builder must both leave
+    // the full merge allowance beside their retained result.
+    options = {};
+    options.host_workspace_budget = runtime + 4 * gib;
+    options.replay_output_bytes = gib;
+    auto const pair = profiles(gib / 2);
+    assert(pair.size() == 1 && pair.front().replay.halves());
+    auto const& selected = pair.front().replay;
+    assert(selected.released_before_output == selected.host_budget() - pos2gpu::replay::host_bytes);
+    assert(pair.front().tiled_host_bytes + selected.extra_output_bytes(gib) <= options.host_workspace_budget);
+    options.host_workspace_budget -= gib;
+    options.replay_output_bytes = 0;
+    options.reserved_output_bytes = gib;
+    assert(profiles(gib / 2).front().replay == selected);
+    options.reserved_output_bytes = 0;
+    auto const simultaneous = profiles(gib / 2);
+    assert(simultaneous.empty() || !simultaneous.front().replay.halves());
 }
 
 void check_vram_samples()
@@ -321,15 +340,13 @@ void check_gpu_replay()
     for (auto [ram, vram] : {std::pair{3 * budget, budget}, std::pair{4 * budget, budget / 2}}) {
         auto const middle = windowed(ram, vram);
         assert(middle && !middle.ordered() && middle.sliced() == (vram == budget / 2));
-        assert(middle.host_budget() == layout::quarter_host(middle.device_slots) && middle.host_budget() <= ram);
+        assert(middle.halves() == (ram == 4 * budget));
+        assert(middle.pass_count() == (middle.halves() ? 2 : 4));
+        assert(middle.host_budget() == layout::Shape(middle).host(middle.device_slots) && middle.host_budget() <= ram);
         assert(layout::peak(2, middle) + margin <= vram);
         assert(middle.device_slots % layout::xs_slots == 0);
         assert(middle.device_slots < layout::table_slots / 4);
     }
-    // Compaction has room even if every live fragment occupies a tail
-    // slot. The first two ranges are reserved for the CPU merge.
-    assert(layout::quarter_keep >= layout::table_slots / 4 + 2 * layout::quarter_range);
-    assert(layout::quarter_keep % layout::xs_slots == 0);
     // Only whole staged runs may move to the device. Leave the transfer
     // window on the host, including when VRAM greatly exceeds the cap.
     auto const direct = layout::prefer(28, 2, {}, host, host, margin, 0, no);
@@ -395,7 +412,19 @@ void check_gpu_replay()
             assert(pos2gpu::match_index_bytes(buckets, bits) <= layout::replay_index_bytes(strength, packing));
         }
     }
-    assert(!windowed(least.host_budget() - 1, floor));
+    auto const paired = windowed(least.host_budget() - 1, floor);
+    assert(paired.halves() && paired.device_slots == 0);
+    auto const quarter = windowed(paired.host_budget() - 1, floor);
+    assert(quarter.method == layout::Method::quarters && !quarter.device_slots);
+    assert(!windowed(quarter.host_budget() - 1, floor));
+    // At this boundary a single pass would repeatedly scan each
+    // input in many narrow pieces. Two wide passes read less.
+    auto const wider = windowed(4 * budget, 640ULL << 20);
+    assert(wider.halves() && wider.packing == Packing::whole);
+    assert(wider.pass_description() == "2 passes" && paired.pass_description() == "2 passes");
+    assert(least.pass_description() == "1 pass" && quarter.pass_description() == "4 passes");
+    assert(layout::input_bytes_per_row(wider) < layout::input_bytes_per_row(least));
+    assert(!windowed(4 * budget, 512ULL << 20).ordered());
     auto check_probe = [](Packing packing, bool wide, unsigned stage) {
         layout::ProbeLayout plan(stage, packing, wide);
         layout::Shape shape(packing, wide);
@@ -409,13 +438,22 @@ void check_gpu_replay()
         }
         assert(shape.slot_size % sizeof(uint64_t) == 0);
         assert(shape.runs * shape.rows * sizeof(uint32_t) <= shape.x_slots * shape.slot_size);
-        assert(shape.runs * shape.rows * sizeof(uint64_t) <= shape.range_slots * shape.slot_size);
         auto const sliced = packing != Packing::whole;
-        auto const ranges = shape.range_slots * (sliced ? 2 : 1);
-        for (unsigned n = 0; n + ranges <= shape.total_slots; ++n)
-        {
-            auto const keep = shape.readback_end(n, sliced);
-            assert(keep <= shape.total_slots && keep >= n + ranges && keep >= 16 * shape.runs + ranges);
+        for (auto method : {layout::Method::packed, layout::Method::halves, layout::Method::quarters}) {
+            layout::Shape const storage(packing, wide, method);
+            pos2gpu::replay::Plan const p{0, false, method};
+            assert(storage.fragment_runs * p.pass_count() == shape.runs);
+            assert(storage.fragment_runs * shape.rows * sizeof(uint64_t) <= storage.range_slots * storage.slot_size);
+            auto const ranges = storage.range_slots * (sliced ? 2 : 1);
+            for (unsigned n = 0; n + ranges <= storage.total_slots; ++n) {
+                auto const keep = storage.readback_end(n, sliced);
+                assert(keep >= 16 * storage.x_slots && keep <= storage.total_slots);
+                assert(keep >= n + ranges && keep >= 16 * storage.fragment_runs + ranges);
+                if (!p.ordered()) {
+                    auto const saved = pos2gpu::replay::sections * pos2gpu::replay::quarter_bytes;
+                    assert((keep - n) * storage.slot_size + saved + layout::full_overhead <= storage.host(n));
+                }
+            }
         }
         unsigned visits[4][layout::Shape::max_runs][4]{};
         unsigned pages[layout::Shape::max_runs / 4]{};
@@ -442,7 +480,7 @@ void check_gpu_replay()
 
     // At peak all T1 rows and the first section of T2 coexist. One
     // more allocation must fail. The next probe frees 32 slots for 28.
-    layout::SlotMap slots;
+    layout::SlotMap slots{layout::Shape(layout::Packing::whole, false, layout::Method::quarters)};
     slots.start_pass();
     layout::Runs rows{};
     slots.retire(rows, 0, 1, 0, layout::producers / 2);
@@ -462,7 +500,8 @@ void check_gpu_replay()
     slots.start_pass();
     slots.retire(rows, 0, 1);
     assert(slots.take() == 0);
-    slots.start_pass(true);
+    slots.shape = layout::Shape{};
+    slots.start_pass();
     for (unsigned bin = 0; bin < 16; ++bin) slots.retire(rows, bin, 1);
     for (auto& bin : rows.at)
         for (unsigned i = 0; i < layout::producers; ++i) { bin[i].first = slots.take(); bin[i].second = slots.take(); }

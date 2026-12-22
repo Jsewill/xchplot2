@@ -382,9 +382,10 @@ limit still allows spill on other layouts.
 0.17.0, grouped `plot` and `fill` can also use replay. Leave room in
 system RAM for the group builder as well as the GPU tables. For example,
 an 8 GiB host budget and a 512 MiB plotting VRAM limit worked for a
-two-member k28 group on NVIDIA. Look for **Tiny packed** or **Tiny replay**
-in the producer line. Group assembly can still need scratch space even
-when GPU generation uses none.
+two-member k28 group on NVIDIA. The producer line shows **Tiny packed**
+or **Tiny replay** and the number of passes. Each pass contributes to
+the same member. Group assembly can still need scratch space even when
+GPU generation uses none.
 
 **Short on VRAM but have more system RAM?** Give the plotting worker
 as much RAM as you can spare. With a 1 GiB VRAM allowance, try a
@@ -395,10 +396,12 @@ rebuilding the same tables for each output range.
 xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 4GiB --max-vram 1GiB --no-auto-spill -o . -v
 ```
 
-Look for `k28 Tiny packed` and `1 pass` in a development build after
-0.17.0. A lower VRAM limit can require more host RAM. The reported
-VRAM budget covers plotting allocations and a safety margin. The
-driver, desktop and other applications can require more memory.
+In development builds after 0.17.0, the planner compares one, two and
+four passes. If you see `2 passes` with extra RAM available, the GPU
+may be able to read larger pieces of each table that way. Compare
+seconds per plot before adjusting the limits. The reported VRAM
+budget covers plotting allocations and a safety margin. The driver,
+desktop and other applications can require more memory.
 
 **If you only have 1 GiB of each for plotting**, try the experimental
 k28 path in a development build after 0.17.0. It can take several minutes

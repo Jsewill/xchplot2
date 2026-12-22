@@ -164,18 +164,24 @@ explicit choice of a different tier, multiple drain slots or the `min`
 spill policy preserves the requested behavior.
 [Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
 
+Automatic selection compares one, two and four passes. Each pass
+rebuilds T1 and T2. Narrow slices can make the GPU scan the same
+input many times, so two wide passes can beat a single narrow one.
+The planner estimates bytes read per input row from the number of
+scans and the stored row widths. It prefers fewer passes on a tie.
+Only an explicit `--tier tiny` request allows the much slower
+windowed rebuilds for groups.
+
 Grouped jobs budget the producer and the destination separately.
-Each pass announces its row count before handing off its first tile.
-The group builder can then pack the sorted rows directly, or merge
-four runs first. A raw member needs room for a full output table.
-Automatic selection considers one-pass and four-pass replay. Only
-an explicit `--tier tiny` request allows the much slower windowed
-rebuilds for groups.
+If the consumer waits for its first tile before allocating the result,
+the producer can use that RAM during matching. The planner still leaves
+enough room for the merge and the result to coexist. A raw member
+needs space for a full output table.
 
 #### One pass with extra host RAM
 
-When ordinary Tiny runs out of VRAM, the worker first tries to keep
-the entire second table in packed rows split between the GPU and RAM.
+For one pass, the worker keeps the entire second table in packed rows
+split between the GPU and RAM.
 It stores each band of X values on one side of that boundary. A band
 stays live until the last slice that needs it has finished. As each
 input retires, its storage becomes available for the next table.
@@ -193,13 +199,16 @@ The final merge uses the CPU threads available to the worker and two
 ranges of RAM freed by the input tables. The writer can then compress
 each sorted band.
 
-#### Four passes with less host RAM
+#### Two or four passes with less host RAM
 
-With 2 GiB available on each side, four passes divide the final
-matching work into quarters. The GPU rebuilds the first two tables,
-retaining only the two sections needed by that pass. It packs two
-28-bit X values into each 56-bit slot for left inputs to the final
-match. The initial 32-bit X bands stay on the GPU when they fit.
+Each pass needs only the T2 sections it will match. Two passes use
+three sections at a time. The middle section serves first as the left
+input, then as the right input, so the worker can release it after
+that second use. Four passes need only two sections at a time.
+
+In both cases one section is used only on the left. The GPU can
+discard its match keys and pack two 28-bit X values into each 56-bit
+slot. The initial 32-bit X bands stay on the GPU when they fit.
 With less VRAM, entire bands can move to system RAM and the worker
 can sort the right input in smaller pieces.
 
@@ -208,7 +217,7 @@ one registered host window. The CPU copies rows between this window and
 the host table. To reduce those copies, the planner moves as many whole
 runs as will fit into spare VRAM. It reserves at least 256 MiB for the
 driver before moving any runs and keeps enough host space to read back
-one sorted range. All four passes use the same split.
+one sorted range. Each pass uses the same split.
 
 On HIP, each plot has its own ordered queue in the worker's device
 context. Finishing and releasing that queue lets the runtime reclaim
@@ -216,12 +225,10 @@ submission memory between plots. The worker checks for asynchronous
 errors before handing the result to the writer.
 
 Each pass returns 16 sorted ranges. The host stores their differences
-in the [CPU replay format](cpu-memory.md). If the last quarter fits
-on the GPU, the host releases the matching table before retaining
-the last run. Otherwise the worker gathers the remaining fragments
-at the start of the table, leaving two ranges free for the merge.
-It can then release the rest of the table before encoding the last
-run. The host merges the runs in bounded windows.
+in the [CPU replay format](cpu-memory.md). On the last pass the worker
+moves any live fragments out of the space needed for readback, then
+releases the unused end of the table before encoding the last run.
+The host merges the runs in bounded windows.
 The writer checks the order and range of incoming data before publication.
 The device allocation and the host-table lifetime are defined in
 [`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp).

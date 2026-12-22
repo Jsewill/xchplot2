@@ -880,15 +880,18 @@ uint64_t visit_ordered(replay::Generate const& generate, std::function<void()> c
     });
 }
 
-cpu::FragmentBuckets replay_buckets(replay::Generate const& generate, unsigned threads,
+cpu::FragmentBuckets replay_buckets(replay::Generate const& generate, unsigned passes, unsigned threads,
                                     std::function<void()> const& check)
 {
+    if (passes != 2 && passes != replay::sections) throw std::logic_error("invalid GPU replay pass count");
+    constexpr auto saved_bytes = replay::sections * replay::quarter_bytes;
+    auto const run_bytes = saved_bytes / passes;
     auto layout = cpu::Layout::low_memory(threads);
     auto const shift = 2 * layout.k - layout.bucket_bits;
     auto const width = layout.buckets / replay::bands;
-    std::vector<cpu::detail::SortedRun> saved(replay::passes, cpu::detail::SortedRun(layout.buckets));
+    std::vector<cpu::detail::SortedRun> saved(passes, cpu::detail::SortedRun(layout.buckets));
     uint64_t retained = 0;
-    read_replay(generate, replay::passes, check, [&](unsigned pass, unsigned band, auto values, uint64_t) {
+    read_replay(generate, passes, check, [&](unsigned pass, unsigned band, auto values, uint64_t) {
         if (!band) retained = layout.buckets * sizeof(SortedBin);
         if (values.empty()) return;
         // Each band contains whole writer bins. Keep one allocation alive
@@ -896,7 +899,7 @@ cpu::FragmentBuckets replay_buckets(replay::Generate const& generate, unsigned t
         auto const align = layout.slab_bytes / sizeof(uint32_t);
         auto const words = (values.size() + align - 1) / align * align;
         retained += words * sizeof(uint32_t);
-        if (retained > replay::run_bytes) throw std::length_error("GPU replay run exceeds its RAM allowance");
+        if (retained > run_bytes) throw std::length_error("GPU replay run exceeds its RAM allowance");
         std::shared_ptr<uint32_t[]> region = cpu::table_rows<uint32_t>(words, layout.pages);
         std::vector<uint64_t> escapes;
         auto const* row = values.data();
@@ -909,50 +912,44 @@ cpu::FragmentBuckets replay_buckets(replay::Generate const& generate, unsigned t
             if (escapes.size() < bin.count) escapes.resize(bin.count);
             auto const n = bin.encode(uint64_t(i) << shift, {row, end}, escapes.data());
             retained += n * sizeof(uint64_t);
-            if (retained > replay::run_bytes) throw std::length_error("GPU replay deltas exceed their RAM allowance");
+            if (retained > run_bytes) throw std::length_error("GPU replay deltas exceed their RAM allowance");
             bin.wide.assign(escapes.begin(), escapes.begin() + n);
             row = end;
         }
     });
-    constexpr auto budget = replay::host_bytes - replay::passes * replay::run_bytes - cpu::worker_overhead;
+    constexpr auto budget = replay::host_bytes - saved_bytes - cpu::worker_overhead;
     return cpu::FragmentBuckets(layout, std::make_unique<cpu::detail::Fragments>(layout), budget, std::move(saved));
 }
 
 } // namespace
 
-uint64_t replay::visit(Generate const& generate, bool ordered, std::function<void()> const& check, Consume const& consume)
+uint64_t replay::visit(Generate const& generate, Plan const& plan, std::function<void()> const& check, Consume const& consume)
 {
-    if (ordered) return visit_ordered(generate, check, consume);
+    if (plan.ordered()) return visit_ordered(generate, check, consume);
     // The consumer owns the group codec team. Merge on the producing
     // thread so a waiting tile cannot be blocked by its own CPU lease.
-    auto buckets = replay_buckets(generate, 1, check);
+    auto buckets = replay_buckets(generate, plan.pass_count(), 1, check);
     auto const total = buckets.size();
     buckets.visit(buckets.window_bins(), check, [&](auto tile) { consume(tile, total); });
     return total;
 }
 
-size_t write_windowed_plot_file(std::string const& filename, BatchEntry const& entry,
+size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry, replay::Plan const& plan,
     replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
     PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
 {
     validate_batch_entry(entry);
     if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
-    constexpr uint64_t maximum = (uint64_t{1} << 56) - 1;
-    auto visit = [&](ConsumeWindow const& consume) {
-        visit_ordered(generate, check, [&](auto tile, uint64_t) { consume(tile); });
-    };
-    return write_plot_file(filename, {}, {visit, maximum, true}, entry, threads, check, on_visible, stages);
-}
-
-size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& entry,
-    replay::Generate const& generate, unsigned threads, std::function<void()> const& check,
-    PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
-{
-    validate_batch_entry(entry);
-    if (entry.k != 28) throw std::invalid_argument("GPU replay requires k28");
+    if (plan.ordered()) {
+        constexpr uint64_t maximum = (uint64_t{1} << 56) - 1;
+        auto visit = [&](ConsumeWindow const& consume) {
+            visit_ordered(generate, check, [&](auto tile, uint64_t) { consume(tile); });
+        };
+        return write_plot_file(filename, {}, {visit, maximum, true}, entry, threads, check, on_visible, stages);
+    }
     using Clock = std::chrono::steady_clock;
     auto const start = stages ? Clock::now() : Clock::time_point{};
-    auto buckets = replay_buckets(generate, threads, check);
+    auto buckets = replay_buckets(generate, plan.pass_count(), threads, check);
     if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
     return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
 }

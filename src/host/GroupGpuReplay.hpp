@@ -51,29 +51,16 @@ inline void group_replay_profiles(std::vector<GpuProducerPreflight>& profiles,
     // even for a caller without a finite RAM limit.
     constexpr auto maximum = layout::Shape(layout::packings.back()).host(0);
     auto const budget = host ? std::min(maximum, host - std::min(base, host)) : maximum;
-    auto const deferred = std::max(charge, reserved);
+    auto const deferred = host >= base ? std::max(charge, reserved) : 0;
     auto const staged = transfer == ReplayTransfer::staged;
     bool added = false;
     for (;;)
     {
         // A windowed rebuild can take minutes. Reserve it for an explicit
         // Tiny request. Other workers may be able to deliver the member first.
-        auto choose = [&](uint64_t bytes) {
-            return layout::prefer(k, strength, pos2gpu::StreamingTier::Tiny, bytes, room, margin, 1,
-                [](auto) { return false; }, staged, options.tier == "tiny");
-        };
-        auto plan = options.replay ? options.replay : choose(budget);
-        // A compact builder and a raw lease both start at the first
-        // output tile. Try one pass before charging the destination.
-        if (!options.replay && !plan.packed() && deferred && host >= base && budget < maximum)
-        {
-            auto candidate = choose(budget + deferred);
-            if (candidate.packed())
-            {
-                candidate.released_before_output = layout::Shape(candidate.packing).releasable(candidate);
-                if (candidate.host_budget() <= budget + candidate.released_before_output) plan = candidate;
-            }
-        }
+        auto const plan = options.replay ? options.replay :
+            layout::prefer(k, strength, pos2gpu::StreamingTier::Tiny, budget, room, margin, 1,
+                [](auto) { return false; }, staged, options.tier == "tiny", deferred);
         if (!plan) break;
         auto const peak = layout::peak(strength, plan);
         auto const credit = std::min(deferred, plan.released_before_output);
@@ -198,7 +185,7 @@ struct GroupReplay
         };
         return pos2gpu::replay::visit([&](auto const& receive) {
             pos2gpu::replay::generate(config, plan, receive, check);
-        }, plan.ordered(), check, [&](auto tile, uint64_t total) {
+        }, plan, check, [&](auto tile, uint64_t total) {
             if (total > pos2gpu::resident::capacity)
                 throw std::runtime_error("GPU replay fragment count exceeds the admitted bound");
             consume(tile, total);
