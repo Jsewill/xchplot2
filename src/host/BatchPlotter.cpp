@@ -6,6 +6,7 @@
 #include "host/BatchWorkerRates.hpp"
 #include "host/BatchGpuSelection.hpp"
 #include "host/BatchGpuReplay.hpp"
+#include "host/BatchVram.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmMetadata.hpp"
@@ -1185,93 +1186,6 @@ namespace {
 // in order — original behaviour.
 namespace {
 
-// Polls the driver's own free-VRAM counter for the life of a batch slice and
-// records the largest sampled decrease in free memory, including allocations
-// outside the s_malloc trace.
-//
-// This exists because the tier peak models are calibrated against that trace,
-// and the trace cannot see a raw sycl::malloc_device by construction. A
-// 3128 MiB T2/T3 candidate scratch therefore shipped completely invisible to
-// every model in the ladder: the picker told a 7.6 GB Tesla P4 that minimal
-// needed 3.67 GiB when it really needed 7.74, and the card OOM'd on every tier
-// but tiny. No amount of care with s_malloc would have caught that. Watching
-// the number the driver reports is the only check that cannot be fooled by an
-// allocation someone forgot to account for.
-//
-// Most counters are adapter-wide. Other processes can inflate or hide the
-// delta, and short-lived allocations between polls can be missed. Windows
-// HIP reports a process counter. Only a requested assertion fails the run.
-class VramWatchdog {
-public:
-    VramWatchdog(int ordinal, bool strict) : ordinal_(ordinal)
-    {
-        size_t f = 0;
-        size_t t = 0;
-        // physical_space=true: this measures a DELTA from an idle baseline,
-        // and the allocatable clamp saturates at the top, so a clamped baseline
-        // under-reports the peak by the physical-minus-allocatable gap (83 MiB
-        // on an Arc B580). Under-reporting is the unsafe direction for a check
-        // whose job is catching a tier that uses more than it declared.
-        if (!device_memory_probe(ordinal_, f, t, /*physical_space=*/true)) {
-            if (strict) {
-                if (is_cpu_device(ordinal_))
-                    throw InsufficientVramError("--check-vram on requires dedicated GPU memory. "
-                        "The SYCL CPU worker uses host RAM.");
-                throw InsufficientVramError("--check-vram on requires a measurable dedicated GPU memory counter. "
-                    "Use --check-vram off for a throughput run on this device.");
-            }
-            return;
-        }
-        baseline_free_ = f;
-        min_free_.store(f, std::memory_order_relaxed);
-        started_ = true;
-        th_ = std::thread([this] {
-            while (!stop_.load(std::memory_order_relaxed)) {
-                size_t f = 0;
-                size_t t = 0;
-                if (device_memory_probe(ordinal_, f, t,
-                                        /*physical_space=*/true)) {
-                    size_t cur = min_free_.load(std::memory_order_relaxed);
-                    while (f < cur &&
-                           !min_free_.compare_exchange_weak(
-                               cur, f, std::memory_order_relaxed)) {
-                        // cur is reloaded by compare_exchange_weak
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
-        });
-    }
-    ~VramWatchdog() { stop(); }
-
-    VramWatchdog(VramWatchdog const&)            = delete;
-    VramWatchdog& operator=(VramWatchdog const&) = delete;
-
-    void stop()
-    {
-        if (!started_) return;
-        stop_.store(true, std::memory_order_relaxed);
-        if (th_.joinable()) th_.join();
-        started_ = false;
-    }
-
-    bool     available() const { return baseline_free_ > 0; }
-    uint64_t baseline()  const { return baseline_free_; }
-    uint64_t peak() const
-    {
-        size_t const lo = min_free_.load(std::memory_order_relaxed);
-        return (baseline_free_ > lo) ? (baseline_free_ - lo) : 0;
-    }
-
-private:
-    int                 ordinal_;
-    std::atomic<bool>   stop_{false};
-    std::atomic<size_t> min_free_{0};
-    size_t              baseline_free_ = 0;
-    bool                started_       = false;
-    std::thread         th_;
-};
-
 // Per-device and all-GPU choices override the command-wide tier. "auto" at
 // any level restores automatic admission for that device.
 std::optional<StreamingTier> requested_streaming_tier(BatchOptions const& opts, int id)
@@ -1694,7 +1608,14 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     // allocation itself.
     sycl_backend::set_twophase_budget(sycl_backend::queue(), 0);
     bool const check_vram = plot_runtime_options().check_vram;
-    VramWatchdog vram(device_id, check_vram);
+    if (check_vram && is_cpu_device(device_id))
+        throw InsufficientVramError("--check-vram on requires dedicated GPU memory. The SYCL CPU worker uses host RAM.");
+    // Use unclamped physical space for both readings. An allocatable
+    // ceiling can hide the first part of the drop on a discrete GPU.
+    auto physical = [](int id, size_t& free, size_t& total) {
+        return device_memory_probe(id, free, total, /*physical_space=*/true);
+    };
+    VramWatchdog vram(device_id, check_vram, physical, physical);
 
     // Free VRAM before we allocate anything. Both grants below are computed
     // against this, never against free-after-allocation — see the note in the
@@ -2658,66 +2579,17 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
 
     // Compare a completed slice with its allowance. An allocation or write
     // failure already carries the cause and must keep its own exit status.
-    vram.stop();
-    if (vram.available() && declared_base_bytes > 0 && !producer_failed && !plots_failed_consumer.load()
-        && !cancel_requested()) {
-        // The sample includes the pooled match trial, even if both
-        // tables selected the fused kernel and returned its scratch.
-        auto const scratch_peak = std::max(twophase_bytes_held(), pool_ptr ? pool_ptr->match_trial_bytes : 0);
-        uint64_t const declared = declared_base_bytes + scratch_peak + vram_safety_margin();
-        uint64_t const peak     = vram.peak();
-        auto to_mib = [](uint64_t b) { return b / double(1ULL << 20); };
-
-        if (opts.verbose) {
-            std::fprintf(stderr,
-                "%s vram: peak %.0f MiB of %.0f free "
-                "(model %.0f + match scratch %.0f + margin %.0f = %.0f declared; "
-                "driver free-memory delta, min free %.0f MiB)\n",
-                log_prefix.c_str(),
-                to_mib(peak), to_mib(vram.baseline()),
-                to_mib(declared_base_bytes), to_mib(scratch_peak),
-                to_mib(vram_safety_margin()), to_mib(declared),
-                to_mib(vram.baseline() - peak));
-        }
-        // The watchdog above only catches a model that under-declares — the OOM
-        // direction. Over-declaring is silent and still wrong: the picker then
-        // refuses the tier to cards that could run it. Pinned sat at an anchor
-        // of 2200 MB against a true peak of 1128 for exactly this reason (the
-        // number was a ratio against another anchor, never a measurement), and
-        // nothing complained while it demanded 2.7 GB for a tier that fits in
-        // 1.7 GB. Warn, never fail: an over-declared model costs throughput, not
-        // correctness, and a legitimately idle-heavy phase could trip a strict
-        // bound.
-        if (peak > 0 && declared_base_bytes > peak * 3 / 2) {
-            std::fprintf(stderr,
-                "%s vram: WARNING — model declares %.0f MiB but the sampled "
-                "driver free-memory delta was %.0f MiB. An over-declared "
-                "model can deny this path to cards that can run it. Repeat on "
-                "an idle GPU before reducing the model; other processes and "
-                "the polling interval can affect this measurement.\n",
-                log_prefix.c_str(),
-                to_mib(declared_base_bytes), to_mib(peak));
-        }
-
-        // The buffer is already in declared. A second tolerance would admit
-        // regressions that overflow a card sized to exactly model + buffer.
-        auto const result = check_sampled_vram_peak(peak, declared, check_vram);
-        if (result != VramPeakResult::WithinBudget) {
-            std::fprintf(stderr,
-                "%s vram: %s — driver free memory fell by %.0f MiB, above the %.0f MiB "
-                "allowance (baseline %.0f MiB, minimum %.0f MiB). "
-                "Other applications can affect adapter-wide readings. "
-                "Repeat on an idle GPU with --check-vram on to check the allocation model.\n",
-                log_prefix.c_str(), result == VramPeakResult::Failure ? "ERROR" : "WARNING", to_mib(peak),
-                to_mib(declared), to_mib(vram.baseline()),
-                to_mib(vram.baseline() - peak));
-            if (result == VramPeakResult::Failure) {
-                throw std::runtime_error(
-                    "VRAM assertion failed: driver free-memory delta " +
-                    std::to_string(uint64_t(to_mib(peak))) + " MiB > declared " +
-                    std::to_string(uint64_t(to_mib(declared))) + " MiB");
-            }
-        }
+    if (declared_base_bytes && !producer_failed && !plots_failed_consumer.load() && !cancel_requested()) {
+        // The sample includes the pool trial even when both tables
+        // selected the fused kernel and returned its scratch.
+        auto const scratch = std::max(twophase_bytes_held(), pool_ptr ? pool_ptr->match_trial_bytes : 0);
+        auto const peak = vram.report(log_prefix, res.pipeline, declared_base_bytes, scratch, vram_safety_margin(), opts.verbose);
+        // An overestimate can keep a usable tier out of reach. A sample
+        // can also miss a short-lived allocation. Never fail this case.
+        if (peak && declared_base_bytes > peak * 3 / 2)
+            std::fprintf(stderr, "%s vram: WARNING: the %.0f MiB model is much higher than the %.0f MiB sampled drop. "
+                "Other workloads and the sampling interval can affect this reading. Repeat on an idle GPU before "
+                "reducing the estimate.\n", log_prefix.c_str(), declared_base_bytes / 1048576.0, peak / 1048576.0);
     }
 
     res.plots_written = plots_done.load();

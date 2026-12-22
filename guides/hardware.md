@@ -334,14 +334,18 @@ In the wider k28 Pool layout, xchplot2 times two ways to match rows in tables
 for that GPU and strength. When scratch is tight, the matcher can process
 the rows directly. Use `--phase-timing on` to see each table's preference.
 
-With `--verbose`, the `vram:` line shows the sampled decrease in free GPU
-memory and the modeled allowance. An over-budget sample produces a warning
-in ordinary plotting and throughput benchmarks. A benchmark still reports
-its completed plots. Use `--check-vram on` on an idle GPU to make a
-model overrun fail the run. Other applications can change adapter-wide
-free memory while a plot is running.
-`--vram-margin SIZE` changes the buffer; desktop activity may need more
-than the default. Models scale with k.
+With `--verbose`, the `vram:` line compares two numbers.
+
+- **Peak** is the largest drop in free GPU memory the driver reported
+  during plotting. A game or a farmer using the same GPU can affect it.
+- **Estimate** is the space xchplot2 planned for this job, including
+  matching workspace and a safety margin. `--max-vram` limits this budget.
+  The driver and other applications need space of their own.
+
+If the peak exceeds the estimate, normal plotting warns and keeps the
+completed plots. To check the estimate, run again on an idle GPU with
+`--check-vram on`. This makes an overrun fail the check. Use
+`--vram-margin SIZE` to reserve more room for other GPU activity.
 
 Lower VRAM tiers generally need more host RAM. Set `--max-host-ram` to leave
 room for the OS and other workers; see [host RAM and disk-offload](#use-host-ram-and-disk-spill).

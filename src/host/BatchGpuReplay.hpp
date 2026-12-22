@@ -52,17 +52,8 @@ BatchResult run(Watchdog& vram, Run&& produce, Plan plan, int strength, std::str
         std::fprintf(stderr, "%s Low-memory plotting rebuilds match tables for each output range. "
             "Allow extra time or increase the RAM or VRAM allowance to reduce repeated work.\n", label.c_str());
     auto result = produce(plan);
-    vram.stop();
-    if (vram.available() && !result.plots_failed && !cancel_requested()) {
-        auto const peak = vram.peak();
-        auto const status = check_sampled_vram_peak(peak, declared, plot_runtime_options().check_vram);
-        if (verbose || status != VramPeakResult::WithinBudget)
-            std::fprintf(stderr, "%s vram: %sTiny replay peak %llu MiB, allowance %llu MiB\n", label.c_str(),
-                status == VramPeakResult::WithinBudget ? "" : "adapter-wide reading above budget: ",
-                (unsigned long long)(peak >> 20), (unsigned long long)(declared >> 20));
-        if (status == VramPeakResult::Failure)
-            throw InsufficientVramError(label + " Tiny replay exceeded its VRAM allowance. Retry on an idle GPU.");
-    }
+    if (!result.plots_failed && !cancel_requested())
+        vram.report(label, "Tiny replay", bytes, 0, vram_safety_margin(), verbose);
     return result;
 }
 

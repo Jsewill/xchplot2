@@ -6,6 +6,7 @@
 #include "host/BatchWorkerRates.hpp"
 #include "host/BatchGpuSelection.hpp"
 #include "host/BatchGpuReplay.hpp"
+#include "host/BatchVram.hpp"
 #include "host/Cancel.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmMetadata.hpp"
@@ -1159,13 +1160,6 @@ namespace {
 // in order — original behaviour.
 namespace {
 
-// Polls the driver's own free-VRAM counter for the life of a batch slice and
-// records the largest sampled decrease in free memory, including allocations
-// outside the s_malloc trace.
-//
-// Most counters are adapter-wide. Other processes can inflate or hide the
-// delta, and short-lived allocations between polls can be missed. Windows
-// HIP reports a process counter. Only a requested assertion fails the run.
 bool dedicated_device_memory(int id, size_t& free, size_t& total)
 {
     if (id < 0) id = default_gpu_device();
@@ -1175,68 +1169,6 @@ bool dedicated_device_memory(int id, size_t& free, size_t& total)
     return gpu != devices.end() && gpu->host_unified_memory == false &&
            streaming_device_memory_probe(id, free, total);
 }
-
-class VramWatchdog {
-public:
-    VramWatchdog(int ordinal, bool strict) : ordinal_(ordinal)
-    {
-        size_t f = 0;
-        size_t t = 0;
-        if (!dedicated_device_memory(ordinal_, f, t)) {
-            if (strict) {
-                throw InsufficientVramError("--check-vram on requires a measurable dedicated GPU memory counter. "
-                    "Use --check-vram off for a throughput run on this device.");
-            }
-            return;
-        }
-        baseline_free_ = f;
-        min_free_.store(f, std::memory_order_relaxed);
-        started_ = true;
-        th_ = std::thread([this] {
-            while (!stop_.load(std::memory_order_relaxed)) {
-                size_t f = 0;
-                size_t t = 0;
-                if (streaming_device_memory_probe(ordinal_, f, t)) {
-                    size_t cur = min_free_.load(std::memory_order_relaxed);
-                    while (f < cur &&
-                           !min_free_.compare_exchange_weak(
-                               cur, f, std::memory_order_relaxed)) {
-                        // cur is reloaded by compare_exchange_weak
-                    }
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
-        });
-    }
-    ~VramWatchdog() { stop(); }
-
-    VramWatchdog(VramWatchdog const&)            = delete;
-    VramWatchdog& operator=(VramWatchdog const&) = delete;
-
-    void stop()
-    {
-        if (!started_) return;
-        stop_.store(true, std::memory_order_relaxed);
-        if (th_.joinable()) th_.join();
-        started_ = false;
-    }
-
-    bool     available() const { return baseline_free_ > 0; }
-    uint64_t baseline()  const { return baseline_free_; }
-    uint64_t peak() const
-    {
-        size_t const lo = min_free_.load(std::memory_order_relaxed);
-        return (baseline_free_ > lo) ? (baseline_free_ - lo) : 0;
-    }
-
-private:
-    int                 ordinal_;
-    std::atomic<bool>   stop_{false};
-    std::atomic<size_t> min_free_{0};
-    size_t              baseline_free_ = 0;
-    bool                started_       = false;
-    std::thread         th_;
-};
 
 // Per-device and all-GPU choices override the command-wide tier. "auto" at
 // any level restores automatic admission for that device.
@@ -1583,7 +1515,7 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     bool const testnet = entries[0].testnet;
     auto const& tuning = plot_runtime_options();
     bool const check_vram = tuning.check_vram;
-    VramWatchdog vram(device_id, check_vram);
+    VramWatchdog vram(device_id, check_vram, dedicated_device_memory, streaming_device_memory_probe);
     auto const device = query_device_memory();
     if (!device.total_bytes) throw std::runtime_error("Cannot read the selected CUDA device's memory budget");
     auto const host = host_free_bytes_now();
@@ -2026,25 +1958,8 @@ BatchResult run_batch_slice_once(PendingPlots entries, BatchOptions const& opts,
     }
     if (consumer_failed && consumer_err) std::rethrow_exception(consumer_err);
 
-    vram.stop();
-    if (vram.available() && !producer_failed && !plots_failed_consumer.load() && !cancel_requested()) {
-        auto const peak = vram.peak();
-        auto const declared = vram_peak_with_margin(model + match_extra, margin);
-        if (verbose) std::fprintf(stderr,
-            "%s vram: peak %llu MiB of %llu MiB free (%s model %llu MiB, extra match scratch %llu MiB, margin %llu MiB)\n",
-            log_prefix.c_str(), (unsigned long long)(peak >> 20), (unsigned long long)(vram.baseline() >> 20),
-            res.pipeline.c_str(), (unsigned long long)(model >> 20),
-            (unsigned long long)(match_extra >> 20), (unsigned long long)(margin >> 20));
-        auto const result = check_sampled_vram_peak(peak, declared, check_vram);
-        if (result == VramPeakResult::Warning)
-            std::fprintf(stderr, "%s vram: WARNING: driver free memory fell by %llu MiB, above the %llu MiB "
-                "allowance. Other applications can affect adapter-wide readings. Repeat on an idle GPU with "
-                "--check-vram on to check the allocation model.\n", log_prefix.c_str(),
-                (unsigned long long)(peak >> 20), (unsigned long long)(declared >> 20));
-        if (result == VramPeakResult::Failure)
-            throw InsufficientVramError(log_prefix + " VRAM assertion failed: driver free-memory delta " +
-                std::to_string(peak >> 20) + " MiB exceeds the declared " + std::to_string(declared >> 20) + " MiB");
-    }
+    if (!producer_failed && !plots_failed_consumer.load() && !cancel_requested())
+        vram.report(log_prefix, res.pipeline, model, match_extra, margin, verbose);
 
     res.plots_written = plots_done.load();
     res.plots_failed  = producer_failed + plots_failed_consumer.load();

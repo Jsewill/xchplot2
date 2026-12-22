@@ -1,6 +1,7 @@
 #pragma once
 
 #include "host/BandedMatch.hpp"
+#include "host/BatchVram.hpp"
 #include "host/ReplayLayout.hpp"
 #include "host/GroupGpuReplay.hpp"
 
@@ -131,6 +132,45 @@ void check_group_replay()
     options.replay_output_bytes = UINT64_MAX;
     auto const owned = profiles(gib);
     assert(owned.size() == 1 && owned.front().replay == borrowed.front().replay);
+}
+
+void check_vram_samples()
+{
+    using namespace pos2gpu;
+    constexpr auto mib = uint64_t{1} << 20;
+    auto const hint = vram_sample_notice(1210 * mib, 630 * mib, 768 * mib, false);
+    assert(hint.find("1210 MiB drop") != std::string::npos && hint.find("630 MiB including") != std::string::npos);
+    assert(hint.find("--max-vram setting is 768 MiB") != std::string::npos);
+    assert(hint.find("Plotting succeeded") != std::string::npos && hint.find("--check-vram on") != std::string::npos);
+    assert(vram_sample_notice(630 * mib, 630 * mib, 0, true).empty());
+    auto const initial = [](int id, size_t& free, size_t& total) {
+        assert(id == 3);
+        free = total = 2048 * mib;
+        return true;
+    };
+    auto const read = [](int id, size_t& free, size_t& total) {
+        assert(id == 3);
+        free = 1024 * mib;
+        total = 2048 * mib;
+        return true;
+    };
+    auto const unavailable = [](int, size_t&, size_t&) { return false; };
+    VramWatchdog measured(3, true, initial, read);
+    assert(measured.report("test", "Tiny", 512 * mib, 256 * mib, 256 * mib, false) == 1024 * mib);
+    VramWatchdog absent(3, false, unavailable, read);
+    assert(!absent.report("test", "Tiny", 1, 0, 0, false));
+    for (auto probe : {+read, +unavailable}) {
+        VramWatchdog strict(3, true, initial, probe);
+        try {
+            strict.report("test", "Tiny", 512 * mib, 0, 256 * mib, false);
+            assert(false);
+        } catch (InsufficientVramError const& e) {
+            auto const message = std::string_view(e.what());
+            assert(message.find("VRAM assertion failed") != message.npos);
+            assert(message.find("Plotting succeeded") == message.npos);
+            assert(message.find(probe == +read ? "1024 MiB drop" : "stopped reporting") != message.npos);
+        }
+    }
 }
 
 void check_saved_band()
@@ -383,6 +423,7 @@ void check_gpu_replay()
 
 void check_resident_match()
 {
+    check_vram_samples();
     check_saved_band();
     check_gpu_replay();
     check_group_replay();
