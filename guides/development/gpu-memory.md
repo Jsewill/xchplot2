@@ -164,13 +164,14 @@ explicit choice of a different tier, multiple drain slots or the `min`
 spill policy preserves the requested behavior.
 [Try both memory limits](../hardware.md#use-host-ram-and-disk-spill).
 
-Automatic selection compares one, two and four passes. Each pass
+By default, the planner compares one, two and four passes. Each pass
 rebuilds T1 and T2. Narrow slices can make the GPU scan the same
 input many times, so two wide passes can beat a single narrow one.
 The planner estimates bytes read per input row from the number of
-scans and the stored row widths. It prefers fewer passes on a tie.
-The slower layouts rebuild the tables for each output range. To allow
-those layouts, use `--tier tiny` for grouped jobs or a numeric
+scans and the stored row widths.
+
+With tighter limits, the worker can also rebuild the tables for each
+output range. To allow this, use `--tier tiny` for grouped jobs or a numeric
 `--max-host-ram` with `--no-auto-spill` for `batch` and `bench`.
 
 Grouped jobs budget the producer and the destination separately.
@@ -233,18 +234,17 @@ most 16 MiB for the merged rows. The writer can begin encoding without
 storing another complete run.
 
 If the tables fit but the saved rows would exceed the RAM limit, the
-worker can process eight or four bands at a time. It repeats the four
-passes for each range and transfers only the bands it needs. For
-example, two ranges take eight passes. The worker checks the order of
-the bands, the totals reported on each pass and the final row count
+worker can process eight, four, two or one of the 16 bands at a time.
+It repeats the four passes for each range. Eight bands at a time take
+eight passes per member. One band at a time takes 64. The worker checks
+the totals across all bands on each pass but copies only the fragments
+in the current range. It checks band order and the final row count
 before publication. The destination stays allocated across ranges, so
 the next pass must fit alongside it.
 
-With narrower probes, repeated scans can cost more than rebuilding
-individual inputs. The planner then tries smaller windows. If the
-GPU cannot sort even one cached source, it tries smaller sorts and
-keeps as few as one of the 16 bands at a time. This last option takes
-64 passes per member. It has the same opt-in rules as smaller windows.
+The planner also counts the scans needed to reconstruct individual inputs
+in smaller windows. This lets it compare the two approaches without
+assuming a particular GPU speed.
 [`ReplayLayout.hpp`](../../src/host/ReplayLayout.hpp) defines which
 tables must fit in memory at the same time.
 
@@ -261,11 +261,11 @@ four bands. The SYCL runtime needs more host space, so it works in
 four passes of four bands.
 
 Extra RAM lets the worker accumulate all 16 bands or cache up to four
-right inputs. If host RAM is scarce, complete right inputs can stay on
-the GPU. A wider window needs fewer passes. Caching more inputs reduces
-how often each pass rebuilds the left side. The planner compares source
-visits for the layouts that fit, including a transfer window on devices
-that require one.
+right inputs. Each input consists of eight slices of about 28 MiB each.
+If a whole input would exceed the VRAM budget, some slices can stay in
+RAM. A wider window needs fewer passes. Caching more inputs reduces
+how often each pass rebuilds the left side. Only staged transfers need
+a separate host buffer to move rows between the CPU and GPU.
 
 The worker visits neighboring sources in reverse order. The last part
 of one left input is then the first part of the next right input. It

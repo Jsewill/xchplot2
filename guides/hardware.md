@@ -401,10 +401,10 @@ rebuilding the same tables for each output range.
 xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 4GiB --max-vram 1GiB --no-auto-spill -o . -v
 ```
 
-In development builds after 0.17.0, the planner compares one, two and
-four passes. If you see `2 passes` with extra RAM available, the GPU
-may be able to read larger pieces of each table that way. Compare
-seconds per plot before adjusting the limits. The reported VRAM
+In development builds after 0.17.0, the planner estimates how much
+data each layout needs to read. Two passes can be faster than one
+if the GPU can read larger pieces of each table. Compare seconds
+per plot before adjusting the limits. The reported VRAM
 budget covers plotting allocations and a safety margin. The driver,
 desktop and other applications can require more memory.
 

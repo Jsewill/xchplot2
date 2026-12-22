@@ -28,8 +28,9 @@ pieces. [Compare the two layouts](guides/measurements/gpus.md#when-two-passes-ar
 RAM, a shared RTX 4090 averaged **13.60 seconds per plot** over ten
 plots after one warmup. An RTX 3070 took **29.33 seconds** for a
 single plot. Both used native CUDA development builds. The GPU runtime
-needs additional memory.
-[Compare the low-VRAM layouts](guides/measurements/gpus.md#december-22-plotting-with-limited-vram).
+needs additional memory. Compare the results with
+[8 GiB of RAM](guides/measurements/gpus.md#with-8-gib-of-host-ram)
+or [2.5 to 3 GiB of RAM](guides/measurements/gpus.md#with-less-than-4-gib-of-host-ram).
 
 **Only 1 GiB of RAM available for plotting?** With 3.25 GiB of
 plotting VRAM, the RTX 4090 averaged **5.73 s/plot** over ten plots

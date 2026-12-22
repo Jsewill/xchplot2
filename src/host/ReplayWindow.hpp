@@ -101,8 +101,9 @@ struct SelectFirst {
 // the four selected bins. Store both columns in one contiguous allocation.
 constexpr unsigned bin_rows = 2 * rows_per_run;
 constexpr unsigned slice_rows = 4 * bin_rows;
-static_assert(2 * slice_rows * sizeof(Word) == second_slots * slot_bytes);
-static_assert(16 * slice_rows == source_rows);
+constexpr unsigned slice_stride = 2 * slice_rows;
+static_assert(slice_stride * sizeof(Word) == slice_bytes);
+static_assert(slices_per_source * slice_stride == source_rows);
 struct SelectSecond {
     uint32_t* counts;
     uint64_t const* meta;
@@ -161,7 +162,7 @@ class Matcher {
     AesHashKeys hashes;
     uint32_t first_sizes[producers / 2][4]{};
     uint32_t left_sizes[first_slots]{};
-    uint32_t second_sizes[4][8][4]{};
+    uint32_t second_sizes[4][slices_per_source][4]{};
     // T1 uses the first 16 counter sets and the X gather uses the next.
     // Keep the final set live across all probes of the current T3 input.
     uint32_t* fragment_counts() const { return buf.counts + (producers - 1) * 16; }
@@ -176,13 +177,14 @@ class Matcher {
     unsigned previous_source = 4;
     unsigned previous_half = 0;
 
-    // Device sources follow the optional first-table input and precede
-    // the output tail. The first host table remains free for the merge.
-    Word* right_source(unsigned source) const
+    // Keep both columns of each slice together. Slices on the device
+    // start after the optional T1 input and precede the output tail.
+    Word* right_slice(unsigned source, unsigned index) const
     {
-        if (source < buf.plan.device_sources)
-            return buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run) + source * source_rows;
-        return second_right + (source - buf.plan.device_sources) * source_rows;
+        auto const slice = source * slices_per_source + index;
+        if (slice < buf.plan.device_slices)
+            return buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run) + slice * slice_stride;
+        return second_right + (slice - buf.plan.device_slices) * slice_stride;
     }
 
     // Each tile stores 32 strided rows per word. The planes
@@ -365,9 +367,9 @@ class Matcher {
                 constexpr auto rows = 8 * bin_rows;
                 static_assert(2 * rows == column);
                 uint32_t loaded = 0;
-                for (unsigned i = 0; i < 8; ++i) {
+                for (unsigned i = 0; i < slices_per_source; ++i) {
                     auto const n = second_sizes[source][i][part];
-                    auto* src = right_source(source) + 2 * i * slice_rows + part * bin_rows;
+                    auto* src = right_slice(source, i) + part * bin_rows;
                     gpu.copy(input + loaded, src, n * sizeof(Word));
                     gpu.copy(input + rows + loaded, src + slice_rows, n * sizeof(Word));
                     loaded += n;
@@ -446,10 +448,11 @@ public:
     Matcher(Device& device, Buffers const& buffers, std::function<void()> const& poll)
         : gpu(device), buf(buffers), check(poll), host(Slots::allocate(table_bytes(buf.plan), buf.plan.stage_host)),
           first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + source_rows),
-          first_left(buf.plan.stage_inputs ? second_right + (buf.plan.cached - buf.plan.device_sources) * source_rows : buf.rows),
+          first_left(buf.plan.stage_inputs ?
+              second_right + (buf.plan.cached * slices_per_source - buf.plan.device_slices) * slice_stride : buf.rows),
           saved_planes(buf.plan.stage_inputs ? reinterpret_cast<uint32_t*>(first_left + first_slots * rows_per_run) : nullptr),
           output(reinterpret_cast<uint64_t*>(buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run) +
-                                              buf.plan.device_sources * source_rows)),
+                                              buf.plan.device_slices * slice_stride)),
           second_left(reinterpret_cast<Word*>(buf.work + 6 * column)),
           offsets(static_cast<uint64_t*>(buf.index)), keys(1u << gpu.cfg.strength), hashes(make_keys(gpu.cfg.plot_id.data())) {}
 
@@ -485,7 +488,7 @@ public:
                     auto const r = cached - 1 - i;
                     visit_source(source + r, cycle[edge + 1], false, [&](unsigned index, auto const& counts) {
                         std::copy_n(counts, 4, second_sizes[r][index]);
-                        gpu.copy(right_source(r) + 2 * index * slice_rows, second_left, second_slots * slot_bytes);
+                        gpu.copy(right_slice(r, index), second_left, slice_bytes);
                     });
                 }
                 if (!edge && !source && !start) {

@@ -320,14 +320,20 @@ void check_gpu_replay()
     // whole table sixteen times. Keep the single cached traversal.
     assert(cached.windowed() && cached.cached == 2 && cached.width == 16);
     assert(layout::window::source_visits(cached) == 12);
+    // With less RAM and more VRAM, wider probes over four ranges
+    // read less than rebuilding the sources for two windows.
+    auto const kernel_reserve = layout::table_overhead - layout::full_overhead;
+    auto const rebuilt = windowed(budget, host + kernel_reserve);
+    assert(rebuilt.method == layout::Method::quarters && rebuilt.ranges() == 4 && rebuilt.wide_probes);
     // The compressed bands make the same single-pass layout fit with
     // a transfer window. More VRAM can also substitute for a host table.
     auto const staged_window = layout::prefer(28, 2, {}, host, budget, margin, 0, no, true, true);
     assert(staged_window.windowed() && staged_window.cached == 2 && staged_window.width == 16);
     for (unsigned n : {2u, 4u}) {
-        auto const vram = budget + n * margin;
+        auto const model = layout::window::layout(8, n, false, false, n * layout::window::slices_per_source);
+        auto const vram = layout::peak(2, model) + layout::cache_margin;
         auto const device = windowed(budget, vram);
-        assert(device.windowed() && device.device_sources == n && device.cached == n);
+        assert(device.windowed() && device.device_slices == n * layout::window::slices_per_source && device.cached == n);
         assert(device.width == 8 && device.pass_count() == 2 && device.host_budget() == budget);
         assert(layout::peak(2, device) + margin <= vram);
         assert(layout::window::table_bytes(device) == layout::window::right_bytes);
@@ -336,6 +342,23 @@ void check_gpu_replay()
         assert(layout::window::table_bytes(cpu) - layout::window::table_bytes(device) ==
                layout::peak(2, device) - layout::peak(2, cpu));
         assert(layout::window::source_visits(device) == (n == 4 ? 16u : 24u));
+    }
+    // An output that stays live across ranges cannot lend its RAM.
+    assert(!layout::prefer(28, 2, {}, budget / 2, host, margin / 2, 1, no, false, true, budget));
+    // A full sort can work with a split cache even when rounding
+    // the device allocation up to the next whole source cannot.
+    for (bool staged : {false, true}) {
+        auto const grant = 3 * budget / 2;
+        auto const partial = layout::prefer(28, 2, {}, grant, grant, margin, 1, no, staged, true);
+        assert(partial.windowed() && partial.pass_count() == 1 && partial.cached == 2);
+        assert(partial.device_slices > 0 && partial.device_slices % layout::window::slices_per_source);
+        assert(partial.host_budget() <= grant && layout::peak(2, partial) + layout::cache_margin <= grant);
+        auto const whole = layout::window::layout(partial.width, partial.cached, false, staged,
+                                                partial.cached * layout::window::slices_per_source);
+        assert(layout::peak(2, whole) + layout::cache_margin > grant);
+        auto const delta = layout::peak(2, whole) - layout::peak(2, partial);
+        assert(delta == layout::window::table_bytes(partial) - layout::window::table_bytes(whole));
+        assert(delta == (whole.device_slices - partial.device_slices) * layout::window::slice_bytes);
     }
     assert(cached.pipeline() != tiled.pipeline() && small.pipeline() != tiled.pipeline());
     for (unsigned depth : {1u, 2u, 4u}) {
@@ -423,15 +446,18 @@ void check_gpu_replay()
     assert(split_full.device_slots && split_full.device_slots % layout::xs_slots == 0);
     assert(split_full.host_budget() <= 4 * budget && layout::peak(2, split_full) + margin <= budget);
     auto const workspace = layout::peak(2, 0) + margin;
-    auto const host_only = windowed(layout::Shape{}.host(0), workspace);
+    auto const direct_host = layout::Shape({0, false, layout::Method::packed}).host(0);
+    auto const staged_host = layout::Shape({0, true, layout::Method::packed}).host(0);
+    assert(staged_host == direct_host + pos2gpu::resident::run_window_bytes);
+    auto const host_only = windowed(direct_host, workspace);
     assert(host_only && host_only.packed() && !host_only.device_slots);
     auto const smallest = layout::peak(2, {0, false, layout::Method::packed, 0, layout::Packing::halves}) + margin;
-    auto const narrow = windowed(layout::Shape{}.host(0), smallest);
+    auto const narrow = windowed(direct_host, smallest);
     assert(narrow && narrow.sliced() && narrow.packed() && !narrow.device_slots);
     assert(layout::peak(2, narrow) + margin == smallest && smallest <= (uint64_t{512} << 20));
     // The next smaller sort can trade the freed space for entire X bands.
-    assert(windowed(layout::Shape{}.host(0), smallest - 1).packing == layout::Packing::fourths);
-    auto const fallback = windowed(layout::Shape{}.host(0) - 1, smallest);
+    assert(windowed(direct_host, smallest - 1).packing == layout::Packing::fourths);
+    auto const fallback = windowed(direct_host - 1, smallest);
     assert(fallback.packing == layout::Packing::fourths && fallback.device_slots > 0);
     assert(!layout::prefer(28, 2, {}, 4 * budget, budget, margin, 0, minimal));
     assert(!layout::prefer(28, 2, StreamingTier::Compact, 4 * budget, budget, margin, 0, no));

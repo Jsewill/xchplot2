@@ -38,7 +38,7 @@ struct Plan {
     unsigned cached = 1;
     bool stage_inputs = false;
     bool wide_probes = false; // Join adjacent right inputs for T2 and T3 in a sliced layout.
-    unsigned device_sources = 0; // Complete T2 right sources held on the device.
+    unsigned device_slices = 0; // Complete slices of T2 right sources held on the device.
     // Only a consumer that waits for the first tile before allocating
     // its result can reuse this much of the matching grant.
     uint64_t released_before_output = 0;
@@ -84,7 +84,7 @@ struct Plan {
         if (windowed())
             return "tiny-replay-window-" + std::to_string(width) + "x" + std::to_string(cached) +
                    (stage_inputs ? "-staged" : "") +
-                   (device_sources ? "-gpu" + std::to_string(device_sources) : "");
+                   (device_slices ? "-gpu-slices" + std::to_string(device_slices) : "");
         return (packed() ? "tiny-replay-packed-" : halves() ? "tiny-replay-halves-" : "tiny-replay-quarters-") +
                std::to_string(unsigned(packing)) + "-" + std::to_string(device_slots) +
                (wide_probes ? "-wide" : "") + (ranges() > 1 ? "-ranges" + std::to_string(ranges()) : "");

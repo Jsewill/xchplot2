@@ -11,6 +11,7 @@
 
 #include <cstring>
 #include <memory>
+#include <span>
 #include <type_traits>
 
 namespace pos2gpu::resident::replay {
@@ -123,7 +124,7 @@ struct Slots : SlotMap {
     // Before encoding the final run, keep only the rows still needed
     // for readback. No queued transfer may refer to the retired table.
     template<class Device>
-    uint64_t* readback(Device& gpu, Runs& result, bool last)
+    uint64_t* readback(Device& gpu, Runs& result, unsigned start, bool last)
     {
         unsigned const ranges = plan.sliced() ? 2 : 1;
         // T3 has retired both input columns. Free the first contiguous
@@ -132,7 +133,7 @@ struct Slots : SlotMap {
         auto const first = plan.device_slots;
         auto const count = ranges * shape.range_slots;
         std::fill_n(used.begin() + first, count, true);
-        for (auto& bin : result.at) {
+        for (auto& bin : std::span(result.at).subspan(start, shape.width)) {
             for (unsigned i = 0; i < shape.fragment_runs; ++i) {
                 auto& slot = bin[i].first;
                 bool const in_readback = slot >= first && slot < first + count;
@@ -276,6 +277,7 @@ class Pass {
     Buffers const& buf;
     Slots& storage;
     unsigned left, right, last, keep;
+    unsigned first_band = 0;
     Shape const& shape;
     std::function<void()> const& check;
 
@@ -308,6 +310,9 @@ class Pass {
         }
         for (unsigned bin = 0; bin < 16; ++bin) {
             if (stage == 2 && !(keep & (1u << (bin / 4)))) continue;
+            // Validate the totals for every output band, but only
+            // transfer the fragments this pass will actually write.
+            if (stage == 3 && bin - first_band >= shape.width) continue;
             auto& run = rows.at[bin][pass];
             auto* src = page_out + bin * shape.rows;
             storage.put(gpu, run.first, src);
@@ -495,6 +500,7 @@ public:
 
     Tables run(unsigned pass, pos2gpu::replay::Receive const& receive)
     {
+        first_band = pass / buf.plan.runs_per_range() * shape.width;
         // A pass needs only two directories. Each stage consumes all
         // live entries of its input before the next one can reuse it.
         // Keep the largest sliced layout off the worker thread's stack.
@@ -539,7 +545,7 @@ public:
             for (unsigned i = 0; i < 4; ++i) storage.retire(second, left * 4 + i, 3);
             t3 = finish(fragments);
         }
-        auto* output = storage.readback(gpu, fragments, pass + 1 == buf.plan.pass_count());
+        auto* output = storage.readback(gpu, fragments, first_band, pass + 1 == buf.plan.pass_count());
 
         gpu.begin("replay sort");
         auto* input = reinterpret_cast<Word*>(buf.work);
@@ -550,8 +556,7 @@ public:
         // A later range recomputes the same tables. Only sort and
         // transfer the bands the writer can keep from this traversal.
         auto const run = pass % buf.plan.runs_per_range();
-        auto const start = pass / buf.plan.runs_per_range() * buf.plan.width;
-        for (unsigned bin = start; bin < start + buf.plan.width; ++bin) {
+        for (unsigned bin = first_band; bin < first_band + shape.width; ++bin) {
             check();
             uint32_t n = 0;
             uint64_t ends[1 + unsigned(packings.back())]{};

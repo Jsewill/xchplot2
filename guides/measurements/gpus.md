@@ -63,6 +63,25 @@ layout and updated writer. Peak process RAM fell from 4,023 to
 limits, with four logical CPUs available. Both files matched the CPU
 reference and passed full proof checks over 32 trials.
 
+### With less than 4 GiB of host RAM
+
+If the plotter reports dozens of passes, try raising one limit at a
+time. On the 4090, another 128 MiB of plotting VRAM more than halved
+the time. At 384 MiB, another 512 MiB of **host RAM** helped even more.
+
+| GPU | RAM limit | Plotting VRAM limit | Passes | Seconds for one plot | Peak process RAM |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090 | 2.5 GiB | 384 MiB | 64 | 447.33 | 2,490 MiB |
+| RTX 4090 | 2.5 GiB | 512 MiB | 32 | 182.63 | 2,459 MiB |
+| RTX 4090 | 3 GiB | 384 MiB | 8 | 62.13 | 2,838 MiB |
+| RTX 3070 | 3 GiB | 384 MiB | 8 | 142.18 | 2,835 MiB |
+
+These native CUDA development builds wrote one k28 strength-2 plot
+to RAM without warmup or group assembly. All four files matched the
+CPU reference and passed full proof checks. The 3070 was also farming.
+On the 4090 the 384 and 512 MiB plotting limits corresponded to 512
+and 646 MiB of sampled process VRAM, including the runtime.
+
 ### With 8 GiB of host RAM
 
 A shared RTX 4090 averaged **13.60 s/plot** over ten k28 strength-2
@@ -151,14 +170,14 @@ With 1 GiB of RAM, increasing the VRAM allowance from 1 GiB to
 | 1 GiB | 3 | 428.15 | 989 MiB | 1,008 MiB |
 | 1.25 GiB | 3 | 273.33 | 989 MiB | 1,236 MiB |
 | 1.5 GiB | 2 | 174.23 | 874 MiB | 1,480 MiB |
-| 2 GiB | 2 | 107.20 | 876 MiB | 1,934 MiB |
+| 2 GiB | 16 | 66.66 | 969 MiB | 2,186 MiB |
 | 2.25 GiB | 16 | 34.69 | 959 MiB | 2,380 MiB |
 | 2.5 GiB | 8 | 15.47 | 952 MiB | 2,586 MiB |
 
 These Linux development runs used native CUDA on a shared RTX 4090.
 Each row times one k28 strength-2 `batch` plot through publication,
-without warmup or group assembly. The 768 MiB row used the experimental
-build. The other rows used integrated builds. Each file matched
+without warmup or group assembly. The 768 MiB and 2 GiB rows used
+experimental builds. The other rows used integrated builds. Each file matched
 the same CPU reference byte for byte and passed `verify --full --trials 100`.
 The RAM drive needed an additional 0.934 GiB for the final file.
 The runs used no scratch files or swap. Other builds ran concurrently.
@@ -168,10 +187,18 @@ from 454.06 to 428.15 seconds. Both processes peaked at 1,008 MiB of
 sampled GPU memory. The change in free memory across the entire GPU
 also includes other applications.
 
-Pass counts only compare similar layouts. With 2.25 GiB or more in
-this test, the GPU kept enough rows to avoid repeatedly rebuilding
-individual inputs. Sixteen passes with that layout took less time
-than two passes with 1.5 GiB.
+**Fewer passes can take longer.** At the 2 GiB plotting limit, an
+earlier layout used two passes but rebuilt individual inputs many times.
+It took 107.20 seconds and used 1,934 MiB of sampled GPU memory. The
+16-pass layout used 252 MiB more GPU memory and finished 40.54 seconds
+sooner. With the limits reversed, 2 GiB of RAM and 1 GiB of plotting
+VRAM, caching inputs was faster at 87.15 seconds versus 155.31.
+
+At **1.5 GiB each of RAM and plotting VRAM**, splitting the input
+cache between RAM and the GPU let the plotter finish in one pass.
+It took 89.66 seconds versus 123.93 seconds with whole input buffers
+and 152.06 seconds rebuilding the tables by range. These comparison
+runs also matched the CPU file and passed full proof checks.
 
 A separate strength-3 plot took **23.66 seconds** at 2.5 GiB of
 plotting VRAM. It matched its CPU reference and passed the same full
