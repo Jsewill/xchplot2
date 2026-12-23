@@ -4,6 +4,8 @@ on:
   pull_request:
     paths-ignore: &ignored-paths
       - '.github/workflows/lint.yml'
+      - '.github/workflows/pages.yml'
+      - 'site/**'
       - '.github/workflows/release.yml'
       - 'ci/release/**'
       - '.github/actionlint.*'

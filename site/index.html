@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en" class="switchboard">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>xchplot2 · Many machines. One full farm.</title>
+    <meta
+      name="description"
+      content="Plan and fill a Chia testnet farm with CPUs and GPUs across your network. See how xchplot2 assigns work and follow a two-computer setup."
+    />
+    <meta name="theme-color" content="#0c1224" />
+    <link rel="canonical" href="https://jsewill.github.io/xchplot2/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="xchplot2" />
+    <meta property="og:title" content="xchplot2 · Many machines. One full farm." />
+    <meta
+      property="og:description"
+      content="Plan and fill a Chia testnet farm with CPUs and GPUs across your network. See how xchplot2 assigns work and follow a two-computer setup."
+    />
+    <meta property="og:url" content="https://jsewill.github.io/xchplot2/" />
+    <meta property="og:image" content="https://jsewill.github.io/xchplot2/assets/social-preview.jpg" />
+    <meta property="og:image:width" content="1280" />
+    <meta property="og:image:height" content="640" />
+    <meta
+      property="og:image:alt"
+      content="Many machines. One full farm. Workers feed a central plotter that fills the farm drives."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="assets/mark.svg" />
+    <link rel="stylesheet" href="assets/fonts.css" />
+    <link rel="stylesheet" href="assets/base.css" />
+    <link rel="stylesheet" href="assets/site.css" />
+    <script src="assets/copy.js" defer></script>
+    <script src="assets/site.js" defer></script>
+  </head>
+  <body id="top">
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <nav class="wrap" aria-label="Main">
+        <a class="brand" href="index.html"
+          ><span class="lock"
+            ><img width="64" height="64" src="assets/mark.svg" alt="" /><span>xchplot<i>2</i></span></span
+          ></a
+        >
+        <div class="navlinks">
+          <a href="guide.html">Field guide</a
+          ><a href="https://github.com/Jsewill/xchplot2/releases/latest">Download</a
+          ><a href="https://github.com/Jsewill/xchplot2" class="git"
+            >GitHub <span aria-hidden="true">↗</span></a
+          >
+        </div>
+      </nav>
+    </header>
+    <main id="main">
+      <section class="wrap express">
+        <div class="pitch">
+          <span class="kicker">Distributed Chia plotting &nbsp; / &nbsp; Testnet11</span>
+          <h1 lang="en"><span>Many machines</span><em>.</em> <br /><span>One full farm</span><em>.</em></h1>
+          <p>
+            Start a fill on the computer with your drives. xchplot2 shares the work across CPUs and GPUs,
+            accounting for network speed and busy disks.
+          </p>
+          <div class="cta">
+            <a class="primary" href="guide.html">See the guide <span aria-hidden="true">↗</span></a
+            ><a href="#how">Try the scheduler <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+        <figure class="diagram">
+          <img
+            class="railmap"
+            src="assets/network.svg"
+            width="978"
+            height="530"
+            alt="A desktop, laptop, remote server and experimental phone worker send results to one plotting computer connected to the farm drives."
+          />
+          <figcaption>
+            <div><b class="status-dot"></b>Android CPU worker · experimental</div>
+            <a class="phone-switch" href="guide.html#android"
+              >Try your phone <span aria-hidden="true">↗</span></a
+            >
+          </figcaption>
+        </figure>
+      </section>
+      <aside class="warning">
+        <div class="wrap">
+          <strong>Testnet11 only</strong>
+          <span>Keep your mainnet plots. The current Chia v2 plot format won’t be valid on mainnet.</span>
+        </div>
+      </aside>
+      <section class="lab wrap" id="how">
+        <div class="section-top">
+          <div>
+            <span class="kicker">Scheduling &nbsp; / &nbsp; Interactive example</span>
+            <h2>Who gets the last member?</h2>
+          </div>
+          <button id="restore" hidden>Reset example <span aria-hidden="true">↺</span></button>
+        </div>
+        <p class="strap">
+          A plot group holds several plots, called members. Three computers can make the last one. Slow the
+          link, put the desktop to work on something else or delay the next write. Watch which computer can
+          finish first.
+        </p>
+        <div class="choice-grid">
+          <div class="conditions" hidden>
+            <label
+              ><input type="checkbox" id="slow" /><span class="toggle"></span
+              ><span>Remote link slows<small>Transfer takes 16 s instead of 2 s.</small></span></label
+            >
+            <label
+              ><input type="checkbox" id="busy" /><span class="toggle"></span
+              ><span>Desktop gets busy<small>It accepts new work only when idle.</small></span></label
+            >
+            <label
+              ><input type="checkbox" id="queue" /><span class="toggle"></span
+              ><span>Drive is busy<small>The next write can start in 20 s.</small></span></label
+            >
+          </div>
+          <div class="route-output">
+            <div class="legend">
+              <span>Compute</span><span>Transfer</span><span>Wait</span><span>Write</span>
+            </div>
+            <div id="paths">
+              <p>
+                With a clear link, the remote server can compute in 3 seconds, transfer in 2 and write in 2.
+                Its result reaches disk first. A 16-second transfer would put the nearby desktop ahead.
+              </p>
+            </div>
+            <div class="verdict" aria-live="polite" aria-atomic="true">
+              <h3 id="decision">The remote server wins</h3>
+              <p id="because">The remote result is ready to write in 5 seconds.</p>
+            </div>
+          </div>
+        </div>
+        <p class="caveat">
+          Illustrative times in seconds. No hardware is measured here. A write takes two seconds and starts
+          once both the result and drive are ready.
+          <a
+            href="https://github.com/Jsewill/xchplot2/blob/main/guides/scheduling.md#trace-the-time-to-publication"
+            >How xchplot2 makes the real decision ↗</a
+          >
+        </p>
+      </section>
+      <section class="wrap showcase">
+        <div>
+          <span class="kicker">From the lab &nbsp; / &nbsp; Android</span>
+          <h2>Follow a member home.</h2>
+          <p>
+            In this test, an Android emulator generated each member. The computer with the drives assembled
+            the files. “Members on disk” shows how much work reached its destination.
+          </p>
+          <a href="guide.html#android">See how to connect a phone ↗</a>
+        </div>
+        <figure class="shot">
+          <a href="screens/dashboard.png"
+            ><img
+              loading="lazy"
+              src="screens/dashboard.png"
+              width="1500"
+              height="976"
+              alt="Operations in a bounded test fill with the Android emulator as its only generator."
+          /></a>
+          <figcaption>Live test run · k22 · select the screenshot to enlarge</figcaption>
+        </figure>
+      </section>
+      <section id="start" class="guide wrap">
+        <div class="section-top">
+          <div>
+            <span class="kicker">Get started &nbsp; / &nbsp; Linux</span>
+            <h2>Two computers, one fill</h2>
+          </div>
+          <a class="paper" href="guide.pdf"
+            >Illustrated guide <small>PDF</small> <span aria-hidden="true">↓</span></a
+          >
+        </div>
+        <p class="strap">
+          <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#binary-archives"
+            >Install xchplot2</a
+          >
+          on both machines. Use a trusted LAN and new test drives. A fresh fill with enough RAM opens a
+          compute pool that reachable computers can join. On a shared network,
+          <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/compute.md#set-enrollment-policy"
+            >require approval</a
+          >
+          first.
+        </p>
+        <article>
+          <div class="step-title">
+            <span class="number">01</span>
+            <h3>On the machine with the drives</h3>
+          </div>
+          <div class="instructions">
+            <p>
+              Replace <code>/mnt/farm</code> with the folder above the mounted drives. Use your farmer
+              <strong>public</strong> key and the pool contract address of a
+              <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/plot.md#choose-the-right-plot-nft"
+                >v2 Plot NFT</a
+              >, even for self-pooling. Never enter a private key.
+            </p>
+            <div class="terminal">
+              <pre id="fill"><code>xchplot2 fill --discover-drives /mnt/farm \
+  -f FARMER_KEY -c POOL_ADDRESS --tui</code></pre>
+              <button hidden data-id="fill" aria-label="Copy fill command">Copy</button>
+            </div>
+            <p class="tip">
+              This keeps existing plots and fills eligible drives mounted at or below the path. Use
+              <code>--compute off</code> if you want local plotting only.
+            </p>
+            <details>
+              <summary>Preview the drives first <span>Optional</span></summary>
+              <p>
+                Run this before you start. Check that only the intended test drives appear. A drive mounted at
+                the exact path can also qualify.
+              </p>
+              <div class="terminal">
+                <pre id="preview"><code>xchplot2 plan --discover-drives /mnt/farm</code></pre>
+                <button hidden data-id="preview" aria-label="Copy preview command">Copy</button>
+              </div>
+            </details>
+          </div>
+        </article>
+        <article>
+          <div class="step-title">
+            <span class="number">02</span>
+            <h3>On the other computer</h3>
+          </div>
+          <div class="instructions">
+            <p>
+              Join while the fill runs. Select your compute pool if prompted, then leave the worker running.
+              It needs no plotting keys.
+            </p>
+            <div class="terminal">
+              <pre id="join"><code>xchplot2 compute join</code></pre>
+              <button hidden data-id="join" aria-label="Copy worker command">Copy</button>
+            </div>
+            <p class="tip">
+              Press <kbd>3</kbd> on the plotting machine to see deliveries in <strong>Workers</strong>. Press
+              <kbd>1</kbd> to see what reached disk. Use <kbd>Ctrl</kbd> + <kbd>C</kbd> on the worker to stop
+              lending.
+            </p>
+            <details>
+              <summary>Lend only when idle</summary>
+              <p>
+                Use this in place of the ordinary join command. A busy worker finishes accepted tasks and
+                waits before accepting more.
+              </p>
+              <div class="terminal">
+                <pre id="idle"><code>xchplot2 compute join --lend-when idle</code></pre>
+                <button hidden data-id="idle" aria-label="Copy idle worker command">Copy</button>
+              </div>
+            </details>
+            <details>
+              <summary>Connect a worker at another site</summary>
+              <p>
+                Across a trusted routed network, replace <code>HOST:PORT</code> with the broker address shown
+                in <strong>Workers</strong>. Select the correct interface if needed. Check the
+                <a
+                  href="https://github.com/Jsewill/xchplot2/blob/main/guides/compute-network.md#discover-a-broker-or-connect-by-address"
+                  >network and return path</a
+                >.
+              </p>
+              <div class="terminal">
+                <pre id="remote"><code>xchplot2 compute join --broker HOST:PORT</code></pre>
+                <button hidden data-id="remote" aria-label="Copy remote worker command">Copy</button>
+              </div>
+            </details>
+            <details>
+              <summary>Check progress from a phone</summary>
+              <p>
+                Use your existing SSH connection. On the plotting machine, run this with a directory from the
+                job.
+                <a
+                  href="https://github.com/Jsewill/xchplot2/blob/main/guides/dashboard.md#check-a-fill-from-a-phone"
+                  >Phone monitoring</a
+                >
+                doesn’t require a mobile app.
+              </p>
+              <div class="terminal">
+                <pre id="phone"><code>xchplot2 status /mnt/farm/disk1</code></pre>
+                <button hidden data-id="phone" aria-label="Copy status command">Copy</button>
+              </div>
+            </details>
+          </div>
+        </article>
+        <div class="endnote">
+          <div>
+            <h3>Prefer to start small?</h3>
+            <p>
+              Make and verify one practice file with a CPU. No Chia installation or plotting keys required.
+            </p>
+          </div>
+          <a class="outline" href="guide.html#practice">See the steps <span aria-hidden="true">↓</span></a>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap">
+        <a class="brand" href="#top"
+          ><span class="lock"
+            ><img width="64" height="64" src="assets/mark.svg" alt="" /><span>xchplot<i>2</i></span></span
+          ></a
+        >
+        <div class="navlinks">
+          <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#binary-archives">Install</a
+          ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/compute.md">Workers</a
+          ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/scheduling.md">Scheduling</a
+          ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/dashboard.md">Dashboard</a
+          ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/troubleshooting.md">Help</a>
+        </div>
+      </div>
+    </footer>
+    <p class="sr" role="status" id="message"></p>
+  </body>
+</html>

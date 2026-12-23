@@ -1,5 +1,7 @@
 # xchplot2
 
+[![Many machines. One full farm.](site/assets/readme.png)](https://jsewill.github.io/xchplot2/)
+
 Create Chia v2 plots, fill drives and rehearse a PoS1 replot.
 A `.gplot` file can hold many plots, called **members**. Use k28 for
 farming on testnet11.
@@ -15,7 +17,7 @@ On Linux and Windows, choose **SYCL** for AMD, Intel, NVIDIA or a mix of GPUs.
 farm planning, replotting and shared compute. On [Apple Silicon](INSTALL.md#apple-silicon),
 the experimental **Metal** download supports single-member CPU and GPU plotting.
 
-[Install](INSTALL.md#binary-archives) · [Docker and Podman](INSTALL.md#run-a-prebuilt-container) · [Upgrade](INSTALL.md#upgrade-an-existing-installation) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [CPU and GPU benchmarks](BENCHMARKS.md) · [Troubleshooting](guides/troubleshooting.md)
+[Illustrated guide](https://jsewill.github.io/xchplot2/guide.html) · [Install](INSTALL.md#binary-archives) · [Docker and Podman](INSTALL.md#run-a-prebuilt-container) · [Upgrade](INSTALL.md#upgrade-an-existing-installation) · [Try it without keys on Linux](guides/first-plot.md) · [Command reference](REFERENCE.md) · [CPU and GPU benchmarks](BENCHMARKS.md) · [Troubleshooting](guides/troubleshooting.md)
 
 ## Quick start
 

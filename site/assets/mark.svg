@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="xchplot2">
+<g fill="none" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+<path d="M12 18h10l18 20M60 62l18 20h10" stroke="#ff663c"/>
+<path d="M12 82h10l56-64h10" stroke="#5cebd3"/>
+</g>
+<circle cx="50" cy="50" r="11" fill="#0c1224" stroke="#f9f5e9" stroke-width="5"/>
+</svg>

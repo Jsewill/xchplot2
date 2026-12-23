@@ -7,6 +7,8 @@
 backends/*
 !backends/cuda/
 !contrib/
+contrib/android/
+contrib/browser/
 !src/
 !tools/
 !keygen-rs/

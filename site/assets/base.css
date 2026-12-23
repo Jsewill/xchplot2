@@ -1,0 +1,109 @@
+* {
+  box-sizing: border-box;
+}
+.switchboard {
+  --ground: #0c1224;
+  --ink: #f9f5e9;
+  --hot: #ff663c;
+  --action: #5cebd3;
+  --mat: #141d35;
+  --sub: #bdcbe1;
+  --line: #334463;
+  --accent: #ffc940;
+  --body: "Barlow", Arial, sans-serif;
+  --heading: "Barlow", Arial, sans-serif;
+  --titleWeight: 900;
+  --markWeight: 900;
+  --onAction: #0c1224;
+  --tag: "Fira Mono", monospace;
+  --track: -0.044em;
+}
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font: 400 18px/1.5 var(--body);
+}
+.lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.17em;
+  letter-spacing: -0.043em;
+  line-height: 0.96;
+  font-family: var(--body);
+  font-weight: var(--markWeight);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.lock img {
+  width: 1.06em;
+  height: 1.06em;
+  display: block;
+}
+.lock i {
+  font-style: normal;
+  color: var(--hot);
+  margin-left: 0.045em;
+}
+.switchboard .lock {
+  gap: 0.2em;
+  letter-spacing: -0.035em;
+}
+.switchboard .lock img {
+  transform: translateY(0.046em);
+  width: 0.99em;
+  height: 0.99em;
+}
+h1,
+h2,
+h3,
+h4,
+p,
+ul,
+figure,
+pre {
+  margin: 0;
+}
+h1,
+h2 {
+  font-family: var(--heading);
+  font-weight: var(--titleWeight);
+  letter-spacing: var(--track);
+  line-height: 1.04;
+}
+.switchboard h1,
+.switchboard h2 {
+  line-height: 0.96;
+}
+.kicker {
+  display: block;
+  font: 600 13px/1.35 var(--tag);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--action);
+}
+.switchboard .kicker {
+  font-weight: 400;
+}
+sup {
+  font-size: 0.5em;
+}
+a {
+  color: inherit;
+}
+button {
+  font: inherit;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+}
+img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+:focus-visible {
+  outline: 3px solid var(--action);
+  outline-offset: 4px;
+}

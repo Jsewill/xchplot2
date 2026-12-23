@@ -1,0 +1,24 @@
+@font-face {
+  font-family: "Barlow";
+  font-weight: 400;
+  src: url(Barlow-Regular.ttf);
+  font-display: swap;
+}
+@font-face {
+  font-family: "Barlow";
+  font-weight: 700;
+  src: url(Barlow-Bold.ttf);
+  font-display: swap;
+}
+@font-face {
+  font-family: "Barlow";
+  font-weight: 900;
+  src: url(Barlow-Black.ttf);
+  font-display: swap;
+}
+@font-face {
+  font-family: "Fira Mono";
+  font-weight: 400;
+  src: url(FiraMono-Regular.otf);
+  font-display: swap;
+}

@@ -11,6 +11,7 @@ build = "build.rs"
 # Cargo's source scan even in a checkout without usable Git metadata.
 exclude = [
     "/build/", "/build-*/", "/third_party/", "/tmp/", "__pycache__/",
+    "/site/", "/contrib/android/", "/contrib/browser/",
     "/docs/", "/FEATURES.md", "*.log", "xchplot2-diag-*.txt",
     "*.gplot", "*.plot2", "xchplot2-job-*.tsv*",
 ]
