@@ -895,6 +895,11 @@ void test_chunk_shapes()
 {
     FarmingConfig config;
     for (config.k = 18; config.k <= 28; config.k += 2)
+    {
+        auto const bytes = 8 * (config.k + 1.45L);
+        check(farming_detail::member_bytes(config) == std::ldexp(bytes, config.k - 6),
+              "forecast member size changed");
+        check(farming_detail::lookup_chunk_bytes(config) == 4 * bytes, "forecast lookup size changed");
         for (unsigned members = 1; members <= UINT16_MAX; ++members)
         {
             auto const rice = std::round(std::log2(std::floor(std::sqrt(357.0L * members))));
@@ -903,6 +908,7 @@ void test_chunk_shapes()
             auto const bits = rice + std::floor(std::fabs(chunk - center) / std::ldexp(1.0L, int(rice))) + 2;
             check(farming_detail::shape(config, members) == (bits <= 64), "modeled chunk boundary changed");
         }
+    }
 }
 void test_extent_admission()
 {

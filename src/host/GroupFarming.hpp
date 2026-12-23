@@ -444,8 +444,15 @@ inline unsigned filter(FarmingConfig const& config, bool future)
     unsigned const bits = future ? config.future_filter_bits : config.filter_bits;
     return bits == 255 ? std::min(13u, (future ? 8u : 9u) + config.strength - 2) : bits;
 }
+// Forecast 64 fragments per chunk at k + 1.45 bits per fragment.
+// Keep fifths of a byte for the exact integer test in shape(). This
+// estimate is for planning only. The writer checks actual encoded sizes.
+inline uint64_t chunk_fifths(FarmingConfig const& config)
+{ return 40ull * config.k + 58; }
 inline long double member_bytes(FarmingConfig const& config)
-{ return std::ldexp(1.0L, config.k) * (config.k + 1.45L) / 8; }
+{ return std::ldexp(chunk_fifths(config) / 5.0L, config.k - 6); }
+inline long double lookup_chunk_bytes(FarmingConfig const& config)
+{ return 4 * chunk_fifths(config) / 5.0L; }
 inline uint64_t file_member_limit(FarmingConfig const& config, FarmingDestination const& destination)
 {
     auto const overhead = std::ldexp(2.0L, config.k - 6) + 256;
@@ -504,7 +511,7 @@ inline bool shape(FarmingConfig const& config, unsigned members)
     // Express the modeled chunk and its integer center in fifths of a
     // byte. The quotient must fit in the remaining 64 - rice - 2 bits.
     auto const center = 5 * (60301ull * members / 256);
-    auto const chunk = (40ull * config.k + 58) * members;
+    auto const chunk = chunk_fifths(config) * members;
     auto const distance = chunk > center ? chunk - center : center - chunk;
     return distance < (5ull * (63 - rice) << rice);
 }
@@ -859,7 +866,7 @@ inline FarmingAssessment assess_cohorts(FarmingConfig const& config, std::vector
         auto& item = work[lane];
         auto const& cost = services.cost(lane);
         item.index = index_service(config.reader, cache, cost);
-        item.chunk_per_member = 4 * 64 * (cost.k + 1.45L) / 8;
+        item.chunk_per_member = lookup_chunk_bytes(cost);
         item.files = extents ? (*extents)[lane].size() : plan.files;
         add(resources[resource].files, item.files);
         assessment_intervals(parameters, plan, extents ? &(*extents)[lane] : nullptr, item.members,
@@ -1114,7 +1121,7 @@ inline FarmingAssessment assess(FarmingConfig const& config, std::vector<Farming
     // leaves a core after floor((workers-1)/cores) waves; no wait when W<=C.
     long double const cpu_wait = ((workers - 1) / config.harvester_cores) * cpu_stage;
     long double total = 0, largest = 0;
-    long double const chunk_per_member = 4 * 64 * (config.k + 1.45L) / 8;
+    long double const chunk_per_member = lookup_chunk_bytes(config);
     long double const eligibility = std::ldexp(1.0L, -int(std::min(filter(config, false), filter(config, true))));
     for (auto const& resource : resources)
     {
