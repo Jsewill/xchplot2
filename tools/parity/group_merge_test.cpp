@@ -3036,7 +3036,7 @@ void successor_lookahead(fs::path const& root, Members input,
         bool const rejected = std::string_view(mode) == "rejected";
         auto grant = rejected ? pool.grant(0, 4096, 4096, 4096, 2) : pool.grant(0, 128 * mib, 128 * mib, mib, 2);
         require(bool(grant), "lookahead scratch did not fit");
-        GroupSuccessor next(targets / "next", requested, 4, cfg.capacity_bytes);
+        GroupSuccessor next(targets / "next", requested, 4, cfg.capacity_bytes, std::nullopt);
         next.owner = 0; next.workers = 1; next.batch_cap = memory ? 1 : 2; next.scratch = grant;
         next.io = pool.try_stage_io(0); require(bool(next.io), "lookahead stage lease was denied");
         next.engine = std::make_unique<Construction>(next.path.string(), cfg, false, identity(), "external", grant);
@@ -3214,7 +3214,7 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
         if (entry.is_directory()) { old_owned = entry.path(); break; }
     require(old_owned.has_value(), "successor test has no current scratch namespace");
     auto old_io = pool.try_io(0); require(bool(old_io), "successor test could not acquire the old final writer");
-    GroupSuccessor next(next_path, requested, 4, 128 * mib);
+    GroupSuccessor next(next_path, requested, 4, 128 * mib, 1);
     next.owner = 1; next.workers = 1; next.batch_cap = 1; next.scratch = next_scratch;
     next.io = pool.try_stage_io(1); require(bool(next.io), "independent successor stage was blocked by the old pack lease");
     next.engine = std::make_unique<Construction>(next.path.string(), cfg, false, identity(), "external", next.scratch);
@@ -3337,7 +3337,7 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
         "remaining construction could not finish within released workspace and active admission");
     remaining_io.reset();
     pool.release_after_cleanup(3, allocated_bytes(remaining_root / "remaining.gplot"));
-    GroupSuccessor recovered(next.path, requested, 4, 128 * mib);
+    GroupSuccessor recovered(next.path, requested, 4, 128 * mib, next.ordinal);
     recovered.guard = next.guard; recovered.recovery = ExternalEngine::inspect(next.path.string());
     auto saved_ordinal = std::optional<uint64_t>(1);
     auto const saved_fixed = fixed, saved_active = active;
@@ -3366,7 +3366,7 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
     auto tiny = pool.grant(2, 4096, 4096, 4096, 2);
     require(bool(tiny), "rejected successor scratch fixture was not granted");
     tiny->target_gate = gate;
-    GroupSuccessor rejected(targets / "rejected", requested, 1, 128 * mib);
+    GroupSuccessor rejected(targets / "rejected", requested, 1, 128 * mib, std::nullopt);
     rejected.owner = 2; rejected.workers = rejected.batch_cap = 1; rejected.scratch = tiny;
     rejected.io = pool.try_stage_io(2); require(bool(rejected.io), "rejected successor lost stage ownership");
     rejected.engine = std::make_unique<Construction>(rejected.path.string(), cfg, false, identity(), "external", tiny);
@@ -3397,7 +3397,7 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
     for (auto const* mode : {"incremental", "merged", "staged"})
     {
         auto policy = args; policy.construction = mode;
-        GroupSuccessor denied(targets / (std::string("policy-") + mode), requested, 1, 128 * mib);
+        GroupSuccessor denied(targets / (std::string("policy-") + mode), requested, 1, 128 * mib, std::nullopt);
         auto const before = pool.memory_bytes();
         require(!prepare_successor(denied, policy, backend, pool, 3, next.fixed, 0, 1, gate, &fixture) &&
             !fs::exists(denied.path) && pool.memory_bytes() == before,
