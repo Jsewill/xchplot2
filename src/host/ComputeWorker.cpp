@@ -926,6 +926,24 @@ static pool::Resources cpu_task_grant(uint8_t k, uint8_t strength, unsigned thre
     auto const [width, peak] = pos2gpu::cpu::streaming_grant(k, strength, threads, available);
     return {width, 1, add(overhead, peak), 0};
 }
+WorkerCpuPlan worker_cpu_plan(WorkerConfig const& config, uint8_t k, uint8_t strength)
+{
+    namespace cpu = pos2gpu::cpu;
+    auto const& capacity = config.capacity;
+    worker_detail::require(capacity.slots && capacity.cpu_threads && config.generation_threads <= capacity.cpu_threads,
+        "a CPU worker needs a slot and a valid thread allowance");
+    auto const lanes = config.generation_threads ? config.generation_threads :
+        std::max(1u, capacity.cpu_threads / capacity.slots);
+    auto const standing = worker_service_baseline_bytes(config);
+    auto const room = capacity.host_bytes - std::min(capacity.host_bytes, standing);
+    auto const overhead = cpu_task_overhead(k, strength, 1, config.max_task_bytes);
+    auto const task = cpu_task_grant(k, strength, lanes, room, overhead);
+    auto const generation = task.host_bytes - overhead;
+    auto const passes = cpu::replay::selected(k, strength, generation)
+        ? cpu::replay::plan(generation, task.cpu_threads).passes : 1u;
+    return {add(standing, minimum_cpu_task_bytes(k, strength, config.max_task_bytes)),
+        add(standing, task.host_bytes), task.cpu_threads, passes};
+}
 pool::Resources WorkerLocalOffer::grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes) const
 {
     auto result = demand;

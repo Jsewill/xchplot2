@@ -4,6 +4,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -66,6 +67,63 @@ def group_contains_member(path, member_ids):
     group_id = bytes.fromhex(group)
     return any(hashlib.sha256(group_id + index.to_bytes(2, "big") + bytes([collection])).hexdigest() in member_ids
                for index in range(count))
+
+
+def check_practice(binary, root):
+    # The fixed sample must match the file offered by the browser demo.
+    target = root / "practice.gplot"
+    saved = pool.run([binary, "practice", "--keep", target])
+    assert "Practice passed" in saved.stdout
+    assert pool.digest(target) == "5451f4350f9020b2e09dc4120c2b612e042162c94a50a216038c1817a89c3caa"
+    target.write_bytes(b"already here")
+    pool.run([binary, "practice", "--keep", target], code=1)
+    assert target.read_bytes() == b"already here"
+
+    port = pool.port()
+    origin = f"http://127.0.0.1:{port}"
+    phone = pool.Process([binary, "phone", "--address", "127.0.0.1", "--port", port], root / "phone.log")
+
+    def request(path, code=200, data=None, operator=False):
+        headers = {"Origin": origin, "Content-Type": "application/octet-stream"}
+        if operator:
+            headers["X-Switchboard"] = "local"
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        try:
+            connection.request("GET" if data is None else "POST", path, data, headers)
+            response = connection.getresponse()
+            assert response.status == code, (path, response.status)
+            return response.read()
+        finally:
+            connection.close()
+
+    try:
+        pool.wait_listener(phone, port)
+        state = json.loads(request("/state"))
+        assert state["managed"] and state["count"] == 0 and state["url"].startswith(origin + "/")
+        path = state["url"][len(origin):]
+        assert path != "/" and path.endswith("/")
+        assert b"<svg" in request("/qr.svg")
+        assert request(path + "plotter.wasm").startswith(b"\x00asm")
+        request("/jobs", code=404)
+        request(path + "state", code=404)
+        request("/stop", code=404, data=b"")
+        sample = json.loads(request(path + "jobs"))["jobs"]["18"]
+        request(path + "verify/18", code=400, data=b"short")
+        request(path + "verify/18", code=422, data=bytes(sample["bytes"]))
+        assert json.loads(request("/state"))["browser"] is None
+        manifest = root / "phone.tsv"
+        manifest.write_text(f"18 2 0 0 gplot-v2 {sample['group']} {'00' * 112} . phone.gplot\n", encoding="ascii")
+        subprocess.run([binary, "batch", manifest, "--devices", "cpu", "--compute", "off", "--config", os.devnull],
+                       check=True, cwd=root, timeout=60, capture_output=True)
+        output = root / "phone.gplot"
+        checked = json.loads(request(path + "verify/18", data=output.read_bytes()))
+        assert checked["digest"] == pool.digest(output) and checked["proofs"] > 0
+        assert checked == json.loads(request("/state"))["browser"]
+        request("/stop", data=b"", operator=True)
+        phone.finish(timeout=30)
+    finally:
+        phone.stop()
+    print("PASS offline practice and isolated phone session", flush=True)
 
 
 def check_without_account_directory(binary, root):
@@ -644,6 +702,7 @@ def check(binary, root, service_manager=False):
             detailed = run("authority", name, "--help-all").stdout
             assert "--verbose" in common and advanced not in common and advanced in detailed
         assert not status("authority")["configured"]
+        check_practice(binary, root)
         check_without_account_directory(binary, root)
         check_first_fill_compute_room(binary, root)
         check_first_fill_late_worker(binary, root, until)

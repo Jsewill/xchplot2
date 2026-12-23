@@ -30,6 +30,8 @@ substitute `xchplot2-cuda`.
 | [`status`](guides/manage-a-fill.md) | Inspect a saved job | A directory in the job, a plan or a manifest. |
 | [`compute`](guides/compute.md) | Join, use or manage a compute pool | A [compute subcommand](#shared-compute). A worker needs no plotting keys. |
 | [`devices`](guides/hardware.md) | List device selectors | No keys or paths. |
+| [`practice`](guides/first-plot.md) | Make and check one small CPU plot offline | Current source build. Optional `--keep FILE.gplot` saves a new file. |
+| [`phone`](guides/phone.md) | Connect a phone by QR code | Current source build and trusted LAN. Optional `--address IP`, `--port PORT`, `--broker IP:PORT` and `--apk FILE`. |
 | [`bench`](#benchmarking) | Time synthetic plots | Writable output directory, default current directory. |
 | [`verify`](#verification) | Check a file or scan a directory | A plot file, or a directory with `--recursive`. |
 | [`doctor`](#diagnostics) | Check this machine and its connections | No keys required. Directories are optional. |

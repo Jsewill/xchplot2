@@ -5,6 +5,7 @@ import static org.xchplot2.switchboard.RouteView.*;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ComponentCallbacks2;
+import android.content.Intent;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -44,15 +45,18 @@ public final class MainActivity extends Activity implements Worker.Listener {
     private LinearLayout metrics, choices, connect, approval;
     private RouteView route;
     private EditText address;
-    private TextView state, headline, summary, footnote, request, requestLabel, elapsed, info, poolId;
+    private TextView state, headline, summary, footnote, request, requestLabel, elapsed, info, poolId, hardware;
     private final TextView[] readings = new TextView[3], names = new TextView[3], health = new TextView[3];
-    private Button main, watch, forget, small, large;
+    private Button main, watch, forget, small, large, automatic;
     private Conditions conditions;
     private Network activeNetwork;
     private String directory, broker, identity, workerName, failure;
+    private String linkedAddress, linkedPool = "";
     private Worker worker;
     private boolean visible, corrupt;
     private int budget = Conditions.SMALL;
+    private int approvedMiB = Conditions.SMALL, approvedThreads = 2;
+    private boolean adaptive;
     private long expiry;
 
     @Override public void onCreate(Bundle saved) {
@@ -63,7 +67,36 @@ public final class MainActivity extends Activity implements Worker.Listener {
         try (InputStream file = getAssets().open("broker")) {
             address.setText(new java.io.BufferedReader(new java.io.InputStreamReader(file, StandardCharsets.US_ASCII)).readLine());
         } catch (IOException ignored) { /* A broker can always be entered manually. */ }
-        idle(null);
+        idle(conditions.previousExitAdvice());
+        pairingLink(getIntent());
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        pairingLink(intent);
+    }
+
+    // A scanned link can fill the form. It never replaces a membership,
+    // opens a socket, requests approval or starts work.
+    private void pairingLink(Intent intent) {
+        if (worker != null || corrupt || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        String link = intent.getDataString();
+        if (link == null || link.length() > 128) return;
+        var match = java.util.regex.Pattern.compile(
+            "xchplot2://pair/([0-9.]+:[0-9]{1,5})(?:\\?pool=([0-9a-f]{64}))?").matcher(link);
+        if (!match.matches() || validAddress(match.group(1)) == null) {
+            failure = "This link has no valid local pool. Scan the code on your computer again.";
+        } else if (identity != null) {
+            if (!broker.equals(match.group(1)) || (match.group(2) != null && !identity.equals(match.group(2))))
+                failure = "Paired with a different pool. To switch, forget this pool first and reopen the link.";
+        } else {
+            linkedAddress = match.group(1);
+            linkedPool = match.group(2) == null ? "" : match.group(2);
+            address.setText(linkedAddress);
+            failure = linkedPool.isEmpty() ? "Check the broker address on the computer before pairing." :
+                "Check pool " + linkedPool.substring(0, 12) + " on the computer before pairing.";
+        }
+        if (visible) refresh();
     }
 
     @Override protected void onResume() {
@@ -75,6 +108,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
     @Override protected void onPause() {
         visible = false;
         ui.removeCallbacks(tick);
+        if (worker == null) select(Conditions.SMALL, 2, false);
         stop("Stopped when you left the app. Start again when you're ready.");
         super.onPause();
     }
@@ -219,10 +253,11 @@ public final class MainActivity extends Activity implements Worker.Listener {
         poolId = text(body, "", 11, MUTED, false, 15);
 
         choices = row(body, false, 20);
-        text(choices, "CPU ALLOWANCE", 12, MINT, false, 0);
+        text(choices, "WORKER RAM", 12, MINT, false, 0);
         LinearLayout limits = row(choices, true, 8);
-        small = button(limits, "512 MiB", 0, () -> select(Conditions.SMALL));
-        large = button(limits, "3.5 GiB · k28", 9, () -> confirmLarge());
+        small = button(limits, "512 MiB", 0, () -> select(Conditions.SMALL, 2, false));
+        large = button(limits, "3.5 GiB", 7, () -> confirmLarge(false));
+        automatic = button(limits, "Auto k28", 7, () -> confirmLarge(true));
         footnote = text(choices, "", 14, MUTED, false, 8);
 
         text(body, "THIS PHONE", 12, MINT, false, 21);
@@ -233,7 +268,8 @@ public final class MainActivity extends Activity implements Worker.Listener {
             health[i] = text(column, "—", 16, TEXT, true, 0);
             text(column, fields[i], 11, MUTED, false, 4);
         }
-        info = text(body, "", 14, MUTED, false, 15);
+        hardware = text(body, "", 14, MUTED, false, 12);
+        info = text(body, "", 14, MUTED, false, 10);
         info.setLineSpacing(dp(2), 1);
         forget = button(body, "Forget this pool", 17, this::confirmForget);
         style(forget, INK, MUTED);
@@ -248,23 +284,73 @@ public final class MainActivity extends Activity implements Worker.Listener {
         setContentView(root);
     }
 
-    private void select(int value) {
-        budget = value;
-        style(small, budget == Conditions.SMALL ? MINT : SURFACE, budget == Conditions.SMALL ? INK : TEXT);
-        style(large, budget == Conditions.LARGE ? AMBER : SURFACE, budget == Conditions.LARGE ? INK : TEXT);
-        footnote.setText(value == Conditions.SMALL
-            ? "2 CPU threads. Small test members and encoding work. No plot files saved here."
-            : "2 CPU threads. A k28 result can send over 1 GB. Keep the phone cool and plugged in.");
+    private static String team(int threads) {
+        return threads + (threads == 1 ? " CPU thread" : " CPU threads");
+    }
+
+    private static String memory(int mib) {
+        return mib == Conditions.LARGE ? "3.5 GiB" : mib + " MiB";
+    }
+
+    private static String passes(Worker.Plan plan) {
+        return plan.passes == 1 ? "one pass" : plan.passes + " passes to save RAM";
+    }
+
+    private void select(int value, int threads, boolean auto) {
+        approvedMiB = budget = value;
+        approvedThreads = threads;
+        adaptive = auto;
+        for (Button button : new Button[]{small, large, automatic}) {
+            boolean selected = button == (auto ? automatic : value == Conditions.SMALL ? small : large);
+            button.setSelected(selected);
+            style(button, selected ? (button == small ? MINT : AMBER) : SURFACE, selected ? INK : TEXT);
+        }
         if (visible) refresh();
     }
 
-    private void confirmLarge() {
-        if (budget == Conditions.LARGE) return;
-        new AlertDialog.Builder(this).setTitle("Allow a full k28 member?")
-            .setMessage("This phone needs " + conditions.requiredRam(Conditions.LARGE) +
-                " free to start, including 3.5 GiB for one CPU task. Android may stop a memory-heavy app. Each member can use over 1 GB of Wi-Fi. Try 512 MiB first.")
-            .setNegativeButton("Keep 512 MiB", null)
-            .setPositiveButton("Allow this session", (d, w) -> select(Conditions.LARGE)).show();
+    private void confirmLarge(boolean auto) {
+        if (worker != null || identity == null || !visible) return;
+        conditions.read();
+        int threads = conditions.threads(auto);
+        try {
+            Worker.Plan plan = Worker.forecast(broker, threads, auto ? conditions.automaticLimit() : Conditions.LARGE);
+            int cap = auto ? plan.grantMiB : Conditions.LARGE;
+            String allowance = memory(cap) + " for the worker and up to " + team(threads);
+            new AlertDialog.Builder(this).setTitle("Allow a full k28 member?")
+                .setMessage(allowance + ". At strength 2 this uses " + passes(plan) + ". " +
+                    "Start with " + conditions.requiredRam(conditions.startBudget(cap, auto)) +
+                    " free, including room for Android. Each member sends over 1 GB. " +
+                    "Android can stop memory-heavy apps. Try 512 MiB first.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Allow this session", (d, w) -> {
+                    if (visible && worker == null) select(cap, threads, auto);
+                }).show();
+        } catch (IOException ex) {
+            failure = ex.getMessage();
+            refresh();
+        }
+    }
+
+    private int threadLimit() {
+        return Math.min(approvedThreads, conditions.threads(adaptive));
+    }
+
+    private String lendingHold() {
+        if (approvedMiB == Conditions.SMALL) {
+            footnote.setText(team(threadLimit()) + ". Small test members and encoding work. No plot files saved here.");
+        } else {
+            try {
+                int limit = adaptive ? Math.min(approvedMiB, conditions.automaticLimit()) : approvedMiB;
+                Worker.Plan plan = Worker.forecast(broker, threadLimit(), limit);
+                if (plan.minimumMiB > approvedMiB) return "Choose Auto k28 again to review the updated memory requirement.";
+                budget = adaptive ? plan.grantMiB : approvedMiB;
+                footnote.setText(memory(budget) + " cap · " + team(plan.threads) +
+                    ". At k28 strength 2, expect " + passes(plan) + ". Each member sends over 1 GB.");
+            } catch (IOException ex) {
+                return ex.getMessage();
+            }
+        }
+        return conditions.hold(conditions.startBudget(budget, adaptive), true);
     }
 
     private void confirmForget() {
@@ -324,7 +410,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
         main.setEnabled(true);
         style(main, MINT, INK);
         showIdleStatus();
-        select(Conditions.SMALL);
+        select(Conditions.SMALL, 2, false);
         scroll.scrollTo(0, 0);
     }
 
@@ -334,8 +420,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
         else status("GET STARTED", "Join your farm", "Pair with the computer running xchplot2. You decide when this phone works.", MINT);
     }
 
-    private String enteredAddress() {
-        String value = address.getText().toString().trim();
+    private static String validAddress(String value) {
         if (!value.contains(":")) value += ":18444";
         if (!value.matches("([0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}")) return null;
         String[] parts = value.split("[.:]");
@@ -352,7 +437,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
     private void begin(Worker.Mode mode) {
         if (worker != null || !visible) return;
         if (mode == Worker.Mode.PAIR) {
-            broker = enteredAddress();
+            broker = validAddress(address.getText().toString().trim());
             if (broker == null) {
                 address.setError("Enter a private IPv4 address and port, e.g. 192.168.1.20:18444");
                 return;
@@ -366,12 +451,13 @@ public final class MainActivity extends Activity implements Worker.Listener {
             refresh();
             return;
         }
-        if (mode == Worker.Mode.LEND && conditions.hold(budget, true) != null) { refresh(); return; }
+        if (mode == Worker.Mode.LEND && lendingHold() != null) { refresh(); return; }
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(address.getWindowToken(), 0);
         address.clearFocus();
         failure = null;
         activeNetwork = conditions.route;
-        worker = new Worker(this, mode, directory, broker, 2, budget, conditions.available);
+        String expectedPool = broker.equals(linkedAddress) ? linkedPool : "";
+        worker = new Worker(this, mode, directory, broker, expectedPool, threadLimit(), budget, conditions.available);
         expiry = worker.started + SESSION_MS;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         for (View v : new View[]{choices, connect, watch, forget, approval}) v.setVisibility(View.GONE);
@@ -410,6 +496,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
         health[0].setText(conditions.pluggedIn ? "Plugged in" : "Battery");
         health[1].setText(conditions.thermalState());
         health[2].setText(conditions.freeRam());
+        hardware.setText(conditions.hardware());
         String hint = "Use a trusted network. Your farm keys and drives stay on the computer.";
         boolean warn = false;
         if (worker != null) {
@@ -424,7 +511,8 @@ public final class MainActivity extends Activity implements Worker.Listener {
                 String hold = conditions.hold(budget, false);
                 if (hold != null) stop(hold);
                 worker.freeBytes = conditions.available;
-                hint = "2 CPU threads  ·  " + (budget == Conditions.SMALL ? "512 MiB" : "3.5 GiB") +
+                worker.liveThreads = Math.min(worker.threads, threadLimit());
+                hint = team(worker.liveThreads) + " offered · " + memory(worker.budget) +
                     " cap\nLeaving the app or unplugging stops lending.";
             } else if (worker.mode == Worker.Mode.WATCH) {
                 hint = "Pool totals since broker startup. A delivery counts when the controller accepts it. Check the computer for file verification.";
@@ -433,7 +521,9 @@ public final class MainActivity extends Activity implements Worker.Listener {
                 "Finishing the current operation…" : worker.stopReason;
         } else {
             String problem = corrupt ? null : conditions.networkIssue(identity == null ? null : broker);
-            String hold = identity == null ? null : conditions.hold(budget, true);
+            String hold = identity == null ? null : lendingHold();
+            large.setEnabled(conditions.cores > 0);
+            automatic.setEnabled(conditions.cores > 0);
             watch.setEnabled(problem == null);
             watch.setAlpha(problem == null ? 1f : 0.55f);
             main.setEnabled(problem == null && hold == null);
@@ -488,7 +578,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
         route.update(connected, busy);
         if (!connected) status("CONNECTING", "Waiting for the broker", "Keep this screen open while the phone registers.", AMBER);
         else if (busy) status("WORKING", active > 0 ? "Making a member" : "Encoding chunks",
-            budget == Conditions.LARGE && active > 0 ?
+            budget > Conditions.SMALL && active > 0 ?
                 "A full member can take several minutes. Sent totals update after the transfer finishes." :
                 "This phone is helping the plotter. It sends results directly to the computer.", MINT);
         else if (!accepting) status("WAITING", "On hold", "The pool is connected. Work is paused until resources return.", AMBER);

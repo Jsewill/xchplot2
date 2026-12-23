@@ -6,7 +6,7 @@
     <title>xchplot2 · Illustrated field guide</title>
     <meta
       name="description"
-      content="Make a practice plot, fill testnet drives and connect a second computer. Follow the screenshots to check your progress."
+      content="Fill testnet drives, connect another computer and read the dashboard. Try a small plot in your browser without installing anything."
     />
     <meta name="theme-color" content="#0c1224" />
     <link rel="canonical" href="https://jsewill.github.io/xchplot2/guide.html" />
@@ -15,7 +15,7 @@
     <meta property="og:title" content="xchplot2 · Illustrated field guide" />
     <meta
       property="og:description"
-      content="Make a practice plot, fill testnet drives and connect a second computer. Follow the screenshots to check your progress."
+      content="Fill testnet drives, connect another computer and read the dashboard. Try a small plot in your browser without installing anything."
     />
     <meta property="og:url" content="https://jsewill.github.io/xchplot2/guide.html" />
     <meta property="og:image" content="https://jsewill.github.io/xchplot2/assets/social-preview.jpg" />
@@ -30,6 +30,7 @@
     <link rel="stylesheet" href="assets/fonts.css" />
     <link rel="stylesheet" href="assets/base.css" />
     <link rel="stylesheet" href="assets/site.css" />
+    <link rel="stylesheet" href="assets/print.css" media="print" />
     <script src="assets/copy.js" defer></script>
   </head>
   <body id="top">
@@ -53,69 +54,16 @@
     <main id="main">
       <section class="wrap lesson-top">
         <span class="kicker">Switchboard &nbsp; / &nbsp; Illustrated field guide</span>
-        <h1>From one plot to a full farm.</h1>
-        <p>Pick a starting point. Each screenshot opens at full resolution.</p>
-        <nav>
-          <a href="#practice">01 &nbsp; Practice</a><a href="#farm">02 &nbsp; Fill drives</a
-          ><a href="#read">03 &nbsp; Read progress</a><a href="#android">04 &nbsp; Pair Android</a
-          ><a href="#verify">05 &nbsp; Check a delivery</a><a href="#help">06 &nbsp; Lending help</a
-          ><a class="pdf" href="guide.pdf">PDF ↓</a>
+        <h1>Fill your farm.</h1>
+        <p>
+          One computer can do it all. Add another at any time. Just curious?
+          <a href="index.html#try">Try a small plot in this browser</a>.
+        </p>
+        <nav aria-label="In this guide">
+          <a href="#farm">01 &nbsp; Fill drives</a><a href="#read">02 &nbsp; Track progress</a>
+          <a href="#practice">Try it out</a><a href="#android">Connect a phone</a>
+          <a class="pdf" href="guide.pdf">PDF ↓</a>
         </nav>
-      </section>
-      <section class="wrap lesson" id="practice">
-        <div class="teach">
-          <span class="kicker">01 &nbsp; / &nbsp; Offline · Linux</span>
-          <h2>Make a practice plot</h2>
-          <p>
-            <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#binary-archives"
-              >Install xchplot2</a
-            >
-            and put its bin folder on your PATH. In Bash, choose a writable folder outside the farm. Run these
-            steps in one terminal. No GPU, Chia installation or keys required.
-          </p>
-          <h3>Set up a practice folder</h3>
-          <div class="terminal">
-            <pre id="folder"><code>xchplot2 --version
-practice=$(mktemp -d xchplot2-practice.XXXXXX)
-echo &quot;$practice&quot;</code></pre>
-            <button hidden data-id="folder" aria-label="Copy setup">Copy</button>
-          </div>
-          <h3>Write a small test file</h3>
-          <div class="terminal">
-            <pre id="make"><code>xchplot2 bench -k 18 -d cpu --cpu-workers 1 -n 1 \
-  --warmup 0 --keep -o &quot;$practice&quot; --config /dev/null</code></pre>
-            <button hidden data-id="make" aria-label="Copy practice command">Copy</button>
-          </div>
-          <h3>Check the proofs</h3>
-          <div class="terminal">
-            <pre id="verify-command"><code>xchplot2 verify &quot;$practice&quot; --recursive --full \
-  --devices cpu --config /dev/null</code></pre>
-            <button hidden data-id="verify-command" aria-label="Copy proof check">Copy</button>
-          </div>
-        </div>
-        <div>
-          <figure class="shot">
-            <a href="screens/practice.png"
-              ><img
-                loading="lazy"
-                src="screens/practice.png"
-                width="1500"
-                height="600"
-                alt="Bash shows a saved k18 file and the summary of its full proof check."
-            /></a>
-            <figcaption></figcaption>
-          </figure>
-          <h3>Look for “1 verified”</h3>
-          <p>
-            The final line counts files. Systems with multiple CPU nodes may produce more than one. The check
-            samples 100 challenges per file. The mainnet warning is expected. Use this file only for practice.
-          </p>
-          <p>
-            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/first-plot.md#clean-up"
-              >Clean up the practice files ↗</a
-            >
-          </p>
-        </div>
       </section>
       <aside class="warning">
         <div class="wrap">
@@ -125,37 +73,36 @@ echo &quot;$practice&quot;</code></pre>
       </aside>
       <section class="wrap lesson" id="farm">
         <div class="teach">
-          <span class="kicker">02 &nbsp; / &nbsp; Trusted network</span>
-          <h2>Set one job in motion</h2>
+          <span class="kicker">01 &nbsp; / &nbsp; Start here</span>
+          <h2>On the computer with the drives</h2>
           <p>
-            Install xchplot2 on both computers. On a shared network,
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#binary-archives"
+              >Install xchplot2</a
+            >. Replace <code>/mnt/farm</code> with the folder above your mounted test drives. Use your farmer
+            <strong>public</strong> key and the pool contract address of a
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/plot.md#choose-the-right-plot-nft"
+              >v2 Plot NFT</a
+            >, even for self-pooling.
+          </p>
+          <p>
+            A new fill with enough RAM opens a compute pool on your network. On a shared network,
             <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/compute.md#set-enrollment-policy"
               >require approval</a
             >
-            before you start. A new fill with sufficient RAM can start its own pool. Reachable workers can
-            join by default.
-          </p>
-          <h3>Choose the drives</h3>
-          <p>
-            Replace <code>/mnt/farm</code> with the folder above the mounted test drives. Previewing is
-            optional. Check that you want to fill every selected drive.
+            first or add <code>--compute off</code>.
           </p>
           <div class="terminal">
-            <pre id="plan"><code>xchplot2 plan --discover-drives /mnt/farm</code></pre>
-            <button hidden data-id="plan" aria-label="Copy drive preview">Copy</button>
-          </div>
-          <h3>Start a fill</h3>
-          <p>
-            Use your farmer public key and the pool contract address of a
-            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/plot.md#choose-the-right-plot-nft"
-              >v2 Plot NFT</a
-            >. Never enter private keys. This job keeps existing plots.
-          </p>
-          <div class="terminal">
-            <pre id="fill"><code>xchplot2 fill --discover-drives /mnt/farm \
-  -f FARMER_KEY -c POOL_ADDRESS --tui</code></pre>
+            <pre id="fill"><code>xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui</code></pre>
             <button hidden data-id="fill" aria-label="Copy fill command">Copy</button>
           </div>
+          <p>
+            This fills free space and keeps existing plots.
+            <strong>Without child mounts, it fills the folder itself.</strong> To require mounted drives, use
+            <code>--discover-drives /mnt/farm</code> in place of the path.
+          </p>
+          <p class="subtle">
+            Want to preview the drives first? <code>xchplot2 plan /mnt/farm</code> is optional.
+          </p>
         </div>
         <div>
           <figure class="map">
@@ -167,10 +114,10 @@ echo &quot;$practice&quot;</code></pre>
               alt="A desktop, laptop, remote server and experimental phone worker send results to one plotting computer connected to the farm drives."
             />
           </figure>
-          <h3>Join on the second computer</h3>
+          <h3>Optional · Add a worker</h3>
           <p>
-            Run this while the fill is active. Select the correct pool if prompted. The worker needs no plot
-            drives or farming keys.
+            On another computer on your LAN, run this while the fill is active. Choose your pool if prompted.
+            No farming keys needed.
           </p>
           <div class="terminal">
             <pre id="join"><code>xchplot2 compute join</code></pre>
@@ -187,11 +134,11 @@ echo &quot;$practice&quot;</code></pre>
       </section>
       <section class="wrap lesson full" id="read">
         <div class="teach">
-          <span class="kicker">03 &nbsp; / &nbsp; Live test fill</span>
-          <h2>How do I know it's working?</h2>
+          <span class="kicker">02 &nbsp; / &nbsp; Dashboard</span>
+          <h2>Watch plots reach disk.</h2>
           <p>
-            These screenshots follow a bounded k22 fill. An Android emulator supplied all 15 members. The
-            computer published five files. Local generation was disabled for this test.
+            The worker makes individual plots, called members. The computer with the drives combines them into
+            groups.
           </p>
         </div>
         <div class="two">
@@ -231,194 +178,88 @@ echo &quot;$practice&quot;</code></pre>
           >
         </p>
       </section>
-      <section class="wrap lesson" id="android">
+      <section class="wrap lesson" id="practice">
         <div class="teach">
-          <span class="kicker">04 &nbsp; / &nbsp; Android · experimental</span>
-          <h2>Pair your phone</h2>
+          <span class="kicker">Optional &nbsp; / &nbsp; No keys needed</span>
+          <h2>Try one plot.</h2>
           <p>
-            The phone can watch the pool or generate test members. Use the isolated lab with synthetic keys
-            first. It runs separately from a real fill and removes the test files after verification.
+            <a href="index.html#try">Open the browser demo</a> and select
+            <strong>Make a practice plot</strong>. The file stays on your device. Save it if you like, or
+            close the window to discard it.
           </p>
-          <h3>On the computer</h3>
+          <p id="verify">
+            <strong>Your plot matches</strong> means your k18 file matches the desktop sample. This small file
+            can’t be farmed.
+          </p>
+          <h3>How fast is my hardware?</h3>
           <p>
-            Build the APK following
-            <a href="https://github.com/Jsewill/xchplot2/blob/main/contrib/android/README.md"
-              >the Android setup guide</a
-            >. Run the lab with the computer’s own private IPv4 address. On that computer, open
-            <code>http://127.0.0.1:18448/</code>.
+            Run this in a writable folder on the computer you’ll use. It measures full-size k28 plots and
+            removes the test files.
           </p>
           <div class="terminal">
-            <pre id="androidlab"><code>python3 contrib/android/lab.py \
-  --address 192.168.1.20 \
-  --xchplot2 &quot;$(command -v xchplot2)&quot;</code></pre>
-            <button hidden data-id="androidlab" aria-label="Copy lab command">Copy</button>
+            <pre id="bench"><code>xchplot2 bench</code></pre>
+            <button hidden data-id="bench" aria-label="Copy benchmark command">Copy</button>
           </div>
-          <h3>On the phone</h3>
-          <p>
-            Connect to the same trusted network. Scan the computer’s QR code or copy the APK by cable. Plug
-            in, check the address and tap <strong>Pair phone</strong>. Compare both IDs before clicking
-            <strong>Approve</strong>.
-          </p>
           <p class="subtle">
-            These screenshots show an emulator. The address 127.0.0.1 is for loopback. A real phone needs the
-            computer’s LAN address.
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/first-plot.md"
+              >Prefer a quick offline test?</a
+            >
+            Current source builds include <code>xchplot2 practice</code>.
           </p>
         </div>
-        <div class="pair-photo">
-          <figure class="shot">
-            <a href="screens/pair.png"
-              ><img
-                loading="lazy"
-                src="screens/pair.png"
-                width="1080"
-                height="2340"
-                alt="Phone showing the pairing request and pool ID."
-            /></a>
-            <figcaption>Check the request.</figcaption>
-          </figure>
-          <figure class="shot">
-            <a href="screens/confirm.png"
-              ><img
-                loading="lazy"
-                src="screens/confirm.png"
-                width="1080"
-                height="833"
-                alt="Desktop showing the same request ID with approval buttons."
-            /></a>
-            <figcaption>Approve only the matching request.</figcaption>
-          </figure>
-        </div>
+        <figure class="shot">
+          <a href="screens/practice.png"
+            ><img
+              loading="lazy"
+              src="screens/practice.png"
+              alt="The browser reports a match and offers to save practice.gplot."
+          /></a>
+          <figcaption>
+            The small browser test uses one CPU thread. Use the desktop benchmark to measure GPU and drive
+            performance.
+          </figcaption>
+        </figure>
       </section>
-      <section class="wrap lesson full" id="verify">
+      <section class="wrap lesson" id="android">
         <div class="teach">
-          <span class="kicker">05 &nbsp; / &nbsp; Android</span>
-          <h2>See what the phone delivered</h2>
+          <span class="kicker">Optional &nbsp; / &nbsp; Experimental</span>
+          <h2>Connect your phone.</h2>
           <p>
-            Start with three small members. The phone does the generation. The computer assembles the plot in
-            RAM, compares every byte with a CPU reference and samples full proofs.
+            Use the
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#build-from-source"
+              >current desktop source build</a
+            >
+            on a trusted private network. Version 0.17.0 doesn’t have this command yet.
           </p>
-        </div>
-        <div class="three">
-          <figure class="shot">
-            <a href="screens/lend.png"
-              ><img
-                loading="lazy"
-                src="screens/lend.png"
-                width="1080"
-                height="2340"
-                alt="Start lending with 512 MiB on a plugged-in phone."
-            /></a>
-            <figcaption>
-              <b>1 · Start lending</b> at 512 MiB. On the computer, click <strong>Run k18 check</strong>.
-            </figcaption>
-          </figure>
-          <figure class="shot">
-            <a href="screens/delivered.png"
-              ><img
-                loading="lazy"
-                src="screens/delivered.png"
-                width="1080"
-                height="2340"
-                alt="Work delivered status with 3 members sent."
-            /></a>
-            <figcaption>
-              <b>2 · Work delivered</b> means the phone sent results. Keep the app open until verification
-              finishes.
-            </figcaption>
-          </figure>
-          <figure class="shot">
-            <a href="screens/watch.png"
-              ><img
-                loading="lazy"
-                src="screens/watch.png"
-                width="1080"
-                height="2340"
-                alt="A phone in Watch pool mode."
-            /></a>
-            <figcaption>
-              <b>3 · Watch pool</b> after stopping. This shows broker totals, including earlier sessions. It
-              works on battery.
-            </figcaption>
-          </figure>
-        </div>
-        <div class="two result-pair">
-          <figure class="shot">
-            <a href="screens/verified.png"
-              ><img
-                loading="lazy"
-                src="screens/verified.png"
-                width="1080"
-                height="833"
-                alt="k18 file matched the CPU reference and passed proof checks."
-            /></a>
-            <figcaption>The number of proofs varies across samples.</figcaption>
-          </figure>
-          <div>
-            <h3>What counts as a pass?</h3>
-            <p>
-              Wait for <strong>k18 plot verified</strong> on the computer. The test file is removed. Try k22
-              with the same settings.
-            </p>
-            <p>
-              For one full-size member, stop lending, choose a <strong>k28</strong> allowance your phone can
-              handle and start again. This is optional. Expect over 1 GB of traffic. Android can stop
-              memory-heavy jobs.
-            </p>
-            <p>
-              To finish, stop lending and forget the temporary pool. Select <strong>Close lab</strong> on the
-              computer.
-            </p>
+          <div class="terminal">
+            <pre id="phone"><code>xchplot2 phone</code></pre>
+            <button hidden data-id="phone" aria-label="Copy phone command">Copy</button>
           </div>
-        </div>
-      </section>
-      <section id="help" class="wrap lesson help">
-        <div>
-          <figure class="shot">
-            <a href="screens/guard.png"
-              ><img
-                loading="lazy"
-                src="screens/guard.png"
-                width="1080"
-                height="2340"
-                alt="Before you lend screen showing an unplugged charger."
-            /></a>
-            <figcaption>Emulator · On battery. Connect power to start lending.</figcaption>
-          </figure>
-        </div>
-        <div>
-          <span class="kicker">06 &nbsp; / &nbsp; Android · Help</span>
-          <h2>When Start lending is dimmed</h2>
           <p>
-            Read <strong>Before you lend</strong>. Check the cable if <strong>Power</strong> says
-            <strong>Battery</strong>. The phone can lend while charging is paused. Keep the app open on
-            unmetered Wi-Fi and let the phone cool if it asks. An active VPN can prevent pairing. This app
-            needs a direct local connection.
+            On the same Wi-Fi, scan the QR code with your iPhone or Android camera. Tap
+            <strong>Make a practice plot</strong> and keep the tab open. Your phone makes the file. The
+            computer checks the bytes and proofs, then discards it.
           </p>
+          <p id="help">Press <kbd>Ctrl</kbd> + <kbd>C</kbd> on the computer to end the session.</p>
+          <h3>Want to lend CPU time?</h3>
           <p>
-            At 3.5 GiB, our Pixel 7 Pro needed at least <strong>4.5 GiB free</strong>. Check the memory
-            estimate on your own phone. On a busy phone, choose 512 MiB and try k18 or k22 instead.
+            Open the experimental
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/contrib/android/README.md">Android app</a>
+            from the phone page. Match the pairing request on the computer before you approve it. Plug in the
+            phone and tap <strong>Start lending</strong>.
           </p>
-          <h3>A full-size member over Wi-Fi</h3>
-          <p>
-            The Pixel 7 Pro generated one k28 strength-2 member on two CPU threads. Generation, transfer and
-            assembly in RAM took 3 minutes 49.69 seconds. The computer then matched the file against its
-            reference and verified 27 full proofs.
-          </p>
-          <figure class="shot">
-            <a href="screens/pixel-k28.png"
-              ><img
-                loading="lazy"
-                src="screens/pixel-k28.png"
-                width="908"
-                height="521"
-                alt="Desktop showing k28 verified with 1,008.8 MiB received and 27 full proofs."
-            /></a>
-            <figcaption>
-              Pixel 7 Pro · One check with a 3.5 GiB allowance.
-              <a href="screens/pixel-k22.png">See the 512 MiB result ↗</a>
-            </figcaption>
-          </figure>
         </div>
+        <figure class="shot phone-shot">
+          <a href="screens/phone.png"
+            ><img
+              loading="lazy"
+              src="screens/phone.png"
+              width="390"
+              height="664"
+              alt="Phone practice page showing Every byte matches and 30 verified full proofs."
+          /></a>
+          <figcaption>WebKit test. The browser needs no app or farm keys.</figcaption>
+        </figure>
       </section>
     </main>
     <footer>

@@ -5,6 +5,11 @@ can lend CPU time or show live pool activity. Start with the isolated
 test pool. It uses no farm keys or production drives. The app is a
 source build, separate from the desktop releases.
 
+**On iPhone or iPad**, [make a practice plot in Safari](../phone.md).
+An iPhone 12 generated complete k18 and k20 files. Both matched independent
+desktop runs byte for byte and passed full-proof checks. This test runs a
+single CPU worker in the browser. It covers neither k28 nor pool lending.
+
 On Android or iPhone, you can also [check a fill over SSH](../dashboard.md#check-a-fill-from-a-phone).
 For a full job dashboard, use the plotting computer. The Chia farmer and
 harvester still handle farming.
@@ -151,7 +156,9 @@ and finish in one pass with 3,840 MiB, two passes with 3,456 MiB or
 three passes with 3,052 MiB. These allowances exclude transport and
 the operating system. The phone app reserves space for Android before
 offering work. On the Pixel, the 3.5 GiB option needs at least 4.5 GiB
-available to start. Use the smaller checks when memory is tight.
+available to start. **Auto k28** uses the CPU worker's actual replay and
+transfer budgets to choose a memory allowance. It can trade extra passes
+for lower memory use. Use the smaller checks when memory is tight.
 [Android 17 introduced per-app memory limits on Pixels](https://developer.android.com/blog/posts/preparing-your-app-for-broader-memory-limits).
 On devices that enforce them, [check the limits](https://developer.android.com/about/versions/17/behavior-changes-all#mem-limit-test)
 for both visible and non-visible processes. Measure the whole worker,
@@ -212,7 +219,8 @@ permission prompts, power monitoring and task cancellation in the app.
   [thermal headroom](https://developer.android.com/reference/android/os/PowerManager#getThermalHeadroom(int)),
   [LAN permissions](https://developer.android.com/privacy-and-security/local-network-permission)
   and [background service limits](https://developer.android.com/develop/background-work/services/fgs/timeout).
-- **iPhone and iPad.** Start with the same web interface. Qualify native
+- **iPhone and iPad.** The [browser lab](../../contrib/browser/README.md)
+  runs a foreground WebAssembly worker. Qualify native
   CPU work on physical devices before considering GPU work.
   [Continued processing](https://developer.apple.com/documentation/backgroundtasks/performing-long-running-tasks-on-ios-and-ipados/)
   supports user-started jobs that can expire or be canceled. Plan for

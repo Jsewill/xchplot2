@@ -35,6 +35,10 @@
 #include "group_commands.hpp"
 #include "host/NumaTopology.hpp"  // available_numa_nodes() — one `devices` row per CPU node
 #include "host/Cancel.hpp"
+#ifdef XCHPLOT2_PHONE
+#include "host/HostMemory.hpp"
+extern "C" int xchplot2_practice_command(int, char* const*, bool, bool (*)(), uint64_t (*)(char const*));
+#endif
 #include "host/ConfigFile.hpp"
 #include "host/Random.hpp"
 #include "host/Json.hpp"
@@ -237,6 +241,8 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "  " << prog << " pause|drain|resume|retire [DIR|--manifest FILE] [--destination DIR]...\n"
         << "  " << prog << " grow FILE [--max-members N] [OPTIONS]\n"
         << "  " << prog << " compute COMMAND [OPTIONS]\n"
+        << "  " << prog << " practice [--keep FILE.gplot]\n"
+        << "  " << prog << " phone [--address IP] [--port PORT] [--broker IP:PORT] [--apk FILE]\n"
         << "    Farming-layout preview, capacity-driven plotting, group growth and shared compute.\n"
         << "    A new ordinary fill needs supplied or discovered destinations, or a saved plan.\n"
         << "    Use COMMAND --help for its options. Previews write only requested plan or profile exports.\n"
@@ -1643,6 +1649,28 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     pos2gpu::plot_runtime_options() = {};
     pos2gpu::plot_runtime_options().program = argv[0];
     pos2gpu::install_cancel_signal_handlers();
+#ifdef XCHPLOT2_PHONE
+    // A temporary phone check must never inherit a real farm's destinations,
+    // credentials or default compute pool from the plotter's configuration.
+    if (argc > 1 && (std::string_view(argv[1]) == "phone" || std::string_view(argv[1]) == "practice")) {
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        constexpr bool groups = true;
+#else
+        constexpr bool groups = false;
+#endif
+        return xchplot2_practice_command(argc - 1, argv + 1, groups, [] { return pos2gpu::cancel_requested(); },
+            [](char const* folder) -> uint64_t {
+                try {
+                    if (folder) {
+                        std::string_view const path(folder);
+                        return std::filesystem::space(std::u8string(path.begin(), path.end())).available;
+                    }
+                    auto const bound = group_grow::profile_detail::memory_bound();
+                    return bound.observed ? bound.available : 0;
+                } catch (...) { return 0; }
+            });
+    }
+#endif
     // Direct help must remain available when a saved config needs repair.
     // Inspect only the first option here; command parsers handle later options
     // without mistaking their values or literal filenames for help requests.
@@ -3539,7 +3567,7 @@ _xchplot2() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subcmds="doctor plan plot fill status pause drain resume retire grow compute batch bench test devices verify parity-check completions"
+    local subcmds="doctor plan plot fill status pause drain resume retire grow compute practice phone batch bench test devices verify parity-check completions"
     local tiers=")" << group_grow::streaming_tier_names << R"("
     case "${COMP_WORDS[1]}" in
         plot|batch|plan|fill|grow) tiers+=" pool" ;;
@@ -3631,6 +3659,22 @@ _xchplot2() {
         COMPREPLY=( $(compgen -W "${subcmds} --version -V --help -h" -- "$cur") )
         return 0
     fi
+    if [[ "${COMP_WORDS[1]}" == practice ]]; then
+        if [[ "$prev" == --keep ]]; then
+            while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
+        else
+            COMPREPLY=( $(compgen -W "--keep --help" -- "$cur") )
+        fi
+        return 0
+    fi
+    if [[ "${COMP_WORDS[1]}" == phone ]]; then
+        if [[ "$prev" == --apk ]]; then
+            while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
+        else
+            COMPREPLY=( $(compgen -W "--address --port --broker --apk --help" -- "$cur") )
+        fi
+        return 0
+    fi
     if [[ "${COMP_WORDS[1]}" == doctor ]]; then
         if [[ "$cur" == -* ]]; then
             COMPREPLY=( $(compgen -W "--replot --no-replot --live --no-live --inspect --no-inspect --compute-directory -c --pool-contract-address --chia-root --chia-executable --json --no-json --config -h --help --help-all -q --quiet --no-quiet -v --verbose --no-verbose" -- "$cur") )
@@ -3671,7 +3715,7 @@ _xchplot2() {
         compute) [[ "${words[3]}" == join ]] && tiers+=" pool" ;;
     esac
     local positional='*:: :->args'
-    subcmds=(doctor:"Check the plotting setup" plan:"Preview farming layout" fill:"Fill destination drives" status:"Inspect farm progress" pause:"Pause at a safe checkpoint" drain:"Finish started files, then stop" resume:"Continue paused or drained work" retire:"Detach destinations, keep plots" grow:"Extend an existing group" compute:"Share compute" batch:"Run a manifest of plots" plot:"Single-plot farmable mode" bench:"Measure plotting throughput" test:"Single test plot" devices:"List available GPU/CPU" verify:"Verify a plot file" parity-check:"Run parity tests" completions:"Emit shell completion script")
+    subcmds=(practice:"Make and check a test plot offline" phone:"Connect a phone" doctor:"Check the plotting setup" plan:"Preview farming layout" fill:"Fill destination drives" status:"Inspect farm progress" pause:"Pause at a safe checkpoint" drain:"Finish started files, then stop" resume:"Continue paused or drained work" retire:"Detach destinations, keep plots" grow:"Extend an existing group" compute:"Share compute" batch:"Run a manifest of plots" plot:"Single-plot farmable mode" bench:"Measure plotting throughput" test:"Single test plot" devices:"List available GPU/CPU" verify:"Verify a plot file" parity-check:"Run parity tests" completions:"Emit shell completion script")
     if (( CURRENT == 2 )); then
         _arguments '-V[Print version and source revision]' '--version[Print version and source revision]' \
             '-h[Show help]' '--help[Show help]' '1:subcommand:->command'
@@ -3688,6 +3732,15 @@ _xchplot2() {
     fi
     if [[ "${words[2]}" == compute && "${words[3]}" == service && $CURRENT -eq 4 ]]; then
         _values 'service command' install start stop restart status remove print
+        return
+    fi
+    if [[ "${words[2]}" == practice ]]; then
+        _arguments '--keep[Save the practice plot]:new .gplot file:_files' '--help[Show help]'
+        return
+    fi
+    if [[ "${words[2]}" == phone ]]; then
+        _arguments '--address[Private address]:address:' '--port[Page port]:port:' \
+            '--broker[Existing Android pool]:address:' '--apk[Test APK]:file:_files' '--help[Show help]'
         return
     fi
     if [[ "${words[2]}" == doctor ]]; then
@@ -3965,6 +4018,13 @@ complete -c xchplot2 -n '__fish_use_subcommand' -a 'resume' -d 'Continue paused 
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'retire' -d 'Detach destinations, keep plots'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'grow' -d 'Extend an existing group'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'compute' -d 'Share compute'
+complete -c xchplot2 -n '__fish_use_subcommand' -a 'practice' -d 'Make and check a test plot offline'
+complete -c xchplot2 -n '__fish_seen_subcommand_from practice' -l keep -r -d 'Save the practice plot'
+complete -c xchplot2 -n '__fish_use_subcommand' -a 'phone' -d 'Scan to try a practice plot or pair Android'
+complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l address -x -d 'Private address'
+complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l port -x -d 'Page port'
+complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l broker -x -d 'Existing Android pool'
+complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l apk -r -d 'Test APK'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and not __fish_seen_subcommand_from create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker' -a 'create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute -r -d 'Shared compute auto or off'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute-directory -r -d 'Saved compute setup directory'
@@ -4189,36 +4249,36 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -s c -l pool-contra
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'devices'       -d 'List available GPU/CPU'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'parity-check'  -d 'Run parity tests'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'completions'   -d 'Emit shell completion script'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l tier      -x -a ')" << group_grow::streaming_tier_names << R"('  -d 'Streaming tier'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l tier      -x -a ')" << group_grow::streaming_tier_names << R"('  -d 'Streaming tier'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch plan fill grow join' -l tier -x -a pool -d 'Grouped GPU pool'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s d -l devices -x -a 'all gpu cpu 0 1 2 3' -d 'Device selector'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l manifest  -r -d 'Saved job'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l manifest  -r -d 'Saved job'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui -d 'Open the terminal dashboard'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l no-tui -d 'Use ordinary output'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l progress  -d 'Force aggregate progress line on'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l no-progress -d 'Force aggregate progress line off'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l progress  -d 'Force aggregate progress line on'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l no-progress -d 'Force aggregate progress line off'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -s v -l verbose -d 'Verbose'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -l no-verbose -d 'Concise output'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -s q -l quiet -d 'Quiet — suppress info-level output'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -l no-quiet -d 'Show informational output'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l cpu-workers -x -a 'auto max off' -d 'CPU workers per node'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l cpu       -d 'Add CPU worker'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l shard-plot     -d 'Single-plot multi-GPU (experimental)'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pipeline-plot  -d 'Pipeline-parallel multi-stage'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s o -l out  -r -d 'Output dir'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s k -l k -x -d 'Plot size'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s s -l strength -x -d 'Strength'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s f -l farmer-pk -x -d 'Farmer public key'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s p -l pool-pk -x -d 'OG pool public key for legacy tests only'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s c -l pool-contract-address -x -d 'v2 Plot NFT pool contract address'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s i -l plot-index -x -d 'Plot index'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l cpu-workers -x -a 'auto max off' -d 'CPU workers per node'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l cpu       -d 'Add CPU worker'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l shard-plot     -d 'Single-plot multi-GPU (experimental)'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pipeline-plot  -d 'Pipeline-parallel multi-stage'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s o -l out  -r -d 'Output dir'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s k -l k -x -d 'Plot size'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s s -l strength -x -d 'Strength'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s f -l farmer-pk -x -d 'Farmer public key'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s p -l pool-pk -x -d 'OG pool public key for legacy tests only'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s c -l pool-contract-address -x -d 'v2 Plot NFT pool contract address'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s i -l plot-index -x -d 'Plot index'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot' -l collection-set -x -d 'Coordinate files across plot runs'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s g -l collection -x -d 'Collection number'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s S -l seed -x -d 'Seed'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -s n -l num -x -d 'Plot count'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pool-ph -x -d 'v2 Plot NFT contract puzzle hash'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s g -l collection -x -d 'Collection number'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s S -l seed -x -d 'Seed'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s n -l num -x -d 'Plot count'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pool-ph -x -d 'v2 Plot NFT contract puzzle hash'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l raw -d 'Temporary raw group member'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-raw -d 'Write a group file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -s G -l gpu-all -d 'Run the GPU test pipeline'
@@ -4226,15 +4286,15 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-gpu-all -d 'Run
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -s P -l profile -d 'Print GPU phase timings'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-profile -d 'Disable GPU phase timings'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -s r -l resume -d 'Resume a saved job'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l skip-existing -d 'Skip completed plots'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l continue-on-error -d 'Continue after plot errors'
-complete -c xchplot2 -l config -r -d 'Configuration file'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l skip-existing -d 'Skip completed plots'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l continue-on-error -d 'Continue after plot errors'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from phone practice' -l config -r -d 'Configuration file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s M -l max-host-ram -x -d 'Host RAM budget'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s t -l temp-dir -r -d 'Spill directory'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l no-auto-spill -d 'Refuse automatic spill'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l strategy -x -a 'auto work-queue pipeline shard' -d 'Batch strategy'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pipeline-depth -x -d 'Pipeline depth'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor' -l pipeline-stage-tiers -x -d 'Pipeline stage tiers'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l no-auto-spill -d 'Refuse automatic spill'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l strategy -x -a 'auto work-queue pipeline shard' -d 'Batch strategy'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pipeline-depth -x -d 'Pipeline depth'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pipeline-stage-tiers -x -d 'Pipeline stage tiers'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l warmup -x -d 'Warmup plots per worker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l keep -d 'Retain benchmark plots'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l compute-only -d 'Add RAM-backed pass'

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0c1224">
+  <title>Plot on this phone · xchplot2</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <svg viewBox="0 0 100 100" width="35" height="35" aria-hidden="true">
+      <g fill="none" stroke-width="16" stroke-linecap="round">
+        <path d="M12 18h10l18 20M60 62l18 20h10" stroke="#ff663c"/>
+        <path d="M12 82h10l56-64h10" stroke="#5cebd3"/>
+      </g>
+      <circle cx="50" cy="50" r="11" fill="#0c1224" stroke="#f9f5e9" stroke-width="5"/>
+    </svg>
+    <strong>xchplot<span>2</span></strong>
+    <small>Switchboard</small>
+  </header>
+  <h1>Plot on this phone<span>.</span></h1>
+  <p>Try one small file. Your phone makes it in memory and your computer checks it over Wi-Fi.</p>
+  <section aria-label="Plot test">
+    <details id="options">
+    <summary id="choice">Quick check · k18</summary>
+    <fieldset id="sizes" disabled>
+      <legend>Plot size <small>Strength 2</small></legend>
+      <label><input type="radio" name="k" value="18" checked><b>k18</b><small>Quick</small></label>
+      <label><input type="radio" name="k" value="20"><b>k20</b><small>Medium</small></label>
+      <label><input type="radio" name="k" value="22"><b>k22</b><small>Longer</small></label>
+    </fieldset>
+    </details>
+    <div class="route" aria-hidden="true">
+      <span>Phone</span><i></i><span id="size">Wi-Fi</span><i></i><span>Computer</span>
+    </div>
+    <button id="start" disabled>Make a practice plot</button>
+    <button id="stop" hidden>Stop test</button>
+    <div id="progress" hidden><span id="stage"></span><time id="clock"></time></div>
+    <p id="message" role="status">Connecting to the computer…</p>
+    <div id="result" hidden>
+      <h2>Every byte matches</h2>
+      <p id="summary"></p>
+      <dl>
+        <dt>Phone CPU</dt><dd id="plot-time"></dd>
+        <dt>Upload and proof check</dt><dd id="check-time"></dd>
+      </dl>
+      <details><summary>File details</summary><p id="file-size"></p><code id="digest"></code></details>
+    </div>
+  </section>
+  <aside id="pool" hidden>
+    <h2>Lend this phone’s CPU</h2>
+    <p id="pairing"></p>
+    <a id="pair">Open the Android app</a>
+    <details id="install" hidden>
+      <summary>Need the app?</summary>
+      <p>Only install a test build you trust. Check the SHA-256 on your computer first.</p>
+      <a href="xchplot2-android.apk" download>Download Android test app</a>
+    </details>
+    <p><small id="broker"></small></p>
+  </aside>
+  <footer>No installation or keys needed for practice. Test files are discarded and cannot be farmed. <a href="licenses.txt">Licenses</a></footer>
+</main>
+</body>
+</html>

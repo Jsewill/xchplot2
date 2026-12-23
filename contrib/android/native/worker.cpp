@@ -5,12 +5,14 @@
 #include "host/ComputeWorker.hpp"
 
 #include <jni.h>
+#include <sched.h>
 #include <sys/auxv.h>
 #ifdef __aarch64__
 #include <asm/hwcap.h>
 #else
 #include <cpuid.h>
 #endif
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -55,7 +57,7 @@ struct Session
     }
 };
 
-void check_cpu()
+unsigned usable_cpus()
 {
 #ifdef __aarch64__
     if (!(getauxval(AT_HWCAP) & HWCAP_AES))
@@ -64,7 +66,27 @@ void check_cpu()
     constexpr unsigned required = bit_AES | bit_SSE4_1 | bit_SSSE3;
     if (!__get_cpuid(1, &a, &b, &c, &d) || (c & required) != required)
 #endif
-        throw std::runtime_error("This CPU lacks the instructions needed for plotting. You can still watch the pool.");
+        return 0;
+    cpu_set_t mask;
+    if (!sched_getaffinity(0, sizeof(mask), &mask)) return CPU_COUNT(&mask);
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+// The forecast and actual service must reserve identical channel, transport,
+// and scheduler memory. This phone only lends to its one approved broker.
+WorkerConfig phone_config(pool::Endpoint broker, jint threads, jint budgetMiB)
+{
+    if (threads < 1 || threads > 4 || budgetMiB < 0 || budgetMiB > 4096)
+        throw std::invalid_argument("Invalid phone resource allowance.");
+    WorkerConfig config;
+    config.broker = std::move(broker);
+    config.capacity = {uint32_t(threads), 1, uint64_t(budgetMiB) << 20, 0};
+    config.max_batch_members = 1;
+    config.max_brokers = 1;
+    config.broker_refresh_parallelism = 1;
+    config.max_task_bytes = 4ULL << 20;
+    config.task_timeout_ms = 15 * 60 * 1000;
+    return config;
 }
 
 pool::PoolIdentity enrolled(std::string const& directory)
@@ -92,6 +114,28 @@ std::string worker_label(pool::PoolIdentity const& member)
 }
 } // namespace
 
+extern "C" JNIEXPORT jint JNICALL
+Java_org_xchplot2_switchboard_Worker_usableCpus(JNIEnv*, jclass)
+{
+    return jint(usable_cpus());
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_org_xchplot2_switchboard_Worker_forecast(JNIEnv* env, jclass, jstring address, jint threads, jint budgetMiB)
+try
+{
+    auto config = phone_config(pool::parse_endpoint(text(env, address)), threads, budgetMiB);
+    auto const plan = worker_cpu_plan(config, 28, 2);
+    auto const mib = [](uint64_t bytes) { return jint((bytes + (1u << 20) - 1) >> 20); };
+    auto type = env->FindClass("org/xchplot2/switchboard/Worker$Plan");
+    if (!type) return nullptr;
+    auto ctor = env->GetMethodID(type, "<init>", "(IIII)V");
+    if (!ctor) return nullptr;
+    return env->NewObject(type, ctor, mib(plan.minimum_bytes), mib(plan.host_bytes),
+        jint(plan.threads), jint(plan.passes));
+}
+catch (std::exception const& e) { fail(env, e); return nullptr; }
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_xchplot2_switchboard_Worker_saved(JNIEnv* env, jclass, jstring directory)
 try
@@ -103,7 +147,8 @@ try
 catch (std::exception const& e) { fail(env, e); return nullptr; }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_xchplot2_switchboard_Worker_pair(JNIEnv* env, jobject instance, jstring path, jstring endpointText)
+Java_org_xchplot2_switchboard_Worker_pair(JNIEnv* env, jobject instance, jstring path,
+                                         jstring endpointText, jstring expectedPool)
 try
 {
     Session session{env, instance};
@@ -115,7 +160,7 @@ try
     defaults.broker = text(env, endpointText);
     auto broker = pool::parse_endpoint(defaults.broker);
     if (!pool::numeric_host(broker.host)) throw std::runtime_error("Enter a LAN address and broker port.");
-    auto channel = pool::Channel::connect_pairing(broker, {}, Clock::now() + 5s);
+    auto channel = pool::Channel::connect_pairing(broker, text(env, expectedPool), Clock::now() + 5s);
     pool::Enrollment enrollment{broker, "Android", "worker", Clock::now() + 5min};
     enrollment.cancelled = [&] { return !session.headroom(); };
     auto notify = env->GetMethodID(session.type, "approval", "(Ljava/lang/String;Ljava/lang/String;ZJ)V");
@@ -157,34 +202,32 @@ Java_org_xchplot2_switchboard_Worker_lend(JNIEnv* env, jobject instance, jstring
                                           jint threads, jint budgetMiB)
 try
 {
-    check_cpu();
+    auto const cores = usable_cpus();
+    if (!cores) throw std::runtime_error("This CPU can watch the pool but cannot plot.");
+    threads = std::min(threads, jint(cores));
     Session session{env, instance};
     auto member = enrolled(text(env, directory));
-    if (threads < 1 || threads > 2 || (budgetMiB != 512 && budgetMiB != 3584))
-        throw std::invalid_argument("Invalid phone resource allowance.");
+    auto config = phone_config(endpoint(member), threads, budgetMiB);
+    config.tls = member.tls;
+    if (budgetMiB != 512 && worker_cpu_plan(config, 28, 2).minimum_bytes > config.capacity.host_bytes)
+        throw std::runtime_error("The phone no longer has enough memory for k28. Choose 512 MiB.");
     std::atomic<uint64_t> headroom{session.headroom()};
     if (headroom < (uint64_t(budgetMiB) << 20))
         throw std::runtime_error("Free some memory on this phone and try again.");
-    WorkerConfig config;
     config.host_label = worker_label(member);
-    config.broker = endpoint(member);
     config.server_name = member.server_name;
-    config.tls = member.tls;
     auto local = pool::local_address(config.broker, Clock::now() + 3s);
     if (local.empty()) throw std::runtime_error("No route to the broker. Check Wi-Fi.");
     // Bind the return path to just this interface. The controller initiates
     // bulk transfers. Its TLS identity must be a member of the selected pool.
     config.listen = {local, 18445, member.server_name};
-    config.capacity = {uint32_t(threads), 1, uint64_t(budgetMiB) << 20, 0};
-    config.max_batch_members = 1;
-    config.max_brokers = 1;
-    config.broker_refresh_parallelism = 1;
-    config.max_task_bytes = 4ULL << 20;
-    config.task_timeout_ms = 15 * 60 * 1000;
-    config.available_resources = [&, threads](uint32_t)
+    auto limit = env->GetMethodID(session.type, "cpuLimit", "()I");
+    if (!limit) return;
+    std::atomic<unsigned> cpu{unsigned(threads)};
+    config.available_resources = [&](uint32_t)
     {
         auto bytes = headroom.load();
-        return pool::Resources{bytes ? uint32_t(threads) : 0u, 1, bytes, 0};
+        return pool::Resources{bytes ? cpu.load() : 0u, 1, bytes, 0};
     };
     WorkerService worker(std::move(config));
     auto progress = env->GetMethodID(session.type, "progress", "(ZZJJJJJJ)V");
@@ -193,6 +236,9 @@ try
     auto lastContact = Clock::now();
     while (auto bytes = session.headroom())
     {
+        auto const count = env->CallIntMethod(instance, limit);
+        if (env->ExceptionCheck() || count < 1) break;
+        cpu.store(unsigned(std::min(threads, count)));
         headroom.store(bytes);
         auto const status = worker.status();
         if (status.healthy_brokers) lastContact = Clock::now();

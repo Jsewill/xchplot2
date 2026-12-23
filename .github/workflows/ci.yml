@@ -63,6 +63,7 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'keygen-rs/Cargo.{toml,lock}'
               - 'keygen-rs/src/**'
+              - 'tools/phone/**'
             host:
               - '.github/workflows/ci.yml'
               - 'CMakeLists.txt'
@@ -164,9 +165,9 @@ jobs:
       - name: cargo fmt --check
         run: cargo fmt --all --check
       - name: cargo clippy (warnings advisory)
-        run: cargo clippy --all-targets --locked -- -W clippy::all
+        run: cargo clippy --all-targets --all-features --locked -- -W clippy::all
       - name: cargo test
-        run: cargo test --all-targets --locked
+        run: cargo test --all-targets --all-features --locked
 
   host-tests:
     name: C++ host tests (${{ matrix.mode }})

@@ -22,28 +22,44 @@ final class Worker implements Runnable {
         void onFinish(Worker worker, String error);
     }
 
+    static final class Plan {
+        final int minimumMiB, grantMiB, threads, passes;
+
+        Plan(int minimumMiB, int grantMiB, int threads, int passes) {
+            this.minimumMiB = minimumMiB;
+            this.grantMiB = grantMiB;
+            this.threads = threads;
+            this.passes = passes;
+        }
+    }
+
+    static native int usableCpus();
+    static native Plan forecast(String address, int threads, int budgetMiB) throws IOException;
     static native String saved(String directory) throws IOException;
-    private native void pair(String directory, String address) throws IOException;
+    private native void pair(String directory, String address, String expectedPool) throws IOException;
     private native void watch(String directory) throws IOException;
     private native void lend(String directory, int threads, int budgetMiB) throws IOException;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Listener listener;
-    private final String directory, address;
-    private final int threads, budget;
+    private final String directory, address, expectedPool;
+    final int threads, budget;
+    volatile int liveThreads;
     final Mode mode;
     final long started = SystemClock.elapsedRealtime();
     volatile long freeBytes;
     volatile String stopReason;
 
-    Worker(Listener listener, Mode mode, String directory, String address,
+    Worker(Listener listener, Mode mode, String directory, String address, String expectedPool,
            int threads, int budget, long freeBytes) {
         this.listener = listener;
         this.mode = mode;
         this.directory = directory;
         this.address = address;
+        this.expectedPool = expectedPool;
         this.threads = threads;
         this.budget = budget;
+        this.liveThreads = threads;
         this.freeBytes = freeBytes;
     }
 
@@ -52,7 +68,7 @@ final class Worker implements Runnable {
         try {
             if (stopReason == null) {
                 switch (mode) {
-                    case PAIR: pair(directory, address); break;
+                    case PAIR: pair(directory, address, expectedPool); break;
                     case LEND: lend(directory, threads, budget); break;
                     case WATCH: watch(directory); break;
                 }
@@ -64,6 +80,8 @@ final class Worker implements Runnable {
     }
 
     // The following callbacks are invoked by native/worker.cpp.
+    private int cpuLimit() { return liveThreads; }
+
     private long headroom() {
         if (stopReason != null) return 0;
         return mode == Mode.LEND ? freeBytes : 1;

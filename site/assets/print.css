@@ -1,0 +1,105 @@
+@page {
+  size: A4;
+  margin: 11mm;
+}
+html.switchboard {
+  --ink: #111b32;
+  --sub: #263956;
+  --ground: #fff;
+  --mat: #f1f4fa;
+  --action: #006c6a;
+  --accent: #902c12;
+  --line: #becce0;
+  print-color-adjust: exact;
+}
+header .navlinks,
+footer,
+.lesson-top nav,
+.lesson-top p,
+.terminal button,
+.skip {
+  display: none;
+}
+.wrap {
+  width: 100%;
+}
+header nav {
+  min-height: 38px;
+}
+.brand {
+  font-size: 22px;
+}
+.lesson-top,
+.lesson,
+.lesson.full {
+  padding-block: 6px;
+}
+.lesson-top h1,
+.lesson h2 {
+  font-size: 27px;
+  margin: 5px 0 8px;
+}
+.lesson h3 {
+  font-size: 18px;
+  margin-block: 15px 6px;
+}
+.lesson-top .kicker,
+.kicker {
+  font-size: 11px;
+}
+.lesson p,
+.lesson .subtle,
+.lesson.full p,
+.shot figcaption,
+.warning .wrap {
+  font-size: 14px;
+  line-height: 1.32;
+  margin: 4px 0 8px;
+  max-width: none;
+}
+.warning .wrap {
+  padding-block: 7px;
+  display: block;
+}
+.warning strong {
+  margin-right: 0.5em;
+}
+.lesson pre,
+.lesson code,
+.lesson kbd {
+  font-size: 12px;
+  overflow: visible;
+}
+.lesson .terminal {
+  padding: 6px 9px;
+  margin: 6px 0 10px;
+}
+.lesson:not(.full),
+.two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+#farm {
+  align-items: start;
+}
+#farm .map {
+  max-width: 290px;
+  margin-inline: auto;
+}
+#practice {
+  break-before: page;
+  padding-bottom: 28px;
+}
+#android {
+  padding-top: 28px;
+}
+.phone-shot {
+  width: 265px;
+}
+.shot figcaption {
+  font-size: 13px;
+}
+.shot img {
+  border-radius: 8px;
+}

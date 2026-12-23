@@ -30,8 +30,10 @@
     <link rel="stylesheet" href="assets/fonts.css" />
     <link rel="stylesheet" href="assets/base.css" />
     <link rel="stylesheet" href="assets/site.css" />
+    <link rel="stylesheet" href="assets/practice.css" />
     <script src="assets/copy.js" defer></script>
     <script src="assets/site.js" defer></script>
+    <script src="assets/practice.js" defer></script>
   </head>
   <body id="top">
     <a class="skip" href="#main">Skip to content</a>
@@ -61,9 +63,11 @@
             accounting for network speed and busy disks.
           </p>
           <div class="cta">
-            <a class="primary" href="guide.html">See the guide <span aria-hidden="true">↗</span></a
-            ><a href="#how">Try the scheduler <span aria-hidden="true">↓</span></a>
+            <a class="primary" data-try href="guide.html#practice"
+              >Try it now <span aria-hidden="true">▶</span></a
+            ><a href="guide.html#farm">Fill a farm <span aria-hidden="true">↗</span></a>
           </div>
+          <small class="demo-note">One small plot in this browser. No install, keys or upload.</small>
         </div>
         <figure class="diagram">
           <img
@@ -76,7 +80,7 @@
           <figcaption>
             <div><b class="status-dot"></b>Android CPU worker · experimental</div>
             <a class="phone-switch" href="guide.html#android"
-              >Try your phone <span aria-hidden="true">↗</span></a
+              >Connect a phone <span aria-hidden="true">↗</span></a
             >
           </figcaption>
         </figure>
@@ -197,12 +201,12 @@
               >, even for self-pooling. Never enter a private key.
             </p>
             <div class="terminal">
-              <pre id="fill"><code>xchplot2 fill --discover-drives /mnt/farm \
-  -f FARMER_KEY -c POOL_ADDRESS --tui</code></pre>
+              <pre id="fill"><code>xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui</code></pre>
               <button hidden data-id="fill" aria-label="Copy fill command">Copy</button>
             </div>
             <p class="tip">
-              This keeps existing plots and fills eligible drives mounted at or below the path. Use
+              This keeps existing plots. If no drives are mounted beneath the folder, it fills the folder
+              itself. Use
               <code>--compute off</code> if you want local plotting only.
             </p>
             <details>
@@ -212,7 +216,7 @@
                 the exact path can also qualify.
               </p>
               <div class="terminal">
-                <pre id="preview"><code>xchplot2 plan --discover-drives /mnt/farm</code></pre>
+                <pre id="preview"><code>xchplot2 plan /mnt/farm</code></pre>
                 <button hidden data-id="preview" aria-label="Copy preview command">Copy</button>
               </div>
             </details>
@@ -283,14 +287,58 @@
         </article>
         <div class="endnote">
           <div>
-            <h3>Prefer to start small?</h3>
-            <p>
-              Make and verify one practice file with a CPU. No Chia installation or plotting keys required.
-            </p>
+            <h3>How fast is your machine?</h3>
+            <p>Run <code>xchplot2 bench</code> locally to measure full-size plots without farming keys.</p>
           </div>
-          <a class="outline" href="guide.html#practice">See the steps <span aria-hidden="true">↓</span></a>
+          <a
+            class="outline"
+            href="https://github.com/Jsewill/xchplot2/blob/main/guides/verify-and-bench.md#benchmark-a-device"
+            >Benchmark guide <span aria-hidden="true">↗</span></a
+          >
         </div>
       </section>
+      <dialog id="try" aria-labelledby="try-title" aria-describedby="try-info">
+        <div class="try-head">
+          <span class="kicker">Practice &nbsp; / &nbsp; k18 · CPU</span>
+          <button id="try-close" aria-label="Close and stop the practice plot" autofocus>×</button>
+        </div>
+        <h2 id="try-title" aria-live="polite">Make your first plot.</h2>
+        <p id="try-info">
+          Your browser makes a small plot from test data and checks it against a known desktop result. Nothing
+          leaves this device.
+        </p>
+        <ol id="try-steps" aria-label="Plotting progress">
+          <li>Generate</li>
+          <li>Encode</li>
+          <li>Check file</li>
+        </ol>
+        <div id="try-result" hidden>
+          <div class="try-file">
+            <div><b>practice.gplot</b><small id="try-size"></small></div>
+            <a id="try-save" download="practice.gplot">Save file ↓</a>
+          </div>
+          <details>
+            <summary>How was it checked?</summary>
+            <p>
+              We verified a desktop CPU plot with <code>xchplot2 verify --full</code>. Your browser made the
+              same plot from the same inputs and matched its SHA-256 digest.
+            </p>
+            <code id="try-digest"></code>
+          </details>
+        </div>
+        <div class="try-actions">
+          <button id="try-run" class="primary">Make a practice plot</button>
+          <a id="try-next" href="guide.html#farm" hidden>Fill a farm ↗</a>
+        </div>
+        <div class="try-tip">
+          <p>
+            This sample can’t be farmed. For full-size k28 speed on your computer,
+            <a href="https://github.com/Jsewill/xchplot2/releases/latest">install xchplot2</a> and run
+            <code>xchplot2 bench</code>.
+          </p>
+          <a href="plotter/licenses.txt">Licenses</a>
+        </div>
+      </dialog>
     </main>
     <footer>
       <div class="wrap">

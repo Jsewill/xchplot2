@@ -473,6 +473,15 @@ void validate_worker_config(WorkerConfig const&);
 uint64_t worker_service_baseline_bytes(WorkerConfig const&);
 uint64_t minimum_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t transport_bytes);
 uint64_t worker_cpu_task_bytes(uint8_t k, uint8_t strength, uint64_t members, uint64_t transport_bytes, unsigned threads = 0);
+// Preview one CPU member on an otherwise idle worker. Both RAM figures
+// include the service and transport. A caller can offer less than the
+// minimum to find out how much memory it would need to start.
+struct WorkerCpuPlan
+{
+    uint64_t minimum_bytes, host_bytes;
+    unsigned threads, passes;
+};
+WorkerCpuPlan worker_cpu_plan(WorkerConfig const&, uint8_t k, uint8_t strength);
 // Automatic services may reduce their discovery ceiling to retain room for a
 // supported CPU generation task. Explicit limits remain constructor errors.
 void fit_worker_broker_budget(WorkerConfig&);

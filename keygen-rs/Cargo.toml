@@ -11,10 +11,19 @@ publish = false
 [lib]
 crate-type = ["staticlib"]
 
+[features]
+# Desktop CLI only. Keep the Android worker and standalone key library small.
+phone = ["dep:getrandom", "dep:httparse", "dep:qrcodegen", "dep:serde_json", "dep:tempfile"]
+
 [dependencies]
 chia-bls = "0.56"
 bech32 = "0.12"
 sha2 = "0.11"
+getrandom = { version = "0.4", optional = true }
+httparse = { version = "1.10", optional = true }
+qrcodegen = { version = "1.8", optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
 chia-protocol = "0.56"

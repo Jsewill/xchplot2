@@ -1,113 +1,6 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Switchboard • xchplot2 Android test</title>
-<style>
-:root {color-scheme:dark; --navy:#0c1224; --card:#151e36; --line:#31405e; --mint:#5cebd3; --yellow:#ffcb78; --coral:#ff764d; --muted:#b6c3dc}
-* {box-sizing:border-box}
-body {background:var(--navy); color:#faf8ef; font:16px/1.5 system-ui,sans-serif; margin:auto; max-width:1050px; padding:28px 32px}
-header,footer,.inline {display:flex; gap:14px; align-items:center; flex-wrap:wrap}
-header,footer {justify-content:space-between}
-.brand {display:flex; align-items:center; font-size:24px; letter-spacing:-1px; font-weight:850}
-.brand b {color:var(--coral)}
-.brand svg {margin-right:9px}
-small,code,label {font:13px/1.5 ui-monospace,monospace; letter-spacing:.03em; color:var(--muted)}
-small,label {text-transform:uppercase; letter-spacing:.09em}
-h1,h2,h3,p {margin:0}
-h1 {font-size:clamp(32px,4vw,48px); letter-spacing:-.048em; line-height:1.08; margin:38px 0 10px}
-h2 {font-size:24px; letter-spacing:-.032em; margin:6px 0}
-p {color:var(--muted)}
-.grid {display:grid; grid-template-columns: minmax(260px, .78fr) minmax(360px, 1.3fr); gap:18px; margin:26px 0 18px}
-article {background:var(--card); border:1px solid var(--line); border-radius:22px; padding:24px}
-#install {grid-row:span 2}
-article small,a,.ok,#details strong {color:var(--mint)}
-#install img {display:block; width:170px; height:170px; max-width:100%; margin:15px 0; border-radius:10px}
-#install p {font-size:15px}
-#broker {display:block; font-size:18px; margin:6px 0; color:#faf8ef}
-#details {margin-top:16px; border-top:1px solid var(--line); padding-top:12px; font-variant-numeric:tabular-nums}
-#details strong {font-size:23px; line-height:1; display:block}
-#link {overflow-wrap:anywhere}
-#requests>div,#tests {margin-top:16px}
-#requests code {color:var(--yellow);font-size:21px}
-button {border:1px solid var(--line); padding:11px 17px; border-radius:12px; font:600 15px/1.4 system-ui,sans-serif; background:#1d2a47; color:inherit; cursor:pointer}
-button:hover:not(:disabled) {filter:brightness(1.18)}
-button:disabled {opacity:.52; cursor:default}
-.primary {color:var(--navy); background:var(--mint); border-color:var(--mint)}
-#full {color:var(--yellow)}
-#close {color:var(--coral); background:transparent; font-size:14px; padding:8px 14px}
-#notice {color:var(--yellow); margin:14px 0}
-footer {padding:4px 0; font-size:14px; color:var(--muted)}
-details {margin-top:16px; font-size:14px; color:var(--muted)}
-summary {cursor:pointer; color:#faf8ef}
-details code {overflow-wrap:anywhere}
-[hidden] {display:none !important}
-@media (max-width:750px) {
-  body {padding:21px 16px}
-  .grid {grid-template-columns:1fr}
-  article {padding:20px}
-  h1 {margin-top:24px}
-}
-</style>
-</head>
-<body>
-<header>
-<div class="brand">
-<svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
-<path d="M2 6h6l16 20h6" stroke="#ff764d" stroke-width="4" fill="none"/>
-<path d="M2 26h6L24 6h6" stroke="#5cebd3" stroke-width="4" fill="none"/>
-<circle cx="16" cy="16" r="4" fill="#0c1224" stroke="#fff" stroke-width="2"/>
-</svg>xchplot<b>2</b>
-</div>
-<small>Switchboard &nbsp; / &nbsp; Android test</small>
-<button id="close">Close lab</button>
-</header>
-<main>
-<h1>Put your phone to work.</h1>
-<p>Your phone makes the members. This computer assembles and verifies the test file in RAM.</p>
-<p id="notice" role="alert" hidden></p>
-<div class="grid">
-<article id="install">
-<small>01 &nbsp; / &nbsp; Android</small>
-<h2 id="installTitle">Scan to install</h2>
-<p id="instructions">Use the same trusted Wi-Fi as this computer. Scan with your camera or transfer the APK by cable.</p>
-<img id="qr" src="/qr.png" alt="QR code for the Android test app on this network">
-<a href="#" id="link">Download the test APK</a>
-<details><summary>Check the APK’s SHA-256</summary><code id="digest"></code></details>
-<hr style="border:0;border-top:1px solid var(--line);margin:20px 0 14px">
-<label>Broker address</label>
-<code id="broker">Starting…</code>
-<code id="pool"></code>
-</article>
-<article>
-<small>02 &nbsp; / &nbsp; Pair</small>
-<h2 id="connection">Waiting for your phone</h2>
-<p id="steps">Open xchplot2, check the address and tap Pair phone.</p>
-<div id="requests"></div>
-</article>
-<article>
-<small>03 &nbsp; / &nbsp; CPU check</small>
-<h2 id="result" role="status">Make a practice plot</h2>
-<p id="description">Start with three small k18 members. Keep the phone plugged in and the app open until verification finishes.</p>
-<div class="inline" id="details" hidden></div>
-<div class="inline" id="tests">
-<button class="primary" id="quick" disabled>Run k18 check</button>
-<button id="medium" disabled>Try k22</button>
-<button id="full" hidden>Try k28</button>
-<button id="cancel" hidden>Cancel check</button>
-</div>
-</article>
-</div>
-</main>
-<footer>
-<span>Temporary test pool · No farm keys or plots required</span>
-<span id="total">No deliveries yet</span>
-</footer>
-<script>
 "use strict";
 const el = id => document.getElementById(id);
-let closed = false, busy = false, requests = "", last = "", offline = false;
+let closed = false, busy = false, requests = "", last = "", offline = false, managed = false;
 function notice(message) {
     el("notice").textContent = message;
     el("notice").hidden = !message;
@@ -122,23 +15,41 @@ async function action(path) {
         if (path === "stop") {
             closed = true;
             el("close").hidden = el("tests").hidden = el("requests").hidden = el("install").hidden = true;
-            el("connection").textContent = "Lab closed";
-            el("steps").textContent = "Stop lending and forget this temporary pool on the phone.";
+            el("connection").textContent = "Session closed";
+            el("steps").textContent = managed ? "Stop lending and forget this temporary pool on the phone." : "The phone link has expired.";
+            el("android").hidden = true;
         }
     } catch (error) { notice(error.message); }
     finally { busy = false; }
     if (!closed) update();
 }
 function render(d) {
+    managed = d.managed;
+    if (d.browser) {
+        const b = d.browser;
+        el("browser").textContent = "k" + b.k + " · Every byte matches";
+        el("browser").classList.add("ok");
+        el("practice").textContent = b.proofs + " full proofs verified. " +
+            (b.ms == null ? "" : "Phone time " + (b.ms / 1000).toFixed(2) + " s. ") + "Test file discarded.";
+    }
     el("broker").textContent = d.broker;
     if (d.broker.startsWith("127.")) {
         el("qr").hidden = true;
         el("installTitle").textContent = "Emulator session";
         el("instructions").textContent = "This lab runs on loopback. For a real phone, start it with the computer’s LAN address and scan the QR code shown here.";
     }
-    el("pool").textContent = "Pool " + d.pool;
+    el("pool").textContent = d.pool ? "Pool " + d.pool : "";
     el("link").href = d.url;
+    el("apk").hidden = !d.digest;
     el("digest").textContent = d.digest;
+    el("android").hidden = !managed || (!d.count && !d.result.stage);
+    if (!managed) {
+        el("connection").textContent = d.broker ? "Pair with the existing pool" : "Browser only";
+        el("steps").textContent = d.note;
+        el("requests").replaceChildren();
+        el("total").textContent = "";
+        return;
+    }
     el("total").textContent = "Members accepted · " + d.delivered;
     const {stage, k, seconds, members, proofs, size, error, active, elapsed} = d.result;
     const running = stage === "working" || stage === "checking";
@@ -146,15 +57,17 @@ function render(d) {
     const title = d.count > 1 ? "More than one worker" : d.accepting ? "Phone connected" :
         d.count ? "Waiting for resources" : running ? "Phone disconnected" :
         pending ? "Match the request ID" :
-        d.approved ? "Start lending on the phone" : "Waiting for your phone";
+        d.approved ? "Start lending on the phone" : "Pair the Android app";
     const hint = d.count > 1 ? "Stop lending on the other phones for this comparison." :
         d.count && running ? "Keep the phone plugged in and the app open until verification finishes." :
+        d.large ? "Ready for a full member. Try k28 sends over 1 GB from your phone." :
+        d.accepting && d.checked ? "For k28, stop lending on the phone, choose Auto k28 and start lending again." :
         d.accepting ? "Ready to receive work. Keep the app in the foreground." :
         d.count ? "Check your phone for a power, network or memory message." :
         running ? "If the phone stopped lending, cancel this check. Check its power and Wi-Fi before restarting." :
         pending ? "Approve only the request shown on your phone. Check that the pool ID matches too." :
         d.approved ? "Plug in and tap Start lending. If you forgot this pool, pair again and repeat the small check." :
-        "Tap Pair phone on the same local network. If the phone is on a VPN, the test waits for a direct connection.";
+        "Open the app from the phone page and tap Pair phone. Match the request here before approving.";
     el("connection").classList.toggle("ok", d.accepting);
     el("connection").textContent = title;
     el("steps").textContent = hint;
@@ -188,7 +101,7 @@ function render(d) {
     el("result").textContent = done ? "k" + k + " plot verified" :
         stage === "failed" ? "Check stopped" : stage === "checking" ? "Verifying the file…" :
         active ? "Phone working on k" + k :
-        stage === "working" ? "Requesting k" + k + " work…" : "Make a practice plot";
+        stage === "working" ? "Requesting k" + k + " work…" : "Check the worker";
     el("description").textContent = done ? "Byte-for-byte match with the CPU reference. The test file has been removed." :
         error || (stage === "working" ? Math.floor(elapsed / 60) + "m " + (elapsed % 60) + "s elapsed. " +
             (k === 28 ? "One member can take several minutes. Delivered totals update after the transfer." :
@@ -237,9 +150,7 @@ el("full").onclick = () => {
     if (confirm("Run one k28 member? Allow over 1 GB of Wi-Fi traffic and several minutes of CPU work. Keep the phone cool.")) action("test/28");
 };
 el("close").onclick = () => {
-    if (confirm("End the lab and remove its temporary pool and test files? You’ll need to pair again next time.")) action("stop");
+    if (confirm(managed ? "Remove this test pool? Android workers will need to pair again next time." :
+                          "Close this phone link? Your existing pool will keep running.")) action("stop");
 };
 update();
-</script>
-</body>
-</html>

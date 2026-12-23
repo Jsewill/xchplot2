@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Connect a phone · xchplot2</title>
+<link rel="stylesheet" href="/desk.css">
+</head>
+<body>
+<header>
+<div class="brand">
+<svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+<path d="M2 6h6l16 20h6" stroke="#ff764d" stroke-width="4" fill="none"/>
+<path d="M2 26h6L24 6h6" stroke="#5cebd3" stroke-width="4" fill="none"/>
+<circle cx="16" cy="16" r="4" fill="#0c1224" stroke="#fff" stroke-width="2"/>
+</svg>xchplot<b>2</b>
+</div>
+<small>Switchboard &nbsp; / &nbsp; Phones</small>
+<button id="close">End session</button>
+</header>
+<main>
+<h1>Connect your phone.</h1>
+<p>Use the same trusted Wi-Fi. Keep the link private.</p>
+<p id="notice" role="alert" hidden></p>
+<div class="grid">
+<article id="install">
+<small>01 &nbsp; / &nbsp; Connect</small>
+<h2 id="installTitle">Scan with your camera</h2>
+<p id="instructions">Open the link on your phone. No app needed for practice.</p>
+<img id="qr" src="/qr.svg" alt="Open this private phone session">
+<a href="#" id="link">Open the phone page</a>
+<details id="apk" hidden><summary>Check the APK’s SHA-256</summary><code id="digest"></code></details>
+</article>
+<article>
+<small>02 &nbsp; / &nbsp; Any phone</small>
+<h2 id="browser">Make a practice plot</h2>
+<p id="practice">Tap <b>Make a practice plot</b> and keep the tab open. This computer will check the file and show the result here.</p>
+</article>
+<article>
+<small>Optional &nbsp; / &nbsp; Android worker</small>
+<h2 id="connection">Pair the Android app</h2>
+<p id="steps">Open the app from the phone page and tap Pair phone.</p>
+<code id="broker">Starting…</code>
+<code id="pool"></code>
+<div id="requests"></div>
+<div id="android" hidden>
+<h2 id="result" role="status">Check the worker</h2>
+<p id="description">Start with three small k18 members. Keep the phone plugged in and the app open until verification finishes.</p>
+<div class="inline" id="details" hidden></div>
+<div class="inline" id="tests">
+<button class="primary" id="quick" disabled>Run k18 check</button>
+<button id="medium" disabled>Try k22</button>
+<button id="full" hidden>Try k28</button>
+<button id="cancel" hidden>Cancel check</button>
+</div>
+</div>
+</article>
+</div>
+</main>
+<footer>
+<span>Temporary session · No farm keys or plots required</span>
+<span id="total">No deliveries yet</span>
+</footer>
+<script src="/desk.js"></script>
+</body>
+</html>

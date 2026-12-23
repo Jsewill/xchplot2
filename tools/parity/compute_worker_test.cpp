@@ -1115,6 +1115,32 @@ void fitted_broker_budget()
         cpu_task_grant(28, 2, 1, ordinary, reserve).host_bytes == ordinary &&
         cpu_task_grant(28, 2, 16, ordinary, reserve).host_bytes == reserve + cpu::replay::single_pass.bytes(),
         "CPU worker chose the wrong layout or lost its thread cap");
+    auto phone = options;
+    phone.broker = {"127.0.0.1", 18449};
+    phone.capacity = {2, 1, 0, 0};
+    phone.max_task_bytes = 4ULL << 20;
+    phone.generation_threads = 0;
+    auto const standing = worker_service_baseline_bytes(phone);
+    auto const fixed = standing + cpu_task_overhead(28, 2, 1, phone.max_task_bytes);
+    auto const minimal = worker_cpu_plan(phone, 28, 2);
+    require(minimal.minimum_bytes == fixed + cpu::replay::three_pass.bytes() &&
+        minimal.host_bytes == minimal.minimum_bytes, "idle CPU estimate left out service or transport");
+    for (auto const plan : {cpu::replay::three_pass, cpu::replay::two_pass, cpu::replay::single_pass})
+    {
+        phone.capacity.host_bytes = fixed + plan.bytes();
+        auto const estimate = worker_cpu_plan(phone, 28, 2);
+        require(estimate.host_bytes == phone.capacity.host_bytes && estimate.threads == 2 &&
+            estimate.passes == plan.passes, "idle CPU estimate disagrees with the selected replay layout");
+        --phone.capacity.host_bytes;
+        auto const below = worker_cpu_plan(phone, 28, 2);
+        require(plan.passes == 3 ? below.host_bytes > phone.capacity.host_bytes : below.passes > plan.passes,
+            "idle CPU estimate crossed a memory threshold early");
+    }
+    phone.generation_threads = 1;
+    auto const practice = worker_cpu_plan(phone, 22, 2);
+    require(practice.passes == 1 && practice.threads == 1 &&
+        practice.host_bytes == standing + worker_cpu_task_bytes(22, 2, 1, phone.max_task_bytes, 1),
+        "idle CPU estimate ignored the team cap or charged replay for a small task");
     require(minimum_cpu_task_bytes(28, 3, options.max_task_bytes) ==
             cpu_task_overhead(28, 3, 1, options.max_task_bytes) + cpu::replay::three_pass.bytes() &&
         minimum_cpu_task_bytes(26, 2, options.max_task_bytes) ==

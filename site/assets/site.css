@@ -1049,9 +1049,7 @@ input:focus-visible + .toggle {
 }
 .showcase,
 .lesson,
-.two,
-.three,
-.pair-photo {
+.two {
   display: grid;
   gap: 40px;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1135,11 +1133,6 @@ input:focus-visible + .toggle {
   background: var(--action);
   color: var(--onAction);
 }
-.pair-photo {
-  grid-template-columns: 0.7fr 1.25fr;
-  gap: 20px;
-  align-items: center;
-}
 .full {
   display: block;
 }
@@ -1156,27 +1149,6 @@ input:focus-visible + .toggle {
 .two {
   gap: 24px;
 }
-.three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 45px 0 64px;
-  gap: 30px;
-}
-.three .shot {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-.three .shot a {
-  width: 80%;
-  max-width: 326px;
-}
-.result-pair {
-  align-items: center;
-  gap: 6%;
-}
-.result-pair h3 {
-  margin-top: 0;
-}
 .pitch h1,
 .lesson h2,
 .lesson-top h1 {
@@ -1189,11 +1161,8 @@ input:focus-visible + .toggle {
   width: 100%;
 }
 .teach,
-.pair-photo,
 .shot,
-.result-pair > *,
 .two > *,
-.three > *,
 .lesson > * {
   min-width: 0;
 }
@@ -1235,17 +1204,6 @@ input:focus-visible + .toggle {
   .lesson {
     padding-block: 46px;
   }
-  .three {
-    gap: 15px;
-  }
-  .three .shot a {
-    width: 100%;
-  }
-  .pair-photo {
-    max-width: 605px;
-    margin-inline: auto;
-    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.25fr);
-  }
   .lesson-top {
     padding-block: 48px 36px;
   }
@@ -1283,20 +1241,6 @@ input:focus-visible + .toggle {
   }
   .lesson h3 {
     font-size: 23px;
-  }
-  .two,
-  .three,
-  .pair-photo {
-    gap: 30px;
-    grid-template-columns: 1fr;
-  }
-  .pair-photo .shot:first-child,
-  .three .shot {
-    width: min(86%, 330px);
-    margin-inline: auto;
-  }
-  .three {
-    margin: 30px 0 46px;
   }
   .shot figcaption {
     margin-top: 12px;
@@ -1339,23 +1283,10 @@ input:focus-visible + .toggle {
   }
 }
 
-.help {
-  grid-template-columns: minmax(0, 0.75fr) minmax(0, 1.25fr);
-  gap: 6%;
-}
-.help > div:first-child {
-  width: min(100%, 350px);
+.phone-shot {
+  width: min(100%, 346px);
   margin-inline: auto;
 }
-.help > div:last-child .shot {
-  max-width: 510px;
-}
-@media (max-width: 850px) {
-  .help {
-    grid-template-columns: 1fr;
-    gap: 24px;
-  }
-  .help > div:first-child {
-    order: 2;
-  }
+.lesson-top p a {
+  color: var(--action);
 }

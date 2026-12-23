@@ -9,6 +9,12 @@
 
 mod plot_identity;
 
+// CMake and Cargo link one Rust static library. The phone command is a
+// separate desktop module and never receives key derivation inputs.
+#[cfg(feature = "phone")]
+#[path = "../../tools/phone/mod.rs"]
+mod phone;
+
 use chia_bls::PublicKey;
 use plot_identity::{CONTRACT_BYTES, PUBLIC_KEY_BYTES};
 use sha2::{Digest, Sha256};

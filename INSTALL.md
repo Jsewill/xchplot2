@@ -125,7 +125,7 @@ The search path change lasts until you close the terminal. In another
 session, repeat it from the extracted directory or run the executable by
 its full path.
 
-[Practice without keys on Linux](guides/first-plot.md) · [Fill with a remote worker](README.md#fill-drives-with-one-remote-worker) · [Select devices and memory limits](guides/hardware.md)
+[Practice without keys](guides/first-plot.md) · [Fill with a remote worker](README.md#fill-drives-with-one-remote-worker) · [Select devices and memory limits](guides/hardware.md)
 
 <a name="upgrade-from-0150"></a>
 

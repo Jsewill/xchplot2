@@ -12,16 +12,14 @@ This is a local test build, separate from the desktop release.
 
 ## Connect your phone
 
-1. On the Linux computer, [start the test pool](#start-the-test-pool).
-   Open [Switchboard on this computer](http://127.0.0.1:18448/).
-2. Connect your phone to the same network. Transfer the APK from the
-   computer by USB or scan the QR code on the computer. The QR code
-   downloads the app over local HTTP. Use a cable if you don't trust
-   the network. The computer shows the expected SHA-256 under the link.
-   Install only the APK you built. If Android asks for permission to
-   install from this source, turn it off again after installing.
-3. Plug in your phone, open **xchplot2** and check **Broker address**.
-   Use the address and port shown on the computer. Tap **Pair phone**.
+1. On the computer, [start the test pool](#start-the-test-pool). Open
+   the local page printed by xchplot2.
+2. Scan the QR code on the same Wi-Fi. If needed, install your test APK
+   over USB or from **Need the app?** when offered. For HTTP downloads,
+   check the SHA-256 on the computer first. Turn off permission to install
+   from this source afterwards.
+3. Plug in the phone and tap **Open the Android app**. Check the pool and
+   address before tapping **Pair phone**.
 4. Match the **request ID** and **pool ID** on both screens. Select
    **Approve** on the computer. Deny unfamiliar requests.
 
@@ -51,19 +49,28 @@ transferring and writing the file. It excludes verification.
 - **Watch pool** shows activity without lending, even on battery. Tap
   **Stop lending** first. The watch screen shows totals since the broker
   started, while the lending screen counts work from this session.
-- **Try k28** is optional. First pass a smaller check. On the phone,
-  stop lending, choose **3.5 GiB · k28**, confirm and restart lending.
-  If both devices have room, use **Try k28** on the computer. It requests
-  one full-sized strength-2 member. Check **Free RAM** first. A Pixel 7
-  Pro needs at least 4.5 GiB available to start this check, including
-  1 GiB reserved for Android. The dialog shows how much your phone needs.
-  Allow over 1 GB of Wi-Fi traffic.
-  Android can stop a memory-heavy process even when its initial checks pass.
+- **Try k28** requests one full-sized strength-2 member. First pass a
+  smaller check. Stop lending on the phone, choose **Auto k28**, review
+  the memory and CPU allowance and restart lending. Use **Try k28** on
+  the computer. Allow over 1 GB of Wi-Fi traffic.
+
+### Choose a memory allowance
+
+| Setting | What the phone offers |
+|---|---|
+| **512 MiB** (default) | Small checks and encoding, up to two CPU threads. |
+| **3.5 GiB** | A fixed limit for k28, up to two threads. |
+| **Auto k28** | A budget based on available RAM, up to 4 GiB and half the available CPUs (one to four threads). |
+
+The confirmation shows how much **Free RAM** you need, including room
+for Android. More passes over the data save memory but can take longer.
+Auto can reduce the offer before starting. It never raises your approved
+limits during a session. Android can still stop a memory-heavy app.
 
 **Cancel check** stops the current test and keeps the pairing.
 To finish, tap **Stop lending** or **Stop watching**. Tap **Forget this
-pool** on the phone and **Close lab** on the computer. Closing the browser
-tab leaves the lab running. Closing the lab or pressing Ctrl+C stops the
+pool** on the phone and **End session** on the computer. Closing the browser
+tab leaves the session running. Ending it or pressing Ctrl+C stops the
 broker and deletes the test pool. Each restart creates a new pool.
 
 ### One full-size member on a Pixel 7 Pro
@@ -81,14 +88,16 @@ before comparing it to a fill.
 | What you see | What to do |
 |---|---|
 | **Local link needed** | Check the Wi-Fi network and broker address. The test app waits while a VPN is active. Use a trusted direct connection when available. Existing pairing survives a network change. |
-| The download or pairing times out | Put both devices on the same private LAN. Check the computer’s address, Wi-Fi client isolation and any VPN. Allow incoming TCP from the phone on the computer’s broker port 18449. Port 18448 is needed on the LAN only for the download. |
+| The download or pairing times out | Check the computer’s LAN address, Wi-Fi client isolation and any VPN. Allow incoming TCP from the phone on the printed ports. The page normally uses 18447 and the temporary broker uses 18449. |
 | The phone connects but no results arrive | Check that the computer can connect back to the phone on TCP 18445. The pool needs a two-way connection. Keep one phone lending and the screen open. |
 | A previous session worked | If the pool IDs match, reconnect and tap **Start lending**. If you forgot the pool or the lab restarted with a new ID, pair again, then pass a small check before k28. |
 | **Start lending** is dimmed | Read **Before you lend**. Check that **Power** says **Plugged in**. A charge limit is fine. The app shows the free RAM needed for the selected allowance. Close other apps or use 512 MiB for k18 and k22. |
 | Lending pauses | Connect power, choose unmetered Wi-Fi, let the phone cool or free memory. Select 512 MiB. Tap **Start lending** when conditions improve. |
+| Android closed the app | Reopen it and check the memory message. If Android reported an app limit, stick with 512 MiB or **Watch pool**. Free system RAM alone cannot raise a per-app limit. |
 | A check stops | Keep the worker active until the computer verifies the file. Retry with a small check. If a byte comparison fails, stop and report the device model, Android version and message. |
 
-Lending uses two CPU threads and one task at a time. The allowance
+Lending uses one task at a time. A warm phone offers only one CPU
+thread for new work. An active task may finish first. The allowance
 covers worker resources. Android, the app UI and other processes also
 need memory. A session lasts up to 15 minutes. The worker withdraws when
 you leave the app, unplug, change networks, turn on Battery Saver, run
@@ -98,22 +107,21 @@ It needs no shared storage permission and saves no plot files on the phone.
 
 ## Start the test pool
 
-Use a Linux computer with `xchplot2` on your PATH, Python 3.11 or newer,
-`qrencode` and room on `/dev/shm`. Run the following from the repository
-root. First [build the APK](#build-the-apk) if you haven’t already.
-Replace the example address with the computer’s private IPv4 address.
+Use the [current desktop source build](../../INSTALL.md#build-from-source).
+Run `xchplot2 phone` if you already installed the app.
+To offer a [locally built APK](#build-the-apk) from the same page, run
+this instead.
 
 ```bash
-python3 contrib/android/lab.py --address 192.168.1.20 \
-  --xchplot2 "$(command -v xchplot2)"
+xchplot2 phone --apk build/android/artifacts/xchplot2-android.apk
 ```
 
-Only the workstation’s loopback address serves the controls. On the
-selected LAN address, HTTP serves just the APK at a temporary URL.
+Only the workstation’s loopback address serves the controls. Keep the
+temporary LAN link private. It serves the practice page and optional APK over HTTP.
 Enrollment requires approval. Pool discovery is off. The app and broker
 use the existing [compute pool protocol](../../guides/compute-network.md).
-The desktop uses a private directory in RAM for temporary membership,
-manifests and output.
+The desktop uses a private temporary directory, preferring RAM when
+available. No separate server or QR tool is needed.
 
 ## Build the APK
 
@@ -142,14 +150,16 @@ target. It requires no desktop GPU toolkit or Gradle installation.
 
 The app targets Android 11 and later on 64-bit Arm or x86. Lending
 requires Arm AES or x86 AES, SSSE3 and SSE4.1. An unsupported CPU can
-still watch. For an emulator, start the lab without `--address`. With
+still watch. For an emulator, use `xchplot2 phone --address 127.0.0.1`. With
 only the test emulator selected, use `adb reverse tcp:18449 tcp:18449`
 and `adb forward tcp:18445 tcp:18445`, then enter `127.0.0.1:18449`.
 
 ## Use an existing pool
 
 The test app also works with [an existing broker](../../guides/compute.md#set-enrollment-policy)
-on the same LAN. Enter its address and port, usually 18444. The phone
+on the same LAN. Scan the code from `xchplot2 phone --broker IP:PORT`
+using the broker's private IPv4 address, or enter its address and port
+(usually 18444) directly in the app. The phone
 requires at least manual approval, even when the broker is open.
 For a code-protected pool enter the phone’s one-time code on the broker.
 Invitation files are unsupported. Restrict testing to a pool you control.

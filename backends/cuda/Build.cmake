@@ -239,6 +239,7 @@ add_library(xchplot2_cli STATIC
     tools/xchplot2/cli.cpp
     tools/xchplot2/cli_devlink.cu
     $<TARGET_OBJECTS:pos2_gpu_cuda_obj>)
+target_compile_definitions(xchplot2_cli PRIVATE XCHPLOT2_PHONE=1)
 xchplot2_target_version(xchplot2_cli)
 target_include_directories(xchplot2_cli PUBLIC tools/xchplot2)
 target_link_libraries(xchplot2_cli PUBLIC pos2_gpu_host pos2_keygen)
