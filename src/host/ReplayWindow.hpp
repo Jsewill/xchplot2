@@ -1,6 +1,6 @@
-// Rebuild only the rows needed by the next output window. All
-// matches use the ordinary exact GPU index. The partition is by source
-// edge, never by the position of a row in an unordered scatter.
+// Rebuild only the rows needed by the next output window. Partition
+// by source edge, never by position in an unordered scatter. Use
+// the same exact and prefix indexes as full-band replay.
 #pragma once
 
 #include "host/ReplayMatch.hpp"
@@ -76,26 +76,6 @@ struct SelectXs {
     }
 };
 
-// A T1 input edge supplies a quarter of every output section. Save
-// four right runs for each page in the current half, and keep the last
-// left input on the device for the first probe.
-struct SelectFirst {
-    uint32_t* counts;
-    uint64_t const* pairs;
-    uint32_t const* keys;
-    Word* left;
-    Word* right;
-    unsigned section, neighbor;
-    POS2_DEVICE_INLINE unsigned bin(uint32_t i) const { return keys[i] >> 24; }
-    POS2_DEVICE_INLINE void store(uint32_t i, unsigned b, unsigned j) const
-    {
-        if (j >= rows_per_run) return;
-        auto const row = (b % 4) * rows_per_run + j;
-        if (left && b / 4 == section) left[row].put(pairs[i]);
-        if (right && b / 4 == neighbor) right[row].put(pairs[i]);
-    }
-};
-
 // One T2 slice comes from a quarter of the T1 left section and half
 // the T1 right section. Count across all four probes before transferring
 // the four selected bins. Store both columns in one contiguous allocation.
@@ -103,7 +83,13 @@ constexpr unsigned bin_rows = 2 * rows_per_run;
 constexpr unsigned slice_rows = 4 * bin_rows;
 constexpr unsigned slice_stride = 2 * slice_rows;
 static_assert(slice_stride * sizeof(Word) == slice_bytes);
-static_assert(slices_per_source * slice_stride == source_rows);
+constexpr unsigned left_runs = 8;
+static_assert(right_runs <= ExpandColumns::max_runs && first_slots % left_runs == 0);
+static_assert(bin_rows * 5 + ColumnSpan::prefixes * sizeof(uint32_t) <= second_words * sizeof(Word));
+static_assert(16 * first_bytes <= column * sizeof(uint32_t));
+static_assert(right_runs * first_bytes <= 2 * column * sizeof(uint32_t));
+static_assert(left_runs * first_bytes <= column * sizeof(uint32_t));
+
 struct SelectSecond {
     uint32_t* counts;
     uint64_t const* meta;
@@ -160,7 +146,7 @@ class Matcher {
     uint64_t* offsets;
     unsigned keys;
     AesHashKeys hashes;
-    uint32_t first_sizes[producers / 2][4]{};
+    uint32_t first_sizes[right_runs][4]{};
     uint32_t left_sizes[first_slots]{};
     uint32_t second_sizes[4][slices_per_source][4]{};
     // T1 uses the first 16 counter sets and the X gather uses the next.
@@ -173,18 +159,35 @@ class Matcher {
     uint64_t emitted = 0;
     unsigned window_start = 0;
     unsigned window_width = 0;
+    unsigned saved_capacity = 0;
     unsigned left_edge = 0;
     unsigned previous_source = 4;
     unsigned previous_half = 0;
 
-    // Keep both columns of each slice together. Slices on the device
-    // start after the optional T1 input and precede the output tail.
-    Word* right_slice(unsigned source, unsigned index) const
+    // Keep both columns of each right bin together. The permanent
+    // cache starts on the GPU, then continues in the host table.
+    // Early edges can borrow unused tails of unfinished output bands.
+    Word* right_bin(unsigned source, unsigned index, unsigned part)
     {
-        auto const slice = source * slices_per_source + index;
-        if (slice < buf.plan.device_slices)
-            return buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run) + slice * slice_stride;
-        return second_right + (slice - buf.plan.device_slices) * slice_stride;
+        auto const bin = source * right_bins + index * 4 + part;
+        if (source >= buf.plan.cached) {
+            auto const extra = bin - buf.plan.cached * right_bins;
+            auto& run = accumulated[extra % window_width];
+            auto const words = (extra / window_width + 1) * right_bin_bytes / sizeof(uint32_t);
+            return reinterpret_cast<Word*>(run.borrow_tail(words, saved_capacity));
+        }
+        if (bin < buf.plan.device_bins)
+            return buf.rows + (buf.plan.host_left() ? 0 : first_slots * first_words) + bin * right_words;
+        return second_right + (bin - buf.plan.device_bins) * right_words;
+    }
+
+    // T1 right runs are transposed by band so one copy supplies the
+    // entire sort. A left probe visits runs in their original order.
+    Word* first_run(unsigned part, unsigned i = 0)
+    {
+        if (part == 3 && buf.plan.device_right_band())
+            return reinterpret_cast<Word*>(output + buf.plan.width * contribution) + i * first_words;
+        return first_right + (part * right_runs + i) * first_words;
     }
 
     // Each tile stores 32 strided rows per word. The planes
@@ -198,7 +201,7 @@ class Matcher {
         auto const offset = (Left ? 2 * words : 0) + begin;
         auto* planes = buf.membership;
         auto* top = buf.membership + begin;
-        if (buf.plan.stage_inputs) {
+        if (buf.plan.host_planes()) {
             // The raw sort input is vacant before gathering a right bin.
             // At a left probe use the retired half above the gathered Xs.
             planes = Left ? xs + 2 * column : buf.work;
@@ -231,6 +234,7 @@ class Matcher {
             auto const nr = select_xs<false>(bin, input);
             gpu.hash_rows(nr, XsKeys{hashes, input, raw});
             auto* sorted = gpu.sort_words(raw, raw + band, nr, 24);
+            if (buf.plan.prefix_only) gpu.prepare_first(sorted, nr);
             // Reuse whichever half the radix sort retired. Moving the
             // sorted right band first would copy up to 130 MiB per probe.
             auto* xs = sorted == raw ? input : cols;
@@ -242,17 +246,20 @@ class Matcher {
                 auto const nl = select_xs<true>(cycle[edge] * 4 + slice, xs);
                 set_offsets(gpu, offsets, cycle[edge], bin, nl, nr, 4, nullptr);
                 // Only the left input changes between slices. The sorted
-                // right input and its exact index live until the next sort.
+                // right input and its index live until the next sort.
                 auto const n = gpu.first_range(sorted, nr, pairs, info, page, cycle[edge] * 4 + part, 1,
                                                {xs, nl}, slice != 0);
                 if (n > page) throw Overflow("k28 replay T1 exceeded its result page");
-                auto* dst = first_left + i * 4 * rows_per_run;
-                auto* left = buf.plan.stage_inputs ? packed + 4 * rows_per_run : dst;
-                gpu.scatter(uint32_t(n), SelectFirst{buf.counts + i * 16, pairs, info,
-                    keep_left ? left : nullptr, keep_right ? packed : nullptr, section, neighbor});
-                if (keep_left && buf.plan.stage_inputs) gpu.copy(dst, left, 4 * slot_bytes);
-                if (keep_right)
-                    gpu.copy(first_right + (16 * (edge % 2) + i) * 4 * rows_per_run, packed, 4 * slot_bytes);
+                IndexedColumn const rows(packed, rows_per_run, first_bytes);
+                auto const keep = (keep_left ? 1u << section : 0) | (keep_right ? 1u << neighbor : 0);
+                IndexRows<typename Device::Counter> store{rows, pairs, info, nullptr, nullptr, false, keep, 4};
+                store_column(gpu, uint32_t(n), store, buf.counts + i * 16);
+                if (keep_left)
+                    gpu.copy(first_left + i * 4 * first_words, rows.offsets(section * 4), 4 * first_bytes);
+                if (keep_right) {
+                    for (unsigned b = 0; b < 4; ++b)
+                        gpu.copy(first_run(b, 16 * (edge % 2) + i), rows.offsets(neighbor * 4 + b), first_bytes);
+                }
             }
         }
         uint32_t counts[16][16];
@@ -282,6 +289,7 @@ class Matcher {
         auto* meta = reinterpret_cast<uint64_t*>(cols + 4 * column);
         auto* other = reinterpret_cast<uint64_t*>(sorted == cols ? cols + 2 * column : cols);
         gpu.apply(n, Permute{meta, xs, other, sorted + column});
+        if (buf.plan.prefix_only) gpu.prepare(sorted, n);
         return other;
     }
 
@@ -297,29 +305,32 @@ class Matcher {
             auto const begin = cycle[edge] * keys + part * (keys / 4);
             check();
             uint32_t nr = 0;
-            for (unsigned i = 0; i < producers / 2; ++i) {
-                auto const n = first_sizes[i][part];
-                gpu.copy(input + nr, first_right + (4 * i + part) * rows_per_run, n * sizeof(Word));
-                nr += n;
+            ExpandColumns expand{{input, rows_per_run, first_bytes}, nullptr, meta};
+            for (unsigned i = 0; i < right_runs; ++i) {
+                expand.start[i] = nr;
+                nr += first_sizes[i][part];
             }
             if (!nr) continue;
-            gpu.hash_rows(nr, PairKeys{hashes, input, meta, cols, cols + column, gpu.cfg.strength - 2});
+            gpu.copy(input, first_run(part), right_runs * first_bytes);
+            gpu.apply(right_runs * ExpandColumns::threads, expand);
+            gpu.hash_rows(nr, PairKeys{hashes, nullptr, meta, cols, cols + column, gpu.cfg.strength - 2});
             uint32_t* sorted;
             auto* right = sort_right(sorted, nr);
             auto* info = sorted + column;
             auto* bits = info + page;
             bool indexed = false;
             gpu.begin_matches();
-            for (unsigned i = 0; i < first_slots; i += 8) {
+            for (unsigned i = 0; i < first_slots; i += left_runs) {
                 uint32_t nl = 0;
                 auto* packed = reinterpret_cast<Word*>(cols + 5 * column);
-                for (unsigned r = i; r < i + 8; ++r) {
-                    auto const n = left_sizes[r];
-                    gpu.copy(packed + nl, first_left + r * rows_per_run, n * sizeof(Word));
-                    nl += n;
+                ExpandColumns left{{packed, rows_per_run, first_bytes}, nullptr, meta};
+                for (unsigned j = 0; j < left_runs; ++j) {
+                    left.start[j] = nl;
+                    nl += left_sizes[i + j];
                 }
                 if (!nl) continue;
-                gpu.apply(nl, Unpack{packed, nullptr, meta, nullptr});
+                gpu.copy(packed, first_left + i * first_words, left_runs * first_bytes);
+                gpu.apply(left_runs * ExpandColumns::threads, left);
                 set_offsets(gpu, offsets, cycle[edge], bin, nl, nr, keys, sorted);
                 gpu.second(meta, nr, right, sorted, 0, out, info, bits, page, begin, begin + keys / 4, nl, indexed);
                 indexed = true;
@@ -337,6 +348,32 @@ class Matcher {
         }
         std::copy_n(counts + section * 4, 4, sizes);
         return total;
+    }
+
+    // T2 produces the same slice for either side. Index only the four
+    // bins that will be reused on the right. Each has twice as many
+    // rows as a regular run and a single prefix directory.
+    void save_right(unsigned source, unsigned index, uint32_t const (&counts)[4])
+    {
+        auto* cols = buf.work;
+        auto* meta = reinterpret_cast<uint64_t*>(cols);
+        auto* info = cols + column;
+        auto* xs = cols + 2 * column;
+        auto* full = reinterpret_cast<Word*>(cols + 3 * column);
+        IndexedColumn const rows(reinterpret_cast<Word*>(cols + 4 * column), bin_rows, second_words * sizeof(Word));
+        unsigned n = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            auto* input = second_left + i * bin_rows;
+            gpu.apply(counts[i], Unpack{input, input + slice_rows, meta + n, xs + n, info + n, nullptr, i});
+            n += counts[i];
+        }
+        IndexRows<typename Device::Counter> store{rows, meta, info, xs, full, false, 1, 4};
+        store_column(gpu, n, store, buf.counts, 4);
+        for (unsigned i = 0; i < 4; ++i) {
+            auto* dst = right_bin(source, index, i);
+            gpu.copy(dst, full + i * bin_rows, counts[i] * sizeof(Word));
+            gpu.copy(dst + bin_rows, rows.offsets(i), second_words * sizeof(Word));
+        }
     }
 
     // One T2 input edge supplies the right side of all four bands.
@@ -364,18 +401,20 @@ class Matcher {
             for (unsigned source = first_source; source < first_source + count; ++source) {
                 // The two packed columns must stay below the unpacked
                 // metadata. Refill the same input slice for each source.
-                constexpr auto rows = 8 * bin_rows;
+                constexpr auto rows = slices_per_source * bin_rows;
                 static_assert(2 * rows == column);
                 uint32_t loaded = 0;
+                ExpandColumns expand{{input + rows, bin_rows, second_words * sizeof(Word)}, input,
+                                     meta + nr, right_xs + nr, cols + nr, cols + column + nr, bin, nr, false};
                 for (unsigned i = 0; i < slices_per_source; ++i) {
                     auto const n = second_sizes[source][i][part];
-                    auto* src = right_slice(source, i) + part * bin_rows;
+                    auto* src = right_bin(source, i, part);
                     gpu.copy(input + loaded, src, n * sizeof(Word));
-                    gpu.copy(input + rows + loaded, src + slice_rows, n * sizeof(Word));
+                    gpu.copy(expand.column.offsets(i), src + bin_rows, second_words * sizeof(Word));
+                    expand.start[i] = loaded;
                     loaded += n;
                 }
-                if (loaded) gpu.apply(loaded, Unpack{input, input + rows, meta + nr, right_xs + nr,
-                                                     cols + nr, cols + column + nr, bin, nr});
+                if (loaded) gpu.apply(slices_per_source * ExpandColumns::threads, expand);
                 nr += loaded;
             }
             if (!nr) continue;
@@ -396,16 +435,17 @@ class Matcher {
     }
 
     // The last left edge survives even when the writer reuses the
-    // right table. Move it with the same four-run transfers as first().
+    // right table. Store its runs in the same order as first().
     void retain_edge()
     {
         auto const begin = (left_edge % 2) * first_slots;
-        for (unsigned i = 0; i < first_slots; i += 4) {
-            auto* dst = first_right + (begin + i) * rows_per_run;
-            auto const* src = first_left + i * rows_per_run;
-            if (buf.plan.stage_inputs) std::memcpy(dst, src, 4 * slot_bytes);
-            else gpu.copy(dst, src, 4 * slot_bytes);
-            std::copy_n(left_sizes + i, 4, first_sizes[(begin + i) / 4]);
+        for (unsigned i = 0; i < first_slots; ++i) {
+            auto const run = (begin + i) / 4;
+            auto* dst = first_run(i % 4, run);
+            auto const* src = first_left + i * first_words;
+            if (buf.plan.host_left()) std::memcpy(dst, src, first_bytes);
+            else gpu.copy(dst, src, first_bytes);
+            first_sizes[run][i % 4] = left_sizes[i];
         }
     }
 
@@ -447,12 +487,12 @@ class Matcher {
 public:
     Matcher(Device& device, Buffers const& buffers, std::function<void()> const& poll)
         : gpu(device), buf(buffers), check(poll), host(Slots::allocate(table_bytes(buf.plan), buf.plan.stage_host)),
-          first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + source_rows),
-          first_left(buf.plan.stage_inputs ?
-              second_right + (buf.plan.cached * slices_per_source - buf.plan.device_slices) * slice_stride : buf.rows),
-          saved_planes(buf.plan.stage_inputs ? reinterpret_cast<uint32_t*>(first_left + first_slots * rows_per_run) : nullptr),
-          output(reinterpret_cast<uint64_t*>(buf.rows + (buf.plan.stage_inputs ? 0 : first_slots * rows_per_run) +
-                                              buf.plan.device_slices * slice_stride)),
+          first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + host_runs(buf.plan) * first_words),
+          first_left(buf.plan.host_left() ?
+              second_right + (buf.plan.cached * right_bins - buf.plan.device_bins) * right_words : buf.rows),
+          saved_planes(buf.plan.host_planes() ? reinterpret_cast<uint32_t*>(first_left + first_slots * first_words) : nullptr),
+          output(reinterpret_cast<uint64_t*>(buf.rows + (buf.plan.host_left() ? 0 : first_slots * first_words) +
+                                              buf.plan.device_bins * right_words)),
           second_left(reinterpret_cast<Word*>(buf.work + 6 * column)),
           offsets(static_cast<uint64_t*>(buf.index)), keys(1u << gpu.cfg.strength), hashes(make_keys(gpu.cfg.plot_id.data())) {}
 
@@ -461,13 +501,13 @@ public:
         gpu.begin("replay membership");
         // Transpose each group of 32 Xs across the full index so that
         // consecutive lanes read consecutive keys in all 32 iterations.
-        auto* planes = buf.plan.stage_inputs ? buf.work + 4 * column : buf.membership;
+        auto* planes = buf.plan.host_planes() ? buf.work + 4 * column : buf.membership;
         for (unsigned i = 0; i < xs_count; i += tile) {
             check();
             gpu.generate(buf.work, buf.work + tile, i, tile);
             gpu.apply(stride, PackBands{buf.work, planes + i / 32});
         }
-        if (buf.plan.stage_inputs) {
+        if (buf.plan.host_planes()) {
             gpu.copy(saved_planes, planes, 3 * plane);
             gpu.copy(buf.membership, planes + 3 * words, plane);
         }
@@ -481,14 +521,15 @@ public:
         window_width = pos2gpu::replay::range_width(start, buf.plan.width);
         uint64_t total = 0;
         for (unsigned edge = 0; edge < 4; ++edge) {
-            auto const cached = buf.plan.cached;
+            auto const cached = cache_for(buf.plan.cached, window_width, edge);
+            saved_capacity = saved_limit(edge);
             for (unsigned source = 0; source < 4; source += cached) {
                 gpu.begin("replay right section");
                 for (unsigned i = 0; i < cached; ++i) {
                     auto const r = cached - 1 - i;
                     visit_source(source + r, cycle[edge + 1], false, [&](unsigned index, auto const& counts) {
                         std::copy_n(counts, 4, second_sizes[r][index]);
-                        gpu.copy(right_slice(r, index), second_left, slice_bytes);
+                        save_right(r, index, counts);
                     });
                 }
                 if (!edge && !source && !start) {
@@ -541,7 +582,7 @@ private:
             auto& run = accumulated[i];
             auto const n = counts[window_start + i];
             auto const count = run.count + n;
-            if (!n || count > (last ? band : saved_rows)) throw Overflow("invalid k28 replay output count");
+            if (!n || count > (last ? band : saved_capacity)) throw Overflow("invalid k28 replay output count");
             auto* sorted = gpu.sort_words(output + i * contribution, alternate, n, 52);
             auto* tail = values + run.count;
             if (buf.plan.stage_host) gpu.copy(tail, sorted, n * sizeof(uint64_t));

@@ -151,15 +151,24 @@ means the worker did not record a pipeline. For [Tiny replay](development/gpu-me
 two passes with `tiny-replay-halves` or four with `tiny-replay-quarters`.
 For example, the suffix `-ranges2` means four passes for one plot
 with `tiny-replay-halves` and eight with `tiny-replay-quarters`.
-A `-prefix` label means the GPU saved VRAM by using a smaller index
-so it could still sort each band in one piece.
 
-`tiny-replay-window` rebuilds smaller parts of the tables. A suffix
-such as `-gpu-slices14` means the GPU held 14 slices of the input
-cache to save host RAM. Use `-v` to see the pass count.
-Compare seconds per plot at the same settings.
-Two wide passes can finish sooner than a single pass that has to
-process the input in many small pieces.
+In development builds after 0.17.0, `-indexed` means rows share
+common bits to fit more of the table in memory. The separate
+`-prefix` label means a smaller search index saved VRAM. With
+`-tiles`, the GPU sends one piece of the sorted output at a time
+so the writer can use a smaller RAM buffer.
+
+`tiny-replay-window` rebuilds smaller parts of the tables. For example,
+`8x1` means eight output bands per pass and space for one right input.
+The worker can temporarily cache more while the output fills up.
+`-gpu-bins7` means seven bins of that cache stay on the GPU to save
+host RAM. With `-gpu-t1`, a whole band of the first table also stays
+on the GPU. The left input moves to RAM with `-host-left`. With
+`-staged`, three bit planes move there too.
+
+Use `-v` to see the pass count. Compare seconds per plot at the same
+settings. Two wide passes can finish sooner than a single pass that
+processes the input in many small pieces.
 
 `workers_unmeasured` retains the human report's lower-bound warning.
 The second pass is labeled `tmpfs` on Linux,

@@ -32,17 +32,29 @@ struct SavedBand {
     std::unique_ptr<uint64_t[]> high;
     uint32_t count = 0;
 
+    uint32_t* low_data()
+    {
+        if (!low) low = std::make_unique_for_overwrite<uint32_t[]>(low_words(Capacity));
+        return low.get();
+    }
+
+    // Until the end of this edge, reserve space for every row it
+    // could add. A partially filled word also belongs to the output.
+    uint32_t* borrow_tail(size_t words, unsigned limit)
+    {
+        if (count > limit || limit > Capacity || words > low_words(Capacity) - low_words(limit))
+            throw std::logic_error("short k28 replay band tail");
+        return low_data() + low_words(Capacity) - words;
+    }
+
     void save(uint64_t base, std::span<uint64_t const> rows)
     {
         if (rows.size() > Capacity) throw std::logic_error("k28 replay band is full");
         count = 0;
         if (rows.empty()) return;
-        if (!low) {
-            high = std::make_unique_for_overwrite<uint64_t[]>(high_words(Capacity));
-            low = std::make_unique_for_overwrite<uint32_t[]>(low_words(Capacity));
-        }
+        if (!high) high = std::make_unique_for_overwrite<uint64_t[]>(high_words(Capacity));
         std::fill_n(high.get(), high_words(rows.size()), 0);
-        auto* dst = low.get();
+        auto* dst = low_data();
         uint64_t buffer = 0;
         unsigned bits = 0;
         for (auto const row : rows) {

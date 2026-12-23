@@ -7,7 +7,7 @@
 #include "host/FragmentMerge.hpp"
 #include "host/GpuCleanup.hpp"
 #include "host/GpuPipeline.hpp"
-#include "host/ReplayLayout.hpp"
+#include "host/ReplayColumns.hpp"
 
 #include <cstring>
 #include <memory>
@@ -15,24 +15,6 @@
 #include <type_traits>
 
 namespace pos2gpu::resident::replay {
-
-// A T1 pair or final fragment has 56 bits. A T2 row adds 28 X bits
-// and 24 key bits (the band supplies the other four). Two slots suffice.
-struct Word {
-    uint8_t bytes[7];
-
-    POS2_HOST_DEVICE_INLINE void put(uint64_t value)
-    {
-        for (unsigned j = 0; j < 7; ++j) bytes[j] = uint8_t(value >> (8 * j));
-    }
-    POS2_HOST_DEVICE_INLINE uint64_t get() const
-    {
-        uint64_t value = 0;
-        for (unsigned j = 0; j < 7; ++j) value |= uint64_t(bytes[j]) << (8 * j);
-        return value;
-    }
-};
-static_assert(sizeof(Word) * rows_per_run == slot_bytes);
 
 struct Buffers {
     uint64_t* counter = nullptr;
@@ -49,11 +31,22 @@ struct Buffers {
         : index_size(replay_index_bytes(strength, layout)), plan(layout)
     {
         Shape const shape(plan);
+        if (plan.tiled_readback && (!plan.packed() || plan.sliced()))
+            throw std::logic_error("invalid k28 replay readback layout");
+        if (plan.indexed_runs && plan.windowed())
+            throw std::logic_error("invalid k28 replay column layout");
         allocate(counter, sizeof(uint64_t), "d_counter");
         allocate(counts, shape.counts_size, "d_replay_counts");
-        allocate(index, index_size, "d_replay_index");
-        allocate(work, shape.work_size, "d_replay_arena");
-        if (plan.windowed()) allocate(membership, plan.stage_inputs ? window::plane : window::membership, "d_replay_membership");
+        auto const shared = sort_reuse(plan);
+        if (shared) {
+            auto const offset = shape.work_size - shared;
+            allocate(work, offset + index_size, "d_replay_arena");
+            index = reinterpret_cast<uint8_t*>(work) + offset;
+        } else {
+            allocate(index, index_size, "d_replay_index");
+            allocate(work, shape.work_size, "d_replay_arena");
+        }
+        if (plan.windowed()) allocate(membership, window::device_membership(plan), "d_replay_membership");
         if (plan.device_slots) allocate(rows, plan.device_slots * shape.slot_size, "d_replay_rows");
     }
 };
@@ -128,7 +121,7 @@ struct Slots : SlotMap {
     {
         unsigned const ranges = plan.sliced() ? 2 : 1;
         // T3 has retired both input columns. Free the first contiguous
-        // host band for the writer, moving just the live fragments in
+        // host range for the writer, moving just the live fragments in
         // its way. finish() has already waited for their last scatter.
         auto const first = plan.device_slots;
         auto const count = ranges * shape.range_slots;
@@ -198,9 +191,6 @@ struct Partition {
     }
 };
 
-// No search ever uses the keys of a left T2 bin. Store adjacent
-// bins at the same offset in opposite halves of one 56-bit word.
-// Their counts need not agree. Never read the unused end of a run.
 struct PackLeft {
     Word const* input;
     Word* output;
@@ -237,8 +227,8 @@ struct PairKeys {
     int rounds;
     POS2_DEVICE_INLINE void operator()(uint32_t i, uint32_t const* tables) const
     {
-        auto const pair = pairs[i].get();
-        meta[i] = pair;
+        if (pairs) meta[i] = pairs[i].get();
+        auto const pair = meta[i];
         info[i] = pairing_smem(keys, pair >> 28, pair & 0xfffffff, tables, rounds).r[0] & 0xfffffff;
         indices[i] = i;
     }
@@ -262,7 +252,7 @@ struct Unpack {
             if (info) {
                 xs[i] = uint32_t(data);
                 info[i] = (bin << 24) | uint32_t(data >> 32);
-                indices[i] = base + i;
+                if (indices) indices[i] = base + i;
             } else {
                 xs[i] = uint32_t(data >> (full ? 0 : (bin % 2) * 28)) & 0xfffffff;
             }
@@ -271,7 +261,7 @@ struct Unpack {
 };
 
 // Keep a sorted right band in columns 0..3. The next two columns hold
-// a slice of left rows and its packed input. Column 7 collects matches.
+// a slice of left rows and its packed input, followed by the result page.
 template<class Device>
 class Pass {
     Device& gpu;
@@ -282,6 +272,40 @@ class Pass {
     Shape const& shape;
     std::function<void()> const& check;
 
+    void read_rows(uint64_t* output, uint64_t const* sorted, uint32_t count)
+    {
+        if (buf.plan.stage_host) gpu.copy(output, sorted, count * sizeof(uint64_t));
+        else gpu.read(output, sorted, count * sizeof(uint64_t));
+    }
+
+    void read_tiles(uint64_t* output, uint64_t const* sorted, uint32_t count, unsigned bin,
+                    uint32_t total, pos2gpu::replay::Receive const& receive)
+    {
+        // finish() has consumed the last scatter counts. Reuse those
+        // device words for the end offsets of this sorted band.
+        constexpr auto tiles = pos2gpu::replay::tiles_per_band;
+        uint32_t ends[tiles];
+        gpu.apply(tiles, TileEnds{sorted, buf.counts, count, bin});
+        gpu.read(ends, buf.counts, sizeof(ends));
+        if (ends[tiles - 1] != count) throw std::runtime_error("incomplete GPU replay band");
+        uint32_t offset = 0;
+        for (unsigned i = 0; i < tiles; ++i) {
+            auto const rows = ends[i] - offset;
+            if (ends[i] < offset || ends[i] > count || rows > pos2gpu::replay::tile_rows)
+                throw std::length_error("GPU replay exceeds the writer window");
+            if (rows) read_rows(output, sorted + offset, rows);
+            receive(0, bin * tiles + i, {output, rows}, total);
+            offset = ends[i];
+        }
+    }
+
+    unsigned left_only() const { return buf.plan.packed() ? 4u : left; }
+    Field field(unsigned stage, unsigned bin) const
+    {
+        if (stage == 1) return Field::pair;
+        return bin / 4 == left_only() ? Field::x : Field::key_x;
+    }
+
     void store(Runs& rows, unsigned stage, unsigned pass, uint32_t count,
                uint64_t const* meta, uint32_t const* keys, uint32_t const* xs)
     {
@@ -290,8 +314,20 @@ class Pass {
         auto const direct = !stage && buf.plan.device_slots >= 16 * shape.x_slots;
         auto* page_out = direct ? storage.device : reinterpret_cast<Word*>(buf.work + 4 * stride);
         auto* counts = buf.counts + pass * 16;
-        gpu.scatter(count, Partition{stage, counts, page_out, meta, keys, xs, keep, pass, shape.rows,
-                                     shape.page_rows, direct ? shape.x_slots : 0});
+        auto const indexed = buf.plan.indexed(stage);
+        // Scatter all bins with the same stride. A left-only bin uses
+        // only the front of its staging area during transfer.
+        IndexedColumn const column(stage == 2 ? page_out + shape.page_rows : page_out,
+                                   stage == 2 ? Field::key_x : Field::pair, shape);
+        if (indexed) {
+            auto const left_section = stage == 2 ? left_only() : 4u;
+            IndexRows<typename Device::Counter> store{column, meta, keys, xs, page_out, false,
+                                                      stage == 1 ? 15u : keep, left_section};
+            store_column(gpu, count, store, counts);
+        } else {
+            gpu.scatter(count, Partition{stage, counts, page_out, meta, keys, xs, keep, pass, shape.rows,
+                                         shape.page_rows, direct ? shape.x_slots : 0});
+        }
         if (!stage) {
             if (!direct) {
                 for (unsigned bin = 0; bin < 16; ++bin) {
@@ -305,7 +341,7 @@ class Pass {
         // The scatter occupies two pages, ending before column six
         // (eight for narrow probes). Reuse the retired output there.
         auto* packed = reinterpret_cast<Word*>(buf.work + (stride == shape.page_rows ? 8 : 6) * stride);
-        if (stage == 2 && !buf.plan.packed()) {
+        if (!indexed && stage == 2 && !buf.plan.packed()) {
             auto* src = page_out + shape.page_rows + 4 * left * shape.rows;
             gpu.apply(2 * shape.rows, PackLeft{src, packed, counts + 4 * left, shape.rows});
         }
@@ -316,14 +352,18 @@ class Pass {
             if (stage == 3 && bin - first_band >= shape.width) continue;
             auto& run = rows.at[bin][pass];
             auto* src = page_out + bin * shape.rows;
-            storage.put(gpu, run.first, src);
-            if (stage != 2) continue;
-            if (buf.plan.packed() || bin / 4 != left)
-                storage.put(gpu, run.second, src + shape.page_rows);
-            else if (bin % 2)
-                run.second = rows.at[bin - 1][pass].second;
-            else
-                storage.put(gpu, run.second, packed + (bin % 4 / 2) * shape.rows);
+            if (!indexed || stage != 1) storage.put(gpu, run.first, src);
+            if (indexed) {
+                auto const kind = field(stage, bin);
+                storage.assign_column(rows.at[bin], kind, pass);
+                auto* data = reinterpret_cast<uint8_t*>(column.offsets(bin));
+                storage.column_parts(rows.at[bin], kind, pass, [&](unsigned slot, size_t offset, size_t start, size_t len) {
+                    gpu.copy(reinterpret_cast<uint8_t*>(storage.address(slot)) + offset, data + start, len);
+                });
+            } else if (stage == 2 && bin / 4 == left_only()) {
+                if (bin % 2) run.second = rows.at[bin - 1][pass].second;
+                else storage.put(gpu, run.second, packed + (bin % 4 / 2) * shape.rows);
+            } else if (stage == 2) storage.put(gpu, run.second, src + shape.page_rows);
         }
     }
 
@@ -360,6 +400,32 @@ class Pass {
         return n;
     }
 
+    // Gather a batch into the same staging columns used for 56-bit
+    // inputs. Only the indexed column retains gaps between runs.
+    uint32_t expand(Runs const& rows, unsigned bin, unsigned first, unsigned count, Word* packed, Word* full,
+                    uint64_t* meta, uint32_t* xs = nullptr, uint32_t* info = nullptr,
+                    uint32_t* indices = nullptr, unsigned base = 0)
+    {
+        if (count > ExpandColumns::max_runs) throw std::logic_error("k28 replay exceeded its input slice");
+        auto const kind = field(full ? 2 : 1, bin);
+        IndexedColumn const column(packed, kind, shape);
+        ExpandColumns restore{column, full, meta, xs, info, indices, bin, base, kind == Field::x};
+        uint32_t n = 0;
+        for (unsigned j = 0; j < count; ++j) {
+            auto const i = first + j;
+            auto const size = rows.count[i][bin];
+            restore.start[j] = n;
+            if (full) storage.get(gpu, full + n, rows.at[bin][i].first, size * sizeof(Word));
+            auto* data = reinterpret_cast<uint8_t*>(column.offsets(j));
+            storage.column_parts(rows.at[bin], kind, i, [&](unsigned slot, size_t offset, size_t start, size_t len) {
+                gpu.copy(data + start, reinterpret_cast<uint8_t*>(storage.address(slot)) + offset, len);
+            });
+            n += size;
+        }
+        gpu.apply(count * ExpandColumns::threads, restore);
+        return n;
+    }
+
     // Xs and T1 rebuild their discarded keys once per right band. The
     // first match needs only X on the left, and the second only metadata.
     uint32_t prepare(Runs const& rows, ProbeLayout layout, unsigned stage, unsigned bin, unsigned start,
@@ -387,11 +453,18 @@ class Pass {
         }
         uint32_t* xs = nullptr;
         if (stage == 2) {
-            n = gather(rows, bin, input, static_cast<Word*>(nullptr), start, layout.runs());
-            if (n) gpu.hash_rows(n, PairKeys{keys, input, meta, cols, cols + stride, gpu.cfg.strength - 2});
+            auto const indexed = buf.plan.indexed(1);
+            n = indexed ? expand(rows, bin, start, layout.runs(), input, nullptr, meta)
+                        : gather(rows, bin, input, static_cast<Word*>(nullptr), start, layout.runs());
+            if (n) gpu.hash_rows(n, PairKeys{keys, indexed ? nullptr : input, meta, cols, cols + stride, gpu.cfg.strength - 2});
         } else {
             xs = cols + 6 * stride;
             for (unsigned i = start; i < start + layout.runs(); i += slice_runs) {
+                if (buf.plan.indexed(2)) {
+                    n += expand(rows, bin, i, slice_runs, input + slice, input, meta + n, xs + n,
+                                cols + n, cols + stride + n, n);
+                    continue;
+                }
                 auto const len = gather(rows, bin, input, input + slice, i, slice_runs);
                 if (len) gpu.apply(len, Unpack{input, input + slice, meta + n, xs + n,
                                                cols + n, cols + stride + n, bin, n});
@@ -438,18 +511,19 @@ class Pass {
                     (section == left ? part : 4 + part) : bin;
                 auto const pass = layout.page_index(output_bin, step, slice_id);
                 auto const first = section * 4 + slice_id * layout.left_bins();
-                // Column six holds Xs until the right sort completes.
-                // Wider T2/T3 probes reuse it for their output, then
-                // release it to the left-column packer after scatter.
-                auto* out = reinterpret_cast<uint64_t*>(buf.work + (layout.widened ? 6 : narrow ? 9 : 7) * stride);
-                auto* info = stage == 1 ? buf.work + (narrow ? 8 : 6) * stride : nullptr;
+                // The sorted right inputs have moved out of the way.
+                // End the result page before the live match directory.
+                bool const shared = sort_reuse(buf.plan) != 0;
+                auto const offset = shared ? 6 * stride - stride / 8 : (layout.widened ? 6 : narrow ? 9 : 7) * stride;
+                auto* out = reinterpret_cast<uint64_t*>(buf.work + offset);
+                auto* info = stage == 1 ? buf.work + (shared ? 5 : narrow ? 8 : 6) * stride : nullptr;
                 uint32_t* bits = nullptr;
                 uint64_t made = 0;
                 if (nr && stage == 1) {
                     auto* x = buf.work + 4 * stride;
-                    // Four staging columns fit one standard X band or
-                    // one slice of a larger producer set.
-                    auto const chunk = std::min(shape.runs, 4 * stride / shape.rows);
+                    // In a shared arena column five already holds the
+                    // keys for the result page. Stream Xs through four.
+                    auto const chunk = std::min(shape.runs, (shared ? 1 : 4) * stride / shape.rows);
                     for (unsigned i = 0; i < layout.left_bins() * shape.runs; i += chunk) {
                         auto const n = gather(src, first + i / shape.runs, x, static_cast<uint32_t*>(nullptr),
                                               i % shape.runs, chunk);
@@ -471,10 +545,17 @@ class Pass {
                     }
                     gpu.begin_matches();
                     for (unsigned i = 0; i < layout.left_bins() * shape.runs; i += slice_runs) {
-                        auto const n = gather(src, first + i / shape.runs, input, second, i % shape.runs, slice_runs);
+                        auto const source = first + i / shape.runs;
+                        auto const full = buf.plan.packed() || section != left;
+                        uint32_t n;
+                        if (buf.plan.indexed(stage - 1)) {
+                            n = expand(src, source, i % shape.runs, slice_runs, second ? second : input,
+                                       second ? input : nullptr, left_meta, lx);
+                        } else {
+                            n = gather(src, source, input, second, i % shape.runs, slice_runs);
+                            if (n) gpu.apply(n, Unpack{input, second, left_meta, lx, nullptr, nullptr, source, 0, full});
+                        }
                         if (!n) continue;
-                        gpu.apply(n, Unpack{input, second, left_meta, lx, nullptr, nullptr, first + i / shape.runs,
-                                            0, buf.plan.packed() || section != left});
                         set_offsets(gpu, offsets, section, bin, n, nr, keys, sorted);
                         if (stage == 2)
                             gpu.second(left_meta, nr, right_meta, sorted, 0, out, info, bits, shape.page_rows,
@@ -568,9 +649,13 @@ public:
                 if (!count) continue;
                 gpu.apply(count, Unpack{input, nullptr, raw, nullptr});
                 auto* sorted = gpu.sort_words(raw, reinterpret_cast<uint64_t*>(buf.work), count, 52);
-                if (storage.plan.stage_host) gpu.copy(output + n, sorted, count * sizeof(uint64_t));
-                else gpu.read(output + n, sorted, count * sizeof(uint64_t));
+                if (buf.plan.tiled_readback) read_tiles(output, sorted, count, bin, t3, receive);
+                else read_rows(output + n, sorted, count);
                 n += count;
+            }
+            if (buf.plan.tiled_readback) {
+                if (!n) throw std::runtime_error("invalid sorted GPU replay band");
+                continue;
             }
             auto* sorted = output;
             if (parts > 1 && n) {

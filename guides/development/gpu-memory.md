@@ -167,8 +167,23 @@ spill policy preserves the requested behavior.
 By default, the planner compares one, two and four passes. Each pass
 rebuilds T1 and T2. Narrow slices can make the GPU scan the same
 input many times, so two wide passes can beat a single narrow one.
-The planner estimates bytes read per input row from the number of
-scans and the stored row widths.
+The planner estimates relative read traffic from the number of scans
+and the original row widths. It considers the space saved by packing
+rows when deciding which layouts fit.
+
+In development builds after 0.17.0, the planner can also store a
+12-bit prefix once for all the rows that share it. The GPU counts
+rows by prefix, computes their starting positions and places the
+rows together. The resulting end positions let it recover the prefix
+when reading the rows. It checks counts even for bins that the
+current pass will discard.
+
+This [indexed layout](../../src/host/ReplayColumns.hpp) stores 44 bits
+per T1 pair in a multi-pass layout. A T2 row keeps 56 bits of metadata
+plus 40 bits for its key and X values. A section used only on the left
+needs just 16 bits in that second column. Each column also needs its
+own directory. Sixteen runs can share storage because their final
+read releases them together.
 
 With tighter limits, the worker can also rebuild the tables for each
 output range. To allow this, use `--tier tiny` for grouped jobs or a numeric
@@ -188,10 +203,12 @@ It stores each band of X values on one side of that boundary. A band
 stays live until the last slice that needs it has finished. As each
 input retires, its storage becomes available for the next table.
 
-The planner first tries to sort a whole right band with a full index.
-If the index is too large, it tries a smaller prefix index. The worker
-then checks the full keys within each prefix. This saves about 48 MiB
-of VRAM while keeping the same number of scans.
+The planner first tries to sort a whole right band with a full search
+index. Both sort buffers must stay intact until the sort finishes.
+The worker then reuses the unused end of the workspace for the index.
+If the full index still won't fit, a smaller prefix index lets the
+worker check the full keys within each prefix. Both options use the
+same number of scans.
 
 If the whole band still won't fit, the worker sorts it in two, four,
 eight or sixteen pieces. Each piece uses a prefix index and sees every
@@ -199,9 +216,10 @@ corresponding left input. A repeated key can cross a slice boundary
 without losing any matches. Splitting a band saves VRAM at the cost of
 reading the same left rows more often.
 
-Once the planner has reserved space for the tables, it checks whether
-three more columns fit in the remaining VRAM. If they do, T2 and T3 can
-process twice as many right rows together and read the left rows half as often.
+After reserving space for the tables and readback, the planner gives
+three additional columns priority over optional cached rows. When
+they fit, T2 and T3 can process twice as many right rows together and
+read the left rows half as often.
 The final merge uses the CPU threads available to the worker and two
 ranges of RAM freed by the input tables. The writer can then compress
 each sorted band.
@@ -222,14 +240,16 @@ can sort the right input in smaller pieces.
 Discrete Intel GPUs and Radeon devices that need bounded transfers use
 one registered host window. The CPU copies rows between this window and
 the host table. To reduce those copies, the planner moves as many whole
-runs as will fit into spare VRAM. It reserves at least 256 MiB for the
-driver before moving any runs and keeps enough host space to read back
-one sorted range. Each pass uses the same split.
+runs as will fit into spare VRAM. It leaves the configured VRAM margin
+free and allows extra headroom for optional cached rows. Each pass
+uses the same split.
 
 On HIP, each plot has its own ordered queue in the worker's device
-context. Finishing and releasing that queue lets the runtime reclaim
-submission memory between plots. The worker checks for asynchronous
-errors before handing the result to the writer.
+context. Large replays also drain and replace the queue at pass
+boundaries so submission records don't accumulate. Copies between
+GPU columns can stay in order without a host wait. Transfers through
+the host window still finish before its next use. The worker checks
+for asynchronous errors before handing the result to the writer.
 
 The GPU produces sorted rows in 16 bands. The host saves the earlier
 runs as differences in the [CPU replay format](cpu-memory.md). As the
@@ -237,6 +257,15 @@ last run arrives, the CPU merges it directly with those saved rows,
 one tile at a time. Each tile contains complete chunks and needs at
 most 16 MiB for the merged rows. The writer can begin encoding without
 storing another complete run.
+
+When a single pass sorts a whole band on the device, the writer can
+use **one tile instead of a whole band** for readback. The GPU finds
+the 16 tile boundaries in the sorted rows. Each transfer delivers
+one complete tile to the encoder, reusing the same host buffer. The
+writer checks the order, key range and total row count. The planner
+tries this before splitting a sort or repeating the match. It charges
+the actual table and readback allocations plus a runtime allowance,
+so a job can fit in less than 1 GiB of host RAM.
 
 If the tables fit but the saved rows would exceed the RAM limit, the
 worker can divide the 16 bands into ranges. It makes two or four passes
@@ -264,24 +293,32 @@ It reconstructs the X values and their keys when reading that band.
 This index occupies 128 MiB.
 
 The worker builds the 16 output bands in order. At those limits, native
-CUDA can handle six bands at once. Three passes produce six, six and
-four bands. The SYCL runtime needs more host space, so it works in
-four passes of four bands.
+CUDA can handle eight bands at once in two passes. The SYCL runtime
+reserves more host space, so a smaller window can be a better fit.
 
 Extra RAM lets the worker accumulate all 16 bands or cache up to four
-right inputs. Each input consists of eight slices of about 28 MiB each.
-If a whole input would exceed the VRAM budget, some slices can stay in
-RAM. A wider window needs fewer passes. Caching more inputs reduces
-how often each pass rebuilds the left side. Only staged transfers need
-a separate host buffer to move rows between the CPU and GPU.
+right inputs. Each input consists of eight slices of four bins each.
+The worker can put some bins on the GPU and leave the rest in RAM.
+A wider window needs fewer passes. Caching more inputs reduces how
+often each pass rebuilds the left side. Early in a pass, the cache
+can borrow space at the end of unfinished bands. The writer always
+keeps enough room for the next contribution, including a partially
+filled word. The planner accounts for this temporary space separately
+for each section and for any shorter final range.
+
+Once all the selected T2 bins fit on the GPU, spare VRAM can hold
+one of the four right bands of T1. The planner checks that the band
+fits beyond the output rows with the VRAM margin intact. This frees
+host space for a wider pass. Look for `-gpu-t1` in the pipeline name.
 
 The worker visits neighboring sources in reverse order. The last part
 of one left input is then the first part of the next right input. It
 can reuse those rows without rebuilding them or keeping a larger cache.
 
-With less VRAM, three of the four bit planes and the left input can move
-to host RAM. The worker then copies just the planes needed by each probe
-and can produce as little as one output band per pass.
+With less VRAM, the planner can move the left input to RAM while
+keeping all four bit planes on the GPU. If necessary it moves three
+planes to RAM as well. The worker then copies only the planes needed
+by each probe and can produce as little as one output band per pass.
 
 The GPU splits the right input by the section that produced it and probes each
 part with every corresponding left input. This preserves matches even

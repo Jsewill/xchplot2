@@ -743,8 +743,16 @@ __global__ void hash_replay_rows(uint32_t count, F fn)
     if (i < count) fn(i, tables);
 }
 
+struct ReplayCounter {
+    static POS2_DEVICE_INLINE uint32_t add_word(uint32_t* address, uint32_t value)
+    {
+        return atomicAdd(address, value);
+    }
+};
+
 template<class Begin, class End>
 struct ResidentDevice {
+    using Counter = ReplayCounter;
     GpuPipelineConfig const& cfg;
     cudaStream_t stream;
     Begin& start;
@@ -1336,7 +1344,7 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
         std::fprintf(stderr, "[phase-timing] %s=%.1fms\n", stats.phase, ms);
     };
     ResidentDevice<decltype(start), decltype(finish)> gpu{cfg, stream, start, finish, buffers.counter,
-        buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+        buffers.index, buffers.index_size, std::max(resident_index_prefix(cfg.strength), resident::replay::sort_reuse(plan))};
     auto const validate = [&](uint64_t n) { validate_t1_count(n, cfg.k); };
     if (plan.windowed()) resident::replay::window::generate(gpu, buffers, receive, check, validate);
     else resident::replay::generate(gpu, buffers, receive, check, validate);

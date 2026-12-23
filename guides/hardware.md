@@ -378,6 +378,21 @@ CUDA and with the CUDA, HIP and Level Zero backends in the SYCL build.
 Leave the tier on automatic or choose `--tier tiny`. A numeric RAM
 limit still allows spill on other layouts.
 
+**Short on system RAM but have several GiB of free VRAM?** Development
+builds after 0.17.0 can send the writer one small piece of a k28 plot
+at a time. Try a single plot with 512 MiB for the worker. Leave the
+VRAM limit off to let the plotter use the space available on the GPU.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 512MiB --no-auto-spill -o . -v
+```
+
+If the plotter chooses `Tiny packed`, look for `1 pass` and
+`no spill`. More system RAM can help if the job needs many passes.
+The [smallest tested RAM budgets](measurements/gpus.md#plotting-with-less-than-1-gib-of-host-ram)
+depend on the build and the GPU. Neither limit covers the whole system.
+A RAM drive also needs about 0.94 GiB per output file.
+
 **Filling a drive or building a group?** In development builds after
 0.17.0, grouped `plot` and `fill` can also use replay. Leave room in
 system RAM for the group builder as well as the GPU tables. For example,
@@ -430,7 +445,8 @@ one plot. If you can spare more VRAM, remove `--max-vram 1GiB` first.
 That can [cut repeated work](measurements/gpus.md#december-22-plotting-with-1-gib-of-ram)
 even when the host RAM limit stays at 1 GiB.
 
-**Packed k28 layouts.** At the lowest VRAM settings above, a single
+**Standard k28 layouts without replay.** At the lowest VRAM settings
+in the [tier table](#memory-requirements), a single
 strength-2 worker with one output slot completed k28 plots with a **4 GiB
 host RAM limit on Minimal** and **6 GiB on Tiny**. Leave extra RAM for
 your OS, other applications and group assembly.

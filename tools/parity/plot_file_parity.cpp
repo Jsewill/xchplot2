@@ -224,20 +224,23 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
     entry.out_name = "whole.plot2";
     auto const whole = (dir / entry.out_name).string();
     pos2gpu::write_plot_file_parallel(whole, rows, entry, 2);
-    for (auto [method, width] : {std::pair{Method::packed, 16u}, {Method::halves, 16u},
-                                 {Method::halves, 8u}, {Method::halves, 6u}, {Method::halves, 3u},
-                                 {Method::quarters, 16u}, {Method::quarters, 8u}, {Method::quarters, 6u},
-                                 {Method::quarters, 4u}, {Method::quarters, 3u}, {Method::quarters, 2u},
-                                 {Method::quarters, 1u}, {Method::windows, 16u}}) {
+    struct Mode { Method method; unsigned width; bool tiled = false; };
+    for (auto [method, width, tiled] : {Mode{Method::packed, 16u}, {Method::packed, 16u, true},
+                                        {Method::halves, 16u}, {Method::halves, 8u}, {Method::halves, 6u},
+                                        {Method::halves, 3u}, {Method::quarters, 16u}, {Method::quarters, 8u},
+                                        {Method::quarters, 6u}, {Method::quarters, 4u}, {Method::quarters, 3u},
+                                        {Method::quarters, 2u}, {Method::quarters, 1u}, {Method::windows, 16u}}) {
         pos2gpu::replay::Plan plan{0, false, method};
         plan.width = width;
+        plan.tiled_readback = tiled;
         auto const runs = plan.runs_per_range();
-        auto const rows_per_band = rows.size() / pos2gpu::replay::bands;
+        auto const units = tiled ? pos2gpu::replay::tiles : pos2gpu::replay::bands;
+        auto const rows_per_band = rows.size() / units;
         std::vector<uint64_t> collected;
         auto traverse = [&](auto send) {
-            for (unsigned start = 0; start < pos2gpu::replay::bands; start += width)
+            for (unsigned start = 0; start < units; start += width)
                 for (unsigned run = 0; run < runs; ++run)
-                    for (unsigned i = start; i < start + width && i < pos2gpu::replay::bands; ++i) send(run, i);
+                    for (unsigned i = start; i < start + width && i < units; ++i) send(run, i);
         };
         auto generate = [&](auto receive) {
             traverse([&](unsigned run, unsigned i) {
@@ -283,21 +286,22 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
         if (!a || !b || stages.generation <= 0 || (plan.ordered() ? stages.sort != 0 : stages.sort <= 0) ||
             !std::equal(It(a), It{}, It(b), It{})) return false;
 
-        // Interrupt an interior range and a short final range. No
+        // Interrupt a tile, an interior range and a short final range. No
         // malformed or interrupted stream may leave output behind.
-        if (width == 4 || width == 6) {
-            auto const target = width == 4 ? width : (plan.ranges() - 1) * width;
+        if (tiled || width == 4 || width == 6) {
+            auto const target = width == 6 ? (plan.ranges() - 1) * width : width;
             auto const before = filenames(dir);
             entry.out_name = "interrupted.plot2";
             for (std::string_view reason : {"inconsistent", "out-of-order", "interrupted", "incomplete"}) {
                 auto interrupt = [&](auto receive) {
                     generate([&](unsigned run, unsigned band, auto values, uint64_t count) {
-                        if (reason == "incomplete" && run + 1 == runs && band + 1 == pos2gpu::replay::bands)
+                        if (reason == "incomplete" && run + 1 == runs && band + 1 == units)
                             return;
                         if (!run && band == target) {
                             if (reason == "interrupted") throw pos2gpu::PlotInterrupted{};
                             if (reason == "inconsistent") ++count;
                             if (reason == "out-of-order" && width == 6) ++run;
+                            if (reason == "out-of-order" && tiled) ++band;
                         }
                         receive(run, band, values, count);
                     });

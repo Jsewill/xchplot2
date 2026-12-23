@@ -179,7 +179,63 @@ The SYCL build used a smaller default buffer on the same GPU. At a
 sampled process VRAM. The plotting limit includes the plotter's buffer.
 It cannot cap memory the driver and runtime allocate separately.
 
+## Plotting with less than 1 GiB of host RAM
+
+If the GPU has room for most of the tables, the writer can accept the
+sorted output in pieces as small as one tile. This reduces the readback
+buffer from 130 MiB to 16 MiB. All three GPUs and builds below finished
+in **one pass** without disk scratch.
+
+| GPU and build | RAM limit | Plotting VRAM limit | Seconds per plot | Peak process RAM | Sampled process VRAM |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090, native CUDA | 256 MiB | 4,352 MiB | 2.96 | 214 MiB | 4,302 MiB |
+| RTX 4090, SYCL | 352 MiB | 5,120 MiB | 3.52 | 327 MiB | 4,756 MiB |
+| RX 6700 XT, SYCL | 416 MiB | 5,120 MiB | 7.48 | 338 MiB | 4,509 MiB |
+
+These are Linux development builds after 0.17.0. Each time averages
+ten k28 strength-2 plots after one warmup. It includes writing to a RAM
+drive and excludes group assembly. The process figures include the GPU
+runtime. Leave separate space for the OS and about 0.94 GiB per file on
+the RAM drive. A 256 MiB plotting limit does not mean a computer with
+256 MiB of RAM could run this benchmark.
+
+To repeat the native CUDA run, set the same 416 MiB safety margin.
+The two SYCL runs used the default margin.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 10 --warmup 1 --tier tiny --max-host-ram 256MiB --max-vram 4352MiB --vram-margin 416MiB --no-auto-spill -o . -v
+```
+
 ## December 22 plotting with 1 GiB of RAM
+
+### Fit the same member in two passes
+
+With 1 GiB of host RAM and 3 GiB of plotting VRAM, the RTX 4090 and
+RX 6700 XT went from four passes to two. The same change helped the
+RTX 4090 with 2 GiB on each side. The worker stores the common bits of
+several rows [once per prefix](../development/gpu-memory.md#tiny-replay).
+On Radeon it also releases completed GPU work between passes.
+
+| GPU and build | RAM / plotting VRAM | Before (s/plot) | With indexed rows (s/plot) | Peak process RAM | Sampled process VRAM |
+|---|---:|---:|---:|---:|---:|
+| RTX 4090, native CUDA | 1 / 3 GiB | 8.41 | 4.90 | 919 MiB | 3,046 MiB |
+| RTX 4090, SYCL | 1 / 3 GiB | 8.34 | 5.77 | 989 MiB | 3,090 MiB |
+| RX 6700 XT, SYCL | 1 / 3 GiB | 23.17 | 12.56 | 931 MiB | 2,932 MiB |
+| RTX 4090, native CUDA | 2 / 2 GiB | 8.40 | 5.98 | 1,942 MiB | 2,022 MiB |
+| RTX 4090, SYCL | 2 / 2 GiB | 9.03 | 6.77 | 1,974 MiB | 2,068 MiB |
+
+Each comparison used two Linux development builds after 0.17.0 on
+the same machine. Each time is the average of ten k28 strength-2 plots
+after one warmup. The memory readings are from the newer build and
+include the GPU runtime. The RAM drive also held one output file at a
+time. These times include writing each file and exclude group assembly.
+Other applications were running, so expect some variation.
+
+```bash
+xchplot2 bench -d gpu0 -k 28 -s 2 -n 10 --warmup 1 --tier tiny --max-host-ram 1GiB --max-vram 3GiB --no-auto-spill -o . -v
+```
+
+### Earlier measurements without indexed rows
 
 If you have 1 GiB of RAM for plotting, a little more VRAM can help.
 On a shared RTX 4090, raising the plotting limit from 3 GiB to 3.25 GiB
@@ -231,8 +287,18 @@ passed `verify --full --trials 100`.
 
 ### With less plotting VRAM
 
-With 1 GiB of RAM, increasing the VRAM allowance from 1 GiB to
-1.5 GiB cut the time for one plot from **7m 08s to 2m 54s**.
+At **1 GiB each for RAM and plotting VRAM**, a newer native CUDA build
+completed one k28 strength-2 plot in **240.62 s** on the RTX 4090.
+It took two passes instead of three. The process peaked at 990 MiB of
+RAM and 1,000 MiB of sampled VRAM. With 832 MiB of RAM, 1.5 GiB of
+plotting VRAM and a 416 MiB VRAM margin, another plot took **132.20 s**.
+Both were single runs without warmup or disk scratch. The times include
+writing to a RAM drive. Each file matched the CPU reference and passed
+`verify --full --trials 100`.
+
+The earlier runs below used the same 1 GiB host budget throughout.
+Raising the VRAM allowance from 1 GiB to 1.5 GiB cut the time for one
+plot from **7m 08s to 2m 54s** on that build.
 
 | Plotting VRAM limit | Passes | Seconds per plot | Peak process RAM | Sampled process VRAM |
 |---:|---:|---:|---:|---:|

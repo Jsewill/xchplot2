@@ -658,7 +658,16 @@ MatchWorkspace optional_match_workspace(sycl::queue& q, GpuMatchPlan const& plan
     return {sycl_backend::acquire_match_targets(q, plan.match_bytes / sizeof(uint32_t))};
 }
 
+struct ReplayCounter {
+    static POS2_DEVICE_INLINE uint32_t add_word(uint32_t* address, uint32_t value)
+    {
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device> word(*address);
+        return word.fetch_add(value);
+    }
+};
+
 struct ResidentDevice {
+    using Counter = ReplayCounter;
     GpuPipelineConfig const& cfg;
     sycl::queue& q;
     PipelinePhases& phases;
@@ -671,18 +680,42 @@ struct ResidentDevice {
     bool bounded_host = false;
     resident::BandTransfer transfer{};
     bool prefix_only = false;
+    size_t sort_offset = prefix;
+    bool retire_pass_queue = false;
 
-    void end() { phases.end(phase); phase = -1; }
+    void end()
+    {
+        phases.end(phase);
+        phase = -1;
+        if (!retire_pass_queue) return;
+
+        // HIP retains submission records for the life of the queue.
+        // A single replay can rebuild the same tables many times. Retire
+        // completed work at the pass boundary even with tracing off.
+        sycl_backend::finish_queue(q);
+        check_gpu_output(phases.current_phase);
+        auto const device = q.get_device();
+        auto next = sycl_backend::make_queue(q.get_context(), device,
+            sycl_backend::queue_error_handler(device), sycl::property::queue::in_order{});
+        {
+            // Keep the references held by the phase timer and validator
+            // stable. AdaptiveCpp can dispatch errors on queue destruction.
+            std::lock_guard lock(sycl_backend::async_dispatch_mutex());
+            std::swap(q, *next);
+        }
+        next.reset();
+        check_gpu_output(phases.current_phase);
+    }
     void begin(char const* name)
     {
-        if (phase >= 0) end();
+        if (phase >= 0) phases.end(phase);
         phase = phases.begin(name);
     }
-    uint32_t* sort_storage() const
+    uint32_t* storage_at(size_t offset) const
     {
-        return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(scratch) + prefix);
+        return reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(scratch) + offset);
     }
-    uint32_t* targets() const { return prefix_only ? nullptr : sort_storage(); }
+    uint32_t* targets() const { return prefix_only ? nullptr : storage_at(prefix); }
 
     // A replay can reuse the radix workspace for the prefix
     // directory. The probes must use the same depth as preparation.
@@ -713,6 +746,13 @@ struct ResidentDevice {
     void copy(void* dst, void const* src, size_t n)
     {
         if (transfer.window) {
+            // The private HIP replay queue is in order and drains at each
+            // pass boundary. Device columns stay on that queue. Only host
+            // transfers need the staging window and an immediate wait.
+            if (retire_pass_queue && n && transfer.device(dst) && transfer.device(src)) {
+                q.memcpy(dst, src, n);
+                return;
+            }
             transfer.copy(dst, src, n, [&](void* target, void const* from, size_t bytes) {
                 write(target, from, bytes);
             });
@@ -832,8 +872,8 @@ struct ResidentDevice {
     }
     uint64_t* sort_words(uint64_t* in, uint64_t* out, uint32_t n, int bits)
     {
-        size_t space = bytes - prefix;
-        launch_sort_fragment_buffers(sort_storage(), space, in, out, n, bits, q);
+        size_t space = bytes - sort_offset;
+        launch_sort_fragment_buffers(storage_at(sort_offset), space, in, out, n, bits, q);
         return out;
     }
     void prepare_first(uint64_t* src, uint32_t count)
@@ -897,8 +937,8 @@ struct ResidentDevice {
     }
     uint32_t* sort(uint32_t* in, uint32_t* out, uint32_t stride, uint32_t n)
     {
-        size_t space = bytes - prefix;
-        launch_sort_pairs_u32_u32(sort_storage(), space, in, out, in + stride, out + stride, n, 0, 24, q);
+        size_t space = bytes - sort_offset;
+        launch_sort_pairs_u32_u32(storage_at(sort_offset), space, in, out, in + stride, out + stride, n, 0, 24, q);
         return out;
     }
     void third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
@@ -4904,7 +4944,9 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
     auto& q = ordered ? *ordered : worker;
     PipelinePhases phases{q, cfg.profile || plot_runtime_options().phase_timing};
     ResidentDevice gpu{cfg, q, phases, buffers.counter, buffers.index, buffers.index_size, resident_index_prefix(cfg.strength)};
+    gpu.retire_pass_queue = ordered && (plan.pass_count() > 1 || plan.sliced() || plan.windowed());
     gpu.prefix_only = plan.prefix_only;
+    gpu.sort_offset = std::max(gpu.prefix, resident::replay::sort_reuse(plan));
     // Keep the same host-access boundary as ordinary Tiny. Replay kernels
     // only use device pointers, so staging requires no extra device run.
     if (plan.stage_host) {
