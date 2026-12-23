@@ -2,12 +2,22 @@
 include_guard(GLOBAL)
 include("${CMAKE_CURRENT_LIST_DIR}/Pos2CpuInstructions.cmake")
 
+function(pos2_configure_worker target upstream_dir worker_include)
+    get_filename_component(repo_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+    target_compile_features(${target} PRIVATE cxx_std_20)
+    target_include_directories(${target} BEFORE PRIVATE "${worker_include}"
+        "${upstream_dir}/src" "${upstream_dir}/src/plot" "${repo_dir}/keygen-rs/include")
+    target_link_libraries(${target} PUBLIC xchplot2_compute_network fse Threads::Threads)
+    pos2_target_cpu_instructions(${target} PRIVATE)
+    pos2_worker_identity(${target} "${upstream_dir}")
+endfunction()
+
 function(pos2_pool_targets upstream_dir grow_include)
     if(TARGET xchplot2_compute_network)
         return()
     endif()
-    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
-        message(FATAL_ERROR "Shared compute requires Linux or Windows")
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows|Android)$")
+        message(FATAL_ERROR "Shared compute requires Linux, Windows or Android")
     endif()
     find_package(OpenSSL 3 REQUIRED COMPONENTS SSL Crypto)
     find_package(Threads REQUIRED)
@@ -42,6 +52,17 @@ function(pos2_pool_targets upstream_dir grow_include)
         target_link_libraries(xchplot2_compute_network PUBLIC
             ws2_32 iphlpapi advapi32 crypt32 bcrypt shell32 ole32 uuid gdi32 user32)
     endif()
+
+    add_library(xchplot2_compute_worker_host STATIC "${repo_dir}/src/host/ComputeWorker.cpp"
+        "${repo_dir}/src/host/ComputeCompatibility.cpp"
+        "${repo_dir}/src/host/NumaTopology.cpp"
+        "${upstream_dir}/src/pos/sha/sha256.c")
+    pos2_configure_worker(xchplot2_compute_worker_host "${upstream_dir}" "${worker_include}")
+    if(ANDROID)
+        # Only the worker runs on the phone. The existing desktop broker owns the job.
+        return()
+    endif()
+
     add_executable(xchplot2_compute_broker "${repo_dir}/tools/xchplot2/compute_broker.cpp")
     target_link_libraries(xchplot2_compute_broker PRIVATE xchplot2_compute_network)
     add_executable(xchplot2_compute_pool_test "${repo_dir}/tools/parity/compute_pool_test.cpp")
@@ -61,10 +82,6 @@ function(pos2_pool_targets upstream_dir grow_include)
     add_executable(compute_discovery_test "${repo_dir}/tools/parity/compute_discovery_test.cpp")
     target_link_libraries(compute_discovery_test PRIVATE xchplot2_compute_network)
 
-    add_library(xchplot2_compute_worker_host STATIC "${repo_dir}/src/host/ComputeWorker.cpp"
-        "${repo_dir}/src/host/ComputeCompatibility.cpp"
-        "${repo_dir}/src/host/NumaTopology.cpp"
-        "${upstream_dir}/src/pos/sha/sha256.c")
     add_executable(xchplot2_compute_worker "${repo_dir}/tools/xchplot2/compute_worker.cpp")
     target_link_libraries(xchplot2_compute_worker PRIVATE xchplot2_compute_worker_host)
     # This test includes worker.cpp to inspect private admission and execution,
@@ -101,16 +118,9 @@ function(pos2_pool_targets upstream_dir grow_include)
         set(multiple_definitions "LINKER:/FORCE:MULTIPLE")
     endif()
     target_link_options(xchplot2_compute_worker_test PRIVATE ${multiple_definitions})
-    foreach(target xchplot2_compute_worker_host xchplot2_compute_worker_test xchplot2_compute_worker_client_test)
-        if(NOT target STREQUAL "xchplot2_compute_worker_host")
-            target_sources(${target} PRIVATE "${repo_dir}/src/host/ComputeCompatibility.cpp" "${repo_dir}/src/host/NumaTopology.cpp")
-        endif()
-        target_compile_features(${target} PRIVATE cxx_std_20)
-        target_include_directories(${target} BEFORE PRIVATE "${worker_include}"
-            "${upstream_dir}/src" "${upstream_dir}/src/plot" "${repo_dir}/keygen-rs/include")
-        target_link_libraries(${target} PUBLIC xchplot2_compute_network fse Threads::Threads)
-        pos2_target_cpu_instructions(${target} PRIVATE)
-        pos2_worker_identity(${target} "${upstream_dir}")
+    foreach(target xchplot2_compute_worker_test xchplot2_compute_worker_client_test)
+        target_sources(${target} PRIVATE "${repo_dir}/src/host/ComputeCompatibility.cpp" "${repo_dir}/src/host/NumaTopology.cpp")
+        pos2_configure_worker(${target} "${upstream_dir}" "${worker_include}")
     endforeach()
     add_executable(xchplot2_compute_pool_codec_test "${repo_dir}/tools/parity/compute_pool_codec_test.cpp")
     add_executable(xchplot2_compute_pool_owner_test "${repo_dir}/tools/parity/compute_pool_owner_test.cpp"

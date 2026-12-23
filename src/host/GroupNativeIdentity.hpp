@@ -140,7 +140,8 @@ inline int capture_durable_identity(int fd, DurableIdentity* out)
     if (inspect_fd(fd, &info)) return -1;
     if (!is_regular(info.st_mode) && !is_directory(info.st_mode)) { errno = ENOTSUP; return -1; }
     DurableIdentity result;
-#ifdef __linux__
+    // Android Bionic has no name_to_handle_at. Leave retirement authority unavailable.
+#if defined(__linux__) && !defined(__ANDROID__)
     struct statfs filesystem{};
     if (::fstatfs(fd, &filesystem)) return -1;
     if (uint32_t(filesystem.f_type) == BTRFS_SUPER_MAGIC)

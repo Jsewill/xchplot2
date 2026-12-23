@@ -158,6 +158,7 @@ This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job mani
 | Give HDDs longer quiet periods or shorten peak lookups | [Choose a farming policy](guides/farm-layout.md#choose-a-farming-policy) |
 | Add storage, pause work or recover a drive | [Manage a saved fill](guides/manage-a-fill.md) |
 | Check a running fill from a phone | [Watch from Android or iPhone](guides/dashboard.md#check-a-fill-from-a-phone) |
+| Lend an Android phone’s CPU over Wi-Fi | [Try the experimental Android worker](contrib/android/README.md) |
 | <a name="shared-compute"></a>Use multiple pools or lend only when idle | [Manage compute](guides/compute.md) · [Network and firewall checks](guides/compute-network.md) |
 | Fit plotting around other work | [GPU and CPU limits](guides/hardware.md) · [RAM and temporary drives](guides/construction.md) |
 | <a name="checks-and-performance"></a>Validate proofs in a finished file | [Check a plot](guides/check-a-plot.md) |

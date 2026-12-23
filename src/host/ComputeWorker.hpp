@@ -342,6 +342,9 @@ struct WorkerConfig
     std::function<pool::Resources(uint32_t)> available_resources;
     std::optional<std::filesystem::path> local_harvester;
     unsigned farming_deadline_ms = 0;
+    // Embedded workers can supply a stable label when the OS hostname is
+    // shared across devices. It never changes routing or authentication.
+    std::string host_label;
 };
 
 enum class WorkerControl : uint8_t { Pause = 1, Drain, Resume };

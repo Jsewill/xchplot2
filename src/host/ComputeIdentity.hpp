@@ -179,6 +179,18 @@ std::string verify_pairing_decision(std::string const& ca_pem, PairingRequest co
     std::string_view applicant_code = {}, PairingPolicy minimum = PairingPolicy::Open);
 PoolIdentity finish_pairing(PairingApplicant const&, std::filesystem::path const&, JoinMode, ComputeDefaults const&,
     std::string const& ca_pem, std::span<uint8_t const> decision, std::span<uint8_t const> policy);
+// UI-independent enrollment over an already selected pairing channel.
+// Only expose the displayed code to a local view when code approval is required.
+struct Enrollment
+{
+    Endpoint broker;
+    std::string name, purpose;
+    std::chrono::steady_clock::time_point deadline;
+    bool interruptible = true;
+    std::function<bool()> cancelled;
+    std::function<void(PairingRequest const&, std::string const&, bool, uint64_t)> pending;
+    PoolIdentity join(Channel, std::filesystem::path const&, ComputeDefaults const&) const;
+};
 std::string public_pool_authority(PoolIdentity const&);
 bool load_bundled_tls_identity(TlsOptions const&, ssl_ctx_st*);
 std::vector<PoolMember> pool_members(PoolIdentity const&);

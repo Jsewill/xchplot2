@@ -1,0 +1,91 @@
+package org.xchplot2.switchboard;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
+
+import java.io.IOException;
+
+// A session owns exactly one background call. Its UI can withdraw admission
+// without blocking the main thread on socket or CPU cleanup.
+final class Worker implements Runnable {
+    static { System.loadLibrary("switchboard"); }
+
+    enum Mode { PAIR, WATCH, LEND }
+
+    interface Listener {
+        void onApproval(String pool, String challenge, boolean code, long seconds);
+        void onProgress(boolean connected, boolean accepting, long active, long encoding,
+                        long members, long chunks, long bytes, long failed);
+        void onPool(long workers, long active, long queued, long members, long chunks, long bytes);
+        void onFinish(Worker worker, String error);
+    }
+
+    static native String saved(String directory) throws IOException;
+    private native void pair(String directory, String address) throws IOException;
+    private native void watch(String directory) throws IOException;
+    private native void lend(String directory, int threads, int budgetMiB) throws IOException;
+
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Listener listener;
+    private final String directory, address;
+    private final int threads, budget;
+    final Mode mode;
+    final long started = SystemClock.elapsedRealtime();
+    volatile long freeBytes;
+    volatile String stopReason;
+
+    Worker(Listener listener, Mode mode, String directory, String address,
+           int threads, int budget, long freeBytes) {
+        this.listener = listener;
+        this.mode = mode;
+        this.directory = directory;
+        this.address = address;
+        this.threads = threads;
+        this.budget = budget;
+        this.freeBytes = freeBytes;
+    }
+
+    @Override public void run() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+        try {
+            if (stopReason == null) {
+                switch (mode) {
+                    case PAIR: pair(directory, address); break;
+                    case LEND: lend(directory, threads, budget); break;
+                    case WATCH: watch(directory); break;
+                }
+            }
+            ui.post(() -> listener.onFinish(this, null));
+        } catch (IOException e) {
+            ui.post(() -> listener.onFinish(this, e.getMessage()));
+        }
+    }
+
+    // The following callbacks are invoked by native/worker.cpp.
+    private long headroom() {
+        if (stopReason != null) return 0;
+        return mode == Mode.LEND ? freeBytes : 1;
+    }
+
+    private void approval(String pool, String challenge, boolean code, long seconds) {
+        ui.post(() -> {
+            if (stopReason == null) listener.onApproval(pool, challenge, code, seconds);
+        });
+    }
+
+    private void progress(boolean connected, boolean accepting, long active, long encoding,
+                          long members, long chunks, long bytes, long failed) {
+        ui.post(() -> {
+            if (stopReason == null)
+                listener.onProgress(connected, accepting, active, encoding, members, chunks, bytes, failed);
+        });
+    }
+
+    private void pool(long workers, long active, long queued, long members, long chunks, long bytes) {
+        ui.post(() -> {
+            if (stopReason == null) listener.onPool(workers, active, queued, members, chunks, bytes);
+        });
+    }
+}

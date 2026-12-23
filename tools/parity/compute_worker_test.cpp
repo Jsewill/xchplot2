@@ -244,6 +244,7 @@ void multiple_brokers(char const* ca, char const* cert, char const* key)
         else alternate.server_name.clear();
         pool::Endpoint addition{"127.0.0.1", later.server.endpoint().port, "localhost"};
         auto offered = config(); offered.broker = primary; offered.listen = {listen, 0}; offered.tls = tls; offered.max_brokers = 2;
+        offered.host_label = "android-test";
         std::atomic<unsigned> browse{0};
         offered.discover_brokers = [&]
         {
@@ -254,7 +255,9 @@ void multiple_brokers(char const* ca, char const* cert, char const* key)
         };
         WorkerService worker(offered); worker.start();
         pool::BrokerClient original(primary, tls), alias(alternate, tls), peer(addition, tls);
-        auto const advertised = original.status().worker_records.at(0).endpoint;
+        auto const record = original.status().worker_records.at(0);
+        require(record.hardware.host == offered.host_label, "embedded worker lost its host label");
+        auto const advertised = record.endpoint;
         require((advertised.host == primary.host || (simultaneous && advertised.host == alternate.host)) &&
             alias.status().worker_records.at(0).endpoint == advertised,
             "broker fixture did not establish its primary worker route");

@@ -21,6 +21,7 @@
 #include <sstream>
 #include <limits>
 #include <map>
+#include <thread>
 
 namespace group_grow::pool
 {
@@ -1251,6 +1252,99 @@ PoolIdentity finish_pairing(PairingApplicant const& applicant, fs::path const& d
     require(active_member(policy, node, fingerprint(identity.cert.get())), "approved certificate is missing from the signed active membership");
     auto member = install_member(directory, mode, defaults, req.name, node, ca_pem, identity, policy);
     remove_file(applicant.pending); return member;
+}
+PoolIdentity Enrollment::join(Channel channel, fs::path const& directory, ComputeDefaults const& defaults) const
+{
+    using Clock = std::chrono::steady_clock;
+    auto const id = channel.pairing_pool();
+    std::string error;
+    std::string const invite_only = purpose == "plotter" ?
+        "this broker requires a private invitation; use compute plotting add-pool --invitation FILE" :
+        "this broker requires a private invitation; use compute join FILE";
+    if (defaults.join_policy == PairingPolicy::Invite) throw std::runtime_error(invite_only);
+    // A code-only broker predates the policy query and answers an empty
+    // frame with its normal framing error. Its original exchange still works.
+    channel.send(Message::Pairing, {});
+    auto frame = channel.receive(); Reader offered(frame.payload);
+    auto reply = PairingReply(offered.u8());
+    auto minimum = PairingPolicy::Code;
+    bool signs_here = false;
+    if (reply == PairingReply::Error)
+    {
+        auto reason = offered.string(240);
+        if (reason != "truncated network message") throw std::runtime_error(reason);
+    }
+    else
+    {
+        require(reply == PairingReply::Policy, "unexpected broker enrollment response");
+        minimum = PairingPolicy(offered.u8()); signs_here = offered.u8() != 0;
+        require(minimum <= PairingPolicy::Invite, "unknown broker enrollment policy");
+    }
+    offered.finish(); channel.close();
+    if (minimum == PairingPolicy::Invite) throw std::runtime_error(invite_only);
+    auto policy = std::max(defaults.join_policy, minimum);
+    auto applicant = prepare_pairing(directory, id, name, purpose, policy);
+    policy = applicant.request.policy;
+    bool announced = false;
+    auto strengthen = [&](PairingPolicy required)
+    {
+        require(required > policy && required <= PairingPolicy::Invite, "invalid change to broker enrollment policy");
+        if (required == PairingPolicy::Invite) throw std::runtime_error(invite_only);
+        applicant = prepare_pairing(directory, id, name, purpose, required); policy = applicant.request.policy;
+        announced = false;
+    };
+    auto acknowledge = [&]
+    {
+        // A lost acknowledgement only retains the receipt until its expiry.
+        try
+        {
+            auto ack = Channel::connect_pairing(broker, id, Clock::now() + std::chrono::milliseconds(750));
+            Writer message(80); message.string(applicant.ticket); message.bytes({});
+            ack.send(Message::Pairing, message.data()); (void)ack.receive();
+        }
+        catch (std::exception const&) {}
+    };
+    while (Clock::now() < deadline)
+    {
+        require(!cancelled || !cancelled(), "pool enrollment cancelled");
+        auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (uint64_t(now) >= applicant.request.expires) break;
+        try
+        {
+            if (!channel) channel = Channel::connect_pairing(broker, id, interruptible ? std::min(deadline, Clock::now() + std::chrono::seconds(3)) : deadline);
+            Writer query(pairing_query_limit); query.string(applicant.ticket); query.bytes(applicant.request.encoded);
+            channel.send(Message::Pairing, query.data());
+            auto frame = channel.receive(); Reader response(frame.payload); auto state = PairingReply(response.u8());
+            if (state == PairingReply::Error) throw std::runtime_error(response.string(240));
+            if (state == PairingReply::Policy)
+            {
+                auto required = PairingPolicy(response.u8()); signs_here = response.u8() != 0; response.finish();
+                channel.close(); strengthen(required); continue;
+            }
+            if (state == PairingReply::Decided)
+            {
+                auto decision = response.bytes(pairing_decision_limit), policy = response.bytes(policy_limit); response.finish();
+                try
+                {
+                    auto member = finish_pairing(applicant, directory, JoinMode::AddPool,
+                        defaults, channel.pairing_authority(), decision, policy);
+                    acknowledge(); return member;
+                }
+                catch (PairingDeclined const&) { acknowledge(); throw; }
+                catch (PairingRequirement const& required)
+                { acknowledge(); channel.close(); strengthen(required.policy); continue; }
+            }
+            require(state == PairingReply::Pending, "unknown pairing reply"); response.finish();
+            if (!announced)
+            {
+                if (pending) pending(applicant.request, applicant.code, signs_here, applicant.request.expires - uint64_t(now));
+                announced = true;
+            }
+        }
+        catch (TransientTransport const& e) { error = e.what(); }
+        channel.close(); std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    throw std::runtime_error("pairing expired; run the command again to request enrollment" + (error.empty() ? "" : ". " + error));
 }
 std::vector<PoolIdentity> additional_enrollments(fs::path const& directory, std::vector<PoolEnrollmentIssue>& issues)
 {

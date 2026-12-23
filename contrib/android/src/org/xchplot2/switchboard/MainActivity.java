@@ -1,0 +1,531 @@
+package org.xchplot2.switchboard;
+
+import static org.xchplot2.switchboard.RouteView.*;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ComponentCallbacks2;
+import android.graphics.Insets;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Network;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.text.InputType;
+import android.text.SpannableString;
+import android.text.style.ForegroundColorSpan;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Comparator;
+import java.util.Locale;
+
+public final class MainActivity extends Activity implements Worker.Listener {
+    private static final int SURFACE = 0xff151e36, BORDER = 0xff303e5c, WIDTH = -1, AUTO = -2;
+    private static final long SESSION_MS = 15 * 60 * 1000L;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable tick = this::refresh;
+    private ScrollView scroll;
+    private LinearLayout metrics, choices, connect, approval;
+    private RouteView route;
+    private EditText address;
+    private TextView state, headline, summary, footnote, request, requestLabel, elapsed, info, poolId;
+    private final TextView[] readings = new TextView[3], names = new TextView[3], health = new TextView[3];
+    private Button main, watch, forget, small, large;
+    private Conditions conditions;
+    private Network activeNetwork;
+    private String directory, broker, identity, workerName, failure;
+    private Worker worker;
+    private boolean visible, corrupt;
+    private int budget = Conditions.SMALL;
+    private long expiry;
+
+    @Override public void onCreate(Bundle saved) {
+        super.onCreate(saved);
+        conditions = new Conditions(this);
+        directory = new File(getNoBackupFilesDir(), "session/pool").getPath();
+        buildScreen();
+        try (InputStream file = getAssets().open("broker")) {
+            address.setText(new java.io.BufferedReader(new java.io.InputStreamReader(file, StandardCharsets.US_ASCII)).readLine());
+        } catch (IOException ignored) { /* A broker can always be entered manually. */ }
+        idle(null);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        visible = true;
+        refresh();
+    }
+
+    @Override protected void onPause() {
+        visible = false;
+        ui.removeCallbacks(tick);
+        stop("Stopped when you left the app. Start again when you're ready.");
+        super.onPause();
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (worker != null && worker.mode == Worker.Mode.LEND &&
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            stop("Android needs more memory. Close other apps before trying again.");
+    }
+
+    private int dp(int value) { return Math.round(getResources().getDisplayMetrics().density * value); }
+
+    private GradientDrawable surface(int color, int border, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        if (border != 0) shape.setStroke(dp(1), border);
+        shape.setCornerRadius(dp(radius));
+        return shape;
+    }
+
+    private <T extends View> T add(LinearLayout parent, T child, int height, int margin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(WIDTH, height);
+        if (parent.getOrientation() == LinearLayout.HORIZONTAL) {
+            lp.width = 0; lp.weight = 1;
+            if (parent.getChildCount() > 0) lp.leftMargin = dp(margin);
+        } else lp.topMargin = dp(margin);
+        parent.addView(child, lp);
+        return child;
+    }
+
+    private LinearLayout row(LinearLayout parent, boolean horizontal, int gap) {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        if (horizontal) view.setGravity(Gravity.CENTER_VERTICAL);
+        return add(parent, view, AUTO, gap);
+    }
+
+    private TextView text(LinearLayout parent, String value, int size, int color, boolean bold, int gap) {
+        TextView v = add(parent, new TextView(this), AUTO, gap);
+        v.setTextColor(color);
+        v.setTextSize(size);
+        v.setTypeface(Typeface.create(bold ? "sans-serif-black" : "sans-serif", Typeface.NORMAL));
+        v.setText(value);
+        v.setIncludeFontPadding(false);
+        if (size <= 12) {
+            v.setTypeface(Typeface.MONOSPACE);
+            v.setLetterSpacing(0.045f);
+        }
+        return v;
+    }
+
+    private Button button(LinearLayout parent, String value, int gap, Runnable action) {
+        Button b = add(parent, new Button(this), AUTO, gap);
+        b.setAllCaps(false);
+        b.setText(value);
+        b.setTextSize(15);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setMinHeight(dp(50));
+        b.setMinimumHeight(dp(50));
+        b.setPadding(dp(8), dp(11), dp(8), dp(11));
+        b.setOnClickListener(v -> action.run());
+        style(b, SURFACE, TEXT);
+        return b;
+    }
+
+    private void style(Button b, int fill, int color) {
+        b.setTextColor(color);
+        var normal = surface(fill, fill == SURFACE ? BORDER : 0, 13);
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x407a8daa), normal, null));
+    }
+
+    private void buildScreen() {
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(INK);
+        root.setOnApplyWindowInsetsListener((v, w) -> {
+            Insets in = w.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+            int horizontal = Math.max(dp(20), (getResources().getDisplayMetrics().widthPixels - dp(560))/2);
+            v.setPadding(horizontal + in.left, in.top, horizontal + in.right, in.bottom);
+            return WindowInsets.CONSUMED;
+        });
+        scroll = new ScrollView(this);
+        root.addView(scroll, new LinearLayout.LayoutParams(WIDTH, 0, 1));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0, dp(18), 0, dp(10));
+        scroll.addView(body, new ScrollView.LayoutParams(WIDTH, AUTO));
+
+        LinearLayout brand = row(body, true, 0);
+        TextView title = text(brand, "", 23, TEXT, true, 0);
+        title.setCompoundDrawablesRelativeWithIntrinsicBounds(R.drawable.icon, 0, 0, 0);
+        var mark = title.getCompoundDrawablesRelative()[0];
+        mark.setBounds(0, 0, dp(32), dp(32));
+        title.setCompoundDrawablesRelative(mark, null, null, null);
+        title.setCompoundDrawablePadding(dp(5));
+        SpannableString logo = new SpannableString("xchplot2");
+        logo.setSpan(new ForegroundColorSpan(ORANGE), 7, 8, 0);
+        title.setText(logo);
+        text(brand, "SWITCHBOARD", 11, MUTED, false, 0).setGravity(Gravity.END);
+        LinearLayout panel = row(body, false, 16);
+        panel.setBackground(surface(SURFACE, BORDER, 20));
+        panel.setPadding(dp(18), dp(18), dp(18), dp(17));
+        LinearLayout top = row(panel, true, 0);
+        state = text(top, "", 11, MINT, false, 0);
+        elapsed = text(top, "", 11, MUTED, false, 4);
+        elapsed.setGravity(Gravity.END);
+        headline = text(panel, "", 30, TEXT, true, 7);
+        headline.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        route = add(panel, new RouteView(this), dp(92), 10);
+        summary = text(panel, "", 15, TEXT, false, 11);
+        summary.setLineSpacing(dp(2), 1);
+        approval = row(panel, false, 13);
+        requestLabel = text(approval, "", 11, MUTED, false, 0);
+        request = text(approval, "", 21, AMBER, true, 5);
+        request.setTypeface(Typeface.create("monospace", Typeface.BOLD));
+        metrics = row(panel, true, 17);
+        for (int i = 0; i < 3; i++) {
+            LinearLayout column = row(metrics, false, 4);
+            readings[i] = text(column, "—", 19, TEXT, true, 0);
+            names[i] = text(column, "", 11, MUTED, false, 4);
+        }
+
+        connect = row(body, false, 22);
+        TextView field = text(connect, "BROKER ADDRESS", 12, MINT, false, 0);
+        address = add(connect, new EditText(this), AUTO, 8);
+        address.setId(View.generateViewId());
+        field.setLabelFor(address.getId());
+        address.setTextColor(TEXT);
+        address.setHintTextColor(MUTED);
+        address.setTextSize(17);
+        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI |
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        address.setSingleLine(true);
+        address.setTypeface(Typeface.MONOSPACE);
+        address.setHint("192.168.1.20:18444");
+        address.setPadding(dp(14), dp(14), dp(14), dp(14));
+        address.setBackground(surface(SURFACE, BORDER, 12));
+        address.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        text(connect, "Use the computer’s LAN address and broker port.", 14, MUTED, false, 7);
+        poolId = text(body, "", 11, MUTED, false, 15);
+
+        choices = row(body, false, 20);
+        text(choices, "CPU ALLOWANCE", 12, MINT, false, 0);
+        LinearLayout limits = row(choices, true, 8);
+        small = button(limits, "512 MiB", 0, () -> select(Conditions.SMALL));
+        large = button(limits, "3.5 GiB · k28", 9, () -> confirmLarge());
+        footnote = text(choices, "", 14, MUTED, false, 8);
+
+        text(body, "THIS PHONE", 12, MINT, false, 21);
+        LinearLayout devices = row(body, true, 10);
+        String[] fields = {"POWER", "HEAT", "FREE RAM"};
+        for (int i = 0; i < 3; i++) {
+            LinearLayout column = row(devices, false, 5);
+            health[i] = text(column, "—", 16, TEXT, true, 0);
+            text(column, fields[i], 11, MUTED, false, 4);
+        }
+        info = text(body, "", 14, MUTED, false, 15);
+        info.setLineSpacing(dp(2), 1);
+        forget = button(body, "Forget this pool", 17, this::confirmForget);
+        style(forget, INK, MUTED);
+        LinearLayout actions = row(root, true, 0);
+        actions.setPadding(0, dp(9), 0, dp(14));
+        watch = button(actions, "Watch pool", 0, () -> begin(Worker.Mode.WATCH));
+        main = button(actions, "Pair phone", 10, () -> {
+            if (worker != null) stop("");
+            else if (corrupt) confirmForget();
+            else begin(identity == null ? Worker.Mode.PAIR : Worker.Mode.LEND);
+        });
+        setContentView(root);
+    }
+
+    private void select(int value) {
+        budget = value;
+        style(small, budget == Conditions.SMALL ? MINT : SURFACE, budget == Conditions.SMALL ? INK : TEXT);
+        style(large, budget == Conditions.LARGE ? AMBER : SURFACE, budget == Conditions.LARGE ? INK : TEXT);
+        footnote.setText(value == Conditions.SMALL
+            ? "2 CPU threads. Small test members and encoding work. No plot files saved here."
+            : "2 CPU threads. A k28 result can send over 1 GB. Keep the phone cool and plugged in.");
+        if (visible) refresh();
+    }
+
+    private void confirmLarge() {
+        if (budget == Conditions.LARGE) return;
+        new AlertDialog.Builder(this).setTitle("Allow a full k28 member?")
+            .setMessage("This phone needs " + conditions.requiredRam(Conditions.LARGE) +
+                " free to start, including 3.5 GiB for one CPU task. Android may stop a memory-heavy app. Each member can use over 1 GB of Wi-Fi. Try 512 MiB first.")
+            .setNegativeButton("Keep 512 MiB", null)
+            .setPositiveButton("Allow this session", (d, w) -> select(Conditions.LARGE)).show();
+    }
+
+    private void confirmForget() {
+        new AlertDialog.Builder(this).setTitle("Forget this pool?")
+            .setMessage("Remove this app’s local pairing. You’ll need approval to join again. The computer keeps its plots and member list.")
+            .setNegativeButton("Cancel", null).setPositiveButton("Forget", (d, w) -> {
+                if (worker != null) return;
+                var folder = new File(directory).toPath().getParent();
+                try {
+                    if (Files.exists(folder)) {
+                        try (var entries = Files.walk(folder)) {
+                            for (var file : entries.sorted(Comparator.reverseOrder()).toArray(java.nio.file.Path[]::new))
+                                Files.delete(file);
+                        }
+                    }
+                    idle(null);
+                } catch (IOException e) { idle("Couldn’t clear the pairing. Clear this app’s storage in Android settings."); }
+            }).show();
+    }
+
+    private void status(String label, String title, String description, int color) {
+        state.setText(label);
+        state.setTextColor(color);
+        if (!headline.getText().toString().equals(title)) headline.setText(title);
+        summary.setText(description);
+    }
+
+    private void idle(String message) {
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_SECURE);
+        identity = null;
+        corrupt = false;
+        try {
+            String saved = Worker.saved(directory);
+            if (saved != null) {
+                String[] parts = saved.split(" ", 3);
+                broker = parts[0];
+                identity = parts[1];
+                workerName = parts[2];
+                address.setText(broker);
+            }
+        } catch (IOException ex) { corrupt = true; }
+        boolean paired = identity != null;
+        failure = message;
+        state.setTextColor(MINT);
+        elapsed.setText("");
+        route.update(false, false);
+        poolId.setText(paired ? "POOL " + identity.substring(0, 12) + "   ·   " + broker : "");
+        poolId.setVisibility(paired ? View.VISIBLE : View.GONE);
+        connect.setVisibility(!paired && !corrupt ? View.VISIBLE : View.GONE);
+        forget.setVisibility(paired ? View.VISIBLE : View.GONE);
+        approval.setVisibility(View.GONE);
+        request.setText("");
+        choices.setVisibility(paired ? View.VISIBLE : View.GONE);
+        metrics.setVisibility(View.GONE);
+        watch.setVisibility(paired ? View.VISIBLE : View.GONE);
+        main.setText(corrupt ? "Reset pairing" : paired ? "Start lending" : "Pair phone");
+        main.setEnabled(true);
+        style(main, MINT, INK);
+        showIdleStatus();
+        select(Conditions.SMALL);
+        scroll.scrollTo(0, 0);
+    }
+
+    private void showIdleStatus() {
+        if (corrupt) status("CHECK SETUP", "Pairing unreadable", "Reset the local pairing and ask your computer for a new one.", AMBER);
+        else if (identity != null) status("PAIRED", "Ready when you are", "Watch the pool or lend this phone’s CPU while the app is open.", MINT);
+        else status("GET STARTED", "Join your farm", "Pair with the computer running xchplot2. You decide when this phone works.", MINT);
+    }
+
+    private String enteredAddress() {
+        String value = address.getText().toString().trim();
+        if (!value.contains(":")) value += ":18444";
+        if (!value.matches("([0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}")) return null;
+        String[] parts = value.split("[.:]");
+        for (int i = 0; i < 4; i++)
+            if (Integer.parseInt(parts[i]) > 255 || (parts[i].length() > 1 && parts[i].startsWith("0"))) return null;
+        int port = Integer.parseInt(parts[4]);
+        if (port == 0 || port > 65535) return null;
+        int a = Integer.parseInt(parts[0]), b = Integer.parseInt(parts[1]);
+        if (a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) ||
+            value.startsWith("127.0.0.1:")) return value;
+        return null;
+    }
+
+    private void begin(Worker.Mode mode) {
+        if (worker != null || !visible) return;
+        if (mode == Worker.Mode.PAIR) {
+            broker = enteredAddress();
+            if (broker == null) {
+                address.setError("Enter a private IPv4 address and port, e.g. 192.168.1.20:18444");
+                return;
+            }
+        }
+        conditions.read();
+        String problem = conditions.networkIssue(broker);
+        if (problem != null) {
+            if (mode == Worker.Mode.PAIR && conditions.networkIssue(null) == null)
+                address.setError(problem);
+            refresh();
+            return;
+        }
+        if (mode == Worker.Mode.LEND && conditions.hold(budget, true) != null) { refresh(); return; }
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(address.getWindowToken(), 0);
+        address.clearFocus();
+        failure = null;
+        activeNetwork = conditions.route;
+        worker = new Worker(this, mode, directory, broker, 2, budget, conditions.available);
+        expiry = worker.started + SESSION_MS;
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        for (View v : new View[]{choices, connect, watch, forget, approval}) v.setVisibility(View.GONE);
+        boolean pairing = mode == Worker.Mode.PAIR;
+        metrics.setVisibility(pairing ? View.GONE : View.VISIBLE);
+        for (int i = 0; i < 3; i++) {
+            readings[i].setText("—");
+            names[i].setText("");
+        }
+        main.setText(pairing ? "Cancel pairing" : mode == Worker.Mode.LEND ? "Stop lending" : "Stop watching");
+        main.setEnabled(true);
+        main.setAlpha(1f);
+        style(main, pairing ? SURFACE : ORANGE, pairing ? TEXT : INK);
+        status("CONNECTING", pairing ? "Finding your pool" : "Checking the link", "Connecting to " + broker + "…", AMBER);
+        poolId.setVisibility(View.VISIBLE);
+        if (pairing) poolId.setText("BROKER   " + broker);
+        else if (mode == Worker.Mode.LEND) poolId.setText("WORKER " + workerName + "   ·   POOL " + identity.substring(0, 12));
+        scroll.scrollTo(0, 0);
+        refresh();
+        new Thread(worker, "xchplot2 session").start();
+    }
+
+    private void stop(String reason) {
+        if (worker == null || worker.stopReason != null) return;
+        worker.stopReason = reason;
+        main.setText("Stopping…");
+        main.setEnabled(false);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        info.setText(reason.isEmpty() ? "Finishing the current operation…" : reason);
+    }
+
+    private void refresh() {
+        ui.removeCallbacks(tick);
+        if (!visible) return;
+        conditions.read();
+        health[0].setText(conditions.pluggedIn ? "Plugged in" : "Battery");
+        health[1].setText(conditions.thermalState());
+        health[2].setText(conditions.freeRam());
+        String hint = "Use a trusted network. Your farm keys and drives stay on the computer.";
+        boolean warn = false;
+        if (worker != null) {
+            long left = Math.max(0, (expiry - SystemClock.elapsedRealtime() + 999) / 1000);
+            elapsed.setText(String.format(Locale.US, "%02d:%02d LEFT", left / 60, left % 60));
+            if (left == 0) stop("Session ended. Start again when convenient.");
+            String problem = conditions.networkIssue(broker);
+            if (problem != null) stop(problem);
+            else if (!conditions.route.equals(activeNetwork))
+                stop("The network changed. Check the computer’s address and try again.");
+            if (worker.mode == Worker.Mode.LEND) {
+                String hold = conditions.hold(budget, false);
+                if (hold != null) stop(hold);
+                worker.freeBytes = conditions.available;
+                hint = "2 CPU threads  ·  " + (budget == Conditions.SMALL ? "512 MiB" : "3.5 GiB") +
+                    " cap\nLeaving the app or unplugging stops lending.";
+            } else if (worker.mode == Worker.Mode.WATCH) {
+                hint = "Pool totals since broker startup. A delivery counts when the controller accepts it. Check the computer for file verification.";
+            } else hint = "Approve only the request that matches this screen. Keep the app open.";
+            if (worker.stopReason != null) hint = worker.stopReason.isEmpty() ?
+                "Finishing the current operation…" : worker.stopReason;
+        } else {
+            String problem = corrupt ? null : conditions.networkIssue(identity == null ? null : broker);
+            String hold = identity == null ? null : conditions.hold(budget, true);
+            watch.setEnabled(problem == null);
+            watch.setAlpha(problem == null ? 1f : 0.55f);
+            main.setEnabled(problem == null && hold == null);
+            main.setAlpha(main.isEnabled() ? 1f : 0.55f);
+            if (problem != null) {
+                status("CHECK NETWORK", "Local link needed", problem, AMBER);
+                hint = "This screen updates when the connection changes.";
+                if (problem.equals(failure)) failure = null;
+            } else if (hold != null) {
+                status("LENDING PAUSED", "Before you lend", hold, AMBER);
+                hint = "You can still watch the pool without lending.";
+                if (hold.equals(failure)) failure = null;
+            } else {
+                showIdleStatus();
+                if (identity != null) hint = "One foreground session lasts up to 15 minutes. You can stop at any time.";
+            }
+            if (failure != null) { hint = failure; warn = true; }
+        }
+        info.setTextColor(warn ? AMBER : MUTED);
+        info.setText(hint);
+        ui.postDelayed(tick, worker != null ? 650 : 2000);
+    }
+
+    @Override public void onApproval(String pool, String challenge, boolean code, long seconds) {
+        expiry = SystemClock.elapsedRealtime() + seconds * 1000;
+        poolId.setText("POOL " + pool.substring(0, 12) + "   ·   " + broker);
+        approval.setVisibility(View.VISIBLE);
+        if (code) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        requestLabel.setText(code ? "ONE-TIME CODE" : "REQUEST ID");
+        request.setText(challenge);
+        status("PAIRING", "Check the computer", code ?
+            "Enter this code in the broker’s approval screen." :
+            "Match the request ID on the computer and choose Approve.", AMBER);
+        refresh();
+    }
+
+    private String volume(long bytes) {
+        if (bytes < 0) return "—";
+        if (bytes < 1024 * 1024) return String.format(Locale.US, "%.0f KiB", bytes / 1024.0);
+        if (bytes >= 1000 * 1024 * 1024) return String.format(Locale.US, "%.2f GiB", bytes / (1024.0 * 1024 * 1024));
+        return String.format(Locale.US, "%.1f MiB", bytes / (1024.0 * 1024));
+    }
+
+    private void metric(int i, String label, String value) {
+        readings[i].setText(value);
+        names[i].setText(label);
+    }
+
+    @Override public void onProgress(boolean connected, boolean accepting, long active, long encoding,
+                                     long members, long chunks, long bytes, long failed) {
+        boolean busy = active + encoding > 0;
+        route.update(connected, busy);
+        if (!connected) status("CONNECTING", "Waiting for the broker", "Keep this screen open while the phone registers.", AMBER);
+        else if (busy) status("WORKING", active > 0 ? "Making a member" : "Encoding chunks",
+            budget == Conditions.LARGE && active > 0 ?
+                "A full member can take several minutes. Sent totals update after the transfer finishes." :
+                "This phone is helping the plotter. It sends results directly to the computer.", MINT);
+        else if (!accepting) status("WAITING", "On hold", "The pool is connected. Work is paused until resources return.", AMBER);
+        else if (failed != 0) status("CHECK JOB", "A task stopped", "Check the computer for the retry or error. This worker is still connected.", AMBER);
+        else if (members + chunks > 0) status("CONNECTED", "Work delivered", "The computer assembles and checks the file. You can stop lending or wait for another task.", MINT);
+        else status("CONNECTED", "Ready for work", "Start a test on the computer. The broker can now assign this phone work.", MINT);
+        metric(0, members == 1 ? "MEMBER" : "MEMBERS", Long.toString(members));
+        metric(1, chunks == 1 ? "CHUNK" : "CHUNKS", Long.toString(chunks));
+        metric(2, "SENT", volume(bytes));
+    }
+
+    @Override public void onPool(long workers, long active, long queued, long members, long chunks, long bytes) {
+        route.update(true, active > 0);
+        String delivery = members < 0 ? "Delivery totals unavailable." :
+            members + (members == 1 ? " member and " : " members and ") +
+            chunks + (chunks == 1 ? " chunk accepted, " : " chunks accepted, ") + volume(bytes) + " received.";
+        status("WATCHING", active > 0 ? "Pool at work" : queued > 0 ? "Work queued" : "Pool is idle",
+            delivery + " This phone is watching only.", MINT);
+        metric(0, workers == 1 ? "WORKER" : "WORKERS", Long.toString(workers));
+        metric(1, "ACTIVE", Long.toString(active));
+        metric(2, "QUEUED", Long.toString(queued));
+    }
+
+    @Override public void onFinish(Worker finished, String error) {
+        if (worker != finished) return;
+        worker = null;
+        if (isDestroyed()) return;
+        String message = finished.stopReason;
+        if (message == null && error != null) {
+            String lower = error.toLowerCase(Locale.ROOT);
+            if (lower.contains("network") || lower.contains("connect") || lower.contains("timed out"))
+                message = "Couldn’t reach " + broker + ". Check the broker, Wi-Fi and the computer’s firewall. " + error;
+            else if (lower.contains("invitation")) message = "This pool requires an invitation file. This phone supports approval and code pairing.";
+            else if (lower.contains("certificate") || lower.contains("revoked"))
+                message = "Membership unavailable. Check the pool on the computer before pairing again. " + error;
+            else message = error;
+        }
+        idle(message != null && !message.isEmpty() ? message : null);
+    }
+}

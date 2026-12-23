@@ -1,15 +1,18 @@
 # Where phones and tablets can help a farm
 
-**Design proposal.** xchplot2 manages plotting jobs. The Chia farmer
-and harvester handle farming.
-You can [check a fill from Android or iPhone](../dashboard.md#check-a-fill-from-a-phone)
-through an existing SSH connection. The current release has no native
-mobile app, phone worker or built-in web server.
+**Try it now.** The [experimental Android worker](../../contrib/android/README.md)
+can lend CPU time or show live pool activity. Start with the isolated
+test pool. It uses no farm keys or production drives. The app is a
+source build, separate from the desktop releases.
 
-The first priority is to [reduce CPU plotting memory across platforms](cpu-memory.md#can-one-k28-member-fit-in-3-gib).
-Then test whether an idle phone can shorten a real fill. A shared web
-interface is useful independently. A phone can tell you that a drive
-needs attention even if it never produces a plot.
+On Android or iPhone, you can also [check a fill over SSH](../dashboard.md#check-a-fill-from-a-phone).
+For a full job dashboard, use the plotting computer. The Chia farmer and
+harvester still handle farming.
+
+This page covers the first phone trial and what to test next. The
+[low-memory CPU path](cpu-memory.md#can-one-k28-member-fit-in-3-gib)
+makes smaller devices worth testing. The practical question is whether
+a phone can help the whole farm finish sooner.
 
 ## Keep the farm working when the phone leaves
 
@@ -99,27 +102,45 @@ following time, before protocol overhead.
 | 1 Gb/s | 8.5 s | 9.3 s |
 | 2.5 Gb/s | 3.4 s | 3.7 s |
 
-For an idealized example, suppose a phone delivers one usable member
-every 60 seconds, including transmission. Add the delivery rates and
-take the reciprocal to get seconds per member. These examples assume
-independent capacity and enough assembly and disk bandwidth. No phone
-speed has been measured.
+How much time could a phone save? Suppose it could repeat the
+[Pixel 7 Pro trial](#the-first-device-trial) every 229.69 seconds.
+These estimates add the delivery rates and assume spare Wi-Fi, assembly
+and disk bandwidth. We haven't measured sustained phone throughput or
+tested five phones together.
 
 | Existing s/member | One phone added | Five phones added |
 |---:|---:|---:|
-| 1.80 | 1.75 | 1.57 |
-| 5.00 | 4.62 | 3.53 |
-| 10.00 | 8.57 | 5.45 |
-| 20.00 | 15.00 | 7.50 |
+| 1.80 | 1.79 | 1.73 |
+| 5.00 | 4.89 | 4.51 |
+| 10.00 | 9.58 | 8.21 |
+| 20.00 | 18.40 | 13.93 |
 
-Measure sustained throughput in both directions. Generation and delivery
-can overlap, and several phones may share one Wi-Fi channel. Price the
-return trip for encoding tasks too. Prefer small encoding tasks when a
-member cannot fit **and** a round trip beats local encoding. Otherwise
-show why the worker is waiting. Recheck when conditions change, and keep
-a slow final task off the critical path.
+A phone has more to offer a slow CPU plotter than a fast GPU rig.
+If a whole job would finish in two minutes, assigning its last member to
+a phone that takes nearly four minutes would delay the job. Measure both
+directions for smaller encoding tasks too. The round trip has to beat
+local encoding, especially when several phones share a Wi-Fi channel.
 
 ## The first device trial
+
+A Pixel 7 Pro was the only generator in an isolated LAN pool. The
+[Android test](../../contrib/android/README.md#make-and-check-a-file)
+used two CPU threads, one task at a time and strength 2. The controller
+requested the work, received the members and assembled one file in RAM.
+The times include all three steps. Each file then matched the desktop
+CPU reference byte for byte and passed a separate full-proof check.
+
+| Test | Worker allowance | Members | Received | Time to file |
+|---|---:|---:|---:|---:|
+| k18 | 512 MiB | 3 | 2.3 MiB | 0.90 s |
+| k22 | 512 MiB | 3 | 42.8 MiB | 5.40 s |
+| k28 | 3.5 GiB | 1 | 1,008.8 MiB | 229.69 s |
+
+The [k28 result](../../contrib/android/screens/pixel-k28.png) covers
+one full-size member sent over Wi-Fi. The computer verified 27 full
+proofs in 32 trials. Timing ends before verification and excludes writes
+to a physical drive. The allowance is a worker limit. We didn't measure
+peak RAM use.
 
 The [Pixel 7 Pro](https://support.google.com/pixelphone/answer/7158570?hl=en)
 has a Tensor G2 and 12 GB of RAM. Installed memory includes Android and
@@ -128,8 +149,9 @@ needs about 3.80 GiB with dense tables or 4.50 GiB with direct tables.
 The CPU plotter can [pack the first table](cpu-memory.md#can-one-k28-member-fit-in-3-gib)
 and finish in one pass with 3,840 MiB, two passes with 3,456 MiB or
 three passes with 3,052 MiB. These allowances exclude transport and
-the operating system. Phone performance and memory limits still need
-testing on the device.
+the operating system. The phone app reserves space for Android before
+offering work. On the Pixel, the 3.5 GiB option needs at least 4.5 GiB
+available to start. Use the smaller checks when memory is tight.
 [Android 17 introduced per-app memory limits on Pixels](https://developer.android.com/blog/posts/preparing-your-app-for-broader-memory-limits).
 On devices that enforce them, [check the limits](https://developer.android.com/about/versions/17/behavior-changes-all#mem-limit-test)
 for both visible and non-visible processes. Measure the whole worker,
@@ -164,8 +186,8 @@ read-only proof check on a small local fixture. Sending an entire group
 over Wi-Fi for verification can cost more than checking it where it lives.
 Record whether each task saves time for the owner.
 
-Start only with consent. Default to charging, idle, unmetered operation
-with automatic CPU and memory limits. Always show **Stop lending**.
+Start only with consent. Default to external power, idle time and an
+unmetered network with automatic CPU and memory limits. Always show **Stop lending**.
 Reduce work when warm, withdraw on memory pressure, active use, unplug
 or a metered connection, and resume only after conditions stabilize.
 Test screen lock, loss of Wi-Fi, app termination and controller restart.
@@ -179,9 +201,10 @@ Share the CPU generator and worker protocol across platforms. Give the
 mobile build a CPU-only target that can run without a GPU runtime. Keep
 permission prompts, power monitoring and task cancellation in the app.
 
-- **Android.** Start with a CPU-only build of the shared C++ code using
-  the [Android NDK](https://developer.android.com/studio/projects/add-native-code).
-  A Kotlin and Compose interface could call it through JNI. Check
+- **Android.** The [test app](../../contrib/android/README.md#build-the-apk)
+  builds the shared C++ worker with the
+  [Android NDK](https://developer.android.com/studio/projects/add-native-code).
+  Its Java activity calls the worker through JNI. Check
   [ARM crypto support](https://developer.android.com/ndk/guides/cpu-features)
   separately from Neon. Linux ARM64 archives need glibc. Android uses
   [Bionic](https://android.googlesource.com/platform/bionic/).

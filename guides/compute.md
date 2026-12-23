@@ -7,6 +7,7 @@ two. An ordinary `fill` can run its own broker on the plotting machine.
 | What you want to do | Where to start |
 |---|---|
 | Speed up a fill with a second machine | [Join a running fill](#start-the-pool-and-join-a-worker) |
+| Try an Android phone on the LAN | [Pair a phone and verify a test file](../contrib/android/README.md) (experimental) |
 | Use another pool's workers for your plots | [Add a pool on the plotting machine](#add-pools-to-a-plotting-machine) |
 | Lend only when idle or reserve RAM | [Limit the worker](#limit-the-resources-a-worker-lends) |
 | Check what a pool is contributing | [Read pool performance](#read-pool-performance) |

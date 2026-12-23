@@ -1107,7 +1107,13 @@ std::shared_ptr<WorkerIdentityReservation> WorkerService::reserve_identity(std::
         throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "cannot reserve compute identity");
     }
 #else
+#ifdef __ANDROID__
+    // Android has no shared /tmp. The app keeps its identity in private,
+    // non-backed-up storage shared by all instances of this worker.
+    auto const path = std::filesystem::path(certificate).parent_path() / name;
+#else
     auto const path = std::filesystem::path("/tmp") / name;
+#endif
     result->fd = ::open(path.c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600);
     require(result->fd >= 0, "cannot open compute identity lock");
     if (::flock(result->fd, LOCK_EX | LOCK_NB))
@@ -1493,7 +1499,7 @@ struct WorkerService::Impl
             }
 #endif
         }
-        physical.host = profile_detail::host_name();
+        physical.host = config.host_label.empty() ? profile_detail::host_name() : config.host_label;
         physical.partition = config.capacity;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
         if (gpu_enabled)
