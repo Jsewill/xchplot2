@@ -1126,7 +1126,7 @@ void repartition_and_global_admission()
         auto old = pool.try_io(0);
         auto grant = pool.grant(1, cfg.capacity_bytes, cfg.capacity_bytes, mib, 2);
         require(old && grant && !pool.try_io(1), "same-output owners acquired two full writer leases");
-        GroupSuccessor next(directory.path / "next-contributions.gplot", requested, batch, cfg.capacity_bytes);
+        GroupSuccessor next(directory.path / "next-contributions.gplot", requested, batch, cfg.capacity_bytes, std::nullopt);
         next.io = pool.try_stage_io(1); require(bool(next.io), "disjoint successor staging was unavailable");
         next.engine = std::make_unique<Construction>(next.path.string(), cfg, false, initial, "external", grant);
         next.engine->confirm_identity(true);
