@@ -722,23 +722,9 @@ if(XCHPLOT2_HIP_RUNTIME_H)
 endif()
 
 include(cmake/Pos2Chip.cmake)
-if(APPLE)
-    # Darwin's linker rejects multiple definitions of these header functions.
-    # Relative includes must all resolve to the patched AES implementation.
-    set(_pos2_apple_header_tree FULL_TREE)
-    set(_pos2_apple_aes_patch "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inline-aes.patch")
-endif()
-xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}"
-    ${_pos2_apple_header_tree}
-    HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
-            plot/PlotFile.hpp
-    ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
-    PATCHES ${_pos2_apple_aes_patch} "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-sparse-index.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")
+
 # CCCL 2.x uses long2 for 64-bit PTX operands; Windows long is only 32 bits.
-# Backport NVIDIA's fix to a build-local header, as with the solver below.
+# Backport NVIDIA's fix to a build-local header, as with the solver above.
 if(WIN32 AND XCHPLOT2_BUILD_CUDA)
     set(_cccl_header_name "cuda/__ptx/instructions/generated/clusterlaunchcontrol.h")
     find_path(_cccl_header_dir "${_cccl_header_name}"
@@ -1038,9 +1024,6 @@ set_target_properties(pos2_gpu PROPERTIES
 )
 
 # Host orchestration (no CUDA code, just thin wrappers).
-# PlotFileWriterParallel is the SOLE TU pulling in pos2-chip's plot/PlotFile.hpp
-# + pos/ProofParams.hpp chain. Keeping it in one .cpp avoids multiple-definition
-# link errors caused by non-inline soft_aesenc/soft_aesdec in pos2-chip headers.
 add_library(pos2_gpu_host STATIC
     src/host/GpuPlotter.cpp
     src/host/PlotFileWriterParallel.cpp
@@ -1125,8 +1108,8 @@ else()
     target_link_libraries(xchplot2 PRIVATE
         "$<LINK_GROUP:RESCAN,xchplot2_cli,pos2_gpu_host,pos2_gpu>")
 endif()
-# The two CPU writer TUs include pos2-chip's header-defined AES functions.
-# Darwin's private headers mark them inline. Other linkers accept duplicates.
+# The controller, worker and writer share header-defined group codecs
+# and checkpoint helpers. Keep their link option off standalone writer tests.
 if(WIN32)
     set(_xchplot2_multiple_definitions LINKER:/FORCE:MULTIPLE)
 elseif(NOT APPLE)
@@ -1540,10 +1523,7 @@ x2_add_sycl_to_target(TARGET sycl_t1_parity
 target_link_libraries(sycl_t1_parity PRIVATE pos2_gpu_host)
 target_include_directories(sycl_t1_parity PRIVATE ${_xchplot2_cuda_include})
 target_compile_features(sycl_t1_parity PRIVATE cxx_std_20)
-# pos2-chip's plot/PlotLayout.hpp + plot/TableConstructorGeneric.hpp pull
-# in non-inline soft_aesenc/soft_aesdec, which already exist in pos2_gpu_host
-# via PlotFileWriterParallel.cpp + CpuPlotter.cpp. Same mitigation as the
-# xchplot2 CLI link line — see the --allow-multiple-definition note above.
+# These tests link both reference and production group helpers.
 target_link_options(sycl_t1_parity PRIVATE ${_xchplot2_multiple_definitions})
 set_target_properties(sycl_t1_parity PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")

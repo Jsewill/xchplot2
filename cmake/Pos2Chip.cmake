@@ -27,9 +27,16 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
     set_property(TARGET fse PROPERTY COMPILE_OPTIONS /W4)
 endif()
 
-# Header-only pos2-chip include surface
-# Keep the upstream checkout intact. Its solver treats a statistical candidate
-# estimate as a hard cap; apply the growing-buffer fix to a build-local copy.
-set(_pos2_solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver")
+# The Rust dependency on chia-protocol also links the upstream C++ API.
+# Keep relative includes inside the patched tree so all callers get the
+# inline AES definitions. A distinct include path invalidates old objects.
+set(_pos2_solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver/src")
 find_package(Git REQUIRED)
 include(cmake/PatchedHeaders.cmake)
+xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}" FULL_TREE
+    ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
+    PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inline-aes.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-sparse-index.patch"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")

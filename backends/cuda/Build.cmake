@@ -72,16 +72,9 @@ endif()
 message(STATUS "XCHPLOT2_AES_ROUND=${XCHPLOT2_AES_ROUND}")
 
 include(cmake/Pos2Chip.cmake)
-xchplot2_patch_headers("${POS2_CHIP_DIR}/src" "${_pos2_solver_dir}"
-    HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
-            plot/PlotFile.hpp
-    ARM_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
-    PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-sparse-index.patch"
-            "${CMAKE_CURRENT_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")
+
 # CCCL 2.x uses long2 for 64-bit PTX operands; Windows long is only 32 bits.
-# Backport NVIDIA's fix to a build-local header, as with the solver below.
+# Backport NVIDIA's fix to a build-local header, as with the solver above.
 if(WIN32)
     set(_cccl_header_name "cuda/__ptx/instructions/generated/clusterlaunchcontrol.h")
     find_path(_cccl_header_dir "${_cccl_header_name}"
@@ -183,9 +176,6 @@ if(_AES_ROUND_DEFINE)
 endif()
 
 # Host orchestration (no CUDA code, just thin wrappers).
-# PlotFileWriterParallel is the SOLE TU pulling in pos2-chip's plot/PlotFile.hpp
-# + pos/ProofParams.hpp chain. Keeping it in one .cpp avoids multiple-definition
-# link errors caused by non-inline soft_aesenc/soft_aesdec in pos2-chip headers.
 add_library(pos2_gpu_host STATIC
     src/host/GpuPlotter.cpp
     src/host/PlotFileWriterParallel.cpp
@@ -268,15 +258,8 @@ else()
     target_link_libraries(xchplot2 PRIVATE
         "$<LINK_GROUP:RESCAN,xchplot2_cli,xchplot2_groups,xchplot2_compute_worker_host,xchplot2_compute_network,pos2_gpu_host>")
 endif()
-# pos2-chip's soft_aesenc / soft_aesdec are defined (not just declared)
-# in headers without `inline`, so any TU that includes the chain — both
-# PlotFileWriterParallel.cpp and CpuPlotter.cpp do, transitively via
-# PlotFile.hpp / Plotter.hpp — emits its own copy. Definitions are
-# bit-identical (same source, same compile flags) so first-wins is
-# correctness-safe. cargo install already passes the same flag in
-# build.rs for an unrelated keygen-rs / libstd duplication; the cmake
-# exe needs it too once CpuPlotter joined PlotFileWriterParallel as a
-# pos2-chip-including TU.
+# The controller, worker and writer share header-defined group codecs
+# and checkpoint helpers. Keep their link option off standalone writer tests.
 if(MSVC)
     set(_xchplot2_multiple_definitions LINKER:/FORCE:MULTIPLE)
     target_link_options(xchplot2 PRIVATE ${_xchplot2_multiple_definitions})
