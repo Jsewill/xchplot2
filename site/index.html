@@ -6,7 +6,7 @@
     <title>xchplot2 · Many machines. One full farm.</title>
     <meta
       name="description"
-      content="Plan and fill a Chia testnet farm with CPUs and GPUs across your network. See how xchplot2 assigns work and follow a two-computer setup."
+      content="Fill a Chia testnet farm with CPUs and GPUs across your network. Hire a remote worker or offer spare compute through Switchboard on Testnet11."
     />
     <meta name="theme-color" content="#0c1224" />
     <link rel="canonical" href="https://jsewill.github.io/xchplot2/" />
@@ -15,7 +15,7 @@
     <meta property="og:title" content="xchplot2 · Many machines. One full farm." />
     <meta
       property="og:description"
-      content="Plan and fill a Chia testnet farm with CPUs and GPUs across your network. See how xchplot2 assigns work and follow a two-computer setup."
+      content="Fill a Chia testnet farm with CPUs and GPUs across your network. Hire a remote worker or offer spare compute through Switchboard on Testnet11."
     />
     <meta property="og:url" content="https://jsewill.github.io/xchplot2/" />
     <meta property="og:image" content="https://jsewill.github.io/xchplot2/assets/social-preview.jpg" />
@@ -45,7 +45,8 @@
           ></a
         >
         <div class="navlinks">
-          <a href="guide.html">Field guide</a
+          <a href="#paid-compute">Paid compute</a
+          ><a href="guide.html"><span class="guide-prefix">Field </span>guide</a
           ><a href="https://github.com/Jsewill/xchplot2/releases/latest">Download</a
           ><a href="https://github.com/Jsewill/xchplot2" class="git"
             >GitHub <span aria-hidden="true">↗</span></a
@@ -142,6 +143,113 @@
             href="https://github.com/Jsewill/xchplot2/blob/main/guides/scheduling.md#trace-the-time-to-publication"
             >How xchplot2 makes the real decision ↗</a
           >
+        </p>
+      </section>
+      <section id="paid-compute" class="market wrap" aria-labelledby="market-title">
+        <div class="market-intro">
+          <div>
+            <span class="kicker">Switchboard &nbsp; / &nbsp; Testnet11 only</span>
+            <h2 id="market-title">Paid remote compute<span>.</span></h2>
+            <p>
+              Hire a worker for a running <code>fill</code> or set a rate for your spare CPU or GPU.
+              Find each other on Switchboard, the first public xchplot2 compute pool.
+            </p>
+            <p class="tip">
+              <strong>Experimental · test coins only.</strong>
+              <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#build-from-source"
+                >Build from main</a
+              >, then check the connection without a wallet.
+            </p>
+            <div class="terminal">
+              <pre id="check-pool"><code>xchplot2 market check --public</code></pre>
+              <button hidden data-id="check-pool" aria-label="Copy pool check command">Copy</button>
+            </div>
+            <details id="community-pools">
+              <summary>Public pool directory</summary>
+              <p id="pool-status" role="status">
+                <a href="market.json">View the public pool list</a>
+              </p>
+              <ul id="pool-list" hidden></ul>
+              <p>
+                The check sends 64 KiB through a listed pool. To see who’s selling, run
+                <code>xchplot2 market offers --public</code>. Keep private invitations out of public posts.
+                <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/market-pool.md"
+                  >Host a pool ↗</a
+                >
+              </p>
+            </details>
+          </div>
+          <figure class="exchange">
+            <img
+              loading="lazy"
+              src="assets/exchange.svg"
+              width="760"
+              height="346"
+              alt="A seller’s graphics card sends plot data to the buyer’s farm. The payment for accepted work goes back to the seller without passing through Switchboard."
+            />
+            <figcaption>
+              <div class="exchange-key">
+                <span>Plot data <b aria-hidden="true">→</b></span>
+                <span><b aria-hidden="true">←</b> Payment for accepted work</span>
+              </div>
+              Plot data travels directly or through an encrypted relay. The buyer’s computer checks
+              each delivery and signs a receipt. <strong>The pool never holds funds.</strong>
+            </figcaption>
+          </figure>
+        </div>
+        <div class="market-roles">
+          <div>
+            <h3>
+              <svg viewBox="0 0 52 48" aria-hidden="true">
+                <path d="M6 12h30v28H6z" fill="#141d35"/>
+                <path d="M12 12V6m8 6V6m8 6V6M12 40v4m8-4v4m8-4v4M6 18H2m4 8H2m4 8H2"/>
+                <path d="M13 19h15v14H13z" fill="#5cebd3" stroke="none"/>
+                <path d="M23 20V7l6-5h14l6 5v13L36 33Z" fill="#ffc940"/>
+                <circle cx="36" cy="10" r="2.5" fill="#0c1224" stroke="none"/>
+                <path d="M31 17h10m-5 0v6" stroke="#623a22" stroke-width="3"/>
+              </svg>
+              Sell compute
+            </h3>
+            <p>
+              Run <code>xchplot2 market</code>. Choose <strong>Offer this computer</strong> and enter
+              <code>public</code>. Set your price per member and a work limit. In continuous mode,
+              xchplot2 waits for each payout before taking another order.
+            </p>
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/paid-compute.md#work-out-what-to-charge"
+              >Estimate your rate and start selling ↗</a
+            >
+          </div>
+          <div>
+            <h3>
+              <svg viewBox="0 0 52 48" aria-hidden="true">
+                <path d="M2 27 12 21h28l10 6v15H2z" fill="#ff663c"/>
+                <path d="M12 2h19l9 9v20H12z" fill="#141d35"/>
+                <path d="M31 2v9h9" fill="#2c4164"/>
+                <path d="m19 17 5 5 9-10" stroke="#5cebd3" stroke-width="3.5"/>
+                <rect x="2" y="27" width="48" height="16" rx="3" fill="#141d35"/>
+                <path d="M9 35h16" stroke="#ff663c"/>
+                <circle cx="41" cy="35" r="2.5" fill="#5cebd3" stroke="none"/>
+              </svg>
+              Hire a worker
+            </h3>
+            <p>
+              Keep <code>fill</code> running. In a second terminal, run <code>xchplot2 market</code>.
+              Choose <strong>Help a running fill</strong>, select a destination and enter
+              <code>public</code>. Compare rates and prepay a small order.
+            </p>
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/paid-compute.md#hire-a-worker-for-a-running-fill"
+              >Add compute to a fill ↗</a
+            >
+          </div>
+        </div>
+        <p class="market-note">
+          For paid orders, use the Chia CLI, a synced Testnet11 node and a test wallet.
+          <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/paid-compute.md#try-switchboard"
+            >Read the payment and privacy limits ↗</a
+          >
+          <br />
+          Just exploring? Run <code>xchplot2 market</code> and press <kbd>Enter</kbd> for a local demo
+          without Chia or a wallet.
         </p>
       </section>
       <section class="wrap showcase">
@@ -283,33 +391,6 @@
                 <button hidden data-id="phone" aria-label="Copy status command">Copy</button>
               </div>
             </details>
-            <details id="community-pools">
-              <summary>Find a community pool <span>Testnet11</span></summary>
-              <p>
-                Check a paid compute pool with a 64 KiB round trip. Use a
-                <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#build-from-source"
-                  >current source build</a
-                >. No wallet or order needed.
-              </p>
-              <p id="pool-status" role="status">
-                <a href="market.json">View the public pool list</a>
-              </p>
-              <ul id="pool-list" hidden></ul>
-              <div class="terminal">
-                <pre id="check-pool"><code>xchplot2 market check --public</code></pre>
-                <button hidden data-id="check-pool" aria-label="Copy pool check command">Copy</button>
-              </div>
-              <p>
-                For your own machines, use <code>compute join</code>.
-                <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/paid-compute.md"
-                  >Try paid compute with test coins</a
-                >
-                or
-                <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/market-pool.md"
-                  >host a test pool</a
-                >. Keep private invitations out of public posts.
-              </p>
-            </details>
           </div>
         </article>
         <div class="endnote">
@@ -377,6 +458,7 @@
         <div class="navlinks">
           <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#binary-archives">Install</a
           ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/compute.md">Workers</a
+          ><a href="#paid-compute">Paid compute</a
           ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/scheduling.md">Scheduling</a
           ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/dashboard.md">Dashboard</a
           ><a href="https://github.com/Jsewill/xchplot2/blob/main/guides/troubleshooting.md">Help</a>
