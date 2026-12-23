@@ -4,20 +4,16 @@ mod android;
 mod checks;
 mod http;
 
-use std::ffi::{c_char, c_int, CStr};
+use crate::desktop::{Available, Cancelled, MIB};
+use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::{fs, panic};
 
 use qrcodegen::{QrCode, QrCodeEcc};
 use sha2::{Digest, Sha256};
 
 type Result<T> = std::result::Result<T, String>;
-type Cancelled = extern "C" fn() -> bool;
-// Null queries the desktop's process memory bound. A path queries free space.
-type Available = extern "C" fn(*const c_char) -> u64;
-const MIB: u64 = 1 << 20;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 const USAGE: &str =
@@ -207,7 +203,16 @@ fn bind(ip: Ipv4Addr, port: Option<u16>) -> Result<(TcpListener, Option<TcpListe
         .map_err(|e| format!("Cannot listen on {ip}. {e}. Check --address and --port."))
 }
 
-fn run(args: &[&str], groups: bool, cancelled: Cancelled, available: Available) -> Result<()> {
+pub(crate) fn run(
+    command: &str,
+    args: &[&str],
+    groups: bool,
+    cancelled: Cancelled,
+    available: Available,
+) -> Result<()> {
+    if command == "practice" {
+        return checks::offline(args, cancelled, available);
+    }
     if matches!(args, ["-h" | "--help" | "--help-all"]) {
         println!("{USAGE}");
         return Ok(());
@@ -247,49 +252,6 @@ fn run(args: &[&str], groups: bool, cancelled: Cancelled, available: Available) 
     println!("Keep the link private. Ctrl+C ends this session.");
     io::stdout().flush().map_err(|e| e.to_string())?;
     http::serve(lan, local, app)
-}
-
-/// # Safety
-/// The entry point receives the remaining command-line arguments as
-/// null-terminated strings and two process-lifetime status callbacks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn xchplot2_practice_command(
-    argc: c_int,
-    argv: *const *const c_char,
-    groups: bool,
-    cancelled: Cancelled,
-    available: Available,
-) -> c_int {
-    let mut label = "phone";
-    match panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        let mut args = Vec::new();
-        for i in 0..argc as usize {
-            args.push(
-                unsafe { CStr::from_ptr(*argv.add(i)) }
-                    .to_str()
-                    .map_err(|_| "Use UTF-8 for command options.")?,
-            );
-        }
-        match args.split_first() {
-            Some((&"practice", rest)) => {
-                label = "practice";
-                checks::offline(rest, cancelled, available)
-            }
-            Some((&"phone", rest)) => run(rest, groups, cancelled, available),
-            _ => Err("Choose phone or practice.".into()),
-        }
-    })) {
-        Ok(Ok(())) => 0,
-        Ok(Err(e)) if !cancelled() => {
-            eprintln!("[{label}] {e}");
-            1
-        }
-        Ok(Err(_)) => 130,
-        Err(_) => {
-            eprintln!("[{label}] The session stopped unexpectedly. Restart xchplot2 {label}.");
-            1
-        }
-    }
 }
 
 #[cfg(test)]

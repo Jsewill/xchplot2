@@ -121,6 +121,8 @@ struct VerifyResult {
     size_t challenges_with_proof = 0;
     size_t proofs_found          = 0;
     size_t full_proofs_validated  = 0;
+    // A group-wide total cannot establish that every member produced a proof.
+    size_t min_full_proofs_per_member = 0;
     std::vector<int> proof_gpu_devices;
     size_t cpu_candidate_searches = 0;
     std::vector<std::string> device_warnings;

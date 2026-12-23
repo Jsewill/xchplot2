@@ -164,6 +164,7 @@ This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job mani
 | Try the plotter without keys | [Make one practice plot](guides/first-plot.md) in your browser or offline |
 | Connect an iPhone or Android device | [Run `xchplot2 phone` and scan the QR code](guides/phone.md) (source build) |
 | <a name="shared-compute"></a>Use multiple pools or lend only when idle | [Manage compute](guides/compute.md) · [Network and firewall checks](guides/compute-network.md) |
+| Buy or sell plotting time | [Try Switchboard](guides/paid-compute.md#try-switchboard) or [simulate a paid order](guides/paid-compute.md) (current source build, Testnet11 only) |
 | Fit plotting around other work | [GPU and CPU limits](guides/hardware.md) · [RAM and temporary drives](guides/construction.md) |
 | <a name="checks-and-performance"></a>Validate proofs in a finished file | [Check a plot](guides/check-a-plot.md) |
 

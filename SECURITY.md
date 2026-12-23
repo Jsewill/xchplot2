@@ -28,6 +28,23 @@ Only the pool creator holds the signing key. With code pairing, the applicant ge
 
 A worker receives a task identity and bounded fragment or codec data. The plotting machine retains the destination paths, seeds and private plot memos. Enroll machines you trust to compute correctly. A plotting machine in multiple pools uses separate credentials for each. Revocation reaches disconnected machines when they receive the updated policy. A renewed certificate keeps the same node ID. A revoked node cannot renew its own access. [Renew or revoke a membership](guides/compute.md#renew-or-revoke-a-membership)
 
+### Try paid compute with test coins
+
+The [paid market](guides/paid-compute.md) is experimental. Its payment
+contracts have not been independently audited. Use Testnet11 with test
+assets only. Keep private links, profile backups and order records out
+of logs and public reports. Neither the seller nor the pool needs the
+buyer's plotting keys, and no one needs a wallet seed.
+
+Public listings reveal the seller's price, provider ID and payout address.
+A relay sees IP addresses, timing and transfer sizes. Either party can
+use `--relay-only` to skip direct connections. Compare invitations over a
+trusted channel. Inclusion in a directory does not endorse a seller.
+Proof sampling can miss bad data. A buyer can withhold a receipt for
+the latest delivery. Start with one member and review the fee allowance.
+See the [operator limits](guides/market-pool.md#resource-limits) before
+putting a relay on the internet.
+
 ## Explicitly out of scope
 
 | Issue | Where to report it |

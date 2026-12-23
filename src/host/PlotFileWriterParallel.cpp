@@ -1049,6 +1049,7 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
     if (grouped) res.member_count = group->getPlotGroup().getInfo().group_size;
     else res.first_member = raw->getPlotProofParams().get_plot_index();
 
+    std::vector<size_t> member_proofs(full ? res.member_count : 0);
     std::optional<VerifyCandidateSearch> candidate_search;
     if (full) {
         try {
@@ -1103,12 +1104,15 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
                 }
                 if (!valid) throw std::runtime_error("Quality chain has no valid full proof");
             }
+            member_proofs.at(size_t(member.plot_index) - res.first_member) += member.quality_chains.size();
         }
         ++res.trials;
         if (full) res.full_proofs_validated += count;
         res.proofs_found += count;
         if (count) ++res.challenges_with_proof;
     }
+    if (!member_proofs.empty())
+        res.min_full_proofs_per_member = *std::min_element(member_proofs.begin(), member_proofs.end());
     return res;
 }
 

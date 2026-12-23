@@ -6644,6 +6644,11 @@ struct WorkerClient::Impl
                 }
                 if (operation != Operation::Encode && Clock::now() >= next_hint)
                 {
+                    if (options.other_work.withdraw_queued && options.other_work.withdraw_queued())
+                    {
+                        declined = true;
+                        throw WorkerQueueWithdrawn();
+                    }
                     auto const current = capacity(k, strength, deferred ? private_wait_until : cancel.deadline);
                     check_packed_width();
                     if (auto const& admission = current.availability.admission;
@@ -7461,7 +7466,7 @@ struct WorkerClient::Impl
             std::array<std::exception_ptr, pool::max_generation_batch_members> receiver_errors;
             try
             {
-                WorkerTaskOptions options; options.other_work = other_work;
+                WorkerTaskOptions options; options.other_work = selected[0]->other_work;
                 for (size_t i = 0; i < count; ++i)
                 {
                     cancel.deadline = std::min(cancel.deadline, selected[i]->cancel.deadline);

@@ -63,6 +63,7 @@ int poll_sockets(Poll* sockets, size_t count, int timeout) { return ::poll(socke
 #endif
 constexpr std::string_view broker_service = "_xchplot2-broker._tcp.local.";
 constexpr std::string_view worker_service = "_xchplot2-worker._tcp.local.";
+constexpr std::string_view market_service = "_xchplot2-paid._tcp.local.";
 mdns_string_t view(std::string_view value) { return {value.data(), value.size()}; }
 std::string text(mdns_string_t value) { return value.str ? std::string(value.str, value.length) : std::string{}; }
 void require(bool value, char const* message)
@@ -387,17 +388,21 @@ struct ComputeDiscovery::Impl
     Clock::time_point announcement_expires{};
     explicit Impl(DiscoveryOptions value) : options(std::move(value))
     {
-        require(options.role.empty() || options.role == "broker" || options.role == "worker", "invalid discovery role");
+        bool const market = !options.market_network.empty();
+        require(options.role.empty() || (market ? options.role == "market" :
+            options.role == "broker" || options.role == "worker"), "invalid discovery role");
+        require(!market || (!options.pairing && !options.browse_workers), "paid pools do not pair volunteer workers");
         bool const public_browser = options.role.empty() && options.pool_id.empty() &&
             options.node_id.empty() && options.server_name.empty();
-        require(public_browser || (options.pool_id.size() == 64 && options.node_id.size() == 32 && !options.server_name.empty()),
+        require(public_browser || (options.pool_id.size() == 64 && options.node_id.size() == 32 && (market || !options.server_name.empty())),
             "LAN discovery requires saved pool membership");
         require(options.role.empty() || (!options.listeners.empty() && options.listeners.front().port &&
             std::all_of(options.listeners.begin(), options.listeners.end(), [&](auto const& listener)
             { return listener.port == options.listeners.front().port; })), "advertised compute service needs a common listener port");
         // A random process suffix lets concurrent plotters on one machine
         // publish independent brokers without fighting for a DNS-SD name.
-        service = options.role == "worker" ? worker_service : broker_service;
+        service = market ? market_service : options.role == "worker" ? worker_service : broker_service;
+        if (market) version = "paid/1/" + options.market_network;
         hostname = "xchplot2-" + options.node_id + ".local.";
         instance = options.node_id + '-' + random_token().substr(0, 16) + '.' + service;
         refresh_interfaces();
@@ -553,9 +558,14 @@ struct ComputeDiscovery::Impl
             if (length > bytes.size() - offset) return;
             auto const data_offset = offset; offset += length;
             std::string role;
-            if (record_name.ends_with('.' + std::string(broker_service))) role = "broker";
+            if (!options.market_network.empty())
+            {
+                if (!record_name.ends_with('.' + std::string(market_service))) continue;
+                role = "market";
+            }
+            else if (record_name.ends_with('.' + std::string(broker_service))) role = "broker";
             else if (record_name.ends_with('.' + std::string(worker_service))) role = "worker";
-            if (role.empty() || (options.pool_id.empty() && !options.browse_workers && role != "broker") || (klass & 0x7fff) != MDNS_CLASS_IN ||
+            if (role.empty() || (options.pool_id.empty() && !options.browse_workers && role == "worker") || (klass & 0x7fff) != MDNS_CLASS_IN ||
                 (type != MDNS_RECORDTYPE_SRV && type != MDNS_RECORDTYPE_TXT)) continue;
             auto key = record_name + '|' + source;
             std::lock_guard lock(mutex);
@@ -627,8 +637,10 @@ struct ComputeDiscovery::Impl
             if (Clock::now() >= next_query)
             {
                 for (auto const& socket : sockets)
-                    for (auto service : {broker_service, worker_service})
-                        socket->query(service);
+                {
+                    if (!options.market_network.empty()) socket->query(market_service);
+                    else for (auto service : {broker_service, worker_service}) socket->query(service);
+                }
                 // A bounded browser can miss the launch announcement and a
                 // throttled first reply. Retry at the initial DNS-SD interval
                 // before returning to the established refresh cadence.

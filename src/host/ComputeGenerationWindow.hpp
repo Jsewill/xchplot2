@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -158,6 +159,9 @@ struct WorkerGenerationWindow
     std::shared_ptr<const std::vector<Covered>> covered;
     WorkerGenerationReceipt receipt;
     std::shared_ptr<WorkerPrivateSingleton> private_singleton;
+    // A producer with another source may take back its own queued request.
+    // This is only consulted before a lease, never after starting work.
+    std::function<bool()> withdraw_queued;
 
     WorkerGenerationWindow(Clock::time_point end = {}, uint64_t members = 0, unsigned funded_receivers = 1)
         : until(end), unpriced_members(members), receivers(funded_receivers) {}

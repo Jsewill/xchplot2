@@ -87,3 +87,43 @@ byId("restore").addEventListener("click", () => {
 compare();
 document.querySelector(".conditions").hidden = false;
 byId("restore").hidden = false;
+
+// Only read the project's own static directory. Browsing the guide must
+// never contact community hosts or imply that an entry is currently live.
+const pools = byId("community-pools");
+pools.addEventListener("toggle", async () => {
+  if (!pools.open || pools.dataset.loaded) return;
+  pools.dataset.loaded = "true";
+  const status = byId("pool-status");
+  status.textContent = "Reading the project list…";
+  try {
+    const response = await fetch("market.json", { credentials: "omit", redirect: "error" });
+    if (!response.ok) throw new Error();
+    const directory = await response.json();
+    if (directory.network !== "testnet11" || !Array.isArray(directory.pools) || directory.pools.length > 64)
+      throw new Error();
+    const list = byId("pool-list");
+    const rows = directory.pools.map(({ name, link }) => {
+      const entry = /^xchplot2:\/\/pool\/([0-9a-f.:\[\]]+:\d+)\/(?:0x)?([0-9a-f]{64})$/i.exec(link);
+      if (!entry || typeof name !== "string" || !name.trim()) throw new Error();
+      const row = document.createElement("li");
+      const pin = document.createElement("span");
+      pin.textContent = `ID ${entry[2].slice(0, 12)}`;
+      row.append(`${name} · ${entry[1]} `, pin);
+      return row;
+    });
+    list.replaceChildren(...rows);
+    list.hidden = rows.length === 0;
+    status.textContent = rows.length
+      ? "Listed pools"
+      : "No pools are listed yet. You can still use a private invitation or a community directory.";
+  } catch {
+    delete pools.dataset.loaded;
+    status.textContent = "The list is unavailable. Reopen this section to retry or use a saved pool.";
+  }
+});
+function showLinkedPoolList() {
+  if (location.hash === "#community-pools") pools.open = true;
+}
+window.addEventListener("hashchange", showLinkedPoolList);
+showLinkedPoolList();

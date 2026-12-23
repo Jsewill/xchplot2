@@ -32,6 +32,7 @@ substitute `xchplot2-cuda`.
 | [`devices`](guides/hardware.md) | List device selectors | No keys or paths. |
 | [`practice`](guides/first-plot.md) | Make and check one small CPU plot offline | Current source build. Optional `--keep FILE.gplot` saves a new file. |
 | [`phone`](guides/phone.md) | Connect a phone by QR code | Current source build and trusted LAN. Optional `--address IP`, `--port PORT`, `--broker IP:PORT` and `--apk FILE`. |
+| [`market`](#paid-compute) | Buy or offer plotting time with test coins | Current source build. The [local demo](guides/paid-compute.md) needs no wallet or keys. |
 | [`bench`](#benchmarking) | Time synthetic plots | Writable output directory, default current directory. |
 | [`verify`](#verification) | Check a file or scan a directory | A plot file, or a directory with `--recursive`. |
 | [`doctor`](#diagnostics) | Check this machine and its connections | No keys required. Directories are optional. |
@@ -313,6 +314,175 @@ and **Operations** shows seconds per newly published member.
 `compute members` lists members. `compute revoke NODE_ID` removes access.
 To rotate credentials, use `renew-request`, `renew-sign` and `renew-import`
 on the [appropriate machines](guides/compute.md#renew-or-revoke-a-membership).
+
+## Paid compute
+
+Run `xchplot2 market` in a terminal for guided setup. Use
+`xchplot2 market COMMAND --help` for all options. This experiment uses
+test coins only. Neither `fill` nor `compute join` authorizes spending.
+[Try an order and understand the risks](guides/paid-compute.md).
+
+| After `xchplot2 market` | What happens |
+|---|---|
+| `demo` | Make and check a small plot file through a private local pool. Add `--direct` to skip the pool. |
+| `check --public` | Select a live pool and verify a 64 KiB round trip. Use `check NAME` for a saved pool or room, or `check -` to paste a link. No order or wallet. |
+| `find` | Browse nearby pools, saved names and configured directories. Use `--saved-only` for an offline list or `--public` to check community pools online. |
+| `save NAME -` | Paste a pool, room or direct invitation. Use `save NAME --directory SOURCE` for a community directory. |
+| `forget NAME` | Remove a local name. Existing orders and other holders of the link keep their access. |
+| `room NAME [POOL]` | Create and save a private room on a public pool. Omit `POOL` for automatic selection. Share the resulting invitation privately. |
+| `estimate` | Work out a selling price using your own costs. Runs locally without a node or wallet. |
+| `earn --check` | Check the provider's device, RAM and temporary space without listing an offer. |
+| `earn --price AMOUNT --payout ADDRESS` | Offer a private direct link. Add `--pool NAME` for a particular pool or room, or `--public` for an automatic public listing. |
+| `earn --continuous --price AMOUNT --payout ADDRESS` | Accept prepaid orders at a fixed rate until stopped. Automatically request each payout and wait for confirmation. |
+| `pool` | [Host a private relay](guides/market-pool.md). With `--public`, anyone with the pool address and certificate fingerprint can list or request work. |
+| `offers LINK...` | Show current offers from providers, rooms or pools. Use `offers --public` to compare public listings without a wallet. |
+| `hire LINK... --budget AMOUNT --preview` | Price a complete order. No reservation, keys or payment. |
+| `hire LINK... --fill DIR --members N --budget AMOUNT --refund ADDRESS` | [Hire workers for a running fill](guides/paid-compute.md#hire-a-worker-for-a-running-fill). Use `--preview` instead of `--refund` to check the price first. |
+| `hire LINK... --budget AMOUNT -f FARMER_PK -c CONTRACT --refund ADDRESS -o DIR` | Reserve work, display wallet instructions and receive files in an existing directory. |
+| `status [ID]` | Read local orders. Add `--chain` to check payments on your node. |
+| `resume ID` | Continue a buyer's order. If the provider moved, add `--link LINK` for the same identity. |
+| `undo ID` | Review the return of a new prepaid deposit during confirmation. Add `--submit` to request it and `--coin COIN_ID` to pick one deposit. |
+| `cancel ID` | Ask the provider to stop. Accepts `--link LINK`. On the provider, stop `earn` and use `cancel ID --provider`. |
+| `settle ID` or `refund ID` | Review a provider payout or buyer refund. Add `--coin COIN_ID` to select a deposit and `--submit` to send the spend to your test node. |
+
+Use `-` in place of a private link to read it from standard input. Keep
+links out of your shell history. The pool listens on TCP 18460 and a
+direct provider on TCP 18461 by default. Use `--listen IP:PORT` to select
+an interface and `--advertise IP:PORT` for a different reachable address.
+With a pool, only the relay needs an inbound port. You can substitute a
+saved name for a link, or use `--public` in place of all links with
+`hire` and `offers`. A normal `fill` does not start a paid pool.
+
+### Finding and connecting to paid pools
+
+- `find` listens for nearby listings for two seconds. Use `--interface NAME`
+  to choose an interface or `--discovery off` to skip LAN discovery.
+  `find --directory SOURCE` overrides saved directories for this search.
+- `--public` searches your saved directories, or the
+  [project list](https://jsewill.github.io/xchplot2/market.json) if none
+  are configured. A source can be a JSON file, an HTTPS URL or a public
+  pool link. The app checks live connections, accepts one round of
+  introductions and remembers confirmed public addresses for seven days.
+  A direct invitation never triggers a public search.
+- With a pool, `hire` and `earn` try a direct transfer after funding.
+  Either side can request `--relay-only` to avoid sharing its IP with
+  the other party. The pool still sees both connections.
+- `pool --public --discovery on` advertises on the LAN. Optional
+  `--name NAME` and `--interface NAME` select a label and interface.
+  LAN announcements default to off. Use `--peer LINK` up to eight times
+  for public introductions. `--relay-limit SIZE` sets the UTC monthly
+  allowance for forwarded bytes. New public pools default to 100 GiB,
+  private pools to unlimited. Use `0` for introductions only.
+
+### Prices and limits
+
+- `--asset XCH` (default) uses TXCH with up to 12 decimal places. For a
+  test CAT, pass the full 64-digit hexadecimal asset ID and use up to
+  three decimal places. Use wallet units for every amount.
+- The provider sets a **price per member**. The buyer's `--budget` caps
+  the plotting price across all providers, excluding network fees. Optional `--max-price`
+  caps each member and `--provider PUBLIC_KEY` selects one provider.
+- Both sides default to strength 2 (`-s`) and one member per file
+  (`--group-members`). On the provider this is the largest file offered.
+  `earn --max-members` limits the total members accepted per run (default 1).
+  With [`--continuous`](guides/paid-compute.md#keep-offering-this-computer),
+  this is the limit **per order** (default 1,024). This mode excludes
+  `--allow-wallet`. An unacknowledged file stops further work.
+  `hire --groups` sets the number of files (default 1). `--collection`
+  sets their collection (default 0).
+- For `hire --fill DIR`, `DIR` selects a live job on this computer under
+  the same account. `--members N` caps paid members across providers
+  (default 1). The farm supplies keys, strength, collections and group
+  sizes. Omit `-f`, `-c`, `-o`, `-s`, `--groups`, `--group-members` and
+  `--collection`. This mode requires prepaid orders and compute enabled.
+  The buyer uses system temporary space for one member per provider.
+  Override it with `-t DIR` or `--temp-dir DIR`.
+- `earn` uses `--devices cpu` and the system temporary directory by default.
+  Use `-d gpu0`, `--max-host-ram`, `--max-vram` and `--temp-dir DIR` to
+  choose other resources. Check them first with `earn --check`.
+- The default is `hire --payment escrow --deadline 24h`. Use whole minutes,
+  hours or days from `10m` to `7d`. Private providers may enable
+  `--allow-wallet` for `hire --payment wallet`. Provider `--auto-settle`
+  estimates the fee and submits eligible test spends when an order closes.
+- Fund the displayed address with a regular transfer. Prepaid deposits
+  allow a buyer-signed undo until a transaction block reaches the deposit
+  height plus three. Work requires both six confirmations and a closed
+  undo window. Only the amount in signed receipts can go to the provider.
+  Wallet payments follow delivery and have no undo window. Either payment
+  mode allows refunds of an unspent balance six hours after delivery was due.
+
+### Seller estimates
+
+For the [guided calculator](guides/paid-compute.md#work-out-what-to-charge),
+run `xchplot2 market estimate` in a terminal. For a repeatable estimate,
+use your own values in place of these examples.
+
+```bash
+xchplot2 market estimate --seconds-per-member 4 --upload-mbps 100 \
+  --watts 250 --idle-watts 60 --kwh-price 0.15 --margin 20 --asset-value 25
+```
+
+| Input | What it measures |
+|---|---|
+| `--seconds-per-member` or `--sample` | Enter preparation time or time one temporary file. A sample includes startup, assembly and checking the file. It uses the provider's device, RAM and temporary folder options. |
+| `--group-members`, `--strength` | Members per file (default 1) and strength (default 2). For a known file size add `--file-bytes` with manual timing. Otherwise the calculator uses the planner's estimate or measures the sample. |
+| `--upload-mbps`, `--wait-seconds` | Usable megabits per second and extra seconds per **file** for delays such as buyer verification. Without upload speed you get a cost floor only. |
+| `--watts`, `--kwh-price` | Average plotting power and electricity price. Use both together. `--idle-watts` sets power during uploads and waits (defaults to plotting power). |
+| `--cost-per-hour`, `--cost-per-gb` | Additional costs per working hour and per decimal GB sent. Omitted costs count as zero. |
+| `--margin` | Target percentage of the selling price left after these costs. Defaults to 0. A 20% margin on a cost of 8 gives a selling price of 10. |
+| `--asset`, `--asset-value` | TXCH (default) or a test CAT ID and your assumed value for one whole unit. No exchange rate is fetched. |
+| `--price` | Compare a candidate price per member against break-even and your target. Requires `--asset-value`. |
+
+Rates round up to a payable amount, using 12 decimal places for TXCH
+and three for CATs.
+The calculator assumes one upload per file. Include your share of payment
+waits in `--wait-seconds`. Unpaid files, retries and time between buyers
+can reduce actual earnings. The provider prints preparation time, file
+size and upload speed so you can refine the estimate.
+
+### Network fees
+
+The buyer pays two kinds of network fees in **TXCH**, even for CAT orders.
+
+- **Sending funds** — Use your wallet's estimate for each transfer. Its
+  fee is extra. Send the full amount shown by xchplot2.
+- **Closing the invoice** — The buyer includes a refundable allowance.
+  A TXCH deposit includes it in the same transfer. A CAT order requires a
+  separate TXCH transfer first. Each prepaid provider has one invoice.
+  With `--payment wallet` there's one per file.
+
+`hire --max-fee TXCH` sets the closing allowance **per invoice**.
+Omit it to reserve the fast estimate. Check the combined maximum before
+paying. A preview without a synced node shows a baseline estimate.
+
+`settle`, `undo` and `refund` measure the completed transaction locally
+and ask your node for current rates. Omit `--submit` to review amounts.
+The default `--fee auto` normally targets five minutes and prioritizes
+undo and deadlines. Use `--fee fast`, `standard` or `economy` to target
+one minute, five minutes or one hour. An exact TXCH amount such as
+`--fee 0.0002` sets the fee for **each** transaction in the command.
+No setting can spend more than the agreed allowance.
+
+Estimates refresh each time you run the command. If fees exceed the
+allowance, review a lower fee or wait for rates to fall. A fee of zero
+may leave a transaction unconfirmed. No fee guarantees confirmation.
+
+Check `market status ID --chain` for **Pending** or **Settled**.
+A normal retry leaves a pending payment alone. To review a higher fee,
+run the same command with `--fee fast --coin COIN_ID`. Add `--submit`
+to request the replacement. You can also specify an exact higher fee.
+The original and replacement spend the same coins, so only one can
+confirm. The plotting price and fee limit stay fixed.
+
+### Profiles and test networks
+
+`--profile default` keeps separate records for each role and network.
+Use the same profile to resume or settle a job. `--network testnet11`
+uses k28. `--network simulator` uses k18 and loopback connections only.
+The market finds the Chia CLI on the local machine and uses its root
+selection. Override with `--chia-executable FILE` or `--chia-root DIR`.
+The commands `market`, `practice` and `phone` run independently of plotting
+configuration files.
 
 ## Configuration and argument files
 

@@ -126,6 +126,42 @@ def check_practice(binary, root):
     print("PASS offline practice and isolated phone session", flush=True)
 
 
+def check_market(binary, root):
+    # No wallet or node is needed to try either route. Both ends of the
+    # order must work in the installed binary with no extra scripts.
+    for args, route in (([], "private pool"), (["--direct"], "Direct connection")):
+        result = pool.run([binary, "market", "demo", *args])
+        assert route in result.stdout and "Simulated funds" in result.stdout
+        assert re.search(r"Verified [1-9][0-9]* full proofs", result.stdout), result.stdout
+        assert "Receipt accepted" in result.stdout and "No wallet was accessed" in result.stdout
+        assert "xchplot2://" not in result.stdout + result.stderr
+    check = [binary, "market", "--network", "simulator", "earn", "--check"]
+    assert "No offer was listed" in pool.run(check).stdout
+    error = pool.run([*check, "--max-host-ram", "1M"], code=1)
+    assert "CPU worker needs" in error.stderr and "Provider link" not in error.stdout
+    pool.run([binary, "market", "earn", "--check", "--network", "mainnet"], code=1)
+    pricing = [binary, "market", "estimate", "--seconds-per-member", 45, "--group-members", 2,
+               "--file-bytes", 2_000_000_000, "--watts", 250, "--idle-watts", 50, "--kwh-price", "0.18",
+               "--cost-per-hour", "0.36", "--cost-per-gb", "0.01", "--wait-seconds", 10,
+               "--margin", 20, "--asset-value", 1]
+    floor = pool.run(pricing).stdout
+    assert "No selling price suggested" in floor and "--price " not in floor, floor
+    price = pool.run([*pricing, "--upload-mbps", 100, "--price", "0.02"]).stdout
+    assert "130.000 s/member" in price and "0.04755 per file" in price, price
+    assert "below cost" in price and "--price 0.02971875" in price, price
+    cat = pool.run([*pricing, "--upload-mbps", 100, "--asset", "46" * 32]).stdout
+    assert "0.03 CAT/member" in cat and "--price 0.03" in cat, cat
+    pool.run([*pricing, "--sample"], code=1)
+    sample = root / "temporary sample"
+    sample.mkdir()
+    test = [binary, "market", "--network", "simulator", "estimate", "--sample", "--temp-dir", sample]
+    result = pool.run([*test, "--group-members", 2, "--max-host-ram", "512M"]).stdout
+    assert "measured" in result and "k18" in result and not any(sample.iterdir()), result
+    pool.run([*test, "--max-host-ram", "1M"], code=1)
+    assert not any(sample.iterdir())
+    print("PASS test-coin demo, relay, cost estimates, local sampling and provider admission", flush=True)
+
+
 def check_without_account_directory(binary, root):
     work = root / "no account compute directory"
     work.mkdir()
@@ -703,6 +739,7 @@ def check(binary, root, service_manager=False):
             assert "--verbose" in common and advanced not in common and advanced in detailed
         assert not status("authority")["configured"]
         check_practice(binary, root)
+        check_market(binary, root)
         check_without_account_directory(binary, root)
         check_first_fill_compute_room(binary, root)
         check_first_fill_late_worker(binary, root, until)
@@ -2458,7 +2495,12 @@ def check(binary, root, service_manager=False):
 
         class ManagerRequest(socketserver.StreamRequestHandler):
             def handle(self):
-                arguments, mode = json.loads(self.rfile.readline())
+                # A service startup test can cancel the helper between the
+                # loopback connect and its first command.
+                request = self.rfile.readline()
+                if not request:
+                    return
+                arguments, mode = json.loads(request)
                 with calls.open("a") as output:
                     output.write(json.dumps(arguments) + "\n")
                 action, *units = [arg for arg in arguments if not arg.startswith("--")]

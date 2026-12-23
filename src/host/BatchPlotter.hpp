@@ -359,11 +359,14 @@ std::vector<std::string> worker_labels(std::vector<int> const& device_ids);
 // `gate_note`, if non-null, receives a human-readable line whenever the gate
 // changed the count — so run_batch can print it exactly once rather than
 // every caller printing it.
+// Previews can also probe a lone GPU before promising work to another
+// machine. A normal batch lets that worker report its own startup error.
 std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        int                 k,
                                        int                 strength,
                                        std::string*        gate_note = nullptr,
-                                       std::vector<std::string>* rejected = nullptr);
+                                       std::vector<std::string>* rejected = nullptr,
+                                       bool probe_single_gpu = false);
 
 // Check each GPU on a separate thread because the device binding is thread-local.
 // The lookup returns current usable bytes and the required backend-specific

@@ -42,13 +42,14 @@ file(GLOB_RECURSE POS2_KEYGEN_SRCS CONFIGURE_DEPENDS
     "${POS2_KEYGEN_CRATE_DIR}/Cargo.toml"
     "${POS2_KEYGEN_CRATE_DIR}/Cargo.lock"
     "${CMAKE_SOURCE_DIR}/tools/phone/*"
+    "${CMAKE_SOURCE_DIR}/tools/market/*"
 )
 
 add_custom_command(
     OUTPUT "${POS2_KEYGEN_STATIC_LIB}"
     COMMAND ${CMAKE_COMMAND} -E env
             ${_pos2_keygen_env}
-            ${POS2_CARGO_EXECUTABLE} build --release --locked --features phone --manifest-path=${POS2_KEYGEN_CRATE_DIR}/Cargo.toml
+            ${POS2_CARGO_EXECUTABLE} build --release --locked --features phone,market --manifest-path=${POS2_KEYGEN_CRATE_DIR}/Cargo.toml
     DEPENDS ${POS2_KEYGEN_SRCS}
     WORKING_DIRECTORY "${POS2_KEYGEN_CRATE_DIR}"
     COMMENT "cargo build --release (pos2_keygen Rust shim)"

@@ -47,6 +47,12 @@ rates. It needs a measured schedule, at least four accepted members and
 another producer. **No modeled gain** can mean the drives already limit
 throughput.
 
+If [you hired a worker](paid-compute.md#hire-a-worker-for-a-running-fill),
+look for **Hired** and the order ID in **Workers**. Its delivery time
+includes transfer and proof checks. The volunteer pool can be empty
+while a hired worker is active. Check `xchplot2 market status ID --chain`
+on the buyer's computer for payment progress.
+
 On Linux, **Resources** shows power for each GPU and CPU package with a
 readable sensor. Each reading covers the whole device, including farming
 and other apps. CPU readings use the change in energy between samples.

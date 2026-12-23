@@ -139,7 +139,7 @@ $rustLicenses = Join-Path $licenses 'rust-standard-library'
 New-Item -ItemType Directory -Force $rustLicenses | Out-Null
 Copy-Item (Join-Path $rustDocs 'COPYRIGHT-library.html') $rustLicenses
 Copy-Item -Recurse -Force (Join-Path $rustDocs 'licenses') $rustLicenses
-cargo about generate --locked --fail --manifest-path keygen-rs/Cargo.toml `
+cargo about generate --locked --fail --features "phone market" --manifest-path keygen-rs/Cargo.toml `
     --target $rustTarget --output-file (Join-Path $licenses 'rust.txt') ci/release/licenses.hbs
 $architectures = '50-real;52-real;60-real;61-real;70-real;75-real;80-real;86-real;89-real;90-real;100-real;120'
 if ($arm64) {

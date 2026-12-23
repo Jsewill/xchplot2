@@ -271,6 +271,26 @@ details[open] {
 details p {
   font-size: 17px;
 }
+#community-pools {
+  scroll-margin-top: 24px;
+}
+#community-pools .terminal {
+  margin: 16px 0;
+}
+#pool-status {
+  margin: 16px 0 5px;
+  font-weight: 600;
+}
+#pool-list {
+  color: var(--action);
+  font: 14px/1.6 var(--tag);
+  padding-left: 1.3em;
+  overflow-wrap: anywhere;
+}
+#pool-list span {
+  display: inline-block;
+  color: var(--sub);
+}
 summary {
   cursor: pointer;
   display: flex;

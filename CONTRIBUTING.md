@@ -73,6 +73,26 @@ The pool test uses CPU plotting. It checks late joins, sharing one worker
 between two brokers, worker replacement, local fallback and plot contents.
 Omit `--worker-binary` to use the same executable for every role.
 
+### Test paid orders without a wallet
+
+Run `xchplot2 market demo` to check the local order and proof paths.
+To check deposits, undo, receipts, cancellations and refunds against Chia's
+SpendSim, use Linux with Python 3.12 and `script` from util-linux.
+From the repository root, run the following in a virtual environment.
+
+```bash
+python -m pip install chia-blockchain==2.7.6 clvm_tools_rs==0.4.0 pytest-asyncio==1.5.0
+python scripts/test/market-simulator.py /path/to/xchplot2
+```
+
+The test uses temporary profiles, loopback and simulated coins. It checks
+network fees and change for test XCH and CAT orders and verifies that
+local, volunteer and hired workers can contribute to a live farm.
+It recompiles the payment puzzles in `tools/market/` and compares them with their
+embedded `.hex` files. Add `--k28` for full-size CPU deliveries to both
+a standalone buyer and a running `fill` using Testnet11 constants.
+The simulator never connects to your Chia node.
+
 ### Check Windows share identity
 
 To test Windows storage with a separate SMB login, map a writable share as

@@ -21,6 +21,8 @@ on:
       - keygen-rs/src/**
       - keygen-rs/include/**
       - src/**
+      - tools/market/**
+      - tools/phone/**
       - tools/xchplot2/**
       - tools/parity/plot_file_parity.cpp
       - tools/parity/solver_filter_parity.cpp
@@ -28,6 +30,7 @@ on:
       - tools/parity/sycl_sort_parity.cpp
       - tools/parity/sycl_bucket_offsets_parity.cpp
       - tools/parity/sycl_g_x_parity.cpp
+      - contrib/pos2-inline-aes.patch
       - contrib/pos2-plotter-output-move.patch
       - contrib/pos2-solver-*.patch
       - contrib/pos2-sparse-index.patch
@@ -88,7 +91,7 @@ jobs:
               - '.github/workflows/install-matrix.yml'
               - '{CMakeLists.txt,Cargo.toml,Cargo.lock,build.rs}'
               - 'cmake/**'
-              - 'contrib/pos2-{plotter-output-move,solver-*,sparse-index,inclusive-range,worker-thread-limit}.patch'
+              - 'contrib/pos2-{inline-aes,plotter-output-move,solver-*,sparse-index,inclusive-range,worker-thread-limit}.patch'
               - 'contrib/cccl-arch-list.patch'
               - 'ci/release/adaptivecpp-level-zero-*.patch'
             installer:
@@ -101,6 +104,8 @@ jobs:
             native:
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
               - 'src/**'
+              - 'tools/market/**'
+              - 'tools/phone/**'
               - 'tools/xchplot2/*.{cpp,h,hpp,cu}'
               - '!tools/xchplot2/compute_service_windows.cpp'
               - 'scripts/test/{recovery,group-cli,group_fixtures,compute-cli,group-pool-test}.py'

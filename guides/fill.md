@@ -76,6 +76,10 @@ xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS
 
 [Add a remote worker](../README.md#fill-drives-with-one-remote-worker) · [Watch progress](dashboard.md)
 
+Joining your own workers is free. You can also [hire a worker for a limited
+number of members](paid-compute.md#hire-a-worker-for-a-running-fill) in an
+experimental source build. This requires a separate order and test coins.
+
 When several destinations are supplied for an ordinary new job, `plan` and
 `fill` can start on drives with room above `--leave-free`. They name each
 skipped full drive. Supply that path alongside a saved member when space

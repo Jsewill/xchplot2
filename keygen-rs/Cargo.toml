@@ -9,21 +9,55 @@ publish = false
 [workspace]
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "xchplot2-relay"
+path = "src/relay.rs"
+required-features = ["relay"]
 
 [features]
+relay = ["market", "dep:libc"]
 # Desktop CLI only. Keep the Android worker and standalone key library small.
 phone = ["dep:getrandom", "dep:httparse", "dep:qrcodegen", "dep:serde_json", "dep:tempfile"]
+market = [
+    "dep:anyhow", "dep:aws-lc-rs", "dep:coin-protocol", "dep:coin-bls", "dep:chia-consensus", "chia-bls/serde", "dep:chia-puzzle-types", "dep:chia-puzzles",
+    "dep:clap", "dep:clvm-traits", "dep:clvm-utils", "dep:clvmr", "dep:getrandom",
+    "dep:hex", "dep:rcgen", "dep:rustls", "dep:serde", "dep:serde_json", "dep:socket2", "dep:tempfile", "dep:time", "dep:ureq",
+]
 
 [dependencies]
 chia-bls = "0.56"
 bech32 = "0.12"
 sha2 = "0.11"
 getrandom = { version = "0.4", optional = true }
+libc = { version = "0.2", optional = true }
 httparse = { version = "1.10", optional = true }
 qrcodegen = { version = "1.8", optional = true }
 serde_json = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
+anyhow = { version = "1", optional = true }
+# The market uses CAT2/coin types, CLVM and local consensus cost evaluation.
+# CLVM 0.17.1 is the last num-bigint release before the Malachite dependency.
+# Keep plot derivation, signatures and the upstream parity tests on chia-bls 0.56.
+coin-bls = { package = "chia-bls", version = "0.38", optional = true }
+coin-protocol = { package = "chia-protocol", version = "0.38", features = ["serde"], optional = true }
+chia-consensus = { version = "0.38", optional = true }
+chia-puzzle-types = { version = "0.38", optional = true }
+chia-puzzles = { version = "0.20", optional = true }
+clap = { version = "4.6", features = ["derive"], optional = true }
+clvm-traits = { version = "0.38", optional = true }
+clvm-utils = { version = "0.38", optional = true }
+clvmr = { version = "=0.17.1", optional = true }
+hex = { version = "0.4", optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std"], optional = true }
+# The same provider handles TLS, private room listings and HTTPS pool directories.
+aws-lc-rs = { version = "1", default-features = false, optional = true }
+ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+socket2 = { version = "0.6", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+time = { version = "0.3", optional = true }
 
 [dev-dependencies]
 chia-protocol = "0.56"

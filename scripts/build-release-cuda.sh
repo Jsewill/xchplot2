@@ -27,7 +27,7 @@ rust_docs="$(rustc --print sysroot)/share/doc/rust"
 mkdir -p "$build_dir/licenses/rust-standard-library"
 cp "$rust_docs/COPYRIGHT-library.html" "$build_dir/licenses/rust-standard-library/"
 cp -r "$rust_docs/licenses" "$build_dir/licenses/rust-standard-library/"
-cargo about generate --locked --fail \
+cargo about generate --locked --fail --features "phone market" \
     --manifest-path keygen-rs/Cargo.toml --target "$arch-unknown-linux-gnu" \
     --output-file "$build_dir/licenses/rust.txt" ci/release/licenses.hbs
 cmake -S . -DXCHPLOT2_BACKEND=cuda -B "$build_dir" -G Ninja \

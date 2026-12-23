@@ -1,0 +1,71 @@
+;; The allowance is zero in a CAT inner puzzle. Fees always come from XCH.
+(mod (BUYER SELLER REFUND PAYOUT ORDER PRICE GROUPS DEADLINE UNDO_BLOCKS ALLOWANCE
+      ACTION COUNT RECEIPT AMOUNT FEE)
+  (defconstant AGG_SIG_ME 50)
+  (defconstant CREATE_COIN 51)
+  (defconstant RESERVE_FEE 52)
+  (defconstant ASSERT_MY_AMOUNT 73)
+  (defconstant ASSERT_SECONDS_ABSOLUTE 81)
+  (defconstant ASSERT_HEIGHT_RELATIVE 82)
+  (defconstant ASSERT_BEFORE_SECONDS_ABSOLUTE 85)
+  (defconstant ASSERT_BEFORE_HEIGHT_RELATIVE 86)
+
+  (defun-inline send (address amount)
+    (list CREATE_COIN address amount (list address)))
+  (defun-inline until (time) (list ASSERT_BEFORE_SECONDS_ABSOLUTE time))
+  (defun-inline require-signature (key message) (list AGG_SIG_ME key message))
+
+  (defun close (buyer seller refund payout deadline message earned change)
+    (c (until deadline)
+      (c (require-signature buyer message)
+        (c (require-signature seller message)
+          (c (send payout earned)
+            (if change (list (send refund change)) ()))))))
+
+  ;; UNDO_BLOCKS is positive for deposits and zero for post-delivery invoices.
+  ;; An undo and a receipt can never be valid at the same transaction height.
+  (defun prepaid (action buyer seller refund payout order price groups deadline window count receipt amount)
+    (if (= action 3)
+      (list (list ASSERT_BEFORE_HEIGHT_RELATIVE window)
+        (require-signature buyer (sha256 "xchplot2/undo/1" order))
+        (send refund amount))
+      (if (= action 2)
+        (list (until deadline)
+          (require-signature seller (sha256 "xchplot2/cancel/1" order))
+          (send refund amount))
+        (if (all (= action 1) (> count 0) (> (+ groups 1) count) (= (strlen receipt) 32))
+          (c (list ASSERT_HEIGHT_RELATIVE window)
+            (close buyer seller refund payout deadline
+              (sha256 "xchplot2/paid/1" order receipt (+ count 0))
+              (* count price) (- amount (* count price))))
+          (x)))))
+
+  ;; Authorizing a delivered plot does not sign a blank cheque for fees.
+  ;; The submitting party signs the exact fee on this coin and this action.
+  (defun charge (buyer seller order action fee conditions)
+    (if fee
+      (c (list RESERVE_FEE fee)
+        (c (require-signature (if (any (= action 0) (= action 3)) buyer seller)
+             (sha256 "xchplot2/fee/1" order (sha256 action) fee))
+           conditions))
+      conditions))
+
+  (if (all (> (+ ALLOWANCE 1) FEE) (> FEE -1) (> AMOUNT FEE))
+    (c (list ASSERT_MY_AMOUNT AMOUNT)
+      (charge BUYER SELLER ORDER ACTION (+ FEE 0)
+        (if (= ACTION 0)
+          (c (send REFUND (- AMOUNT FEE))
+            (if (= (+ AMOUNT 0) (+ (* PRICE GROUPS) ALLOWANCE))
+              (list (list ASSERT_SECONDS_ABSOLUTE DEADLINE))
+              ()))
+          (if (= (+ AMOUNT 0) (+ (* PRICE GROUPS) ALLOWANCE))
+            (if UNDO_BLOCKS
+              (prepaid ACTION BUYER SELLER REFUND PAYOUT ORDER PRICE GROUPS DEADLINE UNDO_BLOCKS COUNT RECEIPT (- AMOUNT FEE))
+              (if (= ACTION 1)
+                (c (until DEADLINE)
+                  (c (send PAYOUT PRICE)
+                    (if (- ALLOWANCE FEE) (list (send REFUND (- ALLOWANCE FEE))) ())))
+                (x)))
+            (x)))))
+    (x))
+)

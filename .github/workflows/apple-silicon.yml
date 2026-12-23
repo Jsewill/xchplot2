@@ -121,7 +121,7 @@ jobs:
           mkdir -p "$kit/licenses/rust-standard-library"
           cp "$rust_docs/COPYRIGHT-library.html" "$kit/licenses/rust-standard-library/"
           cp -R "$rust_docs/licenses" "$kit/licenses/rust-standard-library/"
-          cargo about generate --locked --fail --manifest-path keygen-rs/Cargo.toml --target aarch64-apple-darwin \
+          cargo about generate --locked --fail --features "phone market" --manifest-path keygen-rs/Cargo.toml --target aarch64-apple-darwin \
             --output-file "$kit/licenses/rust.txt" ci/release/licenses.hbs
           cd "$RUNNER_TEMP/runtime"
           zip -qr "$package.zip" "$package"

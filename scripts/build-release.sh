@@ -128,7 +128,7 @@ rust_docs="$(rustc --print sysroot)/share/doc/rust"
 mkdir -p "$licenses/rust-standard-library"
 cp "$rust_docs/COPYRIGHT-library.html" "$licenses/rust-standard-library/"
 cp -r "$rust_docs/licenses" "$licenses/rust-standard-library/"
-cargo about generate --locked --fail \
+cargo about generate --locked --fail --features "phone market" \
     --manifest-path keygen-rs/Cargo.toml --target "$arch-unknown-linux-gnu" \
     --output-file "$licenses/rust.txt" ci/release/licenses.hbs
 cmake -S . -B "$build_dir" -G Ninja \

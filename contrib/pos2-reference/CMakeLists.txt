@@ -23,16 +23,11 @@ option(XCHPLOT2_CPU_QUALIFICATION_ONLY "Build only the standalone CPU qualificat
 add_subdirectory("${POS2_REFERENCE_DIR}/lib/fse" fse EXCLUDE_FROM_ALL)
 
 # Exercise the same solver correctness fix as the production build.
-if(APPLE)
-    set(apple_header_tree FULL_TREE)
-    set(apple_aes_patch "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-inline-aes.patch")
-endif()
-xchplot2_patch_headers("${POS2_REFERENCE_DIR}/src" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
-    ${apple_header_tree}
-    HEADERS solve/Solver.hpp solve/ParallelRadixSort.hpp solve/ProofSolverTimings.hpp
-            plot/PlotFile.hpp
+set(solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver/src")
+xchplot2_patch_headers("${POS2_REFERENCE_DIR}/src" "${solver_dir}" FULL_TREE
     ARM_PATCH "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-arm-cuda.patch"
-    PATCHES ${apple_aes_patch} "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
+    PATCHES "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-inline-aes.patch"
+            "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-candidates.patch"
             "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-solver-thread-limit.patch"
             "${XCHPLOT2_SOURCE_DIR}/contrib/pos2-inclusive-range.patch")
 
@@ -40,7 +35,7 @@ function(pos2_reference_checker target source)
     add_executable(${target} ${source} "${POS2_REFERENCE_DIR}/src/pos/sha/sha256.c")
     target_compile_features(${target} PRIVATE cxx_std_20)
     target_include_directories(${target} PRIVATE
-        "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver" "${POS2_REFERENCE_DIR}/src")
+        "${solver_dir}" "${POS2_REFERENCE_DIR}/src")
     target_link_libraries(${target} PRIVATE fse Threads::Threads)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT MSVC)
         target_compile_options(${target} PRIVATE -maes -msse4.1 -mssse3 -msse2)
@@ -96,8 +91,8 @@ if(XCHPLOT2_BUILD_GROUP_POOL)
     target_compile_definitions(xchplot2_grow PRIVATE GROW_POOL_NETWORK=1)
     target_sources(xchplot2_grow PRIVATE "${XCHPLOT2_SOURCE_DIR}/src/host/ComputeSession.cpp")
     target_link_libraries(xchplot2_grow PRIVATE xchplot2_compute_worker_host)
-    # Unchanged upstream soft_aesenc/soft_aesdec are defined by both reference
-    # translation units, as in the production host executable.
+    # The controller and worker both include the same header-defined plot
+    # codecs and checkpoint functions, as in the production executable.
     target_link_options(xchplot2_grow PRIVATE "LINKER:--allow-multiple-definition")
 endif()
 
@@ -106,10 +101,20 @@ set(keygen_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../keygen-rs")
 set(keygen_target "${CMAKE_CURRENT_BINARY_DIR}/keygen-rs-target")
 set(keygen_lib "${keygen_target}/release/${CMAKE_STATIC_LIBRARY_PREFIX}pos2_keygen${CMAKE_STATIC_LIBRARY_SUFFIX}")
 find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+set(keygen_options)
+set(keygen_deps)
+if(XCHPLOT2_BUILD_GROUP_POOL)
+    # The network-enabled controller uses the same hired member handoff
+    # as fill. Keep the ordinary offline reference free of market code.
+    list(APPEND keygen_options --features market)
+    file(GLOB_RECURSE keygen_deps CONFIGURE_DEPENDS "${XCHPLOT2_SOURCE_DIR}/tools/market/*")
+    list(APPEND keygen_deps "${keygen_dir}/src/desktop.rs")
+endif()
 add_custom_command(OUTPUT "${keygen_lib}"
     COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${keygen_target}"
-        "${CARGO_EXECUTABLE}" build --release --locked --manifest-path "${keygen_dir}/Cargo.toml"
+        "${CARGO_EXECUTABLE}" build --release --locked ${keygen_options} --manifest-path "${keygen_dir}/Cargo.toml"
     DEPENDS "${keygen_dir}/src/lib.rs" "${keygen_dir}/src/plot_identity.rs" "${keygen_dir}/Cargo.toml" "${keygen_dir}/Cargo.lock"
+        ${keygen_deps}
     VERBATIM)
 add_custom_target(xchplot2_keygen_build DEPENDS "${keygen_lib}")
 if(TARGET xchplot2_grow)
@@ -145,7 +150,7 @@ foreach(source IN LISTS upstream_identity_sources)
     file(RELATIVE_PATH source_name "${POS2_REFERENCE_DIR}" "${source}")
     string(APPEND upstream_identity_text "${source_name}:${source_hash}\n")
 endforeach()
-foreach(solver_patch_name pos2-solver-candidates.patch pos2-solver-thread-limit.patch pos2-inclusive-range.patch)
+foreach(solver_patch_name pos2-inline-aes.patch pos2-solver-candidates.patch pos2-solver-thread-limit.patch pos2-inclusive-range.patch)
     file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/../${solver_patch_name}" solver_patch_hash)
     string(APPEND upstream_identity_text "${solver_patch_name}:${solver_patch_hash}\n")
 endforeach()
@@ -184,7 +189,7 @@ target_compile_definitions(pos2_reference_group PRIVATE "POS2_REFERENCE_IDENTITY
 add_dependencies(pos2_reference_group xchplot2_keygen_build)
 target_compile_features(pos2_reference_group PRIVATE cxx_std_20)
 target_include_directories(pos2_reference_group PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}/pos2-group" "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver"
+    "${CMAKE_CURRENT_BINARY_DIR}/pos2-group" "${solver_dir}"
     "${POS2_REFERENCE_DIR}/src" "${keygen_dir}/include")
 target_link_libraries(pos2_reference_group PRIVATE "${keygen_lib}" fse Threads::Threads ${CMAKE_DL_LIBS})
 if(WIN32)

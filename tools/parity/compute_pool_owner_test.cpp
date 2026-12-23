@@ -3897,6 +3897,28 @@ void owner_dashboard_feed()
     require(progress.fill_prediction()->seconds == 0 && progress.fill_prediction()->members.expected == 0,
         "a completed open fill retained a projected remainder");
     require(!progress.completed_schedule(), "a different worker roster retained an unmatched forecast");
+    {
+        DashboardJob farm;
+        farm.roster(28, 2, 0, true, true, true, {}, 0, {}, {"No registered workers", "Join the broker"});
+        auto busy = farm.hired_member("ab0123456789", 3);
+        DashboardFrame working, stopped;
+        farm.fill(working, true, 0, false, {}, true);
+        busy.reset();
+        farm.fill(stopped, true, 0, false, {}, true);
+        require(working.state == "Hired work in progress" && stopped.state == "No registered workers",
+            "volunteer admission masked active hired work or a stopped order stayed active");
+        auto deliver = [&] { return farm.delivery("ab0123456789", "market", 1, 1024, 1000000000,
+            0, 0, 0, 0, {}, {}, true); };
+        require(deliver() == "Hired ab0123456789" && !deliver(), "hired order announced twice or under the wrong ID");
+        DashboardFrame frame;
+        farm.fill(frame, true);
+        auto const& rows = frame.rows[DashboardFrame::workers];
+        require(std::count_if(rows.begin(), rows.end(), [](auto const& row) {
+            return row.value == "Hired ab0123456789" && row.detail.starts_with("2 delivered") &&
+                row.detail.find("proof checks") != row.detail.npos && row.detail.find("market status") != row.detail.npos &&
+                row.detail.find("eligible") == row.detail.npos && row.detail.find("Worker ID") == row.detail.npos;
+        }) == 1, "hired work lost the delivery total or appeared as free pool capacity");
+    }
     DashboardJob matched;
     FillCompletionForecast exact;
     exact.members.expected = exact.members.minimum = 4; exact.members.maximum = 4;

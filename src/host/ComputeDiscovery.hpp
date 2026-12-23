@@ -25,6 +25,9 @@ struct DiscoveryOptions
     std::vector<Endpoint> listeners;
     bool pairing = false;
     std::function<PairingPolicy()> broker_policy;
+    // Nonempty only for the paid-pool service. Keep its announcements,
+    // network and queries separate from volunteer brokers and workers.
+    std::string market_network;
 };
 struct AdvertisedBroker
 {

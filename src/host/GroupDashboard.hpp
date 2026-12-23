@@ -680,6 +680,8 @@ class DashboardJob
         uint64_t failures = 0;
         std::string last_failure, last_host;
         DashboardPoolHistory::Deliveries eligible;
+        bool hired = false;
+        std::weak_ptr<uint64_t const> hired_member;
     };
     mutable std::mutex mutex_;
     Clock::time_point const started_;
@@ -1236,15 +1238,27 @@ class DashboardJob
         waiting_.clear();
         pacing_.clear();
     }
+    // The receiver owns this activity until it accepts the member or exits.
+    // A cancelled order cannot leave the farm showing a busy provider.
+    std::shared_ptr<uint64_t const> hired_member(std::string const& order, uint64_t member)
+    {
+        std::lock_guard lock(mutex_);
+        auto& record = worker_record(order, "market", {});
+        record.hired = true;
+        auto active = std::make_shared<uint64_t const>(member);
+        record.hired_member = active;
+        return active;
+    }
     std::optional<std::string> delivery(std::string const& id, std::string const& instance, uint64_t members,
                                         uint64_t bytes, uint64_t ns, uint64_t worker_ns, uint64_t send_ns,
                                         uint64_t receiver_ns, uint32_t ingress, std::string local_device = {},
-                                        std::optional<std::string> const& broker_pool_id = {})
+                                        std::optional<std::string> const& broker_pool_id = {}, bool hired = false)
     {
         std::lock_guard lock(mutex_);
         if (broker_pool_id) pool_history_.delivered(*broker_pool_id, members,
             uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started_).count()));
         auto& record = worker_record(id, instance, std::move(local_device));
+        record.hired = hired;
         bool const first = !record.members;
         record.members += members;
         record.bytes += bytes;
@@ -1259,7 +1273,7 @@ class DashboardJob
                                         [&](auto const& r) { return r.id == id && r.instance == instance; });
         // A worker can finish an assignment after leaving. Keep the delivery
         // in job totals, but never price it as capacity of the new roster.
-        if (members && (!record.local_device.empty() ||
+        if (members && !hired && (!record.local_device.empty() ||
             (roster_complete_ && route != previous_routes_.end() && route->slots)))
         {
             auto const ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - roster_start_).count());
@@ -1267,7 +1281,7 @@ class DashboardJob
             eligible_.add(ms, members);
         }
         if (route != previous_routes_.end() && !route->host.empty()) record.last_host = route->host;
-        auto const source = !record.local_device.empty() ? "Local " + record.local_device :
+        auto const source = hired ? "Hired " + id : !record.local_device.empty() ? "Local " + record.local_device :
             route == previous_routes_.end() || route->host.empty() ? id : route->host;
         latest_delivery_ = source + "   " + std::to_string(members) + (members == 1 ? " member" : " members");
         event("Accepted delivery", latest_delivery_);
@@ -1414,21 +1428,24 @@ class DashboardJob
             if (planned && *planned && files <= *planned) frame.metrics[2].detail += " / " + std::to_string(*planned);
         }
         auto& compute = frame.panels[0]; compute.heading = "Compute";
-        if (shared && roster_complete_ && previous_routes_.size() == 1)
+        auto const hired_active = std::count_if(deliveries_.begin(), deliveries_.end(),
+            [](auto const& d) { return !d.hired_member.expired(); });
+        if (hired_active) compute.rows[0] = {"Hired workers", std::to_string(hired_active) + " active"};
+        else if (shared && roster_complete_ && previous_routes_.size() == 1)
         {
             auto const& route = previous_routes_.front();
             compute.rows[0] = {"Eligible worker", route.host.empty() ? route.id : route.host};
         }
         else compute.rows[0] = {"Source", !shared ? "Local plotting" : roster_complete_ ?
             std::to_string(previous_routes_.size()) + " eligible workers" : "Awaiting full worker roster"};
-        if (!shared && !local_producers_.empty()) compute.rows[0] = {"Local producers", local_producers_};
-        else if (!shared && !grants_.empty()) compute.rows[0] = {"Producer", grants_.begin()->second.construction.producer};
+        if (!shared && !hired_active && !local_producers_.empty()) compute.rows[0] = {"Local producers", local_producers_};
+        else if (!shared && !hired_active && !grants_.empty()) compute.rows[0] = {"Producer", grants_.begin()->second.construction.producer};
         if (!shared && latest_delivery_.empty()) compute.rows[1] = {"Worker pool", "Not in use"};
         else compute.rows[1] = {"Last delivery", latest_delivery_.empty() ? "None yet" : latest_delivery_};
         compute.rows[2] = {"Construction", grants_.size() == 1 ? grants_.begin()->second.construction.summary() :
             std::to_string(grants_.size()) + " active groups"};
         if (!waiting_.empty()) compute.rows[2].detail += "   " + std::to_string(waiting_.size()) + " waiting";
-        if (shared) compute.rows[3] = {"Pool capacity", !pool_wait_.value.empty() ? pool_wait_.value :
+        if (shared) compute.rows[3] = {hired_active ? "Volunteer pool" : "Pool capacity", !pool_wait_.value.empty() ? pool_wait_.value :
             roster_state_.empty() ? "Awaiting capacity observation" : roster_state_};
         else if (!local_gpu_status_.empty())
             compute.rows[3] = {local_gpu_status_.begin()->first, local_gpu_status_.begin()->second.value};
@@ -1478,7 +1495,8 @@ class DashboardJob
         }
         // Generation includes time spent acquiring a worker. Report the pool's
         // admission observation without attributing occupied slots to this job.
-        if (generation_only && shared && !pool_wait_.value.empty()) frame.state = pool_wait_.value;
+        if (generation_only && hired_active) frame.state = "Hired work in progress";
+        else if (generation_only && shared && !pool_wait_.value.empty()) frame.state = pool_wait_.value;
         else if (frame.state.empty()) frame.state = !grants_.empty() ? "Constructing" :
             !waiting_.empty() ? "Waiting for admission" : "Running";
         frame.summary = std::to_string(fresh_) + (fresh_ == 1 ? " new durable member   " : " new durable members   ") +
@@ -1662,8 +1680,9 @@ class DashboardJob
         {
             if (!pool_wait_.value.empty())
             {
-                frame.add(DashboardFrame::overview, pool_wait_.value, pool_wait_.detail);
-                frame.add(DashboardFrame::workers, pool_wait_.value, pool_wait_.detail, DashboardFrame::Section::waiting);
+                if (!hired_active) frame.add(DashboardFrame::overview, pool_wait_.value, pool_wait_.detail);
+                frame.add(DashboardFrame::workers, hired_active ? "Volunteer pool   " + pool_wait_.value : pool_wait_.value,
+                    pool_wait_.detail, DashboardFrame::Section::waiting);
             }
             for (auto const& row : admission_rows_)
                 frame.add(DashboardFrame::workers, row.value, row.detail, DashboardFrame::Section::pools);
@@ -1680,10 +1699,17 @@ class DashboardJob
             scheduled_members_ && scheduled_seconds_ / scheduled_members_ >= schedule_service_.floor();
         auto worker_row = [&](Route const* route, Delivery const* d) {
             bool const local = d && !d->local_device.empty();
-            auto const name = local ? "Local " + d->local_device : route && !route->host.empty() ? route->host :
+            bool const hired = d && d->hired;
+            auto const name = hired ? "Hired " + d->worker : local ? "Local " + d->local_device : route && !route->host.empty() ? route->host :
                 d && !d->last_host.empty() ? d->last_host : (route ? route->id : d->worker).substr(0, 12);
             std::string detail;
             if (d && d->members) detail = std::to_string(d->members) + " delivered   ";
+            if (hired)
+            {
+                if (auto member = d->hired_member.lock())
+                    detail += "Working on member " + std::to_string(*member) + ". Proof checks precede acceptance. ";
+                else if (!d->members) return;
+            }
             auto const reading = d ? d->eligible.reading(ms, first) : DashboardFrame::PoolPerformance{};
             std::optional<double> delay;
             if (reading.seconds_per_member(window))
@@ -1703,6 +1729,8 @@ class DashboardJob
                 detail += "Last batch " + dashboard_number(d->last_seconds) + " s for " + std::to_string(d->last_units) +
                     (d->last_units == 1 ? " member." : " members.");
                 if (local) detail += " Owner elapsed includes admission and in-process delivery.";
+                else if (hired) detail += " Includes transfer, proof checks and acceptance. Total validated " +
+                    dashboard_bytes(d->bytes) + ". Check market status for receipts and settlement.";
                 else
                 {
                     detail += " Payload " + dashboard_bytes(d->last_bytes) + ". Worker " +
@@ -1720,7 +1748,7 @@ class DashboardJob
                 if (delay) detail += " Estimated savings compare the modeled minimum for " +
                     std::to_string(scheduled_members_) + " scheduled members with and without this worker, holding other rates fixed.";
             }
-            if (!local)
+            if (!local && !hired)
             {
                 if (route) detail += " Endpoint " + route->endpoint + ".";
                 else detail += " Currently outside the observed eligible roster.";

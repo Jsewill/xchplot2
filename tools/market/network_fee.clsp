@@ -1,0 +1,49 @@
+;; One test-XCH fee allowance for one CAT invoice. Only the network and the
+;; buyer's fixed return address can receive this money. No balance is pooled.
+(mod (BUYER SELLER REFUND INVOICE ASSET_PUZZLE LIMIT DEADLINE UNDO_BLOCKS
+      ACTION AMOUNT FEE TARGET)
+  (defconstant AGG_SIG_ME 50)
+  (defconstant CREATE_COIN 51)
+  (defconstant RESERVE_FEE 52)
+  (defconstant ASSERT_CONCURRENT_SPEND 64)
+  (defconstant ASSERT_CONCURRENT_PUZZLE 65)
+  (defconstant ASSERT_MY_AMOUNT 73)
+  (defconstant ASSERT_SECONDS_ABSOLUTE 81)
+  (defconstant ASSERT_BEFORE_SECONDS_ABSOLUTE 85)
+  (defconstant ASSERT_BEFORE_HEIGHT_RELATIVE 86)
+
+  (defun attached (target puzzle)
+    (list (list ASSERT_CONCURRENT_SPEND target)
+          (list ASSERT_CONCURRENT_PUZZLE puzzle)))
+
+  ;; A fee without an asset spend can only go back to the buyer. Undo can
+  ;; accompany the fresh CAT transfer even if its fee arrived earlier.
+  (defun eligible (action target puzzle amount limit deadline window)
+    (if (= action 0)
+      (if (= (+ amount 0) limit) (list (list ASSERT_SECONDS_ABSOLUTE deadline)) ())
+      (if (= (+ amount 0) limit)
+        (if (= action 3)
+          (if window
+            (if target (attached target puzzle) (list (list ASSERT_BEFORE_HEIGHT_RELATIVE window)))
+            (x))
+          (if (= action 2)
+            (if window (c (list ASSERT_BEFORE_SECONDS_ABSOLUTE deadline) (attached target puzzle)) (x))
+            (if (= action 1)
+              (c (list ASSERT_BEFORE_SECONDS_ABSOLUTE deadline) (attached target puzzle))
+              (x))))
+        (x))))
+
+  (defun add-fee (fee conditions)
+    (if fee (c (list RESERVE_FEE fee) conditions) conditions))
+  (defun change (to amount conditions)
+    (if amount (c (list CREATE_COIN to amount (list to)) conditions) conditions))
+
+  (if (all (> (+ LIMIT 1) FEE) (> FEE -1) (> (+ AMOUNT 1) FEE))
+    (c (list ASSERT_MY_AMOUNT AMOUNT)
+      (c (list AGG_SIG_ME (if (any (= ACTION 0) (= ACTION 3)) BUYER SELLER)
+           (sha256 "xchplot2/network-fee/1" INVOICE (sha256 ACTION) (sha256 TARGET) (+ FEE 0)))
+        (add-fee (+ FEE 0)
+          (change REFUND (- AMOUNT FEE)
+            (eligible ACTION TARGET ASSET_PUZZLE AMOUNT LIMIT DEADLINE UNDO_BLOCKS)))))
+    (x))
+)

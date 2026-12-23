@@ -256,6 +256,7 @@ public:
     WorkerTaskDeclined() : std::runtime_error("optional compute task declined for selected worker") {}
 };
 class WorkerPublicationChanged : public WorkerTaskDeclined {};
+class WorkerQueueWithdrawn : public WorkerTaskDeclined {};
 class WorkerGenerationFailed : public std::runtime_error
 {
 public:

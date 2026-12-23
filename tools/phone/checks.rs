@@ -1,43 +1,15 @@
-//! Fixed, synthetic jobs only. No user configuration, plot keys, files or
+//! Fixed synthetic jobs only. No user configuration, plot keys, files or
 //! command-line arguments from the phone are passed to the child process.
 use super::{nonce, Available, Cancelled, Result, MIB};
+use crate::desktop::free_storage;
+pub(super) use crate::desktop::{Engine, Process};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::fs;
-use std::io::{Read, Seek};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use tempfile::{Builder, TempDir};
-
-fn free_storage(available: Available, path: &Path) -> u64 {
-    CString::new(path.as_os_str().as_encoded_bytes())
-        .map(|p| available(p.as_ptr()))
-        .unwrap_or(0)
-}
-
-pub(super) struct Process(pub Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
-
-pub(super) struct Engine {
-    exe: PathBuf,
-    root: TempDir,
-    cancelled: Cancelled,
-    available: Available,
-    pub stop: AtomicBool,
-}
-
 impl Engine {
     pub fn new(cancelled: Cancelled, available: Available) -> Result<Self> {
         let mut dir = Builder::new();
@@ -54,23 +26,7 @@ impl Engine {
             dir.tempdir()
         }
         .map_err(|e| format!("Cannot create a private phone session. {e}"))?;
-        fs::write(root.path().join("empty.toml"), b"").map_err(|e| e.to_string())?;
-        Ok(Self {
-            exe: std::env::current_exe().map_err(|e| e.to_string())?,
-            root,
-            cancelled,
-            available,
-            stop: AtomicBool::new(false),
-        })
-    }
-
-    pub fn closing(&self) -> bool {
-        self.stop.load(Ordering::Relaxed) || (self.cancelled)()
-    }
-
-    pub fn work(&self) -> Result<TempDir> {
-        tempfile::tempdir_in(self.root.path())
-            .map_err(|e| format!("Cannot create temporary plot space. {e}"))
+        Self::with_root(root, cancelled, available, "phone")
     }
 
     pub fn room(&self, k: u8) -> Result<()> {
@@ -86,92 +42,12 @@ impl Engine {
             ));
         }
         let storage = if k == 28 { 1536 } else { 128 };
-        if free_storage(self.available, self.root.path()) < storage * MIB {
+        if free_storage(self.available, self.root()) < storage * MIB {
             return Err(format!(
                 "The k{k} check needs {storage} MiB of free temporary space on this computer. Free space or choose another temporary folder, then try again."
             ));
         }
         Ok(())
-    }
-
-    pub fn root(&self) -> &Path {
-        self.root.path()
-    }
-
-    pub fn command(&self, folder: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(&self.exe);
-        let root = self.root.path();
-        cmd.current_dir(folder)
-            .env("HOME", root)
-            .env("XDG_RUNTIME_DIR", root)
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .args(args)
-            .arg("--config")
-            .arg(root.join("empty.toml"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        cmd
-    }
-
-    pub fn run(
-        &self,
-        folder: &Path,
-        args: &[&str],
-        seconds: u64,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Vec<u8>> {
-        let mut out = tempfile::tempfile_in(self.root()).map_err(|e| e.to_string())?;
-        let mut err = tempfile::tempfile_in(self.root()).map_err(|e| e.to_string())?;
-        let mut child = Process(
-            self.command(folder, args)
-                .stdout(out.try_clone().map_err(|e| e.to_string())?)
-                .stderr(err.try_clone().map_err(|e| e.to_string())?)
-                .spawn()
-                .map_err(|e| format!("Could not launch the local {} check. {e}", args[0]))?,
-        );
-        let deadline = Instant::now() + Duration::from_secs(seconds);
-        let status = loop {
-            if self.closing() || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return Err("Check cancelled.".into());
-            }
-            if let Some(status) = child.0.try_wait().map_err(|e| e.to_string())? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                return Err(
-                    "Check timed out. Check memory, Wi-Fi and phone power before retrying.".into(),
-                );
-            }
-            thread::sleep(Duration::from_millis(30));
-        };
-        if !status.success() {
-            err.rewind().map_err(|e| e.to_string())?;
-            let mut diagnostic = Vec::new();
-            let _ = err.take(4096).read_to_end(&mut diagnostic);
-            // Only the trusted local terminal sees the child diagnostic.
-            let message: String = String::from_utf8_lossy(&diagnostic)
-                .chars()
-                .filter(|c| !c.is_control() || *c == '\n')
-                .collect();
-            eprintln!("[phone] {} stopped. {}", args[0], message.trim());
-            return Err(format!(
-                "The {} check stopped. See the computer's terminal and try again.",
-                args[0]
-            ));
-        }
-        out.rewind().map_err(|e| e.to_string())?;
-        let mut result = Vec::new();
-        out.take(1 << 20)
-            .read_to_end(&mut result)
-            .map_err(|e| e.to_string())?;
-        Ok(result)
     }
 
     pub fn verify(&self, folder: &Path, cancel: Option<&AtomicBool>) -> Result<u64> {

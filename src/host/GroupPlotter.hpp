@@ -12,6 +12,15 @@ namespace pos2gpu {
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed,
                                            std::string_view owner);
 int run_group(GroupOptions const& options);
+// Only the local buyer reads this. Never put a seed, memo, path or payment
+// address in the compute worker's request.
+struct FillOwnerInfo
+{
+    std::array<uint8_t, 32> job{}, contract{};
+    uint64_t pid = 0;
+    uint8_t k = 0, strength = 0;
+};
+FillOwnerInfo running_fill(std::filesystem::path const& path, uint64_t memory_limit);
 // Inspect the destinations a plain positional fill would select, without
 // creating a job, starting a broker or acquiring a writer lock.
 struct FillStorageCheck

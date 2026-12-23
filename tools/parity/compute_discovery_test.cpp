@@ -170,6 +170,25 @@ int main()
         ComputeDiscovery other_pool(options);
         DiscoveryOptions public_options; public_options.interfaces = {"lo"};
         ComputeDiscovery public_browser(public_options);
+        auto paid = public_options;
+        paid.market_network = "simulator";
+        ComputeDiscovery market(paid);
+        paid.market_network = "testnet11";
+        ComputeDiscovery different_network(paid);
+        paid.market_network = "simulator";
+        paid.name = "local sellers";
+        paid.role = "market";
+        paid.pool_id = random_token();
+        paid.node_id = paid.pool_id.substr(0, 32);
+        paid.listeners = {{"127.0.0.1", 18460}};
+        ComputeDiscovery listing(paid);
+        eventually([&] {
+            auto const entries = market.services();
+            return entries.size() == 1 && entries[0].name == paid.name && entries[0].pool_id == paid.pool_id &&
+                entries[0].role == "market" && entries[0].endpoint.port == 18460 && !entries[0].pairing;
+        }, "paid discovery must show only the selected market");
+        if (!different_network.services().empty() || !market.pools().empty())
+            throw std::runtime_error("paid discovery crossed networks or appeared as a volunteer pool");
         eventually([&]
         {
             bool enrolled = false, other = false;

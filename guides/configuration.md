@@ -133,7 +133,12 @@ common commands and options; use this reference for the complete command guide.
 
 ## Plotting controls
 
-Supply these flags directly or save their long names in the matching command
+For [paid plotting](../REFERENCE.md#paid-compute), pass limits directly to
+`market earn`. It accepts `--devices`, `--max-host-ram`, `--max-vram` and
+`--temp-dir`. Add `--check` to try the settings without offering work.
+`market`, `practice` and `phone` ignore saved plotting settings.
+
+Supply the flags in the table directly or save their long names in the matching command
 section of `config.toml`. Sizes accept bytes or binary suffixes such as `512M`
 and `4G`. When migrating an old MiB value, include the `M` suffix. For example,
 replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.

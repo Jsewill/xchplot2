@@ -1281,12 +1281,14 @@ struct BrokerServer::Impl
                 else if (kind == Kind::GenerateGpu || task.work_units != 1) return reject(WaitReason::UnsupportedParameters);
             }
             if (kind != Kind::GenerateGpu && demand.gpu_bytes) return reject(WaitReason::GpuCapacity);
+            // A paused worker can withdraw its capacity in the same update.
+            // Report its admission state consistently with the worker summary.
+            if (offer.admission != WorkerAdmission::Accepting)
+                return reject(offer.admission == WorkerAdmission::Paused ? WaitReason::WorkerPaused : WaitReason::WorkerDraining, &demand);
             if (demand.cpu_threads > capacity.cpu_threads) return reject(WaitReason::CpuCapacity, &demand);
             if (demand.host_bytes > capacity.host_bytes) return reject(WaitReason::HostCapacity, &demand);
             if (demand.gpu_bytes > capacity.gpu_bytes) return reject(WaitReason::GpuCapacity, &demand);
             if (demand.slots > capacity.slots) return reject(WaitReason::SlotCapacity, &demand);
-            if (offer.admission != WorkerAdmission::Accepting)
-                return reject(offer.admission == WorkerAdmission::Paused ? WaitReason::WorkerPaused : WaitReason::WorkerDraining, &demand);
             if (reason) *reason = WaitReason::None;
             return Candidate{kind, demand};
         };

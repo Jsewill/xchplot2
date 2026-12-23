@@ -3,7 +3,9 @@
 include_guard(GLOBAL)
 include("${CMAKE_CURRENT_LIST_DIR}/PatchedHeaders.cmake")
 function(pos2_worker_prepare upstream_dir output_include)
-    set(worker_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-worker")
+    # Keep the full source tree distinct from the former partial overlay so
+    # incremental builds also recompile objects that used upstream headers.
+    set(worker_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-worker/src")
     # Grouped generation, workers and parity targets share this overlay. Build
     # it once per configure so the ARM platform patch is not applied twice.
     get_property(prepared_from DIRECTORY PROPERTY XCHPLOT2_WORKER_UPSTREAM)
@@ -15,12 +17,12 @@ function(pos2_worker_prepare upstream_dir output_include)
         return()
     endif()
     get_filename_component(repo_dir "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
-    xchplot2_patch_headers("${upstream_dir}/src" "${worker_dir}"
-        HEADERS plot/Plotter.hpp plot/PlotLayout.hpp plot/TableConstructorGeneric.hpp plot/RadixSort.hpp
-                common/ParallelForRange.hpp common/thread.hpp
-                plot/PlotFile.hpp
+    # The market's chia-protocol dependency also links the upstream C++ API.
+    # Relative includes must see the inline definitions throughout the tree.
+    xchplot2_patch_headers("${upstream_dir}/src" "${worker_dir}" FULL_TREE
         ARM_PATCH "${repo_dir}/contrib/pos2-arm-cuda.patch"
-        PATCHES "${repo_dir}/contrib/pos2-plotter-output-move.patch" "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
+        PATCHES "${repo_dir}/contrib/pos2-inline-aes.patch"
+                "${repo_dir}/contrib/pos2-plotter-output-move.patch" "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
                 "${repo_dir}/contrib/pos2-sparse-index.patch"
                 "${repo_dir}/contrib/pos2-inclusive-range.patch")
     configure_file("${repo_dir}/src/host/ComputeThreads.hpp"
@@ -63,6 +65,7 @@ function(pos2_worker_identity target upstream_dir)
     pos2_producer_sources("${repo_dir}" gpu_sources)
     set(local_sources
         "${repo_dir}/cmake/ComputeWorker.cmake"
+        "${repo_dir}/contrib/pos2-inline-aes.patch"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
         "${repo_dir}/contrib/pos2-sparse-index.patch"
         "${repo_dir}/contrib/pos2-inclusive-range.patch"

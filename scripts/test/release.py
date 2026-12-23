@@ -275,6 +275,9 @@ def main():
         arm64 = platform.machine().lower() in ("aarch64", "arm64")
         for internal in ("BUILDINFO.txt", "candidate.sha256"):
             assert not (package / internal).exists(), f"Public archive includes qualification file {internal}"
+        rust_notices = (package / "licenses/rust.txt").read_text(encoding="utf-8")
+        for dependency in ("chia-bls", "chia-consensus", "qrcodegen", "chia-puzzles", "rustls"):
+            assert f"  {dependency} " in rust_notices, f"Missing Rust notice for {dependency}"
         if args.backend == "sycl":
             check_sycl_runtime(package, work, arm64)
         else:

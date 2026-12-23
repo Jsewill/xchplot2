@@ -9,11 +9,21 @@
 
 mod plot_identity;
 
+#[cfg(any(feature = "phone", feature = "market"))]
+mod desktop;
+
 // CMake and Cargo link one Rust static library. The phone command is a
 // separate desktop module and never receives key derivation inputs.
 #[cfg(feature = "phone")]
 #[path = "../../tools/phone/mod.rs"]
 mod phone;
+
+#[cfg(feature = "market")]
+#[path = "../../tools/market/mod.rs"]
+mod market;
+
+#[cfg(feature = "relay")]
+pub use market::server::standalone;
 
 use chia_bls::PublicKey;
 use plot_identity::{CONTRACT_BYTES, PUBLIC_KEY_BYTES};

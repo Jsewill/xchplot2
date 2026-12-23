@@ -2674,7 +2674,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
                                        std::string*        gate_note,
                                        std::vector<std::string>* rejected,
                                        GpuHostReservations& gpus, cpu::BatchTeam& cpus, size_t jobs = SIZE_MAX,
-                                       BatchResult const& prior = {})
+                                       BatchResult const& prior = {}, bool probe_single_gpu = false)
 {
     validate_plot_parameters(k, strength);
     auto device_ids = batch_gpu_candidates(opts, prior, [] {
@@ -2733,7 +2733,7 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
     std::map<int, uint64_t> host_floors;
     std::map<int, HostRamSpillInputs> disk_floor_inputs;
     if (strategy == BatchStrategy::WorkQueue && !device_ids.empty() &&
-        (device_ids.size() > 1 || opts.cpu_selected())) {
+        (probe_single_gpu || device_ids.size() > 1 || opts.cpu_selected())) {
         std::optional<SpillDirectory> minimum_storage;
         bool checked_mapping = false;
         auto minimum_spill_problem = [&](HostRamSpillPlan const& plan) {
@@ -2890,14 +2890,17 @@ static std::vector<int> resolve_batch_devices(BatchOptions const& opts,
 }
 
 std::vector<int> resolve_batch_devices(BatchOptions const& opts, int k, int strength,
-    std::string* gate_note, std::vector<std::string>* rejected)
+    std::string* gate_note, std::vector<std::string>* rejected, bool probe_single_gpu)
 {
     GpuHostReservations gpus;
     cpu::BatchTeam cpus;
-    if (opts.pci_device_tiers.empty()) return resolve_batch_devices(opts, k, strength, gate_note, rejected, gpus, cpus);
-    auto bound = opts;
-    bind_batch_pci_devices(bound, list_gpu_devices());
-    return resolve_batch_devices(bound, k, strength, gate_note, rejected, gpus, cpus);
+    std::optional<BatchOptions> bound;
+    if (!opts.pci_device_tiers.empty()) {
+        bound = opts;
+        bind_batch_pci_devices(*bound, list_gpu_devices());
+    }
+    return resolve_batch_devices(bound ? *bound : opts, k, strength, gate_note, rejected,
+                                 gpus, cpus, SIZE_MAX, {}, probe_single_gpu);
 }
 
 // Drop selected GPUs that cannot actually run kernels, so one bad device does

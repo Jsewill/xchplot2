@@ -61,6 +61,7 @@
 #include "host/ComputeWorker.hpp"
 #include "host/GroupRemoteCodec.hpp"
 #include "host/GroupFarmComputeResources.hpp"
+#include "host/GroupMarket.hpp"
 #endif
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
 #include "host/GpuBufferPool.hpp"
@@ -985,9 +986,10 @@ RawPlan inspect_raw(fs::path const& path, Identity const& identity, uint16_t mem
     result.scratch = sum(result.scratch, product(result.chunks.capacity(), sizeof(RawPlan::Chunk)));
     return result;
 }
-std::vector<uint64_t> load_raw(fs::path const& path, RawPlan const& plan, uint8_t k)
+template<class Append>
+void stream_raw(fs::path const& path, RawPlan const& plan, uint8_t k, Append append,
+    group_grow::CodecScheduler* scheduler = nullptr)
 {
-    std::vector<uint64_t> result(plan.count);
     auto in = input(file_io::path_text(path));
     size_t position = 0;
     uint64_t const range = 1ull << (k + PlotFile::CHUNK_SPAN_RANGE_BITS);
@@ -1009,15 +1011,25 @@ std::vector<uint64_t> load_raw(fs::path const& path, RawPlan const& plan, uint8_
         require(uint64_t(fse) + stubs + 12 == compressed.size() &&
                     stubs == (chunk.count * (k - 2) + 7) / 8,
                 "fixture compressed lengths changed after admission");
-        auto values = ChunkCompressor::decompressProofFragments(compressed, c * range, k - 2);
-        require(values.size() == chunk.count && values.size() <= result.size() - position,
+        auto values = [&]
+        {
+            group_grow::CodecScheduler::Lease compute(scheduler);
+            return ChunkCompressor::decompressProofFragments(compressed, c * range, k - 2);
+        }();
+        require(values.size() == chunk.count && values.size() <= plan.count - position,
                 "fixture fragment count changed");
         require(values.empty() || (values.front() >= c * range && values.back() < (c + 1) * range),
                 "fixture fragments outside admitted raw chunk");
-        std::copy(values.begin(), values.end(), result.begin() + position);
+        append(std::span<uint64_t const>(values), position);
         position += values.size();
     }
-    require(position == result.size(), "fixture fragment count changed");
+    require(position == plan.count, "fixture fragment count changed");
+}
+std::vector<uint64_t> load_raw(fs::path const& path, RawPlan const& plan, uint8_t k)
+{
+    std::vector<uint64_t> result(plan.count);
+    stream_raw(path, plan, k, [&](auto values, size_t offset)
+    { std::copy(values.begin(), values.end(), result.begin() + offset); });
     return result;
 }
 uint64_t resident(std::span<group_grow::Member const> values)
@@ -1626,6 +1638,7 @@ struct Backend
     std::shared_ptr<group_grow::CodecScheduler> cpu_scheduler;
     std::optional<group_grow::ConstructionCache> publication_cache;
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    group_grow::market::Workers hired;
     std::unique_ptr<group_grow::WorkerService> pool_service;
     std::shared_ptr<group_grow::WorkerClient> pool_client;
     std::shared_ptr<PrivateLocalSchedule> private_schedule;
@@ -2197,6 +2210,10 @@ struct Backend
         for (uint16_t i = 0; i < count; ++i) ids.push_back(identity.params.get_plot_params_for_index(i).get_plot_id().data());
         group_grow::WorkerCancellation cancel;
         cancel.stop = stop; cancel.deadline = started + std::chrono::milliseconds(args.pool_timeout_ms);
+        // A cold remote-only job can be waiting for a whole-group offer.
+        // Return to member generation when a funded member becomes available.
+        if (hired.active() && !args.local_compute && !args.pool_offer_ram && !admission.immediate)
+            other_work.withdraw_queued = [this] { return hired.waiting(); };
         if (admission.trial_budget_ns)
         {
             cancel.deadline = std::min(cancel.deadline, started + std::chrono::nanoseconds(admission.trial_budget_ns));
@@ -2321,6 +2338,7 @@ struct Backend
             }
             catch (Interrupted const&) { throw; }
             catch (group_grow::WorkerPublicationChanged const&) { throw; }
+            catch (group_grow::WorkerQueueWithdrawn const&) { throw; }
             catch (group_grow::WorkerAdmissionRejected const&) { throw; }
             catch (group_grow::WorkerGenerationFailed const&) { throw; }
             catch (group_grow::pool::TransientTransport const&)
@@ -2867,6 +2885,28 @@ struct Producer
     // A fill may run beside other destinations. The owner records its timing
     // only after joining, keeping the construction history on its controller.
     bool defer_pool_history = false;
+    // Only the current, admitted generation task may spend a buyer's grant.
+    // Speculative prefetch, private trials and future destinations never do.
+    bool allow_hired = false;
+    group_grow::market::Claim claim_hired(uint16_t index) const
+    {
+        auto claim = backend.hired.claim(identity.params, index);
+        if (claim && args.dashboard_job)
+            claim.activity = args.dashboard_job->hired_member(group_tools::hex(claim.order), member_number(index));
+        return claim;
+    }
+    // Keep the ordinary broker queue visible while waiting for the first
+    // worker. Withdraw a singleton only after securing its exact replacement.
+    void watch_hired(group_grow::WorkerGenerationWindow& work, uint16_t index,
+        group_grow::market::Claim& claim) const
+    {
+        if (allow_hired && backend.hired.active() && !args.local_compute && !args.pool_offer_ram)
+            work.withdraw_queued = [this, index, &claim]
+            {
+                claim = claim_hired(index);
+                return bool(claim);
+            };
+    }
     std::atomic<bool> const* waiting_receiver = nullptr;
     uint64_t terminal_receive_bytes(uint64_t held) const
     {
@@ -2899,6 +2939,93 @@ struct Producer
         backend.generation_history.add(count, pool_elapsed_ns);
     }
     using ScratchIo = std::function<std::optional<group_grow::ScratchPool::IoLease>()>;
+    struct HiredMember
+    {
+        fs::path path;
+        RawPlan plan;
+        uint64_t bytes;
+    };
+    void hired_fallback(uint16_t index, std::string const& why) const
+    {
+        auto const next = "Returning member " + std::to_string(member_number(index)) + " to the compute pool";
+        if (args.dashboard_job) args.dashboard_job->decision(next, why);
+        construction_notice(args, why + ". " + next + ". Check market status in the buyer terminal.");
+    }
+    template<class Check>
+    std::optional<HiredMember> receive_hired(group_grow::market::Claim& claim, uint16_t index, Check check,
+        bool encode = false) const
+    {
+        auto const title = "Hired worker generating member " + std::to_string(member_number(index));
+        if (args.dashboard_job) args.dashboard_job->decision(title, "The buyer checks full proofs before delivery.");
+        if (args.verbose) construction_notice(args, title);
+        try
+        {
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms);
+            auto path = group_grow::market::receive(claim, deadline, check);
+            auto plan = inspect_raw(path, Identity{identity.params, {}}, index);
+            // This receiver uses the same reservation as a pool transfer.
+            // The local reader can reuse the idle network buffer allowance.
+            auto const channel = group_grow::pool::Channel::memory_bytes(uint32_t(args.pool_frame_bytes));
+            require(encode ? sum(plan.scratch, group_grow::market::Contributions::workspace) <= channel :
+                plan.scratch <= product(2, channel),
+                "Hired member exceeds the receive memory limit");
+            auto const bytes = fs::file_size(path);
+            return HiredMember{std::move(path), std::move(plan), bytes};
+        }
+        catch (std::exception const& error)
+        {
+            claim.reset(); check(); hired_fallback(index, error.what()); return {};
+        }
+    }
+    void accept_hired(group_grow::market::Claim& claim, uint16_t index, uint64_t bytes) const
+    {
+        progress_received(backend.progress, bytes);
+        bool const acknowledged = claim.accept();
+        if (args.dashboard_job) args.dashboard_job->delivery(group_tools::hex(claim.order), "market", 1,
+            bytes, group_grow::elapsed_ns(claim.started), 0, 0, 0, 0, {}, {}, true);
+        auto const title = "Accepted hired member " + std::to_string(member_number(index));
+        if (args.dashboard_job) args.dashboard_job->decision(title,
+            acknowledged ? "Returned to the buyer for a receipt." : "Buyer disconnected. Check market status.");
+        if (!acknowledged) construction_notice(args, title + ". Could not reach the buyer terminal. Check market status.");
+        else if (args.verbose) construction_notice(args, title);
+    }
+    std::optional<group_grow::Member> generate_hired(group_grow::market::Claim claim,
+        uint16_t index, std::atomic<bool> const& cancelled) const
+    {
+        auto check = [&] { check_cancel(args); require(!cancelled.load(), "pool generation cancelled"); };
+        auto received = receive_hired(claim, index, check);
+        if (!received) return {};
+        auto const k = uint8_t(identity.params.get_k());
+        auto* scheduler = backend.cpu_scheduler.get();
+        std::optional<group_grow::Member> result;
+        try
+        {
+            if (args.member_storage == "raw")
+            {
+                group_grow::CodecScheduler::Lease compute(scheduler, 1, check);
+                result.emplace(load_raw(received->path, received->plan, k));
+            }
+            else
+            {
+                group_grow::CompactMemberBuilder builder(k, size_t(received->plan.count));
+                stream_raw(received->path, received->plan, k, [&](auto values, size_t)
+                {
+                    check();
+                    group_grow::CodecScheduler::Lease compute(scheduler, 1, check);
+                    builder.append(values);
+                }, scheduler);
+                result.emplace(builder.finish());
+            }
+        }
+        catch (std::runtime_error const& error)
+        {
+            check(); hired_fallback(index, error.what()); return {};
+        }
+        check();
+        accept_hired(claim, index, received->bytes);
+        backend.pool_members.fetch_add(1);
+        return result;
+    }
     static std::optional<group_grow::ScratchPool::IoLease> receive_io(
         ScratchIo const& acquire_io, group_grow::WorkerCancellation const& cancel)
     {
@@ -2927,19 +3054,50 @@ struct Producer
         group_grow::WorkerCancellation cancel;
         cancel.stop = stopped;
         uint16_t member = 0;
+        // Prepared input is ordered. Request the last member while the pool
+        // delivers the prefix, then decode straight into the admitted writers.
+        // A missing delivery leaves that same index available for normal work.
+        auto const last = uint16_t(first + input.size() - 1);
+        group_grow::market::Claim hired;
+        if (allow_hired && (args.pool_inflight > 1 || input.size() == 1) &&
+            (input.size() == 1 || args.local_compute || args.pool_offer_ram))
+            hired = claim_hired(last);
+        auto hired_index = last;
         try
         {
             while (member < input.size())
             {
                 check_cancel(args);
                 cancel.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms);
-                auto const batch = client->suggested_batch_members(k, strength, input.size() - member);
+                if (!hired && allow_hired)
+                {
+                    hired_index = uint16_t(first + member);
+                    hired = claim_hired(hired_index);
+                }
+                if (hired && first + member == hired_index)
+                {
+                    auto check = [&] { check_cancel(args); cancel.check(); };
+                    if (auto received = receive_hired(hired, hired_index, check))
+                    {
+                        input.begin_member(member, received->plan.count);
+                        stream_raw(received->path, received->plan, k, [&](auto values, size_t)
+                        {
+                            auto io = receive_io(acquire_io, cancel);
+                            input.append_raw(values);
+                        }, backend.cpu_scheduler.get());
+                        { auto io = receive_io(acquire_io, cancel); input.finish_member(); }
+                        accept_hired(hired, hired_index, received->bytes);
+                        ++member;
+                        continue;
+                    }
+                }
+                auto const batch = client->suggested_batch_members(k, strength, input.size() - member - bool(hired));
                 std::vector<std::array<uint8_t, 32>> ids; ids.reserve(batch);
                 for (size_t i = 0; i < batch; ++i)
                     ids.push_back(identity.params.get_plot_params_for_index(uint16_t(first + member + i)).get_plot_id().data());
                 size_t const end = member + batch;
                 uint64_t remaining = 0;
-                client->generate_packed(k, strength, ids, [&](auto const& tile, uint64_t count)
+                auto receive = [&](auto const& tile, uint64_t count)
                 {
                     check_cancel(args);
                     auto io = receive_io(acquire_io, cancel);
@@ -2954,7 +3112,11 @@ struct Producer
                     progress_received(backend.progress, sum(tile.words.size_bytes(), tile.boundaries.size_bytes()));
                     remaining -= tile.words.size();
                     if (!remaining) { input.finish_member(); ++member; }
-                }, cancel, {}, other_work.at(first + member));
+                };
+                auto work = other_work.at(first + member);
+                if (!hired && batch == 1) watch_hired(work, hired_index, hired);
+                try { client->generate_packed(k, strength, ids, receive, cancel, {}, work); }
+                catch (group_grow::WorkerQueueWithdrawn const&) { continue; }
                 require(!remaining && member == end, "incomplete packed scratch batch");
             }
         }
@@ -2999,13 +3161,18 @@ struct Producer
         };
         std::vector<ContributionRange> deferred;
         deferred.reserve(contribution_range_capacity(input.size()));
-        std::vector<std::future<ContributionSplit>> pending;
+        struct Pending
+        {
+            std::future<ContributionSplit> ready;
+            bool hired;
+        };
+        std::vector<Pending> pending;
         pending.reserve(size_t(std::min<uint64_t>(args.pool_inflight, input.size())));
         struct Drain
         {
             std::atomic<bool>& cancelled;
             decltype(pending)& tasks;
-            ~Drain() { cancelled.store(true); for (auto& task : tasks) if (task.valid()) task.wait(); }
+            ~Drain() { cancelled.store(true); for (auto& task : tasks) if (task.ready.valid()) task.ready.wait(); }
         } drain{cancelled, pending};
         uint16_t scheduled = 0;
         while (scheduled < input.size() || !deferred.empty() || !pending.empty())
@@ -3018,11 +3185,11 @@ struct Producer
             bool made_progress = false;
             for (size_t slot = 0; slot < pending.size();)
             {
-                if (pending[slot].wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                if (pending[slot].ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 { ++slot; continue; }
                 try
                 {
-                    auto const [range, prefix] = pending[slot].get();
+                    auto const [range, prefix] = pending[slot].ready.get();
                     if (prefix)
                     {
                         if (prefix < range.count) deferred.push_back({uint16_t(range.first + prefix), uint16_t(range.count - prefix), range.deadline});
@@ -3045,12 +3212,22 @@ struct Producer
             bool const probe = destinations > 1 && width > 1 && client->contribution_probe(k, strength) == group_grow::ContributionProbe::ColdPool;
             size_t const concurrency = probe ? 1 : std::min(limit, std::max(width,
                 client->suggested_generation_concurrency(k, strength, limit, group_grow::pool::GenerationOutput::Contributions)));
-            while (pending.size() < concurrency && (scheduled < input.size() || !deferred.empty()))
+            auto ordinary = size_t(std::count_if(pending.begin(), pending.end(), [](auto const& p) { return !p.hired; }));
+            while (pending.size() < limit && (scheduled < input.size() || !deferred.empty()))
             {
                 bool const resubmit = !deferred.empty();
                 ContributionRange range;
                 bool separate, coalesce_singletons = false;
-                if (resubmit)
+                group_grow::market::Claim claim;
+                if (!resubmit && allow_hired && !new_worker_trial && backend.hired.waiting())
+                    claim = claim_hired(uint16_t(first + scheduled));
+                if (claim)
+                {
+                    range = {scheduled++, 1, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms)};
+                    separate = false;
+                }
+                else if (ordinary >= concurrency) break;
+                else if (resubmit)
                 {
                     auto& remaining = deferred.back();
                     auto const supported = remaining.count > width ? std::max(width,
@@ -3101,16 +3278,48 @@ struct Producer
                     if (new_worker_trial) out << " new_worker_trial=1";
                     out << '\n';
                 }
-                pending.push_back(std::async(std::launch::async, [&, range, member, count, separate, coalesce_singletons, plot_ids = std::move(plot_ids)]() -> ContributionSplit
+                bool const hired = bool(claim);
+                if (!hired) ++ordinary;
+                pending.push_back({std::async(std::launch::async, [&, range, member, count, separate,
+                    coalesce_singletons, plot_ids = std::move(plot_ids), claim = std::move(claim)]() mutable -> ContributionSplit
                 {
                     group_grow::WorkerCancellation cancel;
                     cancel.stop = &cancelled;
                     cancel.deadline = range.deadline;
+                    auto use_hired = [&]
+                    {
+                        cancel.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms);
+                        auto const index = uint16_t(first + member);
+                        auto check = [&] { check_cancel(args); require(!cancelled.load(), "pool generation cancelled"); };
+                        if (auto received = receive_hired(claim, index, check, true))
+                        {
+                            group_grow::market::Contributions encoder(k, backend.cpu_scheduler);
+                            auto write = [&](uint64_t chunk, auto const& packets)
+                            {
+                                with_io(cancel, [&]
+                                {
+                                    if (!input.append_chunks(member, chunk, packets))
+                                        throw group_grow::WorkerTaskDeclined();
+                                });
+                            };
+                            stream_raw(received->path, received->plan, k,
+                                [&](auto values, size_t) { encoder.append(values, write); }, backend.cpu_scheduler.get());
+                            while (!encoder.complete()) encoder.append({}, write);
+                            with_io(cancel, [&] { input.finish_member(member); });
+                            accept_hired(claim, index, received->bytes);
+                            progress_generated(backend.progress);
+                            return true;
+                        }
+                        cancel.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms);
+                        return false;
+                    };
+                    if (claim && use_hired()) return {};
                     auto generate = [&](uint16_t slot, std::span<std::array<uint8_t, 32> const> ids, bool individual) -> unsigned
                     {
                         uint16_t const members = uint16_t(ids.size());
                         uint16_t const per_chunk = individual ? 1 : members;
-                        auto const work = other_work.at(first + slot);
+                        auto work = other_work.at(first + slot);
+                        if (count == 1 && !new_worker_trial) watch_hired(work, uint16_t(first + slot), claim);
                         auto const chunk_count = PlotGroupFile::getChunkCountForK(k);
                         uint16_t touched = 0;
                         auto receive_window = [&](uint64_t ordinal,
@@ -3183,6 +3392,11 @@ struct Producer
                                     individual, coalesce_singletons, work);
                                 break;
                             }
+                            catch (group_grow::WorkerQueueWithdrawn const&)
+                            {
+                                if (use_hired()) return 0;
+                                work.withdraw_queued = {};
+                            }
                             catch (group_grow::WorkerTaskDeclined const&) { throw; }
                             catch (group_grow::WorkerAdmissionRejected const&) { throw; }
                             catch (group_grow::WorkerGenerationFailed const&) { throw; }
@@ -3233,10 +3447,10 @@ struct Producer
                             generate(uint16_t(member + offset), {&plot_ids[offset], 1}, false);
                     }
                     return {};
-                }));
+                }), hired});
                 made_progress = true;
             }
-            if (!made_progress && !pending.empty()) pending.front().wait_for(std::chrono::milliseconds(10));
+            if (!made_progress && !pending.empty()) pending.front().ready.wait_for(std::chrono::milliseconds(10));
         }
         input.seal();
         other_work.receipt.received(input.size());
@@ -3262,6 +3476,7 @@ struct Producer
             size_t member;
             std::future<group_grow::Member> ready;
             uint64_t bytes;
+            bool hired = false;
         };
         std::atomic<bool> cancelled{false};
         std::vector<Pending> pending;
@@ -3393,11 +3608,30 @@ struct Producer
             { accepting = false; fill_stop = FillStop::requested; }
             size_t const concurrency = other_work.private_singleton ? 1 : client->suggested_generation_concurrency(k, strength, slots,
                 group_grow::pool::GenerationOutput::Packed, !immediate_remote);
-            while (accepting && pending.size() < concurrency && scheduled < wanted)
+            auto ordinary = size_t(std::count_if(pending.begin(), pending.end(), [](auto const& p) { return !p.hired; }));
+            while (accepting && pending.size() < slots && scheduled < wanted)
             {
                 auto const index = uint16_t(first + scheduled);
                 std::shared_ptr<void> reserved_singleton;
                 uint64_t const held = sum(sum(sum(other_retained, resident(values)), completed_bytes), in_flight);
+                if (allow_hired && !immediate_remote && !stop && !other_work.private_singleton &&
+                    scheduled >= repriced_until && backend.hired.waiting() &&
+                    fits(index, sum(held, completed_metadata + 256)))
+                {
+                    if (auto claim = claim_hired(index))
+                    {
+                        uint64_t const allocation = sum(next_peak(index) - backend.retained(), completed_metadata + 256);
+                        generation_peak = std::max(generation_peak, next_peak(index));
+                        pending.push_back({scheduled, std::async(std::launch::async, [&, index, task = std::move(claim)]() mutable
+                        {
+                            if (auto member = generate_hired(std::move(task), index, cancelled)) return std::move(*member);
+                            return backend.generate_pool(identity, index, args, &cancelled, other_work.at(index));
+                        }), allocation, true});
+                        in_flight = sum(in_flight, allocation); ++scheduled; made_progress = true;
+                        continue;
+                    }
+                }
+                if (ordinary >= concurrency) break;
                 if (pack && scheduled >= singleton_until && wanted - scheduled > 1)
                 {
                     group_grow::WorkerPackedRoute route; unsigned singles = slots;
@@ -3448,7 +3682,7 @@ struct Producer
                             singleton_until = scheduled + 1;
                         }
                     }
-                    if (pending.size() >= singles) break;
+                    if (ordinary >= singles) break;
                     reserved_singleton = std::move(route.reserved_singleton);
                 }
                 if (!fits(index, sum(held, completed_metadata + 256)))
@@ -3458,8 +3692,19 @@ struct Producer
                 report_member(progress, index);
                 auto const deadline = scheduled < repriced_until ? repriced.deadline : std::chrono::steady_clock::time_point::max();
                 pending.push_back({scheduled, std::async(std::launch::async, [&, index, deadline, reserved_singleton = std::move(reserved_singleton)]
-                    { return backend.generate_pool(identity, index, args, &cancelled, other_work.at(index), deadline, immediate_remote); }), allocation});
-                in_flight = sum(in_flight, allocation); ++scheduled; made_progress = true;
+                {
+                    auto work = other_work.at(index);
+                    group_grow::market::Claim claim;
+                    if (!immediate_remote && !stop && !work.private_singleton && deadline == std::chrono::steady_clock::time_point::max())
+                        watch_hired(work, index, claim);
+                    try { return backend.generate_pool(identity, index, args, &cancelled, work, deadline, immediate_remote); }
+                    catch (group_grow::WorkerQueueWithdrawn const&)
+                    {
+                        if (auto member = generate_hired(std::move(claim), index, cancelled)) return std::move(*member);
+                        return backend.generate_pool(identity, index, args, &cancelled, other_work.at(index));
+                    }
+                }), allocation});
+                in_flight = sum(in_flight, allocation); ++scheduled; ++ordinary; made_progress = true;
             }
             if (scheduled == wanted) accepting = false;
             uint64_t const actual = sum(sum(sum(sum(sum(fixed, other_retained), resident(values)),
@@ -20773,6 +21018,10 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
     if (scratch_pool) progress_reporter.observe_bandwidth(*scratch_pool);
     std::unique_ptr<Backend> backend = std::make_unique<Backend>();
     backend->progress = progress_reporter.state;
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    if (farm && !recovery_only && args.command == "fill" && has_compute(args) && !farm->state.pool_public_key)
+        backend->hired.open(farm->state.job_id);
+#endif
     std::vector<std::unique_ptr<Destination>> destinations; destinations.reserve(paths.size());
     group_grow::ConstructionHistories histories(2 * paths.size());
     group_grow::StreamingInputCohort stream_cohort(paths.size());
@@ -25655,7 +25904,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     record_pool_receive(task.fresh_members);
                     (void)submit(d); scheduled_generation(index, first, task.scheduled.members); break;
                 }
-            auto const fresh_bytes = backend->mode == "pool" ?
+            bool const hired_waiting = backend->mode == "pool" && !d.needs_resume && !new_worker_trial &&
+                !has_prefetched && !select_merged && backend->hired.waiting();
+            auto const fresh_bytes = backend->mode == "pool" && !hired_waiting ?
                 Backend::fresh_receive_grant(args, sum(sum(fixed, backend->retained()), other_held)) : 0;
             if (fresh_bytes && args.io_overlap && args.generation_overlap && !d.fresh_declined && d.engine->incremental && !first && !d.needs_resume &&
                 !has_prefetched && !select_merged && wanted == d.maximum)
@@ -25799,6 +26050,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     {
                         Producer producer{d.requested, nullptr, *backend, args, args.max_ram, reserved, reserved};
                         producer.defer_pool_history = true;
+                        producer.allow_hired = !new_worker_trial;
                         std::function<std::optional<group_grow::ScratchPool::IoLease>()> acquire_io;
                         if (scratch_pool) acquire_io = [&] { return scratch_pool->try_io(d.scratch_owner); };
                         return retain_generation(other_work.receipt, pending->tracked_members, [&]
@@ -25864,6 +26116,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     generation.private_singleton = std::move(terminal_private);
                     Producer producer{d.requested, nullptr, *backend, args, args.max_ram, reserved, reserved, d.path};
                     producer.defer_pool_history = true;
+                    producer.allow_hired = !d.needs_resume;
                     producer.waiting_receiver = &pending->waiting_receiver;
                     return retain_generation(pending->other_work.receipt, pending->tracked_members, [&]
                     {
@@ -32927,7 +33180,8 @@ std::string pos2gpu::inspect_loaded_plot(std::filesystem::path const& path, grou
 
 // Inspect only this drive's copy. The complete status walk reconciles all
 // replicas and checkpoints, and should not be repeated for every destination.
-static void inspect_saved_job(pos2gpu::FillStorageCheck& check, uint64_t memory_limit)
+static void inspect_saved_job(pos2gpu::FillStorageCheck& check, uint64_t memory_limit,
+    pos2gpu::FillOwnerInfo* running = nullptr)
 {
     using namespace group_grow;
     FarmingMetadataDirectory metadata(check.path);
@@ -32957,7 +33211,24 @@ static void inspect_saved_job(pos2gpu::FillStorageCheck& check, uint64_t memory_
             [&](auto const& d) { return d.directory_identity == identity; });
         if (lane == state.directories.end())
             throw std::runtime_error("The saved job does not identify this drive. Check the mount and any relocation.");
-        if (!next && !owner) owner = observe_farming_owner(metadata, state, size_t(lane - state.directories.begin()), memory_limit);
+        if (!next && !owner)
+        {
+            owner = observe_farming_owner(metadata, state, size_t(lane - state.directories.begin()), memory_limit);
+            if (running && owner->status == "live" && farming_member(*lane))
+            {
+                auto const job = group_tools::hex(state.job_id);
+                auto const contract = group_tools::hex(state.pool);
+                require(!state.pool_public_key && contract.size() == running->contract.size(),
+                    "Paid workers require a fill using a Plot NFT contract address.");
+                require(job.size() == running->job.size() && owner->local_pid,
+                    "Could not identify the active fill. Check status on the plotting machine.");
+                std::copy(job.begin(), job.end(), running->job.begin());
+                std::copy(contract.begin(), contract.end(), running->contract.begin());
+                running->pid = owner->local_pid;
+                running->k = state.config.k;
+                running->strength = state.config.strength;
+            }
+        }
         if (stream_state::stamp(path) != file.stamp)
             throw std::runtime_error("The saved job changed during inspection. Retry after the update.");
         pending |= next;
@@ -32995,6 +33266,38 @@ static void inspect_saved_job(pos2gpu::FillStorageCheck& check, uint64_t memory_
     if (!owner || !owner->lock_held)
         check.saved_job += " Before resuming, inspect all drives with " +
             farming_next_command({"status", file_io::path_text(check.path), "--inspect"}) + ".";
+}
+
+pos2gpu::FillOwnerInfo pos2gpu::running_fill(std::filesystem::path const& path, uint64_t memory_limit)
+{
+    // Resolve an existing mounted-drive parent in exactly the same way as
+    // status. An unrelated new mount must not become a purchase target.
+    GroupOptions select;
+    select.command = "status"; select.replot_status = true;
+    select.target = path; select.max_ram = memory_limit;
+    select.positional_destination_indices.push_back(0);
+    std::map<std::filesystem::path, std::string> mounts;
+    group_grow::controller::select_positional_farming_mounts(select, mounts);
+    group_grow::controller::check_discovered_mounts(select);
+    FillOwnerInfo running;
+    auto inspect = [&](std::filesystem::path const& directory)
+    {
+        FillStorageCheck check;
+        check.path = directory;
+        inspect_saved_job(check, memory_limit, &running);
+    };
+    if (!select.target.empty()) inspect(select.target);
+    for (auto const& other : select.destinations)
+    {
+        if (running.pid) break;
+        inspect(other);
+    }
+    if (!running.pid) throw std::runtime_error(
+        "No running fill on this computer owns that directory. Start or resume fill and use one of its active destinations.");
+    if (!select.parent_farming_job.empty() && group_tools::hex(running.job) != select.parent_farming_job)
+        throw std::runtime_error("The mounted drive belongs to a different job than its recorded parent. "
+            "Check the mount or supply an active drive from the intended fill.");
+    return running;
 }
 
 std::vector<pos2gpu::FillStorageCheck> pos2gpu::inspect_fill_storage(

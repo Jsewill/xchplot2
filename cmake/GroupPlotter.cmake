@@ -34,7 +34,7 @@ function(pos2_grow_identity target upstream_dir)
                  GroupScratch.hpp GroupScratchBudget.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
                  GroupDashboardWeb.hpp GroupFillForecast.hpp
                  GroupFarmPreview.hpp GroupFarmUpdate.hpp GroupFarmProgress.hpp GroupFarmControlState.hpp GroupFarmControl.hpp
-                 GroupFarmOwner.hpp GroupFarmMembership.hpp GroupFarmMetadata.hpp GroupFarmMigration.hpp GroupFarmRetirement.hpp
+                 GroupFarmOwner.hpp GroupFarmMembership.hpp GroupFarmMetadata.hpp GroupMarket.hpp GroupFarmMigration.hpp GroupFarmRetirement.hpp
                  GroupFarmFile.hpp GroupFarmInventory.hpp GroupFarmCoverage.hpp GroupFarmResources.hpp GroupFarmReplotResources.hpp
                  GroupFarmAdapters.hpp GroupFarmAdapterProcess.hpp GroupHarvesterProfile.hpp GroupCalibrationProcess.hpp
                  GroupPlotterLimits.hpp GroupFarmOptions.hpp GroupFarmDestinations.hpp GroupFarmSelection.hpp
@@ -48,6 +48,7 @@ function(pos2_grow_identity target upstream_dir)
         "${repo_dir}/tools/xchplot2/pace_options.hpp"
         "${repo_dir}/tools/xchplot2/device_options.hpp" "${repo_dir}/tools/xchplot2/runtime_options.hpp"
         "${host_dir}/PlotRuntimeOptions.hpp"
+        "${repo_dir}/contrib/pos2-inline-aes.patch"
         "${repo_dir}/contrib/pos2-plotter-output-move.patch"
         "${repo_dir}/contrib/pos2-worker-thread-limit.patch"
         "${repo_dir}/contrib/pos2-sparse-index.patch"

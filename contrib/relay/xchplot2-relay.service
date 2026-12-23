@@ -1,0 +1,45 @@
+[Unit]
+Description=xchplot2 public Testnet11 compute relay
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=10min
+StartLimitBurst=4
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=xchplot2-relay
+StateDirectoryMode=0700
+UMask=0077
+# Replace the loopback address with the address on this host to publish.
+ExecStart=/usr/local/bin/xchplot2-relay --state /var/lib/xchplot2-relay --public --listen 127.0.0.1:18460 --relay-limit 32GiB
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=40s
+
+MemoryHigh=192M
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=256
+LimitNOFILE=640
+LimitCORE=0
+LogNamespace=xchplot2-relay
+LogRateLimitIntervalSec=5min
+LogRateLimitBurst=16
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

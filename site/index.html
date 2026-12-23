@@ -283,6 +283,33 @@
                 <button hidden data-id="phone" aria-label="Copy status command">Copy</button>
               </div>
             </details>
+            <details id="community-pools">
+              <summary>Find a community pool <span>Testnet11</span></summary>
+              <p>
+                Check a paid compute pool with a 64 KiB round trip. Use a
+                <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#build-from-source"
+                  >current source build</a
+                >. No wallet or order needed.
+              </p>
+              <p id="pool-status" role="status">
+                <a href="market.json">View the public pool list</a>
+              </p>
+              <ul id="pool-list" hidden></ul>
+              <div class="terminal">
+                <pre id="check-pool"><code>xchplot2 market check --public</code></pre>
+                <button hidden data-id="check-pool" aria-label="Copy pool check command">Copy</button>
+              </div>
+              <p>
+                For your own machines, use <code>compute join</code>.
+                <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/paid-compute.md"
+                  >Try paid compute with test coins</a
+                >
+                or
+                <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/market-pool.md"
+                  >host a test pool</a
+                >. Keep private invitations out of public posts.
+              </p>
+            </details>
           </div>
         </article>
         <div class="endnote">

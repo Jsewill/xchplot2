@@ -18,6 +18,7 @@
 #include "runtime_options.hpp"
 #include "verify_directory.hpp"
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+#include "host/ComputeDiscovery.hpp"
 #include "host/ComputeWorker.hpp"
 #endif
 #include "doctor.hpp"
@@ -35,9 +36,36 @@
 #include "group_commands.hpp"
 #include "host/NumaTopology.hpp"  // available_numa_nodes() — one `devices` row per CPU node
 #include "host/Cancel.hpp"
-#ifdef XCHPLOT2_PHONE
+#ifdef XCHPLOT2_DESKTOP_COMMANDS
+#include "host/GroupFarmMetadata.hpp"
+#include "host/GroupHarvesterProfile.hpp"
 #include "host/HostMemory.hpp"
-extern "C" int xchplot2_practice_command(int, char* const*, bool, bool (*)(), uint64_t (*)(char const*));
+namespace pos2gpu { struct FillOwnerInfo; }
+struct MarketLanOptions {
+    char const *network, *interface_name, *pin, *name, *host;
+    uint16_t port;
+};
+struct MarketLanEntry {
+    char name[65], host[65], pin[65];
+    uint16_t port;
+};
+// Shared with keygen-rs/src/desktop.rs. The desktop owns platform-specific
+// resource checks, filenames and the persistent identity of mounted folders.
+struct DesktopHost {
+    bool (*cancelled)();
+    uint64_t (*available)(char const*);
+    bool (*host_path)(char const*, bool, char*, size_t);
+    bool (*plot_name)(uint8_t const*, uint8_t, uint8_t, uint8_t, uint16_t, uint64_t, char*, size_t);
+    bool (*check_resources)(char const*, char const*, char const*, char const*, uint8_t, uint8_t, uint16_t, uint32_t);
+    bool (*directory_id)(char const*, char const*, char*, size_t);
+    bool (*line_ready)();
+    uint64_t (*file_bytes)(uint8_t, uint8_t, uint16_t);
+    bool (*running_fill)(char const*, pos2gpu::FillOwnerInfo*);
+    void* (*lan_start)(MarketLanOptions const*);
+    size_t (*lan_read)(void*, MarketLanEntry*, size_t);
+    void (*lan_stop)(void*);
+};
+extern "C" int xchplot2_desktop_command(int, char* const*, bool, DesktopHost const*);
 #endif
 #include "host/ConfigFile.hpp"
 #include "host/Random.hpp"
@@ -77,6 +105,7 @@ extern "C" int xchplot2_practice_command(int, char* const*, bool, bool (*)(), ui
 #include <io.h>
 #else
 #include <unistd.h>  // isatty — progress defaults to on for interactive runs
+#include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
 extern char** environ;
@@ -243,6 +272,9 @@ void print_usage(char const* prog, std::ostream& out = std::cerr, std::string_vi
         << "  " << prog << " compute COMMAND [OPTIONS]\n"
         << "  " << prog << " practice [--keep FILE.gplot]\n"
         << "  " << prog << " phone [--address IP] [--port PORT] [--broker IP:PORT] [--apk FILE]\n"
+        << "  " << prog << " market [COMMAND] [OPTIONS]\n"
+        << "    Experimental paid compute uses test coins only. Run market for guided setup,\n"
+        << "    market demo to try it without a wallet or market find to browse pools.\n"
         << "    Farming-layout preview, capacity-driven plotting, group growth and shared compute.\n"
         << "    A new ordinary fill needs supplied or discovered destinations, or a saved plan.\n"
         << "    Use COMMAND --help for its options. Previews write only requested plan or profile exports.\n"
@@ -1638,6 +1670,209 @@ bool group_commands_available()
 #endif
 }
 
+#ifdef XCHPLOT2_DESKTOP_COMMANDS
+// Keep watching the node while a person types. Leave line editing and
+// Ctrl+C to the foreground terminal. Never consume piped input here.
+bool desktop_line_ready()
+{
+#ifdef _WIN32
+    auto const input = ::GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode{}, count{};
+    INPUT_RECORD records[256];
+    if (!::GetConsoleMode(input, &mode) || !(mode & ENABLE_LINE_INPUT) ||
+        !::PeekConsoleInputW(input, records, 256, &count)) return false;
+    for (DWORD i = 0; i < count; ++i) {
+        auto const& event = records[i];
+        if (event.EventType == KEY_EVENT && event.Event.KeyEvent.bKeyDown &&
+            event.Event.KeyEvent.wVirtualKeyCode == VK_RETURN) return true;
+    }
+    return false;
+#else
+    pollfd input{STDIN_FILENO, POLLIN, 0};
+    return ::tcgetpgrp(STDIN_FILENO) == ::getpgrp() &&
+        ::poll(&input, 1, 0) > 0 && (input.revents & POLLIN);
+#endif
+}
+
+uint64_t desktop_available(char const* folder)
+{
+    try {
+        if (folder) return std::filesystem::space(group_grow::file_io::native_path(folder)).available;
+        auto const bound = group_grow::profile_detail::memory_bound();
+        return bound.observed ? bound.available : 0;
+    } catch (...) { return 0; }
+}
+
+bool desktop_text(std::string const& text, char* out, size_t cap)
+{
+    if (text.size() >= cap) return false;
+    std::copy(text.begin(), text.end(), out);
+    out[text.size()] = 0;
+    return true;
+}
+
+bool desktop_path(char const* profile, bool create, char* out, size_t cap)
+{
+    try {
+        auto const path = profile ? group_grow::farm_metadata_detail::account_state_directory(
+            std::filesystem::path("market") / profile, create) : group_grow::profile_detail::find_chia_executable();
+        return desktop_text(group_grow::file_io::path_text(path), out, cap);
+    } catch (std::exception const& e) {
+        std::cerr << "[market] " << e.what() << '\n';
+        return false;
+    }
+}
+
+bool market_directory_id(char const* folder, char const* expected, char* out, size_t cap)
+{
+    try {
+        auto const id = group_grow::farm_metadata_detail::native_directory_identity(group_grow::file_io::native_path(folder));
+        if (expected) return group_grow::farm_metadata_detail::same_directory_identity(expected, id);
+        return desktop_text(id, out, cap);
+    } catch (std::exception const& e) {
+        std::cerr << "[market] " << e.what() << '\n';
+        return false;
+    }
+}
+
+bool market_running_fill(char const* folder, pos2gpu::FillOwnerInfo* out)
+{
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    try {
+        *out = pos2gpu::running_fill(group_grow::file_io::native_path(folder), 256ull << 20);
+        return true;
+    } catch (std::exception const& e) {
+        std::cerr << "[market] " << e.what() << '\n';
+    }
+#else
+    (void)folder; (void)out;
+#endif
+    return false;
+}
+
+void* market_lan_start(MarketLanOptions const* input)
+{
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    try {
+        group_grow::pool::DiscoveryOptions options;
+        options.market_network = input->network;
+        if (*input->interface_name) options.interfaces.emplace_back(input->interface_name);
+        if (input->port) {
+            options.role = "market";
+            options.pool_id = input->pin;
+            options.node_id = options.pool_id.substr(0, 32);
+            options.name = input->name;
+            options.listeners.push_back({input->host, input->port, {}});
+        }
+        auto lan = std::make_unique<group_grow::pool::ComputeDiscovery>(std::move(options));
+        if (lan->status() == "LAN discovery active") return lan.release();
+    } catch (std::exception const& e) {
+        std::cerr << "[market] " << e.what() << '\n';
+    }
+#else
+    (void)input;
+#endif
+    return nullptr;
+}
+
+size_t market_lan_read(void* handle, MarketLanEntry* entries, size_t capacity)
+{
+    size_t count = 0;
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    try {
+        for (auto const& service : static_cast<group_grow::pool::ComputeDiscovery*>(handle)->services()) {
+            if (count == capacity) break;
+            if (service.role != "market") continue;
+            auto& entry = entries[count];
+            if (!desktop_text(service.name, entry.name, sizeof(entry.name)) ||
+                !desktop_text(service.endpoint.host, entry.host, sizeof(entry.host)) ||
+                !desktop_text(service.pool_id, entry.pin, sizeof(entry.pin))) continue;
+            entry.port = service.endpoint.port;
+            ++count;
+        }
+    } catch (std::exception const& e) {
+        std::cerr << "[market] " << e.what() << '\n';
+    }
+#else
+    (void)handle; (void)entries; (void)capacity;
+#endif
+    return count;
+}
+
+void market_lan_stop(void* handle)
+{
+#if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
+    delete static_cast<group_grow::pool::ComputeDiscovery*>(handle);
+#else
+    (void)handle;
+#endif
+}
+
+bool market_plot_name(uint8_t const* id, uint8_t k, uint8_t strength, uint8_t collection,
+                      uint16_t members, uint64_t timestamp, char* out, size_t cap)
+{
+    try {
+        std::array<uint8_t, 32> group{};
+        std::copy_n(id, group.size(), group.begin());
+        auto const name = members > 1 || collection
+            ? pos2gpu::group_plot_basename(group, strength, collection, members, std::time_t(timestamp))
+            : pos2gpu::singleton_plot_basename(group, k, 0);
+        return desktop_text(name, out, cap);
+    } catch (...) { return false; }
+}
+
+uint64_t market_file_bytes(uint8_t k, uint8_t strength, uint16_t members)
+{
+    try {
+        group_grow::FarmingConfig config;
+        config.k = k;
+        config.strength = strength;
+        return uint64_t(std::ceil(group_grow::farming_detail::member_bytes(config) * members + std::ldexp(2.0L, k - 6) + 256));
+    } catch (...) { return 0; }
+}
+
+// The buyer needs room for the order. The provider keeps only one file
+// until the buyer acknowledges it. Share sizing and placement with plan
+// and batch instead of maintaining separate hardware rules in the market.
+bool check_market_resources(char const* folder, char const* devices, char const* ram, char const* vram,
+                            uint8_t k, uint8_t strength, uint16_t members, uint32_t files)
+{
+    try {
+        long double const bytes = market_file_bytes(k, strength, members);
+        if (!bytes) throw std::runtime_error("cannot estimate plot file size");
+        auto const path = group_grow::file_io::native_path(folder);
+        auto const available = std::filesystem::space(path).available;
+        if (available < bytes * files + (16u << 20))
+            throw std::runtime_error("estimated output needs " + std::to_string(uint64_t(std::ceil(bytes * files / (1u << 20)))) +
+                " MiB plus a 16 MiB reserve. Free space or choose another " +
+                (devices ? "temporary folder with --temp-dir" : "destination with --out"));
+        if (!devices) return true;
+        pos2gpu::BatchOptions opts;
+        if (!pos2gpu::parse_devices_arg(devices, opts))
+            throw std::invalid_argument("invalid --devices selection. Try cpu or a GPU from xchplot2 devices");
+        if (ram) {
+            opts.has_max_host_ram = true;
+            if (!pos2gpu::parse_byte_size(ram, opts.max_host_ram, true))
+                throw std::invalid_argument("--max-host-ram expects a size such as 4GiB or min");
+            if (members > 1 && !opts.max_host_ram)
+                throw std::invalid_argument("group construction requires a positive --max-host-ram size. Use min only for single-member files");
+        }
+        auto& runtime = pos2gpu::plot_runtime_options();
+        runtime.temp_directory = folder;
+        if (vram) pos2gpu::set_plot_runtime_option("--max-vram", vram, runtime);
+        std::string note;
+        std::vector<std::string> rejected;
+        auto const workers = pos2gpu::resolve_batch_devices(opts, k, strength, &note, &rejected, true);
+        for (auto const& reason : rejected) std::cerr << "[market] " << reason << '\n';
+        if (workers.empty()) throw std::runtime_error(note.empty() ? "no selected device is available. Try --devices cpu" : note);
+        return true;
+    } catch (std::exception const& e) {
+        std::cerr << "[market] " << e.what() << '\n';
+        return false;
+    }
+}
+#endif
+
 } // namespace
 
 extern "C" int xchplot2_main(int argc, char* argv[])
@@ -1649,26 +1884,20 @@ extern "C" int xchplot2_main(int argc, char* argv[])
     pos2gpu::plot_runtime_options() = {};
     pos2gpu::plot_runtime_options().program = argv[0];
     pos2gpu::install_cancel_signal_handlers();
-#ifdef XCHPLOT2_PHONE
-    // A temporary phone check must never inherit a real farm's destinations,
+#ifdef XCHPLOT2_DESKTOP_COMMANDS
+    // A practice run, a phone check or a paid order must never inherit farm destinations,
     // credentials or default compute pool from the plotter's configuration.
-    if (argc > 1 && (std::string_view(argv[1]) == "phone" || std::string_view(argv[1]) == "practice")) {
+    if (argc > 1 && (std::string_view(argv[1]) == "phone" || std::string_view(argv[1]) == "practice" ||
+                     std::string_view(argv[1]) == "market")) {
 #ifdef XCHPLOT2_GROUP_COMMANDS
         constexpr bool groups = true;
 #else
         constexpr bool groups = false;
 #endif
-        return xchplot2_practice_command(argc - 1, argv + 1, groups, [] { return pos2gpu::cancel_requested(); },
-            [](char const* folder) -> uint64_t {
-                try {
-                    if (folder) {
-                        std::string_view const path(folder);
-                        return std::filesystem::space(std::u8string(path.begin(), path.end())).available;
-                    }
-                    auto const bound = group_grow::profile_detail::memory_bound();
-                    return bound.observed ? bound.available : 0;
-                } catch (...) { return 0; }
-            });
+        DesktopHost const host{[] { return pos2gpu::cancel_requested(); }, desktop_available, desktop_path,
+            market_plot_name, check_market_resources, market_directory_id, desktop_line_ready, market_file_bytes, market_running_fill,
+            market_lan_start, market_lan_read, market_lan_stop};
+        return xchplot2_desktop_command(argc - 1, argv + 1, groups, &host);
     }
 #endif
     // Direct help must remain available when a saved config needs repair.
@@ -2750,6 +2979,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (json) {
                 std::cout << "{\"trials\":" << res.trials << ",\"challenges_with_proof\":" << res.challenges_with_proof
                           << ",\"quality_chains\":" << res.proofs_found << ",\"full_proofs_validated\":" << res.full_proofs_validated
+                          << ",\"member_count\":" << res.member_count << ",\"min_full_proofs_per_member\":" << res.min_full_proofs_per_member
                           << ",\"status\":\"" << (res.trials != trials ? "interrupted" :
                               !res.proofs_found || (full && !res.full_proofs_validated) ? "inconclusive" : "verified") << "\"}\n";
             }
@@ -3567,7 +3797,7 @@ _xchplot2() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local subcmds="doctor plan plot fill status pause drain resume retire grow compute practice phone batch bench test devices verify parity-check completions"
+    local subcmds="doctor plan plot fill status pause drain resume retire grow compute practice phone market batch bench test devices verify parity-check completions"
     local tiers=")" << group_grow::streaming_tier_names << R"("
     case "${COMP_WORDS[1]}" in
         plot|batch|plan|fill|grow) tiers+=" pool" ;;
@@ -3659,6 +3889,47 @@ _xchplot2() {
         COMPREPLY=( $(compgen -W "${subcmds} --version -V --help -h" -- "$cur") )
         return 0
     fi
+    if [[ "${COMP_WORDS[1]}" == market ]]; then
+        local i=2 choice="" options="--help --network --profile --chia-root --chia-executable"
+        while (( i < COMP_CWORD )); do
+            case "${COMP_WORDS[i]}" in
+                --profile|--network|--chia-root|--chia-executable) ((i+=2)) ;;
+                --*=*) ((i+=1)) ;;
+                *) choice="${COMP_WORDS[i]}"; break ;;
+            esac
+        done
+        case "$choice" in
+            "") options+=" demo estimate earn find check save forget room hire status resume cancel settle refund undo pool offers" ;;
+            demo) options+=" --direct" ;;
+            estimate) options+=" --seconds-per-member --sample --file-bytes --watts --kwh-price --idle-watts --cost-per-hour --cost-per-gb --margin --upload-mbps --wait-seconds --asset-value --price --asset --group-members --strength --devices --max-host-ram --max-vram --temp-dir" ;;
+            earn) options+=" --check --continuous --price --payout --asset --pool --public --relay-only --max-members --group-members --strength --allow-wallet --auto-settle --devices --max-host-ram --max-vram --temp-dir --listen --advertise" ;;
+            find) options+=" --public --saved-only --directory --discovery --interface" ;;
+            save) options+=" --directory" ;;
+            check|offers) options+=" --public" ;;
+            hire) options+=" --public --relay-only --budget --max-price --max-fee --asset --provider --payment --fill --members --temp-dir --groups --group-members --collection --strength --deadline --preview --out --farmer-pk --pool-contract-address --refund" ;;
+            status) options+=" --chain" ;;
+            resume) options+=" --link" ;;
+            cancel) options+=" --link --provider" ;;
+            settle|refund|undo) options+=" --submit --coin --fee" ;;
+            pool) options+=" --public --peer --relay-limit --listen --advertise --discovery --name --interface" ;;
+        esac
+        case "$prev" in
+            --network) options="testnet11 simulator" ;;
+            --discovery) options="on off" ;;
+            --relay-limit) options="0 unlimited" ;;
+            --payment) options="escrow wallet" ;;
+            --fee) options="auto fast standard economy" ;;
+            --asset) options="XCH" ;;
+            -d|--devices) options="$devices_tokens gpu0 gpu1" ;;
+            -o|--out|-t|--temp-dir|--fill|--chia-root|--chia-executable|--directory)
+                local kind=-d
+                [[ "$prev" == --chia-executable || "$prev" == --directory ]] && kind=-f
+                while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen "$kind" -- "$cur")
+                return 0 ;;
+        esac
+        COMPREPLY=( $(compgen -W "$options" -- "$cur") )
+        return 0
+    fi
     if [[ "${COMP_WORDS[1]}" == practice ]]; then
         if [[ "$prev" == --keep ]]; then
             while IFS= read -r path; do COMPREPLY+=("$path"); done < <(compgen -f -- "$cur")
@@ -3715,7 +3986,7 @@ _xchplot2() {
         compute) [[ "${words[3]}" == join ]] && tiers+=" pool" ;;
     esac
     local positional='*:: :->args'
-    subcmds=(practice:"Make and check a test plot offline" phone:"Connect a phone" doctor:"Check the plotting setup" plan:"Preview farming layout" fill:"Fill destination drives" status:"Inspect farm progress" pause:"Pause at a safe checkpoint" drain:"Finish started files, then stop" resume:"Continue paused or drained work" retire:"Detach destinations, keep plots" grow:"Extend an existing group" compute:"Share compute" batch:"Run a manifest of plots" plot:"Single-plot farmable mode" bench:"Measure plotting throughput" test:"Single test plot" devices:"List available GPU/CPU" verify:"Verify a plot file" parity-check:"Run parity tests" completions:"Emit shell completion script")
+    subcmds=(practice:"Make and check a test plot offline" phone:"Connect a phone" market:"Trade plotting work with test coins" doctor:"Check the plotting setup" plan:"Preview farming layout" fill:"Fill destination drives" status:"Inspect farm progress" pause:"Pause at a safe checkpoint" drain:"Finish started files, then stop" resume:"Continue paused or drained work" retire:"Detach destinations, keep plots" grow:"Extend an existing group" compute:"Share compute" batch:"Run a manifest of plots" plot:"Single-plot farmable mode" bench:"Measure plotting throughput" test:"Single test plot" devices:"List available GPU/CPU" verify:"Verify a plot file" parity-check:"Run parity tests" completions:"Emit shell completion script")
     if (( CURRENT == 2 )); then
         _arguments '-V[Print version and source revision]' '--version[Print version and source revision]' \
             '-h[Show help]' '--help[Show help]' '1:subcommand:->command'
@@ -3732,6 +4003,62 @@ _xchplot2() {
     fi
     if [[ "${words[2]}" == compute && "${words[3]}" == service && $CURRENT -eq 4 ]]; then
         _values 'service command' install start stop restart status remove print
+        return
+    fi
+    if [[ "${words[2]}" == market ]]; then
+        local -a market_options
+        local choice
+        market_options=('--profile[Local profile]:name:' '--network[Test network]:network:(testnet11 simulator)'
+            '--chia-root[Chia root]:directory:_directories' '--chia-executable[Chia CLI]:file:_files' '--help[Show help]')
+        local i=3
+        while (( i < CURRENT )); do
+            case "${words[i]}" in
+                --profile|--network|--chia-root|--chia-executable) ((i+=2)) ;;
+                --*=*) ((i+=1)) ;;
+                *) choice="${words[i]}"; break ;;
+            esac
+        done
+        case "$choice" in
+            "") market_options+=('*:command:(demo estimate earn find check save forget room hire status resume cancel settle refund undo pool offers)') ;;
+            demo) market_options+=('--direct[Use a direct connection]') ;;
+            estimate) market_options+=('--seconds-per-member:seconds:' '--sample[Time one temporary file]' '--file-bytes:bytes:'
+                '--watts:watts:' '--kwh-price:cost:' '--idle-watts:watts:' '--cost-per-hour:cost:' '--cost-per-gb:cost:'
+                '--margin:percent:' '--upload-mbps:Mbps:' '--wait-seconds:seconds:' '--asset-value:value:') ;;
+            earn) market_options+=('--check[Check hardware without offering]' '--continuous[Keep serving prepaid orders]' '--payout:address:'
+                '--pool:pool or room:' '--max-members:members:' '--allow-wallet' '--auto-settle') ;;
+            find) market_options+=('--saved-only[Browse saved names offline]' '*--directory:source:_files') ;;
+            save) market_options+=('--directory:source:_files') ;;
+            hire) market_options+=('--budget:total:' '--max-price:price:' '--max-fee:TXCH:' '--provider:key:' '--payment:payment:(escrow wallet)'
+                '--fill:running fill:_directories' '--members:members:' {-t,--temp-dir}':temporary directory:_directories'
+                {-n,--groups}':files:' '--collection:index:' '--deadline:duration:' '--preview'
+                {-o,--out}':folder:_directories' {-f,--farmer-pk}':key:' {-c,--pool-contract-address}':address:' '--refund:address:') ;;
+            status) market_options+=('--chain[Check payments]') ;;
+            resume) market_options+=('--link:updated invitation:') ;;
+            cancel) market_options+=('--provider[Stop a provider order]' '--link:updated invitation:') ;;
+            settle|refund|undo) market_options+=('--submit[Submit a test payment]' '--coin:coin ID:' '--fee:fee:(auto fast standard economy)') ;;
+            pool) market_options+=('--public[Accept anyone with this link]' '*--peer:public pool:'
+                '--relay-limit:monthly size:' '--name:LAN name:') ;;
+        esac
+        if [[ $choice == find || $choice == check || $choice == earn || $choice == hire || $choice == offers ]]; then
+            market_options+=('--public[Use live community pools]')
+        fi
+        if [[ $choice == earn || $choice == hire ]]; then
+            market_options+=('--relay-only[Skip direct transfers]')
+        fi
+        if [[ $choice == pool || $choice == find ]]; then
+            market_options+=('--discovery:LAN discovery:(on off)' '--interface:network interface:')
+        fi
+        if [[ $choice == earn || $choice == estimate ]]; then
+            market_options+=('--price:price:' {-d,--devices}':device:(cpu gpu gpu0 gpu1)' {-M,--max-host-ram}':RAM:'
+                '--max-vram:VRAM:' {-t,--temp-dir}':directory:_directories')
+        fi
+        if [[ $choice == earn || $choice == hire || $choice == estimate ]]; then
+            market_options+=('--asset:XCH or CAT ID:' '--group-members:members per file:' {-s,--strength}':strength:')
+        fi
+        if [[ $choice == earn || $choice == pool ]]; then
+            market_options+=('--listen:address:' '--advertise:address:')
+        fi
+        _arguments "${market_options[@]}"
         return
     fi
     if [[ "${words[2]}" == practice ]]; then
@@ -4018,6 +4345,72 @@ complete -c xchplot2 -n '__fish_use_subcommand' -a 'resume' -d 'Continue paused 
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'retire' -d 'Detach destinations, keep plots'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'grow' -d 'Extend an existing group'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'compute' -d 'Share compute'
+complete -c xchplot2 -n '__fish_use_subcommand' -a 'market' -d 'Trade plotting work with test coins'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and not __fish_seen_subcommand_from demo estimate earn find check save forget room hire status resume cancel settle refund undo pool offers' -a 'demo estimate earn find check save forget room hire status resume cancel settle refund undo pool offers'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market' -l profile -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market' -l network -x -a 'testnet11 simulator'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market' -l chia-root -r -a '(__fish_complete_directories)'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market' -l chia-executable -r -F
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from demo' -l direct
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn' -l check
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn' -l continuous
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l sample
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l seconds-per-member -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l file-bytes -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l watts -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l kwh-price -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l idle-watts -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l cost-per-hour -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l cost-per-gb -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l margin -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l upload-mbps -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l wait-seconds -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate' -l asset-value -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn' -l price -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn' -l payout -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn hire' -l asset -x -a XCH
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn' -l pool -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn' -l max-members -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn hire' -l group-members -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn hire' -s s -l strength -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn' -l allow-wallet
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn' -l auto-settle
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn' -s d -l devices -x -a 'cpu gpu gpu0 gpu1'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn' -s M -l max-host-ram -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn' -l max-vram -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from estimate earn hire' -s t -l temp-dir -r -a '(__fish_complete_directories)'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn pool' -l listen -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn pool' -l advertise -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l budget -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l fill -r -a '(__fish_complete_directories)'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l members -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l max-price -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l max-fee -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l provider -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l payment -x -a 'escrow wallet'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -s n -l groups -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l collection -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l deadline -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l preview
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -s o -l out -r -a '(__fish_complete_directories)'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -s f -l farmer-pk -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -s c -l pool-contract-address -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from hire' -l refund -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from status' -l chain
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from resume cancel' -l link -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from cancel' -l provider
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from settle refund undo' -l submit
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from settle refund undo' -l coin -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from settle refund undo' -l fee -x -a 'auto fast standard economy'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from pool find check offers earn hire' -l public
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from earn hire' -l relay-only
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from find' -l saved-only
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from save find' -l directory -r -F
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from pool find' -l discovery -x -a 'on off'
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from pool find' -l interface -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from pool' -l name -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from pool' -l peer -x
+complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from pool' -l relay-limit -x -a '0 unlimited'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'practice' -d 'Make and check a test plot offline'
 complete -c xchplot2 -n '__fish_seen_subcommand_from practice' -l keep -r -d 'Save the practice plot'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'phone' -d 'Scan to try a practice plot or pair Android'
@@ -4114,17 +4507,17 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-verifi
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-proof-first-groups -r -d 'Proof-check the first N groups with the sampled policy'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-proof-every-groups -r -d 'Proof-check every Nth group across destinations with the sampled policy; 0 disables'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l status -d 'Inspect saved farm progress'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l watch -d 'Refresh status until interrupted'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l web -d 'Watch a private local HTML page'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l no-web -d 'Disable the browser view'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l web-dir -r -a '(__fish_complete_directories)' -d 'Create the status page under this private directory'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l inspect -d 'Scan outputs and check recovery checkpoints'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l live -d 'Query shared compute and migration service readiness'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute' -l timeout-ms -r -d 'Total live query time in milliseconds'
-complete -c xchplot2 -n '__fish_seen_subcommand_from pause drain resume retire; and not __fish_seen_subcommand_from compute' -l destination -r -a '(__fish_complete_directories)' -d 'Saved destination to control'
-complete -c xchplot2 -n '__fish_seen_subcommand_from pause drain resume retire; and not __fish_seen_subcommand_from compute' -l policy-only -d 'Save the control setting without starting an idle job'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status pause drain resume retire; and not __fish_seen_subcommand_from compute' -l manifest -r -F -d 'Saved farming job'
-complete -c xchplot2 -n '__fish_seen_subcommand_from status pause drain resume retire; and not __fish_seen_subcommand_from compute' -a '(__fish_complete_path)' -d 'Saved job directory or plan'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute market' -l watch -d 'Refresh status until interrupted'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute market' -l web -d 'Watch a private local HTML page'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute market' -l no-web -d 'Disable the browser view'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute market' -l web-dir -r -a '(__fish_complete_directories)' -d 'Create the status page under this private directory'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute market' -l inspect -d 'Scan outputs and check recovery checkpoints'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute market' -l live -d 'Query shared compute and migration service readiness'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status plan fill; and not __fish_seen_subcommand_from compute market' -l timeout-ms -r -d 'Total live query time in milliseconds'
+complete -c xchplot2 -n '__fish_seen_subcommand_from pause drain resume retire; and not __fish_seen_subcommand_from compute market' -l destination -r -a '(__fish_complete_directories)' -d 'Saved destination to control'
+complete -c xchplot2 -n '__fish_seen_subcommand_from pause drain resume retire; and not __fish_seen_subcommand_from compute market' -l policy-only -d 'Save the control setting without starting an idle job'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status pause drain resume retire; and not __fish_seen_subcommand_from compute market' -l manifest -r -F -d 'Saved farming job'
+complete -c xchplot2 -n '__fish_seen_subcommand_from status pause drain resume retire; and not __fish_seen_subcommand_from compute market' -a '(__fish_complete_path)' -d 'Saved job directory or plan'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan' -l revalidate -d 'Review updated migration resources or verification policy'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-source-root -r -a '(__fish_complete_directories)' -d 'Exact inventory root to select'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill' -l replot-exclude-root -r -a '(__fish_complete_directories)' -d 'Exact inventory root to protect'
@@ -4249,36 +4642,36 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from doctor' -s c -l pool-contra
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'devices'       -d 'List available GPU/CPU'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'parity-check'  -d 'Run parity tests'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'completions'   -d 'Emit shell completion script'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l tier      -x -a ')" << group_grow::streaming_tier_names << R"('  -d 'Streaming tier'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l tier      -x -a ')" << group_grow::streaming_tier_names << R"('  -d 'Streaming tier'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot batch plan fill grow join' -l tier -x -a pool -d 'Grouped GPU pool'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s d -l devices -x -a 'all gpu cpu 0 1 2 3' -d 'Device selector'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l manifest  -r -d 'Saved job'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l tui -d 'Open the terminal dashboard'
-complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute' -l no-tui -d 'Use ordinary output'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l progress  -d 'Force aggregate progress line on'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l no-progress -d 'Force aggregate progress line off'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l manifest  -r -d 'Saved job'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute market' -l tui-layout -x -a 'instrument explorer' -d 'Dashboard layout'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute market' -l tui-theme -x -a 'auto mint amber light terminal mono' -d 'Dashboard colors'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute market' -l tui -d 'Open the terminal dashboard'
+complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow status batch plot; and not __fish_seen_subcommand_from compute market' -l no-tui -d 'Use ordinary output'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l progress  -d 'Force aggregate progress line on'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l no-progress -d 'Force aggregate progress line off'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -s v -l verbose -d 'Verbose'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -l no-verbose -d 'Concise output'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -s q -l quiet -d 'Quiet — suppress info-level output'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan fill grow plot batch bench test doctor verify devices parity-check compute' -l no-quiet -d 'Show informational output'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l cpu-workers -x -a 'auto max off' -d 'CPU workers per node'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l cpu       -d 'Add CPU worker'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l shard-plot     -d 'Single-plot multi-GPU (experimental)'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pipeline-plot  -d 'Pipeline-parallel multi-stage'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s o -l out  -r -d 'Output dir'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s k -l k -x -d 'Plot size'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s s -l strength -x -d 'Strength'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s f -l farmer-pk -x -d 'Farmer public key'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s p -l pool-pk -x -d 'OG pool public key for legacy tests only'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s c -l pool-contract-address -x -d 'v2 Plot NFT pool contract address'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s i -l plot-index -x -d 'Plot index'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l cpu-workers -x -a 'auto max off' -d 'CPU workers per node'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l cpu       -d 'Add CPU worker'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l shard-plot     -d 'Single-plot multi-GPU (experimental)'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l pipeline-plot  -d 'Pipeline-parallel multi-stage'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s o -l out  -r -d 'Output dir'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s k -l k -x -d 'Plot size'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s s -l strength -x -d 'Strength'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s f -l farmer-pk -x -d 'Farmer public key'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s p -l pool-pk -x -d 'OG pool public key for legacy tests only'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s c -l pool-contract-address -x -d 'v2 Plot NFT pool contract address'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s i -l plot-index -x -d 'Plot index'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plot' -l collection-set -x -d 'Coordinate files across plot runs'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s g -l collection -x -d 'Collection number'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s S -l seed -x -d 'Seed'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -s n -l num -x -d 'Plot count'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pool-ph -x -d 'v2 Plot NFT contract puzzle hash'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s g -l collection -x -d 'Collection number'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s S -l seed -x -d 'Seed'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -s n -l num -x -d 'Plot count'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l pool-ph -x -d 'v2 Plot NFT contract puzzle hash'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l raw -d 'Temporary raw group member'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-raw -d 'Write a group file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -s G -l gpu-all -d 'Run the GPU test pipeline'
@@ -4286,15 +4679,15 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-gpu-all -d 'Run
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -s P -l profile -d 'Print GPU phase timings'
 complete -c xchplot2 -n '__fish_seen_subcommand_from test' -l no-profile -d 'Disable GPU phase timings'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -s r -l resume -d 'Resume a saved job'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l skip-existing -d 'Skip completed plots'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l continue-on-error -d 'Continue after plot errors'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from phone practice' -l config -r -d 'Configuration file'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l skip-existing -d 'Skip completed plots'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l continue-on-error -d 'Continue after plot errors'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from phone practice market' -l config -r -d 'Configuration file'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s M -l max-host-ram -x -d 'Host RAM budget'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch bench' -s t -l temp-dir -r -d 'Spill directory'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l no-auto-spill -d 'Refuse automatic spill'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l strategy -x -a 'auto work-queue pipeline shard' -d 'Batch strategy'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pipeline-depth -x -d 'Pipeline depth'
-complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice' -l pipeline-stage-tiers -x -d 'Pipeline stage tiers'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l no-auto-spill -d 'Refuse automatic spill'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l strategy -x -a 'auto work-queue pipeline shard' -d 'Batch strategy'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l pipeline-depth -x -d 'Pipeline depth'
+complete -c xchplot2 -n 'not __fish_seen_subcommand_from verify doctor phone practice market' -l pipeline-stage-tiers -x -d 'Pipeline stage tiers'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l warmup -x -d 'Warmup plots per worker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l keep -d 'Retain benchmark plots'
 complete -c xchplot2 -n '__fish_seen_subcommand_from bench' -l compute-only -d 'Add RAM-backed pass'

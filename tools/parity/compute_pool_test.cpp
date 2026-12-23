@@ -1054,9 +1054,17 @@ void adaptive_generation_capacity(BrokerOptions options, TlsOptions const& owner
     request = task("withdrawn-cpus", 5); request.resources.cpu_threads = 0;
     require(!owner.generation_hint(session, request) && !owner.acquire(session, request),
         "zero CPU capacity update allowed new work between worker heartbeats");
+    auto const queued_for = [&](WaitReason reason)
+    {
+        auto const page = owner.status({StatusSection::Jobs});
+        return std::any_of(page.job_records.begin(), page.job_records.end(), [&](auto const& job)
+            { return job.state == JobState::Queued && job.waiting == reason; });
+    };
+    require(queued_for(WaitReason::CpuCapacity), "worker capacity withdrawal was not visible to the queued job");
     withdrawn.admission = WorkerAdmission::Paused; worker.register_worker(withdrawn);
     auto const status = worker.status().worker_records.at(0);
     require(!status.capacity.cpu_threads && status.admission == WorkerAdmission::Paused, "broker concealed zero CPU capacity");
+    require(queued_for(WaitReason::WorkerPaused), "zero CPU capacity obscured the worker pause");
     original.capacity_revision = withdrawn.capacity_revision + 1; worker.register_worker(original);
     require(bool(owner.acquire(session, request)), "zero CPU offer did not recover its pending job");
     owner.cancel(session, request.task_id, request.attempt);

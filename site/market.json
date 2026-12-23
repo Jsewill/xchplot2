@@ -1,0 +1,9 @@
+{
+  "network": "testnet11",
+  "pools": [
+    {
+      "name": "Switchboard",
+      "link": "xchplot2://pool/172.232.16.195:18460/e5d6b14434cbc7a1adaa7f82104c0adfc6173f292e5e751c1c955c606ff752e3"
+    }
+  ]
+}
