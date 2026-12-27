@@ -3428,7 +3428,11 @@ def check_farm_returning_drives(run, command, verify, root):
         create = ["fill", first, second, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
                   "-k", 18, "--group-members", 4, "--max-groups", 2, "--max-total-members", 8,
                   "--farming-max-eligible-groups", 8, "--capacity-bytes", "64M", "--leave-free", 0, *runtime, *logs]
-        if not dynamic:
+        if dynamic:
+            # Keep the first committed member visible long enough to disconnect
+            # the drive mid-group, even on a fast CPU and a RAM filesystem.
+            create.extend(["--pace", "4/s"])
+        else:
             run(*create, point="initialized", code=86)
             first.rename(offline)
             if placeholder:
@@ -3444,9 +3448,12 @@ def check_farm_returning_drives(run, command, verify, root):
                 if dynamic:
                     def active_started():
                         try:
+                            if not any(header(path)[3] > 0 for path in first.glob("*.gplot.partial")):
+                                return False
                             observed = json.loads(run("status", second, "--json", code=(0, 2)).stdout)
-                            return all(item["owner"]["status"] == "live" and item["owner"]["local_process_proven"]
-                                       for item in observed["destinations"]) and any(header(path)[3] > 0 for path in first.glob("*.gplot.partial"))
+                            return len(observed["destinations"]) == 2 and all(
+                                item["owner"]["status"] == "live" and item["owner"]["local_process_proven"]
+                                for item in observed["destinations"])
                         except (OSError, AssertionError, ValueError, struct.error):
                             return False
                     wait_for(active_started, process, log)

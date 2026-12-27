@@ -249,7 +249,7 @@ bool replay_merge()
                                  base, base + 1, wide, wide + 1};
     pos2gpu::SortedBin run;
     run.count = 4;
-    run.words = std::make_shared_for_overwrite<uint32_t[]>(run.count);
+    run.words = std::make_unique_for_overwrite<uint32_t[]>(run.count);
     std::array<uint64_t, 4> escapes{};
     auto const n = run.encode(base, std::span(rows).first(run.count), escapes.data());
     if (n != 2) return false;

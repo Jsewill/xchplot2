@@ -176,6 +176,9 @@ jobs:
           "$cli" devices -v | grep -E '\[0\].*backend=metal'
           work=$(mktemp -d)
           cd "$work"
+          "$cli" practice
+          "$cli" phone --help
+          "$cli" market --help
           "$cli" bench -k 18 -n 3 --devices cpu --cpu-workers 1 -o .
           # Public BLS generator and a synthetic contract, as in group_fixtures.py.
           "$cli" plot -k 18 -n 1 --devices cpu -o . --pool-ph "$(printf '42%.0s' {1..32})" \
