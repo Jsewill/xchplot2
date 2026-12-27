@@ -1018,6 +1018,18 @@ def check_farm_replica_budget(run, verify, root):
     verify(published)
 
 
+def check_refused_extension(directory, expected, command):
+    # Windows can lock a new destination before rejecting the extension.
+    # Previews must leave it untouched, including any lock already present.
+    current = snapshot(directory)
+    lock = ".xchplot2.directory.lock"
+    if os.name == "nt" and command == "fill" and lock in current.keys() - expected.keys():
+        fixtures["check_directory_lock"](directory / lock)
+        expected = {**expected, lock: current[lock]}
+    assert current == expected, (command, directory, current, expected)
+    return current
+
+
 def check_extension_collisions(run, verify, root, runtime):
     # Reproduce an expansion on another copy of the same seeded job. A
     # matching file on any participating drive still owns its identity.
@@ -1040,20 +1052,13 @@ def check_extension_collisions(run, verify, root, runtime):
     for source, destination in zip(expected, [added, original]):
         archive = destination / "archived group"
         shutil.copyfile(source, archive)
-        added_files = snapshot(added, observations=False)
+        added_files = snapshot(added)
         for command in (["plan", *extension], ["fill", "--extend", *extension],
                         ["fill", "--from-plan", review, *runtime]):
             before = snapshot(original, observations=False)
             refusal = run(*command, code=2)
             assert "already has a matching group" in refusal.stderr and str(archive) in refusal.stderr, refusal
-            current = snapshot(added, observations=False)
-            # On Windows an extension locks even a new destination before
-            # checking for collisions. A preview must leave it untouched.
-            lock = ".xchplot2.directory.lock"
-            if os.name == "nt" and command[0] == "fill" and lock in current.keys() - added_files.keys():
-                fixtures["check_directory_lock"](added / lock)
-                added_files[lock] = current[lock]
-            assert current == added_files, (command, current, added_files)
+            added_files = check_refused_extension(added, added_files, command[0])
             after = snapshot(original, observations=False)
             if "--extend" in command:
                 # The coordinator records an unsuccessful policy request.
@@ -1126,15 +1131,18 @@ def check_external_expansion(run, verify, root, runtime):
     request = [old, new, *runtime, "--construction", "external", "--batch-members", 1,
                "--destination-temp", "off", "--farming-max-eligible-groups", 4]
     preview = root / "extension.plan"
+    new_files = {}
     for extra, hint in (([], "--temp-dir"),
                         (["--temp-dir", temp, "--scratch-write-limit", "unlimited", "--temp-capacity-bytes", "64KiB"], "--temp-capacity-bytes"),
                         (["--temp-dir", temp], "--scratch-write-limit"),
                         (["--temp-dir", temp, "--scratch-write-limit", "64KiB"], "--scratch-write-limit")):
         refused = run("plan", *request, *extra, "--save-plan", preview, code=2)
         assert hint in refused.stderr and not preview.exists(), refused.stderr
+        check_refused_extension(new, new_files, "plan")
         refused = run("fill", "--extend", *request, *extra, "--quiet", code=2)
         assert hint in refused.stderr, refused.stderr
-        assert digest(original) == before and not any(new.iterdir()) and not any(temp.iterdir())
+        new_files = check_refused_extension(new, new_files, "fill")
+        assert digest(original) == before and not any(temp.iterdir())
     enough = [*request, "--temp-dir", temp, "--temp-capacity-bytes", "32MiB", "--scratch-write-limit", "unlimited"]
     run("plan", *enough, "--save-plan", preview)
     run("fill", "--extend", *enough, "--quiet")
@@ -1156,13 +1164,15 @@ def check_external_expansion(run, verify, root, runtime):
     request = [started, extra, *common, "--farming-max-eligible-groups", 4]
     plan = private_record(started, "grow-farm.plan")
     before = digest(plan), snapshot(scratch)
+    extra_files = {}
     for mode in ("auto", "external"):
         for selected, limit, hint in ((other, "32M", "--temp-dir"), (scratch, "3M", "--temp-capacity-bytes")):
             options = [*request, "--construction", mode, "--temp-dir", selected, "--temp-capacity-bytes", limit]
             for action in (["plan"], ["fill", "--extend"]):
                 refused = run(*action, *options, "--quiet", code=2)
                 assert hint in refused.stderr, refused.stderr
-                assert (digest(plan), snapshot(scratch)) == before and not any(extra.iterdir()) and not any(other.iterdir())
+                extra_files = check_refused_extension(extra, extra_files, action[0])
+                assert (digest(plan), snapshot(scratch)) == before and not any(other.iterdir())
     # The same capacity can be used again after the interrupted group completes.
     enough = [*request, "--construction", "external", "--temp-dir", scratch, "--temp-capacity-bytes", "32M"]
     run("plan", *enough, "--quiet")
@@ -1185,6 +1195,7 @@ def check_external_expansion(run, verify, root, runtime):
     preserved.write_bytes(os.urandom(32768))
     request = [done, empty, *common, "--construction", "auto", "--farming-max-eligible-groups", 4, "-t", held]
     plan = private_record(done, "grow-farm.plan")
+    empty_files = {}
     for published in (False, True):
         if published:
             run("fill", done, "--resume", *common, "--construction", "auto", "-t", held, "--quiet")
@@ -1193,7 +1204,8 @@ def check_external_expansion(run, verify, root, runtime):
         for action in (["plan"], ["fill", "--extend"]):
             refused = run(*action, *request, "--temp-capacity-bytes", "1K", "--quiet", code=2)
             assert str(held) in refused.stderr and "--temp-capacity-bytes" in refused.stderr, refused.stderr
-            assert (digest(plan), snapshot(held)) == before and not any(empty.iterdir())
+            empty_files = check_refused_extension(empty, empty_files, action[0])
+            assert (digest(plan), snapshot(held)) == before
     run("fill", "--extend", *request, "--temp-capacity-bytes", "32M", "--quiet")
     assert snapshot(held) == before[1]
     verify(next(empty.glob("*.gplot")))

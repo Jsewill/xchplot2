@@ -1509,6 +1509,14 @@ def check_manifest_owner(args, job):
     # identified. Keep both records intact and allow explicit selection.
     older = job.with_name("xchplot2-job-older.tsv")
     legacy = b'28 2 0 0 raw-v1 ' + b"bd" * 32 + b' "" . unused.plot2\n'
+    # An elevated Windows process can create files owned by Administrators.
+    # Discovery correctly ignores those. Start with a real user-owned job.
+    with tempfile.TemporaryDirectory(dir=job.parent) as destination:
+        other = args.copy()
+        other[other.index("-o") + 1] = destination
+        other[other.index("-n") + 1] = "1"
+        subprocess.run([*other, "--manifest", older], check=True, capture_output=True, timeout=90)
+    assert older.is_file()
     try:
         older.write_bytes(legacy)
         refused = resume()
