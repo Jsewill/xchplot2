@@ -364,7 +364,7 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
         for (bool preview : {true, false})
         {
             std::array<uint64_t, 1> charges{mib};
-            ScratchPool projected(std::vector{directory}, 0);
+            ScratchPool projected{std::vector{directory}, 0};
             auto& sample = group_farm_progress_test::progress_space;
             sample = {records->path, 1, 1};
             if (preview) run.reserve_scratch_records(projected, charges);

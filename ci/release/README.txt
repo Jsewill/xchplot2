@@ -9,6 +9,18 @@ Open a terminal in the extracted directory containing bin. Run
 ./bin/xchplot2 devices -v to see the supported adapters and available memory.
 Keep the extracted tree together. Use --version to identify the build.
 
+Try it without Chia or keys
+
+  ./bin/xchplot2 practice
+
+This makes a small plot on the CPU, checks full proofs and removes the file.
+To try plotting on a phone over a trusted LAN, run ./bin/xchplot2 phone
+and scan the QR code. Practice plots cannot be farmed.
+
+For a paid compute demo without a wallet, run ./bin/xchplot2 market
+and press Enter. Paid orders are experimental and use Testnet11 coins only.
+An ordinary fill never buys work.
+
 Replot a testnet11 farm
 
 Every PoS2 plot requires a v2 Plot NFT, including for self-pooling.
@@ -60,6 +72,8 @@ dashboard or Enter on an empty line to reopen it.
 
 Resume a saved job with ./bin/xchplot2 fill DIR on an available member drive.
 Check a finished plot with ./bin/xchplot2 verify FILE --full --trials 100.
+If a sample misses any group members, retry with more trials. Recheck
+groups from older versions, especially mixed GPU batches.
 
 System requirements
 

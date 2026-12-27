@@ -12,7 +12,15 @@ Open Terminal in the extracted directory. Check the build and the GPU.
   ./bin/xchplot2 --version
   ./bin/xchplot2 devices -v
 
-To try the CPU without keys, run a small benchmark in a writable directory.
+Try the CPU without Chia or keys. This creates a small practice plot,
+checks full proofs and removes the file.
+
+  ./bin/xchplot2 practice
+
+To try plotting on a phone over a trusted LAN, run ./bin/xchplot2 phone
+and scan the QR code. Practice plots cannot be farmed.
+
+For a small CPU benchmark, run this in a writable directory.
 
   ./bin/xchplot2 bench -k 18 -n 3 --devices cpu --cpu-workers 1 -o .
 
@@ -21,8 +29,12 @@ gpu0. Check a small plot before starting a large job. Farming-size k28
 Metal plotting is experimental.
 
 Use plot or batch to create single-member files and verify to check them.
-Grouped construction, plan, fill, replotting and compute pools require the
-Linux or Windows builds.
+Grouped construction, plan, fill, replotting and the compute commands
+require Linux or Windows.
+
+For a paid compute demo without a wallet, run ./bin/xchplot2 market and
+press Enter. Orders on Mac are limited to single-member files. Paid orders
+are experimental and use Testnet11 coins only.
 
 Installation and platform limits
 https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#apple-silicon
