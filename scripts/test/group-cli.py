@@ -4673,7 +4673,10 @@ def check_fill_permissions(run, verify, root):
         parent.chmod(0o700)
 
 
-def check_farm(run, command, verify, root):
+def check_farm(run, command, verify, work):
+    # The combined suite also leaves interrupted grouped jobs in the workspace.
+    root = work / "farm"
+    root.mkdir()
     check_fill_permissions(run, verify, root)
     check_fill_pace(run, command, verify, root)
     check_collection_sequence(run, root)
