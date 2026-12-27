@@ -658,10 +658,10 @@ void guards(fs::path const& directory)
 void unavailable_roots(fs::path const& directory)
 {
     auto spent = root(directory / "a", "spent", {"ssd"}, true);
-    auto small = root(directory / "b", "small", {"small"}); small.file_limit = unit;
+    auto file_limited = root(directory / "b", "small", {"small"}); file_limited.file_limit = unit;
     auto coarse = root(directory / "c", "coarse", {"coarse"}); coarse.alignment = 2 * unit;
     auto ready = root(directory / "d", "ready", {"ready"});
-    ScratchPool pool({spent, small, coarse, ready}, 0, 2 * unit);
+    ScratchPool pool({spent, file_limited, coarse, ready}, 0, 2 * unit);
     require(pool.try_reserve_output(0, root(directory / "e", "first", {"first"}), unit, 0, true) &&
         pool.try_reserve_output(1, root(directory / "f", "second", {"second"}), unit), "offline scratch output reservation failed");
     ExternalConfig saved{{{spent.directory, 2 * unit}}, 2 * unit, 2};

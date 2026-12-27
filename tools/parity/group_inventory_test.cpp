@@ -182,14 +182,14 @@ void inventory(fs::path const& directory)
         std::string nodes;
         for (size_t i = 0; i != 2048; ++i) nodes += "0,";
         excess.insert(excess.find('{', excess.find("\"plots\":[")) + 1, "\"extra\":[" + nodes + "0],");
-        InventoryLimits small; small.memory_bytes = 1024 * 1024; small.max_output_bytes = 128 * 1024;
-        require(parse_farm_inventory(text, small).plots.size() == 4, "small bounded catalog failed to load");
-        rejects([&] { (void)parse_farm_inventory(excess, small); }, "single oversized entry escaped the JSON budget");
-        small.max_files = 3;
-        rejects([&] { (void)parse_farm_inventory(text, small); }, "catalog reader exceeded its plot count");
-        small.max_files = 4;
-        unsigned calls = 0; small.cancelled = [&] { return ++calls == 2; };
-        rejects([&] { (void)parse_farm_inventory(text, small); }, "catalog ignored cancellation during record decoding");
+        InventoryLimits bounds; bounds.memory_bytes = 1024 * 1024; bounds.max_output_bytes = 128 * 1024;
+        require(parse_farm_inventory(text, bounds).plots.size() == 4, "small bounded catalog failed to load");
+        rejects([&] { (void)parse_farm_inventory(excess, bounds); }, "single oversized entry escaped the JSON budget");
+        bounds.max_files = 3;
+        rejects([&] { (void)parse_farm_inventory(text, bounds); }, "catalog reader exceeded its plot count");
+        bounds.max_files = 4;
+        unsigned calls = 0; bounds.cancelled = [&] { return ++calls == 2; };
+        rejects([&] { (void)parse_farm_inventory(text, bounds); }, "catalog ignored cancellation during record decoding");
     }
     {
         auto pooled = observed;

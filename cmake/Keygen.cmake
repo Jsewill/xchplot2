@@ -32,6 +32,13 @@ if(NOT POS2_CARGO_EXECUTABLE)
 endif()
 
 set(_pos2_keygen_env "CARGO_TARGET_DIR=${POS2_KEYGEN_TARGET_DIR}")
+if(_x2_windows_arm64)
+    # chia-pos2 0.4.2 uses an anonymous struct in its MSVC ARM64 fallback.
+    # cc-rs omits its default /W4 when CXXFLAGS is set. Keep /W4 and /WX
+    # and allow just that extension in the Rust build's ARM64 C++ code.
+    list(APPEND _pos2_keygen_env
+        "CXXFLAGS_aarch64_pc_windows_msvc=/W4 /wd4201 $ENV{CXXFLAGS_aarch64_pc_windows_msvc}")
+endif()
 if(CMAKE_MSVC_RUNTIME_LIBRARY STREQUAL "MultiThreaded")
     list(APPEND _pos2_keygen_env "RUSTFLAGS=$ENV{RUSTFLAGS} -C target-feature=+crt-static")
 endif()

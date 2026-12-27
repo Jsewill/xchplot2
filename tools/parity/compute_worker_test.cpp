@@ -1138,12 +1138,13 @@ void fitted_broker_budget()
                 plan.passes == layout.passes && plan.threads == layout.lanes,
             "discovery changed the worker partition or took a fitting farming layout away");
     }
-    auto small = farm;
-    small.capacity.host_bytes = service_overhead(small, 2) + worker_cpu_task_bytes(18, 2, 1, small.max_task_bytes, 1);
-    fit_worker_broker_budget(small);
-    require(small.max_brokers == 2, "a small worker lost a configured broker");
-    --small.capacity.host_bytes;
-    rejects([&] { fit_worker_broker_budget(small); });
+    auto two_brokers = farm;
+    two_brokers.capacity.host_bytes = service_overhead(two_brokers, 2)
+        + worker_cpu_task_bytes(18, 2, 1, two_brokers.max_task_bytes, 1);
+    fit_worker_broker_budget(two_brokers);
+    require(two_brokers.max_brokers == 2, "a small worker lost a configured broker");
+    --two_brokers.capacity.host_bytes;
+    rejects([&] { fit_worker_broker_budget(two_brokers); });
     farm.capacity.host_bytes = service_overhead(farm, farm.max_brokers) + worker_cpu_task_bytes(28, 2, 1, farm.max_task_bytes, 24);
     fit_worker_broker_budget(farm);
     require(farm.max_brokers == explicit_limit.max_brokers, "discovery shrank an affordable broker ceiling");
@@ -1605,11 +1606,11 @@ void fitted_gpu_broker_budget()
     auto tight = options;
     tight.capacity.host_bytes -= GpuProducer::runtime_host_allowance_bytes();
     tight.available_resources = pool_test::fixed_resources(tight.capacity);
-    auto small = tight;
-    --small.capacity.host_bytes;
-    small.available_resources = pool_test::fixed_resources(small.capacity);
-    fit_worker_broker_budget(small);
-    require(small.backend == "auto" && small.capacity.gpu_bytes,
+    auto one_byte_short = tight;
+    --one_byte_short.capacity.host_bytes;
+    one_byte_short.available_resources = pool_test::fixed_resources(one_byte_short.capacity);
+    fit_worker_broker_budget(one_byte_short);
+    require(one_byte_short.backend == "auto" && one_byte_short.capacity.gpu_bytes,
         "an impossible farming member disabled smaller GPU work");
     auto direct = tight;
     direct.max_brokers = 1;

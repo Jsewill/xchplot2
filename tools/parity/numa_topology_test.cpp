@@ -728,18 +728,18 @@ int main()
             "workers: reserve lanes for k28 tables without changing mixed CPU/GPU policy") && all_ok;
         auto const budget = worker_peak(28, 4, 2);
         const auto dense = worker_grant(28, 2, 4, budget - 1);
-        const auto small = uint64_t{4} << 30;
+        const auto four_gib = uint64_t{4} << 30;
         all_ok = check(budget <= (uint64_t{5} << 30) && worker_grant(28, 2, 4, budget).second == budget &&
                        dense.first == 4 && dense.second == Layout::low_memory(4).peak_bytes() + worker_overhead &&
-                       dense.second < small && worker_grant(28, 2, 4, dense.second - 1).first < 4,
+                       dense.second < four_gib && worker_grant(28, 2, 4, dense.second - 1).first < 4,
                        "workers: keep four lanes under pressure, trim below the dense grant") && all_ok;
         const auto team = plan_batch_workers(28, 2, std::array<pos2gpu::NumaNode, 1>{{{0, {}}}},
-                                             std::array{2u}, 16, 10, small, true);
+                                             std::array{2u}, 16, 10, four_gib, true);
         all_ok = check(team.workers.size() == 1 && team.lanes == 16 &&
-                       team.bytes == worker_grant(28, 2, 16, small).second && team.bytes <= small,
+                       team.bytes == worker_grant(28, 2, 16, four_gib).second && team.bytes <= four_gib,
                        "workers: a 4 GiB batch admits one dense k28 worker") && all_ok;
-        const auto full = worker_grant(28, 2, 32, small);
-        all_ok = check(full.first == 24 && full.second <= small &&
+        const auto full = worker_grant(28, 2, 32, four_gib);
+        all_ok = check(full.first == 24 && full.second <= four_gib &&
                        full.second == Layout::low_memory(24).peak_bytes() + worker_overhead &&
                        worker_grant(28, 2, 32, full.second - 1).first == 23 &&
                        worker_grant(28, 2, 32, worker_peak(28, 32)).first == 32,
@@ -756,7 +756,7 @@ int main()
                        streaming_grant(28, 2, 32, middle) == std::pair{replay::two_pass.lanes, middle} &&
                        streaming_grant(28, 2, 32, high - 1) == std::pair{replay::two_pass.lanes, middle} &&
                        streaming_grant(28, 2, 32, high) == std::pair{replay::wide_two_pass.lanes, high} &&
-                       streaming_grant(28, 2, 32, small) == full,
+                       streaming_grant(28, 2, 32, four_gib) == full,
                        "workers: choose a fitting replay width and keep a full dense team") && all_ok;
         bool workspace_fits = true, monotone = true;
         for (unsigned strength = 2; strength <= 17; ++strength) {
