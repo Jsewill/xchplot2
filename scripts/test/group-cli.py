@@ -1011,9 +1011,12 @@ def check_farm_replica_budget(run, verify, root):
              "-f", FARMER, "--pool-ph", POOL, "-S", SEED]
     preview = json.loads(run("plan", *paths, *runtime, *fresh, "-M", "512M", "--json").stdout)
     limit = f"{((preview['construction_minimum_bytes'] + (1 << 20) - 1) >> 20) + 1}M"
-    run("fill", *paths, *runtime, *fresh, "-M", limit, point="published", code=86)
+    # Windows archive checks run the group suite on the same volume while
+    # these two commands flush progress on all 64 destinations.
+    timeout = 360 if os.name == "nt" else 180
+    run("fill", *paths, *runtime, *fresh, "-M", limit, point="published", code=86, timeout=timeout)
     run("drain", paths[0], "--policy-only", "--quiet")
-    run("fill", *paths, *runtime, "--resume", "-M", limit)
+    run("fill", *paths, *runtime, "--resume", "-M", limit, timeout=timeout)
     published, = (plot for path in paths for plot in path.glob("*.gplot"))
     verify(published)
 
@@ -4589,21 +4592,34 @@ def check_fill_pace(run, command, verify, root):
     create = ["fill", *drives, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 2,
               "--max-total-members", 2, "--capacity-bytes", "48M", "--leave-free", 0,
               "--destination-temp", "off", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
-    def pause_peer():
-        run("pause", drives[0], "--destination", drives[1], "--policy-only")
-        # The new coordinator view should explain why the remaining drive
-        # is idle, even when the requested schedule has not changed.
+
+    def wait_for_pace(expected, *options):
         until = time.monotonic() + 30
         while True:
-            status = json.loads(run("status", drives[0], "--json").stdout)
-            active, paused = status["destinations"]
-            if paused["diagnosis"]["status"] == "paused" and active["diagnosis"]["status"] == "pacing":
-                page = check_web_status(command, root / "paused-web.log", drives[0], "--inspect", parent=root, refresh=True)
-                actions = page.partition('<section id="actions">')[2].partition("</section>")[0]
-                assert "Controller recovery" in page and "resume" in actions and "--destination" in actions and "paced B" in actions, actions
-                return
+            observed = run("status", drives[0], *options, "--json", code=(0, 2))
+            status = json.loads(observed.stdout)
+            lanes = status["destinations"]
+            assert len(lanes) == len(drives) and status["read_only"], status
+            if observed.returncode == 2:
+                # A live controller can replace the progress file during either read.
+                reasons = [d["reason"] for d in lanes if d["status"] == "inspection-incomplete"]
+                assert not status["inspection_complete"] and reasons and all(reason in (
+                    "farming progress changed while loading",
+                    "saved progress changed during status; retry the observation",
+                ) for reason in reasons), status
+            elif tuple(d["diagnosis"]["status"] for d in lanes) == expected:
+                assert status["inspection_complete"], status
+                return status
             assert time.monotonic() < until, status
             time.sleep(0.2)
+
+    def pause_peer():
+        run("pause", drives[0], "--destination", drives[1], "--policy-only")
+        # The coordinator should explain why the remaining drive is idle.
+        wait_for_pace(("pacing", "paused"))
+        page = check_web_status(command, root / "paused-web.log", drives[0], "--inspect", parent=root, refresh=True)
+        actions = page.partition('<section id="actions">')[2].partition("</section>")[0]
+        assert "Controller recovery" in page and "resume" in actions and "--destination" in actions and "paced B" in actions, actions
 
     check_waiting_fill(command, root / "paced.log", "Pacing 1/day", *create, "--pace", "1/day", inspect=pause_peer)
     run("resume", drives[0], "--destination", drives[1], "--policy-only")
@@ -4624,13 +4640,7 @@ def check_fill_pace(run, command, verify, root):
     repair = ["fill", drives[0], *runtime, "--repair-only"]
 
     def inspect_repair():
-        until = time.monotonic() + 30
-        while True:
-            checked = json.loads(run("status", drives[0], "--inspect", "--json").stdout)
-            if all(d["diagnosis"]["status"] == "pacing" for d in checked["destinations"]):
-                break
-            assert time.monotonic() < until, checked
-            time.sleep(0.2)
+        checked = wait_for_pace(("pacing", "pacing"), "--inspect")
         assert checked["diagnosis"]["status"] == "pacing"
         assert sum(d["missing_files"] for d in checked["destinations"]) == 3
         assert all("--repair-only" not in d["next_action"] for d in checked["destinations"])
