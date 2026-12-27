@@ -443,6 +443,9 @@ impl Listener {
     }
 
     pub fn accept(&self, stream: TcpStream) -> Result<Server> {
+        // Winsock inherits the listener's nonblocking mode. Only accept is
+        // polled. Negotiation and delivery use blocking I/O with deadlines.
+        stream.set_nonblocking(false)?;
         setup(&stream)?;
         self.accept_invited(stream, self.token)
     }
@@ -655,7 +658,10 @@ mod tests {
         let link = tls.link(socket.local_addr()?, Role::Pool)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || -> Result<()> {
-            let mut peer = tls.accept(socket.accept()?.0)?;
+            let stream = socket.accept()?.0;
+            // Reproduce the Windows listener mode on every platform.
+            stream.set_nonblocking(true)?;
+            let mut peer = tls.accept(stream)?;
             // Delay the rest of the frame for longer than a polling interval.
             peer.write_all(&[0, 0])?;
             peer.flush()?;

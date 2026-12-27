@@ -7,7 +7,7 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -130,7 +130,25 @@ fn reply(stream: &mut TcpStream, status: u16, kind: &str, data: &[u8]) -> io::Re
         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
         Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'; img-src 'self'; \
         style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'\r\n\r\n",data.len())?;
-    stream.write_all(data)
+    stream.write_all(data)?;
+    if status >= 400 {
+        // The upload may still be arriving when we reject its headers.
+        // Closing with unread data can reset the connection before the
+        // browser sees the error. Send EOF first and bound the drain.
+        stream.shutdown(Shutdown::Write)?;
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut remaining = HEAD_LIMIT;
+        let mut buf = [0; 1024];
+        while remaining > 0 && Instant::now() < deadline {
+            stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+            let limit = remaining.min(buf.len());
+            match stream.read(&mut buf[..limit]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => remaining -= n,
+            }
+        }
+    }
+    Ok(())
 }
 fn send(stream: &mut TcpStream, value: &Value) -> io::Result<()> {
     reply(
@@ -406,6 +424,23 @@ pub(super) fn serve(lan: TcpListener, local: Option<TcpListener>, app: Arc<App>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejection_reaches_client_with_unread_upload() -> io::Result<()> {
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(server.local_addr()?)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let (mut stream, _) = server.accept()?;
+        client.write_all(b"short")?;
+        let task = thread::spawn(move || reply(&mut stream, 400, TEXT, b"Unexpected file size"));
+        let mut response = String::new();
+        client.read_to_string(&mut response)?;
+        drop(client);
+        task.join().unwrap()?;
+        assert!(response.starts_with("HTTP/1.1 400 "));
+        assert!(response.ends_with("\r\n\r\nUnexpected file size"));
+        Ok(())
+    }
+
     #[test]
     fn only_the_default_http_port_can_be_omitted() {
         assert_eq!(authority("192.168.1.20:80"), "192.168.1.20");

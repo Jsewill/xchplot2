@@ -29,9 +29,7 @@ def output_entries(directory):
     entries = set(directory.iterdir())
     lock = directory / ".xchplot2.directory.lock"
     if os.name == "nt" and lock in entries:
-        info = lock.lstat()
-        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0, lock
-        assert not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT, lock
+        fixtures["check_directory_lock"](lock)
         entries.remove(lock)
     return entries
 

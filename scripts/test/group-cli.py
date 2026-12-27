@@ -1046,7 +1046,14 @@ def check_extension_collisions(run, verify, root, runtime):
             before = snapshot(original, observations=False)
             refusal = run(*command, code=2)
             assert "already has a matching group" in refusal.stderr and str(archive) in refusal.stderr, refusal
-            assert snapshot(added, observations=False) == added_files
+            current = snapshot(added, observations=False)
+            # On Windows an extension locks even a new destination before
+            # checking for collisions. A preview must leave it untouched.
+            lock = ".xchplot2.directory.lock"
+            if os.name == "nt" and command[0] == "fill" and lock in current.keys() - added_files.keys():
+                fixtures["check_directory_lock"](added / lock)
+                added_files[lock] = current[lock]
+            assert current == added_files, (command, current, added_files)
             after = snapshot(original, observations=False)
             if "--extend" in command:
                 # The coordinator records an unsuccessful policy request.

@@ -169,6 +169,9 @@ jobs:
           for image in bin/xchplot2 lib/*.dylib lib/hipSYCL/*.dylib lib/hipSYCL/llvm-to-backend/*.dylib; do
             codesign --verify --strict "$image"
           done
+          # The 7 GiB runner caches its image. Free that file cache before
+          # the CPU practice check applies the normal memory limits.
+          sudo -n purge
           export PATH=/usr/bin:/bin:/usr/sbin:/sbin
           cli="$PWD/bin/xchplot2"
           version=${PACKAGE#xchplot2-}

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import sys
 import time
@@ -114,6 +115,12 @@ def inspection_path(path):
     if name.startswith(("\\\\?\\", "\\\\.\\")):
         return path
     return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+
+
+def check_directory_lock(lock):
+    info = lock.lstat()
+    assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0, lock
+    assert not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT, lock
 
 
 def private_record(directory, name):
