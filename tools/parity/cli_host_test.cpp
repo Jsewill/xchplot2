@@ -1201,6 +1201,17 @@ int main(int argc, char** argv)
     {
         auto const directory = dir / "case-sensitive batch";
         std::filesystem::create_directory(directory);
+        auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
+        a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
+        put(directory / a.out_name, "first");
+        bool const aliases = std::filesystem::exists(directory / b.out_name);
+        std::filesystem::remove(directory / a.out_name);
+        if (aliases) {
+            bool duplicate = false;
+            try { pos2gpu::check_unique_batch_outputs({a, b}); }
+            catch (std::invalid_argument const&) { duplicate = true; }
+            assert(duplicate);
+        }
         auto handle = ::CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         assert(handle != INVALID_HANDLE_VALUE);
@@ -1208,8 +1219,6 @@ int main(int argc, char** argv)
         bool const enabled = ::SetFileInformationByHandle(handle, FILE_INFO_BY_HANDLE_CLASS(23), &sensitive, sizeof(sensitive));
         ::CloseHandle(handle);
         if (enabled) {
-            auto a = entry, b = entry; a.out_dir = b.out_dir = directory.string();
-            a.out_name = "Harvest.gplot"; b.out_name = "harvest.gplot";
             pos2gpu::check_unique_batch_outputs({a, b});
             put(directory / a.out_name, "first");
             assert(!std::filesystem::exists(directory / b.out_name));
@@ -2214,8 +2223,10 @@ int main(int argc, char** argv)
     assert(last_group_options.relocations.size() == 1 && !last_group_options.update && !last_group_options.replot);
     assert(cli({"fill", "--config", config.string(), "--repair-damaged", "affected.gplot", "--update", other.string()}) != 0);
     for (auto const* selector : {"from-plan", "-F"}) {
-        put(config, std::string("[defaults]\nresume=true\nreplot=true\ndiscover-farm=true\nfarm-config=absent\n[fill]\n") +
-            selector + "=\"" + review.string() + "\"\n");
+        std::ostringstream review_config;
+        review_config << "[defaults]\nresume=true\nreplot=true\ndiscover-farm=true\nfarm-config=absent\n[fill]\n"
+                      << selector << '=' << std::quoted(review.string()) << '\n';
+        put(config, review_config.str());
         assert(cli({"fill", "--config", config.string()}) == 0);
         assert(last_group_options.from_plan == review && !last_group_options.replot && !last_group_options.resume_set);
         assert(!last_group_options.discover_farm && last_group_options.farm_configs.empty());

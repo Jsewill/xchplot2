@@ -850,14 +850,7 @@ static bool journal_path(fs::path const& destination, fs::path const& journal)
     }
     if (name == reserved) return true;
     File directory{pos2gpu::open_private_directory(issuer)};
-    FILE_CASE_SENSITIVE_INFO info{};
-    // FileCaseSensitiveInfo is missing from older SDK enumeration definitions.
-    if (::GetFileInformationByHandleEx(directory.fd, FILE_INFO_BY_HANDLE_CLASS(23), &info, sizeof(info)))
-        return !(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR);
-    auto const status = ::GetLastError();
-    if (status == ERROR_INVALID_PARAMETER || status == ERROR_NOT_SUPPORTED || status == ERROR_INVALID_FUNCTION)
-        return false; // The existing-file identity comparison below also covers these volumes.
-    throw fs::filesystem_error("inspect issuance directory case sensitivity", issuer, {static_cast<int>(status), std::system_category()});
+    return !pos2gpu::windows_case_sensitive_directory(directory.fd, issuer);
 #else
     return fs::weakly_canonical(destination) == fs::weakly_canonical(journal);
 #endif

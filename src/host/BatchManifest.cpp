@@ -600,14 +600,7 @@ struct BatchPathNames {
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
                 if (file == INVALID_HANDLE_VALUE) throw fs::filesystem_error("inspect batch directory", parent, {int(::GetLastError()), std::system_category()});
                 struct Close { HANDLE file; ~Close() { ::CloseHandle(file); } } close{file};
-                FILE_CASE_SENSITIVE_INFO sensitive{};
-                if (::GetFileInformationByHandleEx(file, FILE_INFO_BY_HANDLE_CLASS(23), &sensitive, sizeof(sensitive))) {
-                    bytewise = sensitive.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR;
-                } else {
-                    auto const error = ::GetLastError();
-                    if (error != ERROR_INVALID_FUNCTION && error != ERROR_NOT_SUPPORTED && error != ERROR_INVALID_PARAMETER)
-                        throw fs::filesystem_error("inspect batch directory case sensitivity", parent, {int(error), std::system_category()});
-                }
+                bytewise = windows_case_sensitive_directory(file, parent);
                 if (io::inspect_handle(file, &info, io::FileUse::ordinary))
                     throw fs::filesystem_error("inspect batch directory", parent, {errno, std::generic_category()});
                 auto& result = scopes[{info.st_dev, info.st_ino, info.st_ino_high}];

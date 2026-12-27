@@ -42,6 +42,20 @@ inline bool private_directory_empty(std::filesystem::path const& directory)
 
 namespace pos2gpu {
 
+inline bool windows_case_sensitive_directory(HANDLE directory, std::filesystem::path const& path)
+{
+    FILE_CASE_SENSITIVE_INFO info{};
+    // Older SDKs omit FileCaseSensitiveInfo from the enum. Only treat case
+    // variants as distinct names when the filesystem confirms that policy.
+    if (::GetFileInformationByHandleEx(directory, FILE_INFO_BY_HANDLE_CLASS(23), &info, sizeof(info)))
+        return (info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR) != 0;
+    auto const error = ::GetLastError();
+    if (error == ERROR_INVALID_FUNCTION || error == ERROR_NOT_SUPPORTED ||
+        error == ERROR_INVALID_PARAMETER || error == ERROR_CALL_NOT_IMPLEMENTED)
+        return false;
+    throw std::filesystem::filesystem_error("inspect directory case sensitivity", path, {int(error), std::system_category()});
+}
+
 inline bool windows_namespace_path(std::filesystem::path const& path)
 {
     auto const& name = path.native();
