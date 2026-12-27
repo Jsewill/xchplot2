@@ -35467,9 +35467,8 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             construction_notice(args, retry_inventory ?
                 "Finished the available work. Retrying the unreadable inventory in 30 seconds. Ctrl-C keeps the job resumable." :
                 "available reservations are complete; waiting for saved drives to return. Ctrl-C keeps the job resumable.");
-            auto progress = retry_inventory ?
-                idle_progress(Wait::inventory, "Waiting for read access to the plot inventory") :
-                idle_progress(Wait::drives, "Waiting for saved drives to return");
+            auto progress = idle_progress(retry_inventory ? Wait::inventory : Wait::drives,
+                retry_inventory ? "Waiting for read access to the plot inventory" : "Waiting for saved drives to return");
             // Restoring read access need not change the mount identity.
             // Recheck only at an idle boundary, never in a hot retry loop.
             auto const retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(30);
