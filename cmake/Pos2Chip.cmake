@@ -28,8 +28,9 @@ if(CMAKE_C_COMPILER_ID STREQUAL "MSVC")
 endif()
 
 # The Rust dependency on chia-protocol also links the upstream C++ API.
-# Keep relative includes inside the patched tree so all callers get the
-# inline AES definitions. A distinct include path invalidates old objects.
+# Keep relative includes inside the patched tree. MSVC can emit out-of-line
+# copies even for inline functions, so the header helpers need internal
+# linkage to coexist with the external definitions in the Rust archive.
 set(_pos2_solver_dir "${CMAKE_CURRENT_BINARY_DIR}/pos2-solver/src")
 find_package(Git REQUIRED)
 include(cmake/PatchedHeaders.cmake)
